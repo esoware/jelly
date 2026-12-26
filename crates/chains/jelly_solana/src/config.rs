@@ -8,8 +8,7 @@ pub(crate) const NATIVE: AssetId = AssetId::Native(CHAIN);
 pub struct SolanaConfig {
     pub signature_page_size: u32,
     pub page_budget: u32,
-    /// Kept modest because providers have undocumented limits. Fixed-size batches ignore it
-    /// and use at most six calls.
+    /// Kept modest because providers have undocumented limits. Fixed-size batches ignore it.
     pub max_batch: u32,
     /// A custom fee isn't held to this, because the user chose it.
     pub max_level_priority_fee_lamports: u64,

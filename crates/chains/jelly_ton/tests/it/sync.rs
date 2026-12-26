@@ -366,12 +366,9 @@ async fn bug_a_node_behind_the_last_one_never_brings_an_old_balance_back() {
         state.balance_nanogram = 1;
     }
     let events = FakeEventSink::new();
-    let outcome = adapter.sync(Deadline::NEVER, &events).await;
-    let read = balances(&events.drain());
-    assert!(
-        read.iter().all(|(_, _, balance)| balance.base_units() != 1),
-        "this balance is from before a transaction the last pass read: {read:?}, {outcome:?}"
-    );
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let read = events.drain();
+    assert!(read.is_empty(), "this is from before a transaction the last pass read: {read:?}");
 }
 
 #[tokio::test]

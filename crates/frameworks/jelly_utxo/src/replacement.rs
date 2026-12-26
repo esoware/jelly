@@ -394,6 +394,10 @@ mod tests {
             plan.priced.payment,
             units(FUNDED_SAT).checked_sub(story.original.fee()).expect("a payment")
         );
+        let change = plan.priced.change.expect("the leftover comes back as change");
+        assert_eq!(plan.outputs.len(), 2);
+        assert_eq!(value_of(&plan.outputs[1]), change);
+        assert_eq!(plan.outputs[1].script_pubkey, story.scene.ours.script_pubkey());
     }
 
     #[test]

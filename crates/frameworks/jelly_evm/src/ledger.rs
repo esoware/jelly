@@ -353,6 +353,7 @@ impl Ledger {
         from: Address,
         committed: u64,
         native_nonce: Option<u64>,
+        is_income_stored: impl Fn(&Settled) -> bool,
     ) -> bool {
         let before = self.settled.len();
         self.settled.retain(|entry| {
@@ -360,6 +361,7 @@ impl Ledger {
                 || entry.checkpoint > committed
                 || (entry.receipt.is_some()
                     && native_nonce.is_none_or(|nonce| nonce <= entry.tracked.nonce))
+                || !is_income_stored(entry)
         });
         self.settled.len() < before
     }
@@ -739,17 +741,18 @@ mod tests {
         let receipt = receipt_at(Landing { height: 20, block_hash: None });
         ledger.retire(txid_of(8), Some(receipt), 4).unwrap();
         assert_eq!(ledger.settlements()[0].checkpoint, 5);
-        assert!(!ledger.acknowledge(owner, 4, Some(6)));
-        assert!(!ledger.acknowledge(address(2), 5, Some(6)));
-        assert!(!ledger.acknowledge(owner, 5, None));
-        assert!(!ledger.acknowledge(owner, 5, Some(5)));
-        assert!(ledger.acknowledge(owner, 5, Some(6)));
+        assert!(!ledger.acknowledge(owner, 4, Some(6), |_| true));
+        assert!(!ledger.acknowledge(address(2), 5, Some(6), |_| true));
+        assert!(!ledger.acknowledge(owner, 5, None, |_| true));
+        assert!(!ledger.acknowledge(owner, 5, Some(5), |_| true));
+        assert!(!ledger.acknowledge(owner, 5, Some(6), |_| false), "the recipient's row is due");
+        assert!(ledger.acknowledge(owner, 5, Some(6), |_| true));
         assert!(ledger.settlements().is_empty());
 
         ledger.record_signed(signed(owner, 6, 1_000, 9));
         ledger.mark_sent(txid_of(9));
         ledger.retire(txid_of(9), None, 5).unwrap();
-        assert!(ledger.acknowledge(owner, 6, None), "a replaced send spent nothing");
+        assert!(ledger.acknowledge(owner, 6, None, |_| true), "a replaced send spent nothing");
     }
 
     #[test]

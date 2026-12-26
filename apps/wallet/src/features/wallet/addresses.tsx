@@ -95,7 +95,6 @@ function LabelField({ label, onCommit }: LabelFieldProps) {
                     onCommit(draft)
                 }}
                 onKeyDown={(e) => {
-                    e.stopPropagation()
                     if (e.key === "Enter") {
                         e.currentTarget.blur()
                     }
@@ -298,6 +297,7 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
 
     const xpub = useQuery(addressQueries.xpubFor(shouldFetchXpub ? addressId : null))
     const lookup = useQuery(addressQueries.xpubAt(lookupPath))
+    const trimmedPath = trimmedOrNull(path)
 
     const xpubValue = xpub.data ?? null
     const isUnsupported = xpub.isSuccess && xpubValue === null
@@ -314,7 +314,11 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
                         variant="secondary"
                         isLoading={xpub.isFetching}
                         onClick={() => {
-                            setShouldFetchXpub(true)
+                            if (shouldFetchXpub) {
+                                void xpub.refetch()
+                            } else {
+                                setShouldFetchXpub(true)
+                            }
                         }}
                     >
                         Fetch
@@ -357,7 +361,11 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
                                 variant="secondary"
                                 isLoading={lookup.isFetching}
                                 onClick={() => {
-                                    setLookupPath(trimmedOrNull(path))
+                                    if (trimmedPath !== null && trimmedPath === lookupPath) {
+                                        void lookup.refetch()
+                                    } else {
+                                        setLookupPath(trimmedPath)
+                                    }
                                 }}
                             >
                                 Fetch

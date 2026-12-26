@@ -50,7 +50,7 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
     Ok(tx)
 }
 
-/// `payment` must have passed `Payment::validate`.
+/// `payment` must have passed `Payment::validate_stored`.
 pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
     let Some(bundle) = tx.transparent_bundle() else {
         return false;

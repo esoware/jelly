@@ -206,15 +206,13 @@ impl Moved {
             [self.sender, self.recipient].map(|party| party.map(|party| party.address));
         let (direction, amount, counterparty) =
             match (self.received.cmp(&self.sent), sender, recipient) {
-                (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
+                (Ordering::Greater, sender, _) => {
                     (TxDirection::Incoming, self.received - self.sent, sender)
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
                     (TxDirection::Outgoing, self.sent - self.received, recipient)
                 }
-                (Ordering::Equal, None, None) if self.is_creation => {
-                    (TxDirection::Outgoing, 0, None)
-                }
+                (Ordering::Equal, _, None) if self.is_creation => (TxDirection::Outgoing, 0, None),
                 (Ordering::Equal, _, _) => (
                     TxDirection::SelfTransfer,
                     self.sent.checked_add(self.to_self)?,
@@ -598,6 +596,7 @@ mod tests {
         let records = of_logs(&token_table(), None, &members, &[log.clone(), log], 100);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].direction, TxDirection::SelfTransfer);
+        assert_eq!(records[0].amount.base_units(), 5, "the duplicate moved nothing more");
     }
 
     #[test]
@@ -820,6 +819,19 @@ mod tests {
         let record = &itself[0];
         assert_eq!(record.direction, TxDirection::SelfTransfer);
         assert_eq!(record.amount.base_units(), 40);
+    }
+
+    #[test]
+    fn bug_a_contract_creation_whose_constructor_pays_the_coin_back_is_not_income() {
+        let created = native_row(6, address(1), None, 500);
+        let returned = internal_row(6, address(3), Some(address(1)), 500);
+        let records = native_records(&[created], &[returned]);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.direction, TxDirection::Outgoing, "the owner sent it: {record:?}");
+        assert_eq!(record.amount.base_units(), 0);
+        assert_eq!(record.counterparty, None);
+        assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
     }
 
     #[test]

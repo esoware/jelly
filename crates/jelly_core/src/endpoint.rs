@@ -62,7 +62,7 @@ impl fmt::Display for EndpointLabel {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Only `jelly_net` assigns these. Never reclassify from an error message.
+    /// Never reclassify from an error message.
     pub enum FailureKind {
         Connect => "connect",
         Tls => "tls",

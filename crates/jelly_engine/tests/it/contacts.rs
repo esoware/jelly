@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use jelly_core::{ChainId, CoreError};
+use jelly_core::{AddressError, ChainId, CoreError};
 
 use crate::common::{PASSWORD, harness, secret};
 
@@ -129,14 +129,8 @@ async fn bug_a_contact_never_silently_loses_the_comment_its_payment_request_carr
     let harness = harness().await;
     harness.seed_wallet("book").await;
 
-    let outcome = harness.engine.add_contact(ChainId::Ton, REQUEST, "Exchange", None).await;
-    if let Ok(saved) = outcome {
-        assert!(
-            saved.address.contains("deposit-4711"),
-            "the comment must be kept or the request refused, but the contact pays {} without it",
-            saved.address
-        );
-    }
+    let refused = harness.engine.add_contact(ChainId::Ton, REQUEST, "Exchange", None).await;
+    assert!(is_invalid(&refused, &AddressError::HasComment.to_string()), "{refused:?}");
 }
 
 #[tokio::test]

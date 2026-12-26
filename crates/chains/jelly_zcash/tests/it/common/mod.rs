@@ -163,7 +163,7 @@ impl Node {
                 branch: None,
                 is_synced: true,
                 block_age_secs: 0,
-                coins: json!([{"txid":txid,"vout":0,"value":"1000000"}]),
+                coins: json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":6}]),
                 address_coins: BTreeMap::new(),
                 transactions: BTreeMap::from([
                     (parent.txid().to_string(), document(&parent, Some(HEIGHT - 10))),

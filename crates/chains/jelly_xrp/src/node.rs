@@ -233,6 +233,7 @@ impl XrpNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use jelly_core::{
@@ -424,16 +425,8 @@ mod tests {
         let stuck = serving(synced_to(now_unix_secs - 3_600), no_history).await;
         let current = serving(synced_to(now_unix_secs), no_history).await;
         let adapter = adapter(&[&stuck, &current], clock).await;
-        let mut quotes = Vec::new();
-        for _ in 0..3 {
-            quotes.push(adapter.quote_fee(&payment()).await);
-        }
-        assert!(
-            quotes.iter().any(Result::is_ok),
-            "expected the up-to-date server to price the payment, but in three tries it was asked \
-             {} time(s): {quotes:?}",
-            current.requests().len()
-        );
+        let quote = adapter.quote_fee(&payment()).await;
+        assert!(quote.is_ok(), "expected the up-to-date server to price it, got {quote:?}");
     }
 
     #[tokio::test]
@@ -507,20 +500,13 @@ mod tests {
         let tip = Arc::new(AtomicU64::new(TIP));
         let busy = following(&tip, TIP, "telINSUF_FEE_P").await;
         let idle = following(&tip, TIP, "tesSUCCESS").await;
-        let clock = Arc::new(FakeClock::default());
-        let adapter = adapter(&[&busy, &idle], Arc::<FakeClock>::clone(&clock)).await;
-        let _ = send(&adapter).await;
-        run_passes(&adapter, &clock).await;
+        let adapter = adapter(&[&busy, &idle], Arc::new(FakeClock::default())).await;
+        send(&adapter).await.unwrap();
         let submissions = |server: &LoopbackHttp| {
             let submit = json!(Method::Submit).to_string();
             server.requests().iter().filter(|request| request.body.contains(&submit)).count()
         };
-        assert!(
-            submissions(&idle) > 0,
-            "expected the other server to be offered the payment before it expires, but the busy \
-             one was asked all {} times",
-            submissions(&busy)
-        );
+        assert_eq!((submissions(&busy), submissions(&idle)), (1, 1));
     }
 
     #[tokio::test]
@@ -580,14 +566,9 @@ mod tests {
         .await;
         let adapter = adapter(&[&minter], Arc::new(SystemClock)).await;
         let sink = FakeEventSink::new();
-        let mut passes = Vec::new();
-        for _ in 0..5 {
-            passes.push(adapter.sync(Deadline::NEVER, &sink).await);
-        }
-        assert!(
-            !sink.records().is_empty(),
-            "expected a history whose rows average 24 KB to be read, but five passes read none of \
-             it: {passes:?}"
-        );
+        let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert!(progress.is_history_complete);
+        let txids: HashSet<TxId> = sink.records().into_iter().map(|record| record.txid).collect();
+        assert_eq!(txids.len() as u64, MINTS);
     }
 }

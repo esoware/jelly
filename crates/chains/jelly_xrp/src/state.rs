@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jelly_core::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
-    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
+    ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use crate::node::NewestLedger;
 use crate::payload::Payment;
 use crate::sign;
 
+const TARGET: &str = "jelly::xrp::state";
 const MISMATCH: XrpError = XrpError::Internal("a stored XRP send does not match its hash");
 const SENDS_VERSION: u8 = 1;
 
@@ -68,7 +69,9 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
+    passes: AtomicUsize,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
+    landed: Mutex<BTreeSet<String>>,
 }
 
 impl States {
@@ -77,12 +80,16 @@ impl States {
             cursors,
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
+            passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
+            landed: Mutex::default(),
         }
     }
 
-    fn block_spending(&self) {
-        self.is_blocked.store(true, Ordering::Release);
+    /// Each pass starts one address further on, so one that runs out of time doesn't always leave
+    /// out the same ones.
+    pub(crate) fn begin_pass(&self) -> usize {
+        self.passes.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), XrpError> {
@@ -94,16 +101,11 @@ impl States {
 
     pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), XrpError> {
         self.ensure_readable()?;
-        let scans = if admitted.is_empty() {
-            Vec::new()
-        } else {
-            self.cursors.load_scans(&scopes(admitted), &[ScanStream::XrpTransactions]).await?
-        };
-        let rows = self
-            .cursors
-            .load_reservations(&scopes(address_ids), &[ReservationSlot::XrpSends])
-            .await?;
-        let restored = restore(&scans, &rows).inspect_err(|_| self.block_spending())?;
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::XrpSends]).await?;
+        let restored =
+            restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         for (address_id, stored) in restored {
             if admitted.contains(&address_id) {
@@ -118,10 +120,11 @@ impl States {
             .cursors
             .load_scan(CursorScope::Address(address_id), ScanStream::XrpTransactions)
             .await?;
-        let cursor = stored
-            .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
-            .transpose()?;
-        Ok(cursor.unwrap_or_default())
+        let Some(stored) = stored else { return Ok(Cursor::default()) };
+        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+            tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+            Cursor::default()
+        }))
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {
@@ -205,6 +208,14 @@ impl States {
         Ok(())
     }
 
+    pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {
+        let hash = tx.txid.value();
+        self.landed.lock().contains(hash)
+            || self.pending.read().values().any(
+                |entry| matches!(&entry.stage, SendStage::Sent(sent) if sent.txid.value() == hash),
+            )
+    }
+
     pub(crate) fn release(&self, address_id: i64) {
         self.pending.write().remove(&address_id);
     }
@@ -234,6 +245,11 @@ impl States {
         Ok(())
     }
 
+    pub(crate) async fn settle_landed(&self, address_id: i64, hash: &str) -> Result<(), XrpError> {
+        self.landed.lock().insert(hash.to_owned());
+        self.settle(address_id).await
+    }
+
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), XrpError> {
         self.persist(address_id, None).await?;
         self.pending.write().remove(&address_id);
@@ -241,17 +257,7 @@ impl States {
     }
 }
 
-fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
-    address_ids.iter().copied().map(CursorScope::Address).collect()
-}
-
-fn restore(
-    scans: &[ScanAdvance],
-    rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, HeldSend<Payment>>, XrpError> {
-    for row in scans {
-        row.cursor.with_bytes(Cursor::decode)?;
-    }
+fn restore(rows: &[HeldReservation]) -> Result<BTreeMap<i64, HeldSend<Payment>>, XrpError> {
     let mut restored = BTreeMap::new();
     for row in rows {
         let address_id = row

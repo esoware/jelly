@@ -6,7 +6,8 @@ use jelly_core::{
 use jelly_utxo::test_util::{MINED_AT, tx_spending, units};
 
 use crate::common::{
-    CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup, Wallet, at, decode, drain, payload, synced,
+    CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup, Wallet, at, decode, drain, payload, quoted_rate,
+    synced,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -29,11 +30,13 @@ fn priced(tx: &Transaction, spent: u64) -> (u64, u64) {
     (spent - paid, tx.weight().to_vbytes_ceil())
 }
 
-async fn unseen(amount: Option<u64>) -> Sent {
+async fn unseen(amount: Option<u64>, rate: &str) -> Sent {
     let (harness, wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-    let request = match amount {
-        Some(amount) => harness.request(wallet.theirs.address(), amount, RATE),
-        None => drain(&LITECOIN, wallet.theirs.address(), at(FeeRate::from_sat_per_kwu(1_000))),
+    let request = if let Some(amount) = amount {
+        harness.request(wallet.theirs.address(), amount, rate)
+    } else {
+        let fee = FeeSelection::Rate { rate: rate.to_owned() };
+        drain(&LITECOIN, wallet.theirs.address(), fee)
     };
     let unsigned = harness.adapter.build_tx(&request).await.expect("the send builds");
     let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).expect("ours signs");
@@ -47,8 +50,8 @@ async fn unseen(amount: Option<u64>) -> Sent {
     Sent { harness, wallet, signed, tx }
 }
 
-async fn sent(amount: Option<u64>) -> Sent {
-    let sent = unseen(amount).await;
+async fn sent(amount: Option<u64>, rate: &str) -> Sent {
+    let sent = unseen(amount, rate).await;
     sent.harness.sync().await.expect("the pass after the send succeeds");
     sent
 }
@@ -79,7 +82,7 @@ fn priced_vsize(child: &UnsignedTx) -> u64 {
 
 #[tokio::test]
 async fn a_litecoin_send_is_sped_up_by_a_child_spending_its_change() {
-    let sent = sent(Some(PAYMENT_SAT)).await;
+    let sent = sent(Some(PAYMENT_SAT), RATE).await;
     let quote = sent
         .harness
         .adapter
@@ -124,7 +127,7 @@ async fn a_litecoin_send_is_sped_up_by_a_child_spending_its_change() {
 
 #[tokio::test]
 async fn a_send_with_no_change_cannot_be_sped_up() {
-    let sent = sent(None).await;
+    let sent = sent(None, RATE).await;
     assert_eq!(sent.tx.output.len(), 1, "a send-max pays out everything");
     let error = sent.bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err();
     assert!(
@@ -135,7 +138,8 @@ async fn a_send_with_no_change_cannot_be_sped_up() {
 
 #[tokio::test]
 async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
-    let sent = sent(Some(PAYMENT_SAT)).await;
+    // Above every level, which Litecoin's wallet floor puts at 10.
+    let sent = sent(Some(PAYMENT_SAT), "40").await;
     let quote = sent
         .harness
         .adapter
@@ -144,13 +148,9 @@ async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
         .quote_bump(&sent.signed.txid, &FeeSelection::NORMAL)
         .await
         .unwrap();
-    let Some(FeeSelection::Rate { rate: sat_per_vb }) = quote.custom else {
-        panic!("a utxo rate");
-    };
-    let chosen = FeeRate::parse_sat_per_vb(&sat_per_vb).unwrap();
-    let parent = priced(&sent.tx, FUNDING_SAT);
-    let parent_rate = parent.0 * 1_000 / parent.1;
-    assert!(chosen.sat_per_kwu() * 4 > parent_rate, "{chosen:?}");
+    let (fee, vsize) = priced(&sent.tx, FUNDING_SAT);
+    let package_rate = fee * 1_000 / vsize / 4;
+    assert_eq!(quoted_rate(&quote), FeeRate::from_sat_per_kwu(package_rate + 1));
     let refused =
         sent.bump(&sent.signed.txid, &at(FeeRate::from_sat_per_kwu(500))).await.unwrap_err();
     assert!(matches!(refused, ChainError::InvalidInput { .. }), "{refused:?}");
@@ -158,7 +158,7 @@ async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
 
 #[tokio::test]
 async fn a_child_pays_for_every_unconfirmed_ancestor_the_wallet_sees() {
-    let sent = sent(Some(PAYMENT_SAT)).await;
+    let sent = sent(Some(PAYMENT_SAT), RATE).await;
     let first_change = sent.tx.output[CHANGE_INDEX].value.to_sat();
     let unsigned = sent
         .harness
@@ -193,7 +193,7 @@ async fn a_child_pays_for_every_unconfirmed_ancestor_the_wallet_sees() {
 
 #[tokio::test]
 async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_instead() {
-    let sent = sent(Some(PAYMENT_SAT)).await;
+    let sent = sent(Some(PAYMENT_SAT), RATE).await;
     let change = &sent.tx.output[CHANGE_INDEX];
     let child = tx_spending(
         &sent.tx,
@@ -217,7 +217,7 @@ async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_inste
 
 #[tokio::test]
 async fn bug_a_send_no_pass_has_seen_yet_can_be_sped_up() {
-    let sent = unseen(Some(PAYMENT_SAT)).await;
+    let sent = unseen(Some(PAYMENT_SAT), RATE).await;
     let child = sent
         .bump(&sent.signed.txid, &at(HIGHER))
         .await

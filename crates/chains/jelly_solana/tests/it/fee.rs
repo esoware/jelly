@@ -122,11 +122,7 @@ async fn a_sample_above_the_ceiling_is_capped_and_the_preview_says_so() {
         Answer::ok(&json!([{ "slot": 1, "prioritizationFee": 500_000_000_000u64 }])),
     );
     let quote = harness.adapter.quote_fee(&request(PEER, native(), 1_000)).await.unwrap();
-    assert!(
-        quote.fee.base_units() <= u128::from(common::BASE_FEE_LAMPORTS + 10_000),
-        "{}",
-        quote.fee
-    );
+    assert_eq!(quote.fee, Amount::from(common::BASE_FEE_LAMPORTS + 10_000));
 
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     assert!(

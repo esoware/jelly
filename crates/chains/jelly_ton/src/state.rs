@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, HeldReservation, HeldSend,
-    RawTx, ReservationSlot, ScanAdvance, ScanStream, SendStage, SignedTx, Token, TxId,
+    RawTx, ReservationSlot, ScanStream, SendStage, SignedTx, Token, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use crate::jetton::LISTED;
 use crate::payload::Payment;
 use crate::sign;
 
+const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
@@ -55,7 +56,7 @@ impl Sends {
         payment.validate()?;
         let raw = RawTx::from_bytes(STANDARD.decode(boc).map_err(|_| UNREADABLE)?);
         let signed = SignedTx { raw, txid: TxId::new(CHAIN, hash) };
-        sign::verify(&payment, &signed)?;
+        sign::verify_stored(&payment, &signed)?;
         Ok(Some(HeldSend { payment, stage: SendStage::Sent(signed) }))
     }
 }
@@ -126,10 +127,6 @@ impl States {
         }
     }
 
-    fn block_spending(&self) {
-        self.is_blocked.store(true, Ordering::Release);
-    }
-
     pub(crate) fn ensure_readable(&self) -> Result<(), TonError> {
         if self.is_blocked.load(Ordering::Acquire) {
             return Err(TonError::Internal("stored ton state is unreadable"));
@@ -139,16 +136,11 @@ impl States {
 
     pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), TonError> {
         self.ensure_readable()?;
-        let scans = if admitted.is_empty() {
-            Vec::new()
-        } else {
-            self.cursors.load_scans(&scopes(admitted), &[ScanStream::TonTransactions]).await?
-        };
-        let rows = self
-            .cursors
-            .load_reservations(&scopes(address_ids), &[ReservationSlot::TonSends])
-            .await?;
-        let restored = restore(&scans, &rows).inspect_err(|_| self.block_spending())?;
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::TonSends]).await?;
+        let restored =
+            restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         for (address_id, stored) in restored {
             if admitted.contains(&address_id) {
@@ -163,10 +155,14 @@ impl States {
             .cursors
             .load_scan(CursorScope::Address(address_id), ScanStream::TonTransactions)
             .await?;
-        let cursor = stored
-            .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
-            .transpose()?;
-        let mut cursor = cursor.unwrap_or_default();
+        let mut cursor = match stored.map(|stored| stored.with_bytes(Cursor::decode)) {
+            Some(Ok(cursor)) => cursor,
+            Some(Err(error)) => {
+                tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+                Cursor::default()
+            }
+            None => Cursor::default(),
+        };
         cursor.keep(&self.custom);
         Ok(cursor)
     }
@@ -308,17 +304,7 @@ impl States {
     }
 }
 
-fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
-    address_ids.iter().copied().map(CursorScope::Address).collect()
-}
-
-fn restore(
-    scans: &[ScanAdvance],
-    rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, HeldSend<Payment>>, TonError> {
-    for row in scans {
-        row.cursor.with_bytes(Cursor::decode)?;
-    }
+fn restore(rows: &[HeldReservation]) -> Result<BTreeMap<i64, HeldSend<Payment>>, TonError> {
     let mut restored = BTreeMap::new();
     for row in rows {
         let address_id = row

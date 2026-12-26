@@ -492,15 +492,40 @@ mod tests {
         assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
     }
 
+    /// Written by v0.4.0's encoder.
+    const UNSHARED_CURSOR: &str = "06000000010909090909090909090909090909090909090909090909090909090909090909010000\
+         000903ab0000000000000000000000000000000000000000000000000000000000000100000040e2\
+         010000000000fb340c000200000003ab000000000000000000000000000000000000000000000000\
+         000000000000fb340c0004ab00000000000000000000000000000000000000000000000000000000\
+         0000000000000100000004ab00000000000000000000000000000000000000000000000000000000\
+         0000010100000006ab00000000000000000000000000000000000000000000000000000000000002\
+         000000";
+
     #[test]
     fn a_cursor_from_before_the_shared_transactions_reads_each_of_them_again() {
-        let history = [3, 4].map(|seed| entry(seed, Confirmation::Confirmed { height: TIP }));
-        let cursor = SyncCursor::new(None, &[], &history, Vec::new());
-        let mut bytes = cursor.encode();
-        bytes.truncate(bytes.len() - 4);
-        bytes[..4].copy_from_slice(&UNSHARED_VERSION.to_le_bytes());
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let coin = Utxo::new(
+            OutPoint { txid: fixture_txid(3), vout: 1 },
+            units(123_456),
+            ours.script().clone(),
+            Some(TIP - 5),
+            Origin::Own,
+        );
+        let history = [
+            entry(3, Confirmation::Confirmed { height: TIP - 5 }),
+            entry(4, Confirmation::Mempool { has_unconfirmed_parents: false }),
+        ];
+        let pending = CursorPending {
+            txid: fixture_txid(4),
+            direction: TxDirection::Outgoing,
+            spends: vec![OutPoint { txid: fixture_txid(6), vout: 2 }],
+            fee: None,
+            height: None,
+        };
+        let digest = HistoryDigest::from_bytes([9u8; 32]);
+        let bytes = hex::decode(UNSHARED_CURSOR).unwrap();
         let back = SyncCursor::decode(&bytes).expect("the version before still reads");
-        assert_eq!(back, cursor);
+        assert_eq!(back, SyncCursor::new(Some(digest), &[coin], &history, vec![pending]));
         let shared = BTreeSet::from([(fixture_txid(4), 8)]);
         assert_eq!(back.reshared(&history, &shared), BTreeSet::from([fixture_txid(4)]));
     }

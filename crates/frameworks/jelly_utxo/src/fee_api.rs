@@ -71,10 +71,10 @@ async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, N
     })
 }
 
-/// A fee service that refuses the request would refuse it everywhere.
+/// A refusal lasts, and a cooldown would hold up every quote when no other host is left.
 const fn classify(error: &NetError) -> Outcome {
     match *error {
-        NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
+        NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Skip,
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
@@ -193,11 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn the_only_statuses_that_stop_the_rotation_are_the_ones_every_host_would_repeat() {
+    fn a_host_that_refuses_the_request_is_passed_over_without_a_cooldown() {
         let label = EndpointLabel::new("https", "fees.invalid", None);
         for status in [400, 401, 403, 404] {
             let error = NetError::Status { endpoint: label.clone(), status };
-            assert_eq!(classify(&error), Outcome::Fail, "{status}");
+            assert_eq!(classify(&error), Outcome::Skip, "{status}");
         }
         let error = NetError::Status { endpoint: label, status: 500 };
         assert_eq!(classify(&error), Outcome::Rotate);

@@ -81,15 +81,15 @@ function useSessionActivity(isUnlocked: boolean): void {
             attempt("Session touch", () => ipc.touchSession())
         }
 
-        const options = { passive: true } as const
+        const options = { capture: true, passive: true } as const
         window.addEventListener("keydown", handleActivity, options)
         window.addEventListener("pointerdown", handleActivity, options)
         window.addEventListener("wheel", handleActivity, options)
 
         return () => {
-            window.removeEventListener("keydown", handleActivity)
-            window.removeEventListener("pointerdown", handleActivity)
-            window.removeEventListener("wheel", handleActivity)
+            window.removeEventListener("keydown", handleActivity, options)
+            window.removeEventListener("pointerdown", handleActivity, options)
+            window.removeEventListener("wheel", handleActivity, options)
         }
     }, [isUnlocked])
 }

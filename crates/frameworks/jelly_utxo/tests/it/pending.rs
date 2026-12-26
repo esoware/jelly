@@ -1,4 +1,4 @@
-use jelly_core::{ChainAdapter as _, CursorBytes, CursorScope, CursorStore as _};
+use jelly_core::{ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _};
 use jelly_utxo::test_util::claimed;
 
 use crate::common::{CHAINS, Setup, kind_of, synced, watched};
@@ -48,8 +48,12 @@ async fn an_unreadable_cursor_blocks_every_operation_and_is_never_overwritten() 
         harness.sync().await.unwrap_err();
         for _ in 0..2 {
             assert!(harness.watch(&[watched(&params, 7, wallet.ours.address())]).await.is_err());
-            harness.adapter.build_tx(&send).await.unwrap_err();
-            harness.adapter.broadcast(&signed).await.unwrap_err();
+            let built = harness.adapter.build_tx(&send).await;
+            assert!(matches!(built, Err(ChainError::Internal { .. })), "{built:?}");
+            let resigned = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]);
+            assert!(matches!(resigned, Err(ChainError::Internal { .. })), "{resigned:?}");
+            let sent = harness.adapter.broadcast(&signed).await;
+            assert!(matches!(sent, Err(ChainError::Internal { .. })), "{sent:?}");
             harness.sync().await.unwrap_err();
         }
         assert_eq!(harness.cursors.advance_count(), writes);

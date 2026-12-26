@@ -242,9 +242,9 @@ const EXPORTS: readonly SecretExport[] = [
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
     const exportDialog = useDialogPayload<SecretExport>()
-    const hasStoredPassphrase = wallet?.passphrasePolicy === "stored"
+    const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
-        (secretExport) => secretExport.id !== "passphrase" || hasStoredPassphrase,
+        (secretExport) => secretExport.id !== "passphrase" || canHaveStoredPassphrase,
     )
 
     return (

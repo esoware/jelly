@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::EngineConfig;
 use crate::engine::Inner;
-use crate::events::{Events, Inbound, announcement};
+use crate::events::{Emitted, Events, Inbound, announcement};
 use crate::secret_cursor::write_secret;
 
 const TARGET: &str = "jelly::engine::events";
@@ -31,7 +31,7 @@ struct SecretCursor {
 /// Progress isn't kept, because the next pass reports it again.
 #[derive(Debug, Default)]
 struct Carry {
-    events: Vec<WalletEvent>,
+    events: Vec<Emitted>,
     balances: Vec<BalanceUpdate>,
     scans: Scans,
     secrets: SecretScans,
@@ -94,8 +94,8 @@ impl Carry {
     /// Leaves out the cursors, which may only commit together with every row of their window.
     fn by_chain(self) -> impl Iterator<Item = Self> {
         let mut chains: BTreeMap<ChainId, Self> = BTreeMap::new();
-        for event in self.events {
-            chains.entry(chain_of(&event)).or_default().events.push(event);
+        for emitted in self.events {
+            chains.entry(chain_of(&emitted.event)).or_default().events.push(emitted);
         }
         for balance in self.balances {
             chains.entry(balance.asset.chain()).or_default().balances.push(balance);
@@ -104,8 +104,8 @@ impl Carry {
     }
 }
 
-const fn address_of(event: &WalletEvent) -> Option<i64> {
-    match *event {
+const fn address_of(emitted: &Emitted) -> Option<i64> {
+    match emitted.event {
         WalletEvent::TxDetected(ref record) | WalletEvent::TxUpdated(ref record) => {
             Some(record.address_id)
         }
@@ -142,7 +142,7 @@ fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> bool {
 struct Flush {
     balances: BTreeMap<(i64, AssetId), Amount>,
     progress: BTreeMap<ChainId, ChainSyncProgress>,
-    lossless: Vec<WalletEvent>,
+    lossless: Vec<Emitted>,
     scans: Scans,
     secrets: SecretScans,
     waiters: Vec<oneshot::Sender<()>>,
@@ -157,8 +157,8 @@ impl Flush {
         }
         flush.scans = carry.scans;
         flush.secrets = carry.secrets;
-        for event in carry.events {
-            flush.absorb(Inbound::Event(event));
+        for emitted in carry.events {
+            flush.absorb(Inbound::Event(emitted));
         }
         flush
     }
@@ -173,7 +173,7 @@ impl Flush {
 
     /// Coalescing kinds keep only the latest value, which for a cursor is the furthest.
     fn absorb(&mut self, item: Inbound) {
-        let event = match item {
+        let emitted = match item {
             Inbound::Advance { advance, .. } => {
                 self.scans.insert((advance.scope, advance.stream), advance.cursor);
                 return;
@@ -187,9 +187,9 @@ impl Flush {
                 self.waiters.push(waiter);
                 return;
             }
-            Inbound::Event(event) => event,
+            Inbound::Event(emitted) => emitted,
         };
-        match event {
+        match emitted.event {
             WalletEvent::BalanceChanged(update) => {
                 self.balances.insert((update.address_id, update.asset), update.balance);
             }
@@ -200,20 +200,21 @@ impl Flush {
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
             | WalletEvent::TxDropped(_)
-            | WalletEvent::TxRetracted(_) => self.lossless.push(event),
+            | WalletEvent::TxRetracted(_) => self.lossless.push(emitted),
         }
     }
 
     fn txs(&self) -> (Vec<Correction>, Vec<TxRecord>) {
         let mut corrections = Vec::new();
         let mut txs = Vec::new();
-        for event in &self.lossless {
-            match *event {
+        for emitted in &self.lossless {
+            match emitted.event {
                 WalletEvent::TxDetected(ref record) | WalletEvent::TxUpdated(ref record) => {
                     txs.push(record.clone());
                 }
                 WalletEvent::TxDropped(ref txid) => {
-                    let fix = Fix::DroppedInclusion(txid.clone());
+                    let wallet_id = emitted.wallet_id;
+                    let fix = Fix::DroppedInclusion { wallet_id, txid: txid.clone() };
                     corrections.push(Correction { preceding: take(&mut txs), fix });
                 }
                 WalletEvent::TxRetracted(ref retraction) => {
@@ -284,7 +285,9 @@ impl Flush {
                         let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
                         written.writes.extend(writer.apply_sync_batch(&rows)?);
                         match fix {
-                            Fix::DroppedInclusion(txid) => writer.clear_tx_inclusion(&txid)?,
+                            Fix::DroppedInclusion { wallet_id, txid } => {
+                                writer.clear_tx_inclusion(wallet_id, &txid)?;
+                            }
                             Fix::Retraction(retraction) => {
                                 written.retractions.push(writer.retract_native_tx(&retraction)?);
                             }
@@ -328,7 +331,10 @@ struct Correction {
 #[derive(Debug)]
 enum Fix {
     /// A record without a height keeps the one its row holds.
-    DroppedInclusion(TxId),
+    DroppedInclusion {
+        wallet_id: i64,
+        txid: TxId,
+    },
     Retraction(TxRetraction),
 }
 
@@ -343,14 +349,14 @@ struct Written {
 
 fn rebroadcast(
     inner: &Inner,
-    lossless: Vec<WalletEvent>,
+    lossless: Vec<Emitted>,
     balances: Vec<BalanceUpdate>,
     written: Written,
 ) {
     let Written { deleted, writes, retractions } = written;
     let mut writes = writes.into_iter();
     let mut retractions = retractions.into_iter();
-    for event in lossless {
+    for Emitted { event, .. } in lossless {
         let event = match event {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
                 if deleted.contains(&record.address_id) {
@@ -525,16 +531,20 @@ mod tests {
         .build()
     }
 
+    const fn emitted(event: WalletEvent) -> Emitted {
+        Emitted { wallet_id: 1, event }
+    }
+
     fn balance(units: u128) -> Inbound {
-        Inbound::Event(WalletEvent::BalanceChanged(BalanceUpdate {
+        Inbound::Event(emitted(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: 1,
             asset: AssetId::Native(ChainId::Bitcoin),
             balance: Amount::from_base_units(units),
-        }))
+        })))
     }
 
     fn detected(txid: &str) -> Inbound {
-        Inbound::Event(WalletEvent::TxDetected(record(txid)))
+        Inbound::Event(emitted(WalletEvent::TxDetected(record(txid))))
     }
 
     fn advance(address_id: i64, cursor: &[u8]) -> Inbound {
@@ -552,10 +562,10 @@ mod tests {
         records.iter().map(|record| record.txid.value().to_owned()).collect()
     }
 
-    fn detected_ids(events: &[WalletEvent]) -> Vec<String> {
+    fn detected_ids(events: &[Emitted]) -> Vec<String> {
         events
             .iter()
-            .filter_map(|event| match *event {
+            .filter_map(|emitted| match emitted.event {
                 WalletEvent::TxDetected(ref record) => Some(record.txid.value().to_owned()),
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
@@ -572,7 +582,8 @@ mod tests {
         let mut flush = Flush::default();
         flush.absorb(detected("one"));
         flush.absorb(detected("two"));
-        flush.absorb(Inbound::Event(WalletEvent::TxConfirmed(TxId::new(ChainId::Bitcoin, "one"))));
+        let confirmed = WalletEvent::TxConfirmed(TxId::new(ChainId::Bitcoin, "one"));
+        flush.absorb(Inbound::Event(emitted(confirmed)));
 
         let (dropped, txs) = flush.txs();
         assert!(dropped.is_empty(), "a confirmation clears nothing");
@@ -583,12 +594,13 @@ mod tests {
     fn a_dropped_inclusion_cuts_the_window_where_it_arrived() {
         let mut flush = Flush::default();
         flush.absorb(detected("before"));
-        let dropped = TxId::new(ChainId::Ethereum, "dropped");
-        flush.absorb(Inbound::Event(WalletEvent::TxDropped(dropped)));
+        let event = WalletEvent::TxDropped(TxId::new(ChainId::Ethereum, "dropped"));
+        flush.absorb(Inbound::Event(Emitted { wallet_id: 3, event }));
         flush.absorb(detected("after"));
 
         let (dropped, txs) = flush.txs();
-        let [Correction { preceding, fix: Fix::DroppedInclusion(txid) }] = dropped.as_slice()
+        let [Correction { preceding, fix: Fix::DroppedInclusion { wallet_id: 3, txid } }] =
+            dropped.as_slice()
         else {
             panic!("expected one dropped inclusion, got {dropped:?}");
         };
@@ -601,7 +613,7 @@ mod tests {
     #[test]
     fn a_carried_window_is_overwritten_by_anything_newer() {
         let carry = Carry {
-            events: vec![WalletEvent::TxDetected(record("carried"))],
+            events: vec![emitted(WalletEvent::TxDetected(record("carried")))],
             balances: vec![BalanceUpdate {
                 address_id: 1,
                 asset: AssetId::Native(ChainId::Bitcoin),
@@ -624,7 +636,9 @@ mod tests {
     #[test]
     fn a_bound_that_drops_a_row_drops_the_cursors_queued_behind_it() {
         let carry = Carry {
-            events: (0..5).map(|n| WalletEvent::TxDetected(record(&n.to_string()))).collect(),
+            events: (0..5)
+                .map(|n| emitted(WalletEvent::TxDetected(record(&n.to_string()))))
+                .collect(),
             scans: BTreeMap::from([(
                 (CursorScope::Address(1), ScanStream::BitcoinElectrumStatus),
                 CursorBytes::copied(b"past them"),
@@ -646,7 +660,7 @@ mod tests {
     #[test]
     fn a_carry_inside_its_bound_keeps_its_cursors() {
         let carry = Carry {
-            events: vec![WalletEvent::TxDetected(record("one"))],
+            events: vec![emitted(WalletEvent::TxDetected(record("one")))],
             scans: BTreeMap::from([(
                 (CursorScope::Address(1), ScanStream::BitcoinElectrumStatus),
                 CursorBytes::copied(b"with them"),
@@ -707,7 +721,7 @@ mod tests {
             CursorBytes::copied(b"carried"),
         );
         let carry = Carry {
-            events: vec![WalletEvent::TxDetected(record("carried"))],
+            events: vec![emitted(WalletEvent::TxDetected(record("carried")))],
             scans,
             ..Carry::default()
         };
@@ -753,7 +767,7 @@ mod tests {
         let wallet = seed_wallet(&engine, "busy").await;
         let added = engine.create_imported_address(ChainId::Bitcoin, None, None).await.unwrap();
         let address_id = added.id;
-        let sink = engine.inner.events.sink();
+        let sink = engine.inner.events.sink(wallet.id);
         let cursors = engine.cursors(wallet.id);
         let mut published = engine.subscribe();
 
@@ -802,7 +816,7 @@ mod tests {
         let added = engine.create_imported_address(ChainId::Bitcoin, None, None).await.unwrap();
         let scope = CursorScope::Address(added.id);
         let stream = ScanStream::BitcoinElectrumStatus;
-        let sink = engine.inner.events.sink();
+        let sink = engine.inner.events.sink(wallet.id);
         let cursors = engine.cursors(wallet.id);
         let mut published = engine.subscribe();
         engine.inner.events.record_loss();

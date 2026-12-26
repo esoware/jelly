@@ -199,16 +199,16 @@ async fn a_native_call_to_an_added_token_is_redundant_beside_its_transfer() {
     let wallet = common::wallet(&harness.store, "calls").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
     harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
-    let mut call = record(NATIVE, address.id, "0x01", 0);
-    call.counterparty = Some(APE.to_owned());
-    for order in [
-        vec![record(ape_asset(), address.id, "0x01", 5), call.clone()],
-        vec![call, record(ape_asset(), address.id, "0x01", 5)],
-    ] {
+    for (txid, is_call_last) in [("0x01", true), ("0x02", false)] {
+        let transfer = record(ape_asset(), address.id, txid, 5);
+        let mut call = record(NATIVE, address.id, txid, 0);
+        call.counterparty = Some(APE.to_owned());
+        let order = if is_call_last { vec![transfer, call] } else { vec![call, transfer] };
         write(&harness, order).await;
-        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
-        assert_eq!(page.rows.len(), 1, "{page:?}");
-        assert_eq!(page.rows[0].asset, ape_asset());
+        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
+        let page = harness.store.list_txs(filter).await.unwrap();
+        let assets: Vec<AssetId> = page.rows.iter().map(|row| row.asset).collect();
+        assert_eq!(assets, [ape_asset()], "{txid}");
     }
 }
 

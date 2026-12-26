@@ -65,7 +65,7 @@ impl Sends {
             if !payment.sources.iter().any(|source| source.address_id == address_id) {
                 return Err(ZcashError::Internal("a stored Zcash send belongs to another address"));
             }
-            payment.validate().map_err(|_| MISMATCH)?;
+            payment.validate_stored().map_err(|_| MISMATCH)?;
             let raw = hex::decode(raw_hex).map_err(|_| MISMATCH)?;
             let tx = sign::decode(&raw).map_err(|_| MISMATCH)?;
             if !sign::matches_payment(&tx, &payment) || tx.txid().to_string() != txid {

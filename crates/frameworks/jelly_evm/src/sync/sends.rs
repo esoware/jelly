@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use alloy::primitives::{Address, B256};
 use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
-use super::balances::Explained;
-use super::{PassInputs, TARGET, name_placeholder};
+use super::balances::{Expected, Explained};
+use super::{PassInputs, TARGET, name_placeholder, store_cursor};
 use crate::client::{Place, Recheck};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
@@ -46,11 +46,47 @@ pub(super) struct Spend {
 }
 
 /// Coin one of the wallet's own sends moved to another of its addresses.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Credit {
     pub(super) address_id: i64,
     pub(super) wei: u128,
-    txid: TxId,
+    pub(super) txid: B256,
+}
+
+impl Credit {
+    fn of(watched: &[Watched], tracked: &Tracked, receipt: &Receipt) -> Option<Self> {
+        if receipt.execution() != Execution::Succeeded
+            || !matches!(tracked.asset, AssetId::Native(_))
+            || tracked.to == tracked.from
+        {
+            return None;
+        }
+        Some(Self {
+            address_id: address_of(watched, tracked.to)?,
+            wei: tracked.amount.base_units(),
+            txid: receipt.transaction_hash,
+        })
+    }
+
+    /// The recipient's cursor commits its mark after the row and loses it before the row loses its
+    /// block, so the mark proves the row is stored.
+    fn is_stored(&self, cursors: &BTreeMap<i64, ScanCursor>) -> bool {
+        cursors.get(&self.address_id).is_some_and(|cursor| cursor.own_income.contains(&self.txid))
+    }
+
+    fn income(
+        &self,
+        inputs: &PassInputs<'_>,
+        tracked: &Tracked,
+        receipt: &Receipt,
+        tip: u64,
+    ) -> TxRecord {
+        let mined_secs = receipt
+            .landing()
+            .zip(inputs.clock.now_secs().ok())
+            .map(|(landing, now)| inputs.params.made_at(landing.height, tip, now));
+        record::of_own_income(tracked, self.address_id, receipt, mined_secs, tip)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,8 +95,8 @@ pub(super) struct Polled {
     pub(super) credits: Vec<Credit>,
 }
 
-/// A settlement stays persisted until a loaded cursor's checkpoint covers its record and the
-/// cursor's native nonce includes its spend.
+/// A settlement stays persisted until a loaded cursor's checkpoint covers its record, the cursor's
+/// native nonce includes its spend, and a recipient of the same wallet has stored the income.
 ///
 /// The event queue accepting a record doesn't mean it's stored, and a balance read can lag the node
 /// that gave the receipt.
@@ -69,6 +105,7 @@ pub(super) async fn poll_sends(
     watched: &[Watched],
     tip: u64,
     cursors: &mut BTreeMap<i64, ScanCursor>,
+    expected: &mut HashMap<B256, Expected>,
 ) -> Result<Polled, EvmError> {
     let mut changed = BTreeSet::new();
     let recovery = {
@@ -78,7 +115,12 @@ pub(super) async fn poll_sends(
         for owner in owners {
             let committed = address_of(watched, owner).and_then(|id| cursors.get(&id));
             if let Some(cursor) = committed
-                && ledger.acknowledge(owner, cursor.settled_through, cursor.native_nonce)
+                && ledger.acknowledge(owner, cursor.settled_through, cursor.native_nonce, |entry| {
+                    let receipt = entry.receipt.as_ref();
+                    receipt
+                        .and_then(|receipt| Credit::of(watched, &entry.tracked, receipt))
+                        .is_none_or(|credit| credit.is_stored(cursors))
+                })
             {
                 changed.insert(owner);
             }
@@ -86,6 +128,8 @@ pub(super) async fn poll_sends(
         ledger.settlements().to_vec()
     };
     let mut recovered_spends = Vec::new();
+    let mut recovered_income = Vec::new();
+    let mut credits = Vec::new();
     for entry in recovery {
         changed.insert(entry.tracked.from);
         let Some(address_id) = address_of(watched, entry.tracked.from) else { continue };
@@ -109,6 +153,12 @@ pub(super) async fn poll_sends(
                 nonce: entry.tracked.nonce,
                 spent: Some(spent_by(&entry.tracked, receipt)),
             });
+            if let Some(credit) = Credit::of(watched, &entry.tracked, receipt)
+                && !credit.is_stored(cursors)
+            {
+                recovered_income.push(credit.income(inputs, &entry.tracked, receipt, tip));
+                credits.push(credit);
+            }
         }
     }
     let in_flight = inputs.ledger.lock().watching();
@@ -127,7 +177,7 @@ pub(super) async fn poll_sends(
 
     let Verdicts {
         spends,
-        mut credits,
+        credits: new_credits,
         mut touched,
         records,
         retractions,
@@ -137,14 +187,18 @@ pub(super) async fn poll_sends(
         retired,
         resends,
         unmined,
-    } = judge(inputs, watched, &in_flight, &receipts, recheck.as_ref(), tip);
-    for mut record in records {
+    } = judge(inputs, watched, cursors, &in_flight, &receipts, recheck.as_ref(), tip);
+    credits.extend(new_credits);
+    for mut record in recovered_income.into_iter().chain(records) {
         name_placeholder(cursors, watched, &mut record);
         // The placeholder it names is a change a judged balance already holds.
         if record.replaces.is_some() {
-            credits.retain(|credit| {
-                credit.address_id != record.address_id || credit.txid != record.txid
+            let counted = credits.extract_if(.., |credit| {
+                let is_same_tx = credit.txid.to_string() == record.txid.value();
+                is_same_tx && credit.address_id == record.address_id
             });
+            let cursor = cursors.entry(record.address_id).or_default();
+            cursor.own_income.extend(counted.map(|credit| credit.txid));
         }
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
@@ -152,6 +206,13 @@ pub(super) async fn poll_sends(
         inputs.events.emit(WalletEvent::TxRetracted(retraction)).await;
     }
     for txid in dropped {
+        expected.remove(&txid);
+        for (address_id, cursor) in cursors.iter_mut() {
+            if cursor.own_income.remove(&txid) {
+                store_cursor(inputs, *address_id, cursor).await?;
+            }
+        }
+        let txid = TxId::new(inputs.params.chain, txid.to_string());
         inputs.events.emit(WalletEvent::TxDropped(txid)).await;
     }
     for txid in confirmed {
@@ -182,6 +243,9 @@ pub(super) async fn poll_sends(
                 let cursor = cursors.entry(address_id).or_default();
                 cursor.settled_through = cursor.settled_through.max(entry.checkpoint);
             }
+        }
+        for cursor in cursors.values_mut() {
+            cursor.own_income.retain(|txid| ledger.was_sent(*txid));
         }
     }
     changed.extend(touched);
@@ -258,7 +322,7 @@ struct Verdicts {
     touched: BTreeSet<Address>,
     records: Vec<TxRecord>,
     retractions: Vec<TxRetraction>,
-    dropped: Vec<TxId>,
+    dropped: Vec<B256>,
     confirmed: Vec<TxId>,
     landings: Vec<(B256, Option<Landing>)>,
     retired: Vec<(B256, Option<Receipt>)>,
@@ -296,6 +360,7 @@ fn would_be_found(
 fn judge(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
+    cursors: &BTreeMap<i64, ScanCursor>,
     in_flight: &[InFlight],
     receipts: &[Option<Receipt>],
     recheck: Option<&Recheck>,
@@ -324,21 +389,11 @@ fn judge(
             if should_report || depth >= target {
                 verdicts.records.push(record::of_receipt(tracked, address_id, receipt, tip));
             }
-            if should_report
-                && receipt.execution() == Execution::Succeeded
-                && matches!(tracked.asset, AssetId::Native(_))
-                && tracked.to != tracked.from
-                && let Some(recipient_id) = address_of(watched, tracked.to)
+            if let Some(credit) = Credit::of(watched, tracked, receipt)
+                && (should_report || !credit.is_stored(cursors))
             {
-                let mined_secs =
-                    unix_secs.map(|now| inputs.params.made_at(landing.height, tip, now));
-                let income = record::of_own_income(tracked, recipient_id, receipt, mined_secs, tip);
-                verdicts.credits.push(Credit {
-                    address_id: recipient_id,
-                    wei: tracked.amount.base_units(),
-                    txid: income.txid.clone(),
-                });
-                verdicts.records.push(income);
+                verdicts.records.push(credit.income(inputs, tracked, receipt, tip));
+                verdicts.credits.push(credit);
             }
             if should_report && has_reverted(receipt) {
                 verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
@@ -370,7 +425,7 @@ fn judge(
                 txid = %entry.txid,
                 "an inclusion was reorganized away and the transaction is pending again"
             );
-            verdicts.dropped.push(TxId::new(chain, entry.txid.to_string()));
+            verdicts.dropped.push(entry.txid);
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }

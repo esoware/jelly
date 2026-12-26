@@ -23,7 +23,7 @@ const DEFAULT_FILTER: &str = "warn,jelly=info";
 
 const KEEP_DAYS: usize = 14;
 
-/// The writer's worker stops and loses buffered lines when its guard drops.
+/// Dropping the guard stops the writer, and later lines are lost.
 static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 
 pub(crate) fn install_panic_hook() {

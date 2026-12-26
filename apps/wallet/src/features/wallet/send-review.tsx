@@ -162,7 +162,7 @@ const WARNING_CALLOUTS = {
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
 
 interface ReviewStepProps {
-    flow: Pick<SendController<unknown>, "state" | "isSubmitting" | "reset" | "confirm">
+    flow: Pick<SendController<unknown>, "state" | "reset" | "confirm">
 }
 
 export function ReviewStep({ flow }: ReviewStepProps) {
@@ -180,7 +180,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
         preview = state.approved
     }
     const passwordError = state.status === "preview" ? state.passwordError : null
-    const isSending = flow.isSubmitting
+    const isSending = state.status !== "preview"
     const canConfirm = password !== "" && !isSending
 
     if (state.status === "unresolved") {
@@ -238,7 +238,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                         <FiatAmount
                             amount={preview.amount}
                             asset={preview.asset}
-                            className="text-fg-muted"
+                            className="not-data-[stale=true]:text-fg-muted"
                         />
                     </p>
                     <ReviewRow label="Chain">

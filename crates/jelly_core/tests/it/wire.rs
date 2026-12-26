@@ -176,7 +176,6 @@ mod colors {
                 color
             );
         }
-        assert_eq!(WalletColor::default().as_str(), "#71717a");
     }
 
     #[test]

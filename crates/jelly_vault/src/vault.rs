@@ -55,7 +55,13 @@ impl Vault {
     ///
     /// The platform keychain has no create-if-absent, so provisioning is serialized in this
     /// process and the app runs as a single instance.
-    pub fn create(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
+    ///
+    /// `blobs` are in the first file written, so no crash leaves some of them out.
+    pub fn create(
+        &self,
+        password: &VaultPassword,
+        blobs: impl IntoIterator<Item = SecretBlob>,
+    ) -> Result<UnlockedVault, VaultError> {
         static PROVISIONING: Mutex<()> = Mutex::new(());
         let _provisioning = PROVISIONING.lock();
         if self.has_file() {
@@ -67,7 +73,7 @@ impl Vault {
 
         let master = MasterKey::generate()?;
         self.store.put(&self.wallet_id, &master)?;
-        let unlocked = self.provision(&master, password).inspect_err(|_| {
+        let unlocked = self.provision(&master, password, blobs).inspect_err(|_| {
             // No file was sealed under this key, so nothing needs it.
             if let Err(cleanup_error) = self.store.delete(&self.wallet_id) {
                 tracing::warn!(
@@ -148,7 +154,8 @@ impl Vault {
     pub fn destroy(&self) -> Result<(), VaultError> {
         let staged = self.staged_path();
         match fs::read(&self.path) {
-            Ok(bytes) => disk::write(&staged, &bytes)?,
+            Ok(bytes) => disk::replace_file(&staged, &bytes)
+                .map_err(|error| VaultError::io(&staged, error))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(VaultError::io(&self.path, error)),
         }
@@ -167,9 +174,14 @@ impl Vault {
         &self,
         master: &MasterKey,
         password: &VaultPassword,
+        blobs: impl IntoIterator<Item = SecretBlob>,
     ) -> Result<UnlockedVault, VaultError> {
         let keys = SessionKeys::derive(master, password, &self.wallet_id, self.kdf_params)?;
-        let session = UnlockedVault { handle: self.clone(), keys, entries: BTreeMap::new() };
+        let entries = blobs
+            .into_iter()
+            .map(|blob| Ok((EntryId::generate()?, blob)))
+            .collect::<Result<_, VaultError>>()?;
+        let session = UnlockedVault { handle: self.clone(), keys, entries };
         disk::create(&self.path, &session.seal()?)?;
         Ok(session)
     }
@@ -305,7 +317,8 @@ impl UnlockedVault {
     }
 
     fn persist(&self) -> Result<(), VaultError> {
-        disk::write(&self.handle.path, &self.seal()?)
+        let path = &self.handle.path;
+        disk::replace_file(path, &self.seal()?).map_err(|error| VaultError::io(path, error))
     }
 
     fn seal(&self) -> Result<Vec<u8>, VaultError> {
@@ -336,10 +349,8 @@ mod tests {
             Arc::new(MemoryKeyStore::new()),
             Argon2Params::MINIMUM,
         );
-        let mut vault = handle.create(&password(password_text)).unwrap();
-        vault
-            .insert(SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(vec![byte; 32])))
-            .unwrap();
+        let seed = SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(vec![byte; 32]));
+        handle.create(&password(password_text), [seed]).unwrap();
         (directory, handle)
     }
 

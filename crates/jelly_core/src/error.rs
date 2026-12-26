@@ -14,7 +14,7 @@ use crate::wire_enum;
 
 pub type BoxedSource = Box<dyn StdError + Send + Sync>;
 
-/// Logged with `Debug`, so it never holds a secret, a raw URL, or an unredacted response body.
+/// Logged, so it never holds a secret, a raw URL, or an unredacted response body.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     #[error("no {} endpoint answered for {operation}", chain.display_name())]
@@ -329,6 +329,8 @@ pub enum KeyError {
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
+    #[error("This looks like an address, not a private key.")]
+    LooksLikeAddress,
     #[error("This is a seed phrase, not a private key. Restore it as a wallet instead.")]
     SeedPhrase,
     #[error("Jelly does not support uncompressed private keys.")]
@@ -394,6 +396,7 @@ impl From<KeyError> for CoreError {
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
             | KeyError::UnknownFormat
+            | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
             | KeyError::PasswordRequired

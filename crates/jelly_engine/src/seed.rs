@@ -85,8 +85,6 @@ pub(crate) async fn derive_seed(
     .await
 }
 
-/// Fills the vault in the same blocking pass that creates it, so no caller sees it
-/// half-populated.
 pub(crate) async fn provision(
     handle: Vault,
     password: VaultPassword,
@@ -95,15 +93,16 @@ pub(crate) async fn provision(
     let slot = derivation_slot().await;
     blocking(move || {
         let _slot = slot;
-        let mut vault = handle.create(&password)?;
         let SeedSecrets { entropy, passphrase, verifier } = secrets;
-        vault.insert(SecretBlob::new(BlobContent::SeedEntropy, entropy))?;
-        if let Some(passphrase) = passphrase {
+        let passphrase = passphrase.map(|passphrase| {
             let bytes = Zeroizing::new(passphrase.as_bytes().to_vec());
-            vault.insert(SecretBlob::new(BlobContent::SeedPassphrase, bytes))?;
-        }
-        vault.insert(SecretBlob::new(BlobContent::PassphraseVerifier, verifier))?;
-        Ok::<_, CoreError>(vault)
+            SecretBlob::new(BlobContent::SeedPassphrase, bytes)
+        });
+        let blobs = [
+            SecretBlob::new(BlobContent::SeedEntropy, entropy),
+            SecretBlob::new(BlobContent::PassphraseVerifier, verifier),
+        ];
+        handle.create(&password, blobs.into_iter().chain(passphrase))
     })
     .await
 }

@@ -464,7 +464,8 @@ async fn a_transaction_drops_only_the_placeholder_it_names() {
     }
 }
 
-/// The third version changed only rows, so undoing the fourth leaves the second's schema.
+/// The third version changed only rows, so undoing the fourth and fifth leaves the second's
+/// schema.
 fn rewind_to_v2(directory: &Path) {
     let connection = Connection::open(common::db_path(directory)).expect("the file opens");
     connection
@@ -712,14 +713,16 @@ async fn an_unknown_outcome_does_not_erase_a_recorded_one() {
             Amount::from_base_units(1_000),
         )
         .outcome(outcome)
-        .build()
     };
 
-    write(&harness.store, vec![sighting(TxOutcome::Failed)]).await.unwrap();
-    write(&harness.store, vec![sighting(TxOutcome::Unknown)]).await.unwrap();
+    let failed = sighting(TxOutcome::Failed).build();
+    write(&harness.store, vec![failed]).await.unwrap();
+    let located = sighting(TxOutcome::Unknown).confirmed_at(800_000, None, 800_000).build();
+    write(&harness.store, vec![located]).await.unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
+    assert_eq!(row.height, Some(800_000), "the second sighting is written");
     assert_eq!(
         row.outcome,
         TxOutcome::Failed,
@@ -1073,7 +1076,11 @@ async fn bug_a_reverted_send_whose_block_a_reorg_removed_is_pending_again_and_no
     write(&harness.store, vec![reverted]).await.unwrap();
 
     let txid = TxId::new(ChainId::Ethereum, "reverted");
-    harness.store.transact(move |writer| writer.clear_tx_inclusion(&txid)).await.unwrap();
+    harness
+        .store
+        .transact(move |writer| writer.clear_tx_inclusion(wallet.id, &txid))
+        .await
+        .unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
@@ -1084,6 +1091,27 @@ async fn bug_a_reverted_send_whose_block_a_reorg_removed_is_pending_again_and_no
          is {:?}",
         row.outcome
     );
+}
+
+#[tokio::test]
+async fn bug_a_reorg_one_wallet_saw_leaves_the_block_of_another_wallets_row() {
+    let harness = common::harness().await;
+    let payer = common::wallet(&harness.store, "payer").await;
+    let payee = common::wallet(&harness.store, "payee").await;
+    let from = common::address(&harness.store, payer.id, ChainId::Bitcoin, "bc1qpayer").await;
+    let to = common::address(&harness.store, payee.id, ChainId::Bitcoin, "bc1qpayee").await;
+    let block_time = Some(1_700_000_000);
+    let shared = [from.id, to.id].map(|address_id| record(address_id, "shared", block_time));
+    write(&harness.store, shared.to_vec()).await.unwrap();
+
+    let txid = TxId::new(ChainId::Bitcoin, "shared");
+    harness.store.transact(move |writer| writer.clear_tx_inclusion(payer.id, &txid)).await.unwrap();
+
+    let page = harness.store.list_txs(TxFilter::new(payer.id)).await.unwrap();
+    assert_eq!(page.rows.first().expect("one row").height, None);
+    let page = harness.store.list_txs(TxFilter::new(payee.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!((row.height, row.timestamp_unix_secs), (Some(800_000), block_time));
 }
 
 #[tokio::test]

@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool};
 use serde::Serialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
-use crate::rpc::{FeeHistory, LogEntry, Receipt};
+use crate::rpc::{FeeHistory, KnownTx, LogEntry, Receipt};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -67,7 +67,7 @@ impl RpcCall {
             Method::FeeHistory => reads::<FeeHistory>(answer),
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
             Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
-            Method::GetTransactionByHash => reads::<Option<IgnoredAny>>(answer),
+            Method::GetTransactionByHash => reads::<Option<KnownTx>>(answer),
             // The node has the bytes by now, whatever it answers.
             Method::SendRawTransaction => true,
         }
@@ -285,6 +285,7 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 #[cfg(test)]
 mod tests {
     use alloy::eips::BlockNumberOrTag;
+    use alloy::primitives::B256;
     use jelly_core::test_util::endpoint;
 
     use super::*;
@@ -309,6 +310,22 @@ mod tests {
         read(r#""0xa""#).expect("it has just reached the height");
         assert!(matches!(read(r#""0x9""#), Err(NetError::PassedOver { .. })));
         assert!(matches!(read("null"), Err(NetError::Protocol { .. })));
+    }
+
+    #[test]
+    fn bug_an_unreadable_transaction_is_no_answer_so_the_next_endpoint_is_asked() {
+        let call = RpcCall::new(Method::GetTransactionByHash, &(B256::ZERO,));
+        let read = |answer: &str| {
+            let answer = RawValue::from_string(answer.to_owned()).expect("valid json");
+            call.checked(&endpoint(), answer)
+        };
+        for readable in ["null", r#"{"blockNumber":null,"type":"0x2"}"#] {
+            read(readable).expect(readable);
+        }
+        for unreadable in [r#"{"hash":"0x12","blockNumber":null}"#, r#""pending""#] {
+            let answer = read(unreadable);
+            assert!(matches!(answer, Err(NetError::Protocol { .. })), "{unreadable}: {answer:?}");
+        }
     }
 
     fn answered(results: &[&str]) -> Answered {

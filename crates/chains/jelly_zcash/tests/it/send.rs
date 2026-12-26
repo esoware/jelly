@@ -140,7 +140,7 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
         let tx = transaction(OutPoint::new([42; 32], index), OWNER, 10_000);
         let txid = tx.txid().to_string();
         node.state.lock().transactions.insert(txid.clone(), document(&tx, Some(HEIGHT)));
-        rows.push(json!({"txid":txid,"vout":0,"value":"10000"}));
+        rows.push(json!({"txid":txid,"vout":0,"value":"10000","confirmations":1}));
     }
     node.state.lock().coins = rows.into();
     let adapter = node.adapter().await;
@@ -152,13 +152,14 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     let reward = transaction(OutPoint::NULL, OWNER, 1_000_000);
     let txid = reward.txid().to_string();
     node.state.lock().transactions.insert(txid.clone(), document(&reward, Some(1)));
-    node.state.lock().coins = json!([{"txid":txid,"vout":0,"value":"1000000"}]);
+    node.state.lock().coins =
+        json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":HEIGHT}]);
     let error = adapter.quote_fee(&request).await.unwrap_err();
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
 }
 
 #[tokio::test]
-async fn a_pay_to_pubkey_output_listed_for_the_address_does_not_block_a_send() {
+async fn a_pay_to_pubkey_output_listed_for_the_address_is_not_spent_and_does_not_block_a_send() {
     let node = Node::new();
     let parent = transaction(OutPoint::NULL, RECIPIENT, 20_000);
     let gift = pay_to_owner_pubkey(OutPoint::new(*parent.txid().as_ref(), 0), 10_000);
@@ -166,14 +167,31 @@ async fn a_pay_to_pubkey_output_listed_for_the_address_does_not_block_a_send() {
     {
         let mut state = node.state.lock();
         state.transactions.insert(txid.clone(), document(&gift, Some(HEIGHT)));
-        state.coins.as_array_mut().unwrap().push(json!({"txid":txid,"vout":0,"value":"10000"}));
+        let row = json!({"txid":txid,"vout":0,"value":"10000","confirmations":1});
+        state.coins.as_array_mut().unwrap().push(row);
     }
     let adapter = node.adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Max;
+    let quote = adapter.quote_fee(&request).await;
+    assert!(
+        quote.as_ref().is_ok_and(|quote| {
+            quote.max_amount == Some(Amount::from_base_units(1_000_000 - 10_000))
+        }),
+        "expected only the 1000000 zatoshi key-hash coin to be spent when Blockbook also lists a \
+         pay-to-pubkey output for the address, got {quote:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_coin_listed_without_its_confirmations_is_not_spent() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    node.state.lock().coins[0].as_object_mut().unwrap().remove("confirmations");
     let quote = adapter.quote_fee(&request()).await;
     assert!(
-        quote.is_ok(),
-        "expected a 500000 zatoshi payment to be quoted from the 1000000 zatoshi key-hash coin \
-         when Blockbook also lists a pay-to-pubkey output for the address, got {quote:?}"
+        matches!(quote, Err(ChainError::Rpc(_))),
+        "expected a coin that may still be in the mempool to be refused, got {quote:?}"
     );
 }
 
@@ -294,7 +312,8 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
                 let value_zat = 100_000 + index;
                 let paid = transaction(OutPoint::new(parent, 0), OWNER, value_zat);
                 let txid = paid.txid().to_string();
-                coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string()}));
+                coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string(),
+                    "confirmations":21}));
                 state.transactions.insert(txid.clone(), document(&paid, Some(HEIGHT - 20)));
                 state.history.push(txid);
             }

@@ -37,7 +37,11 @@ struct Sent {
 /// The estimator answers one base unit per virtual byte, below any replacement
 /// floor, so a replacement at the normal level pays exactly the floor.
 async fn sent(params: &UtxoParams) -> Sent {
-    let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await;
+    sent_from(params, kind_of(params)).await
+}
+
+async fn sent_from(params: &UtxoParams, kind: ScriptKind) -> Sent {
+    let (harness, wallet) = synced(Setup::on(params), kind, &[FUNDING_SAT]).await;
     harness.serve(Method::EstimateFee, "0.00001");
     let unsigned = harness
         .adapter
@@ -640,14 +644,12 @@ async fn bug_a_bump_before_the_first_pass_never_hides_the_payment_it_cancels() {
     let bump = restarted.adapter.fee_bump().expect("the adapter can replace a transaction");
     // Pays more than the original and the later payment together, as BIP-125 rule 3 asks.
     let outbidding = FeeRate::from_sat_per_kwu(5_000);
-    let outcome = bump.build_bump(&sent.signed.txid, &at(outbidding)).await;
-    let is_silent = outcome.is_ok_and(|unsigned| {
-        !unsigned.preview.warnings.iter().any(|warning| warning.message.contains("also cancels"))
-    });
+    let unsigned = bump.build_bump(&sent.signed.txid, &at(outbidding)).await.unwrap();
     assert!(
-        !is_silent,
+        unsigned.preview.warnings.iter().any(|warning| warning.message.contains("also cancels")),
         "the stored cursor knows a later payment spends the original's change, so the preview \
-         should say the replacement cancels it"
+         should say the replacement cancels it: {:?}",
+        unsigned.preview.warnings
     );
 }
 
@@ -762,14 +764,11 @@ async fn bug_the_change_of_an_original_already_replaced_never_funds_the_next_sen
 
     let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, RATE);
     let next = sent.harness.adapter.build_tx(&request).await;
-    let replaced = sent.original.compute_txid();
-    let is_orphan = next.is_ok_and(|unsigned| {
-        payload(&unsigned).tx.input.iter().any(|txin| txin.previous_output.txid == replaced)
-    });
     assert!(
-        !is_orphan,
-        "the network took the replacement, so {replaced} and its change are gone, but the next \
-         payment spends that change"
+        matches!(next, Err(ChainError::InsufficientFunds { .. })),
+        "the network took the replacement, so {} and its change are gone and nothing is left to \
+         spend: {next:?}",
+        sent.signed.txid.value()
     );
 }
 
@@ -803,4 +802,36 @@ async fn the_change_of_an_original_comes_back_once_its_replacement_is_discarded(
     tracker.discard(&replacement).await.unwrap();
     let next = payload(&sent.harness.adapter.build_tx(&request).await.unwrap());
     assert_eq!(next.tx.input[0].previous_output.txid, sent.original.compute_txid());
+}
+
+#[tokio::test]
+async fn bug_a_replacement_built_again_keeps_its_change_spendable() {
+    for kind in [ScriptKind::P2pkh, ScriptKind::P2wpkh] {
+        let sent = sent_from(&BITCOIN, kind).await;
+        let first = sent.sign(&sent.bump(HIGHER).await.unwrap());
+        let replacement = decode(first.raw.as_bytes());
+        for listed in [&replacement, &sent.original] {
+            sent.ledger()
+                .mempool(listed)
+                .unconfirmed(listed, CHANGE_VOUT, change_of(listed))
+                .serve(&sent.harness);
+            sent.harness.sync().await.unwrap();
+        }
+
+        let again = sent.sign(&sent.bump(HIGHER).await.unwrap());
+        assert_eq!(again.txid, first.txid, "the same coin, payment, and fee");
+        sent.ledger()
+            .mempool(&replacement)
+            .unconfirmed(&replacement, CHANGE_VOUT, change_of(&replacement))
+            .serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+
+        let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, RATE);
+        let next = sent.harness.adapter.build_tx(&request).await;
+        let next = next.unwrap_or_else(|error| {
+            panic!("{kind:?}: the balance holds the change, but the next payment fails: {error}")
+        });
+        let spent = payload(&next).tx.input[0].previous_output.txid;
+        assert_eq!(spent, replacement.compute_txid());
+    }
 }

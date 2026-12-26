@@ -105,7 +105,7 @@ function BalancePanel({
                 <FiatAmount
                     amount={position.amount}
                     asset={asset}
-                    className="text-body text-fg-muted"
+                    className="text-body not-data-[stale=true]:text-fg-muted"
                 />
             </HeroPanelFigures>
 

@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use bitcoin::Txid;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest, UnsignedTx,
+    FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxId, TxRequest, UnsignedTx,
     WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
@@ -38,6 +38,7 @@ use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
 use crate::pass::Fetched;
+use crate::sign::Signed;
 
 const TARGET: &str = "jelly::utxo::adapter";
 
@@ -182,17 +183,20 @@ impl UtxoAdapter {
         let plan = self.plan(sources, request).await?;
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
         let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
-        let conflicts = plan.conflicts(&outpoints);
+        let conflicts = plan.unsettled().conflicts(owner, &outpoints);
         let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
         self.claims.claim(owner, &outpoints)?;
-        self.claims.evict(owner, conflicts);
+        self.claims.evict(owner, plan.unsettled().spenders(&outpoints));
         Ok(unsigned)
     }
 
     fn sign(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, UtxoError> {
         self.ensure_readable()?;
-        send::sign(&self.params, tx, keys)
+        let payload = send::payload_of(&self.params, tx)?;
+        let Signed { raw, txid } = send::sign(&self.params, tx, &payload, keys)?;
+        self.claims.spare(payload.unsigned_txid(), txid);
+        Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
     }
 
     async fn deliver(&self, tx: &SignedTx) -> Result<TxId, UtxoError> {

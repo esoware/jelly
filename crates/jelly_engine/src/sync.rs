@@ -94,7 +94,7 @@ impl ChainLoop {
         inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
 
-        let sink = inner.events.sink();
+        let sink = inner.events.sink(session.wallet_id());
         let deadline = inner.clock.deadline_in(inner.config.pass_budget);
         let watchdog = inner.config.pass_budget + inner.config.pass_grace;
         let pass = timeout(watchdog, self.adapter.sync(deadline, &sink));

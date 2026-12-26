@@ -59,13 +59,15 @@ fn every_field_that_crosses_ipc_is_camel_case() {
     const RUNTIME: &str = "/* Tauri Specta runtime */";
     let generated = generated();
     let surface = generated.split(RUNTIME).next().unwrap_or(&generated);
-    for name in field_names(surface) {
+    let names = field_names(surface);
+    for name in &names {
         assert!(!name.contains('_'), "`{name}` crosses IPC in snake case");
         assert!(
             name.starts_with(|c: char| c.is_ascii_lowercase()),
             "`{name}` crosses IPC without a lower case initial"
         );
     }
+    assert!(names.iter().any(|name| name == "canRepairProxy"), "the scanner found {names:?}");
 }
 
 fn field_names(text: &str) -> Vec<String> {

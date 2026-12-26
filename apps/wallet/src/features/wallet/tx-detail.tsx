@@ -253,7 +253,12 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
         <div className="space-y-1 text-caption">
             <TxFact label="Chain">{chainName(chain)}</TxFact>
             {contract === null ? null : <TxCopyFact label="Token contract" values={[contract]} />}
-            <TxCopyFact label="Transaction" values={[row.txid]} />
+            <TxCopyFact
+                label="Transaction"
+                values={
+                    row.detection === "balance_delta" && row.outcome === "unknown" ? [] : [row.txid]
+                }
+            />
             {row.paysFor === null ? null : <TxCopyFact label="Speeds up" values={[row.paysFor]} />}
             <TxCopyFact label="From" values={fromAddresses} />
             <TxCopyFact label="To" values={toAddresses} />

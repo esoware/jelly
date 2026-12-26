@@ -7,7 +7,7 @@ use jelly_core::{
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
 
-use crate::common::{self, harness, harness_with, record};
+use crate::common::{self, PASSWORD, harness, harness_with, record, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -216,6 +216,42 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
          inclusion, but history still shows it mined at {:?} with {} confirmations",
         after.height,
         after.confirmations
+    );
+}
+
+/// The payer's last window can still be queued when the payee's wallet opens.
+#[tokio::test]
+async fn bug_a_reorg_one_wallet_saw_leaves_the_block_of_another_wallets_row() {
+    let harness = harness().await;
+    let txid = TxId::new(CHAIN, "shared");
+    let mut wallet_ids = Vec::new();
+    let mut sinks = Vec::new();
+    for name in ["payer", "payee"] {
+        wallet_ids.push(harness.seed_wallet(name).await.wallet.id);
+        let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+        let sink = test_util::event_sink(&harness.engine);
+        let mut mined = record(added.id, txid.value());
+        mined.height = Some(100);
+        sink.emit(WalletEvent::TxDetected(mined)).await;
+        test_util::settled(&harness.engine).await;
+        sinks.push(sink);
+    }
+
+    sinks[0].emit(WalletEvent::TxDropped(txid)).await;
+    test_util::settled(&harness.engine).await;
+
+    let mut heights = Vec::new();
+    for wallet_id in wallet_ids {
+        harness.engine.lock_wallet().await;
+        harness.engine.unlock_wallet(wallet_id, secret(PASSWORD), None).await.unwrap();
+        let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
+        heights.push(page.rows.first().expect("one row").height);
+    }
+    assert_eq!(
+        heights,
+        [None, Some(100)],
+        "only the payer's wallet read that the block is gone, and nothing reports it to the payee's \
+         again"
     );
 }
 

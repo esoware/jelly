@@ -5,13 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
     AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, wire_enum,
 };
+use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
@@ -170,7 +171,7 @@ impl Settings {
                 .map_err(|source| StartupError::SettingsInvalid { source: Box::new(source) })?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let defaults = StoredSettings::default();
-                write_atomically(&path, &defaults)
+                write(&path, &defaults)
                     .map_err(|source| StartupError::DataDirUnwritable { source })?;
                 defaults
             }
@@ -203,8 +204,7 @@ impl Settings {
         let path = self.path.clone();
         let written = next.clone();
         blocking(move || {
-            write_atomically(&path, &written)
-                .map_err(|error| CoreError::storage("the settings file", error))
+            write(&path, &written).map_err(|error| CoreError::storage("the settings file", error))
         })
         .await?;
         *guard = next;
@@ -212,16 +212,8 @@ impl Settings {
     }
 }
 
-fn write_atomically(path: &Path, settings: &StoredSettings) -> io::Result<()> {
-    let directory = path.parent().expect("the settings file is inside the data directory");
-    fs::create_dir_all(directory)?;
-    let bytes = Zeroizing::new(serde_json::to_vec_pretty(settings)?);
-    let mut staged =
-        tempfile::Builder::new().prefix(".settings-").suffix(".tmp").tempfile_in(directory)?;
-    staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|error| error.error)?;
-    Ok(())
+fn write(path: &Path, settings: &StoredSettings) -> io::Result<()> {
+    replace_file(path, &Zeroizing::new(serde_json::to_vec_pretty(settings)?))
 }
 
 impl WalletEngine {
@@ -423,6 +415,18 @@ mod tests {
         let reloaded = Settings::load(directory.path()).unwrap();
         assert_eq!(reloaded.read(|stored| stored.auto_lock_minutes).await, 3);
         assert_eq!(settings.read(|stored| stored.auto_lock_minutes).await, 3);
+    }
+
+    #[tokio::test]
+    async fn bug_a_setting_is_saved_while_another_program_has_the_file_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = Settings::load(directory.path()).unwrap();
+
+        let _reader = fs::File::open(directory.path().join(SETTINGS_FILE)).unwrap();
+        let saved = settings.update(|settings| settings.auto_lock_minutes = 3).await;
+        assert!(saved.is_ok(), "an open reader must not block a change: {saved:?}");
+        let reloaded = Settings::load(directory.path()).unwrap();
+        assert_eq!(reloaded.read(|stored| stored.auto_lock_minutes).await, 3);
     }
 
     /// An unreadable file says nothing about whether the directory can be written.

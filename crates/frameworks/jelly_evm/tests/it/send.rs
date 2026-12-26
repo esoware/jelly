@@ -292,10 +292,14 @@ async fn a_short_balance_names_the_asset_that_is_short() {
     harness.watch_owner().await.unwrap();
 
     ready(&harness, 0, 1_000, None);
-    let error = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
-        .await
-        .expect_err("not enough coin");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
+    match build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await {
+        Err(ChainError::InsufficientFunds { asset, needed, available }) => {
+            assert_eq!(asset, ETHEREUM.native());
+            let short = (needed.base_units(), available.base_units());
+            assert_eq!(short, (ETH + 30 * GWEI * 21_000, 1_000));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
@@ -665,9 +669,10 @@ async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
     let quote = harness.adapter.quote_fee(&rest).await.unwrap();
     let max = quote.max_amount.expect("a send-max names its amount").base_units();
     let fee = 30 * GWEI * 21_000;
-    assert!(
-        max <= 5 * ETH - (3 * ETH + fee) - fee,
-        "three of the five coins are already on their way out, but the send-max offers {max} wei"
+    assert_eq!(
+        max,
+        5 * ETH - (3 * ETH + fee) - fee,
+        "three of the five coins are already on their way out"
     );
 }
 
@@ -731,11 +736,11 @@ async fn bug_a_token_send_never_silently_spends_what_a_pending_one_will_take() {
     harness.send(&pinned(PEER, usdt(), 8_000_000, 30 * GWEI, GWEI, 65_000)).await;
 
     let second = pinned(SECOND, usdt(), 5_000_000, 30 * GWEI, GWEI, 65_000);
-    let is_silent =
-        build(&harness, &second).await.is_ok_and(|unsigned| unsigned.preview.warnings.is_empty());
-    assert!(
-        !is_silent,
-        "eight of the ten USDT are already on their way out, so a payment of five more should be \
-         refused or warned about before it burns its gas"
-    );
+    match build(&harness, &second).await {
+        Err(ChainError::InsufficientFunds { asset, needed, available }) => {
+            assert_eq!(asset, usdt());
+            assert_eq!((needed.base_units(), available.base_units()), (5_000_000, 2_000_000));
+        }
+        other => panic!("eight of the ten USDT are already on their way out, not {other:?}"),
+    }
 }

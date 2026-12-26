@@ -4,6 +4,10 @@ use jelly_core::full_jitter;
 
 use crate::feed::PassReport;
 
+/// A timer stands still while Linux or macOS is suspended, so a wait for a wall-clock time
+/// rereads the clock this often.
+pub(crate) const CLOCK_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const BACKOFF_FLOOR: Duration = Duration::from_secs(30);

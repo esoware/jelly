@@ -269,11 +269,16 @@ async fn a_mismatch_rotates_even_when_the_classifier_would_stop() {
 async fn the_identity_check_runs_once_per_endpoint() {
     let harness = harness(&[ENDPOINT_A]);
 
-    for _ in 0..3u8 {
-        let _ =
-            harness.pool.call("head", rotate, async |connection| Ok(connection.url.clone())).await;
-    }
+    harness.pool.call("head", rotate, echo).await.expect("the first dial answers");
+    harness
+        .pool
+        .call("head", rotate, async |_connection| Err::<(), _>(refused()))
+        .await
+        .expect_err("the failure drops the connection");
+    harness.connector.clock.advance(PacerPolicy::UNTHROTTLED.backoff_ceiling);
+    harness.pool.call("head", rotate, echo).await.expect("the second dial answers");
 
+    assert_eq!(harness.connector.connects.lock().len(), 2);
     assert_eq!(*harness.connector.identity_checks.lock(), vec![ENDPOINT_A.to_owned()]);
 }
 

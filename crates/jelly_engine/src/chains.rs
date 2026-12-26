@@ -164,7 +164,7 @@ pub(crate) fn restore_heights(states: &[ChainStateRow]) -> BTreeMap<ChainId, u64
     states.iter().filter_map(|row| row.restore_height.map(|height| (row.chain, height))).collect()
 }
 
-fn poll_overrides(states: &[ChainStateRow]) -> BTreeMap<ChainId, u32> {
+pub(crate) fn poll_overrides(states: &[ChainStateRow]) -> BTreeMap<ChainId, u32> {
     states.iter().filter_map(|row| row.poll_secs.map(|poll_secs| (row.chain, poll_secs))).collect()
 }
 

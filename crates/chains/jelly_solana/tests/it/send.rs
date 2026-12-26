@@ -103,6 +103,31 @@ mod native_transfers {
     }
 
     #[tokio::test]
+    async fn bug_a_send_max_to_a_new_account_is_simulated_at_an_amount_the_network_takes() {
+        for has_pending_send in [false, true] {
+            let harness = Harness::priced().await;
+            if has_pending_send {
+                stock_usdc(&harness.node, 50_000_000, false);
+                sent(&harness, &request(PEER, usdc(), 1_000_000)).await;
+                harness.node.forget_calls();
+            }
+            harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
+            harness.adapter.build_tx(&send_max(PEER, native())).await.unwrap();
+
+            let simulated = harness.node.first_params(Method::SimulateTransaction).remove(0);
+            let simulated = BASE64.decode(simulated).unwrap();
+            let simulated = wincode::deserialize_exact(&simulated).unwrap();
+            let (_, transfer) = common::instructions(&simulated).pop().unwrap();
+            let everything = common::BALANCE_LAMPORTS - common::BASE_FEE_LAMPORTS;
+            assert_eq!(
+                transfer,
+                format!("02000000{}", hex::encode(everything.to_le_bytes())),
+                "either account left between zero and the rent minimum fails the simulation"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
         const PAID: u64 = 3_000_000_000;
         let harness = Harness::priced().await;
@@ -111,11 +136,7 @@ mod native_transfers {
         let quote = harness.adapter.quote_fee(&send_max(PEER, native())).await.unwrap();
         let max = quote.max_amount.expect("a send-max names its amount").base_units();
         let left = u128::from(common::BALANCE_LAMPORTS - PAID) - 2 * quote.fee.base_units();
-        assert!(
-            max <= left,
-            "a payment still in flight leaves {left} lamports after both fees, but the send-max \
-             offers {max}"
-        );
+        assert_eq!(max, left, "what the payment still in flight leaves after both fees");
     }
 
     #[tokio::test]
@@ -745,7 +766,7 @@ mod token_transfers {
 
     /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
     #[tokio::test]
-    async fn bug_a_token_recipient_owned_by_a_program_is_refused_or_warned_about() {
+    async fn bug_a_token_recipient_owned_by_a_program_is_refused() {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, true);
         let program = common::contextual(&serde_json::json!({
@@ -754,15 +775,11 @@ mod token_transfers {
         }));
         harness.node.at(Method::GetAccountInfo, common::TOKEN_PROGRAM, Answer::ok(&program));
 
-        let request = request(common::TOKEN_PROGRAM, usdc(), 1_000_000);
-        match harness.adapter.build_tx(&request).await {
-            Err(error) => assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}"),
-            Ok(unsigned) => assert!(
-                warns(&unsigned.preview.warnings, TxWarningKind::AmbiguousAddress),
-                "no wallet holds the token program's address, and the review says only {:?}",
-                unsigned.preview.warnings
-            ),
-        }
+        assert_eq!(
+            refusal(&harness, common::TOKEN_PROGRAM, usdc()).await,
+            "This address belongs to a program, and tokens sent to it would be lost. Paste the \
+             recipient's wallet or USDC token account address instead."
+        );
     }
 
     #[tokio::test]

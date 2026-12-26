@@ -114,6 +114,7 @@ async fn a_quote_costs_one_batch_and_one_estimate() {
     assert_eq!(harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(harness.node.calls_to(Method::EstimateGas).len(), 1);
     assert_eq!(harness.node.calls().len(), 4);
+    assert_eq!(harness.node.batch_count(), 1);
 }
 
 #[tokio::test]
@@ -325,7 +326,8 @@ async fn a_token_quote_pads_the_estimate_and_reads_the_token_balance() {
 
     let quote = harness.adapter.quote_fee(&request(PEER, usdt(), 2_500_000)).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 78_000, "the estimate and a fifth again");
-    assert_eq!(harness.node.calls_to(Method::Call).len(), 1, "one balanceOf, inside the batch");
+    assert_eq!(harness.node.calls_to(Method::Call).len(), 1, "one balanceOf");
+    assert_eq!(harness.node.batch_count(), 1, "inside the batch");
 }
 
 #[tokio::test]

@@ -586,6 +586,15 @@ mod tests {
             }),
         };
         let json = serde_json::to_string(&cursor).expect("it encodes");
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"newest":"a","forwardBefore":"b","forwardNewest":"c","forwardTipSlot":7,"#,
+                r#""backfillBefore":"d","backfillUntil":"e","throughSlot":9,"#,
+                r#""shouldAskArchive":true,"backfillComplete":true,"#,
+                r#""interrupted":{"before":"f","until":"g"}}"#
+            )
+        );
         assert_eq!(serde_json::from_str::<SignatureCursor>(&json).expect("it decodes"), cursor);
         let bare = serde_json::to_string(&SignatureCursor::default()).expect("it encodes");
         assert_eq!(bare, r#"{"backfillComplete":false}"#);

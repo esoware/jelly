@@ -142,9 +142,7 @@ mod lifecycle {
         let calls = fake.calls();
         let first = calls.first().expect("the handshake is the first call");
         assert_eq!(first.method, Method::ServerVersion);
-        assert!(first.params.contains("\"jelly\""), "{}", first.params);
-        assert!(first.params.contains("\"1.4\""), "{}", first.params);
-        assert!(first.params.contains("\"1.6\""), "{}", first.params);
+        assert_eq!(first.params, r#"["jelly",["1.4","1.6"]]"#);
     }
 }
 

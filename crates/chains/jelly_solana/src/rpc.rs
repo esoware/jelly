@@ -116,7 +116,7 @@ pub(crate) struct RawAccount {
     pub(crate) data: Option<Vec<u8>>,
 }
 
-/// The node's `decimals` stays unread. The scale comes from the compiled registry.
+/// The node's `decimals` stays unread. The scale comes from the token table.
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub(crate) struct UiTokenAmount {
     #[serde(deserialize_with = "decimal_u64")]

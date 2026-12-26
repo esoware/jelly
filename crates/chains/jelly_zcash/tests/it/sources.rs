@@ -37,9 +37,10 @@ async fn two_sources() -> (Arc<Node>, ZcashAdapter, String) {
     {
         let mut state = node.state.lock();
         state.transactions.insert(txid.clone(), document(&coin, Some(HEIGHT)));
-        state
-            .address_coins
-            .insert(second.clone(), json!([{"txid":txid,"vout":0,"value":"300000"}]));
+        state.address_coins.insert(
+            second.clone(),
+            json!([{"txid":txid,"vout":0,"value":"300000","confirmations":1}]),
+        );
     }
     let adapter = node.adapter().await;
     adapter
@@ -346,16 +347,19 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
     }
     let events = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
-    let ended: BTreeMap<i64, TxOutcome> = events
+    let ended: BTreeMap<i64, (TxOutcome, u128)> = events
         .records()
         .into_iter()
         .filter(|record| record.txid.value() == txid)
-        .map(|record| (record.address_id, record.outcome))
+        .map(|record| (record.address_id, (record.outcome, record.amount.base_units())))
         .collect();
     assert_eq!(
         ended,
-        BTreeMap::from([(1, TxOutcome::Failed), (SECOND_ID, TxOutcome::Failed)]),
-        "expected each address the expired send was recorded under to end as failed, because one \
-         left unknown keeps the whole send pending in Activity"
+        BTreeMap::from([
+            (1, (TxOutcome::Failed, 900_000)),
+            (SECOND_ID, (TxOutcome::Failed, 300_000)),
+        ]),
+        "expected each address the expired send was recorded under to end as failed with what it \
+         tried to pay, because one left unknown keeps the whole send pending in Activity"
     );
 }

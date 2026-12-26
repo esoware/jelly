@@ -22,6 +22,10 @@ async fn a_server_push_resolves_the_activity_listener() {
             "the scripts registered"
         );
 
+        timeout(Duration::from_secs(5), harness.adapter.wait_activity())
+            .await
+            .expect_err("nothing happened since");
+
         // The fake delivers queued pushes with the next answer, so a concurrent pass
         // flushes this one.
         let woken = harness.adapter.wait_activity();

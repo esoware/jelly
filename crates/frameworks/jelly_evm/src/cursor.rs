@@ -119,6 +119,9 @@ pub(crate) struct ScanCursor {
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
     pub(crate) judged_txids: BTreeSet<B256>,
+    /// Payments from the wallet's other addresses that `native_balance` already counts and whose
+    /// sends are still tracked.
+    pub(crate) own_income: BTreeSet<B256>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -148,6 +151,8 @@ struct Wire {
     newest: Vec<Newest>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     judged_txids: BTreeSet<B256>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    own_income: BTreeSet<B256>,
 }
 
 impl ScanCursor {
@@ -166,6 +171,7 @@ impl ScanCursor {
             custom_tokens: self.custom_tokens.clone(),
             newest: self.newest.clone(),
             judged_txids: self.judged_txids.clone(),
+            own_income: self.own_income.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -188,6 +194,7 @@ impl ScanCursor {
             custom_tokens: wire.custom_tokens,
             newest: wire.newest,
             judged_txids: wire.judged_txids,
+            own_income: wire.own_income,
         })
     }
 
@@ -445,13 +452,13 @@ mod tests {
     }
 
     #[test]
-    fn an_indexer_reads_from_the_floor_while_only_the_tip_has_been_scanned() {
+    fn a_service_read_that_started_above_genesis_is_done_again_from_the_floor() {
         let mut cursor = ScanCursor::default();
-        cursor.apply(Window { from: 18_000_000, to: 18_000_100, frontier: Frontier::Forward });
+        indexed(&mut cursor, 4_281_611, 18_000_100);
         assert_eq!(
             cursor.history_from(0),
             HISTORY_FLOOR,
-            "a log walk that only touched the tip has not covered the history"
+            "v0.4.0 read the service from the block its log walk stops at"
         );
     }
 
@@ -489,6 +496,7 @@ mod tests {
             custom_tokens: vec![String::from("added")],
             newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
+            own_income: BTreeSet::from([B256::repeat_byte(3)]),
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

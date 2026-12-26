@@ -334,14 +334,11 @@ mod tests {
         let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
         let current = blockbook(HEIGHT, HEIGHT).await;
         let client = ZcashClient::new(node_over(&[&stuck, &current]));
-        let mut tips = Vec::new();
-        for _ in 0..2 {
-            tips.push(client.signing_tip(&SystemClock).await);
-        }
+        let tip = client.signing_tip(&SystemClock).await;
         assert!(
-            tips.iter().any(Result::is_ok),
-            "expected the up-to-date server to give a send its tip, but in two tries it was asked \
-             {} time(s): {tips:?}",
+            tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT),
+            "expected the first try to get its tip from the up-to-date server, but it was asked \
+             {} time(s): {tip:?}",
             current.requests().len()
         );
     }

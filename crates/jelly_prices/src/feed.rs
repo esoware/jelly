@@ -10,7 +10,7 @@ use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::fetch::Fetch;
 use crate::llama::TokenQuote;
 use crate::quote::{QuoteRequest, Quotes};
-use crate::schedule::Schedule;
+use crate::schedule::{CLOCK_CHECK_INTERVAL, Schedule};
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
@@ -186,22 +186,25 @@ impl PricePoller {
         let waiting = sleep(delay);
         tokio::pin!(waiting);
         loop {
-            let until_expiry = self
+            let until_check = self
                 .clock
                 .now_secs()
                 .ok()
-                .and_then(|now_unix_secs| book.borrow_and_update().until_expiry(now_unix_secs));
+                .and_then(|now_unix_secs| book.borrow_and_update().until_expiry(now_unix_secs))
+                .map(|until_expiry| until_expiry.min(CLOCK_CHECK_INTERVAL));
             tokio::select! {
                 () = &mut waiting => return,
                 Ok(()) = book.changed() => {}
-                () = sleep(until_expiry.unwrap_or_default()), if until_expiry.is_some() => {
+                () = sleep(until_check.unwrap_or_default()), if until_check.is_some() => {
                     if let Ok(now_unix_secs) = self.clock.now_secs() {
                         let discarded = self.feed.expire(now_unix_secs);
-                        tracing::debug!(
-                            target: TARGET,
-                            discarded,
-                            "prices too old to show were dropped"
-                        );
+                        if discarded > 0 {
+                            tracing::debug!(
+                                target: TARGET,
+                                discarded,
+                                "prices too old to show were dropped"
+                            );
+                        }
                     }
                 }
             }
@@ -260,13 +263,13 @@ mod tests {
 
     use async_trait::async_trait;
     use jelly_core::{
-        AssetId, ChainId, Coin, FailureKind,
+        AssetId, ChainId, Coin, FailureKind, duration_millis,
         test_util::{FailingClock, FakeClock, endpoint},
     };
     use jelly_net::NetError;
     use parking_lot::Mutex;
     use tokio::task::yield_now;
-    use tokio::time::advance;
+    use tokio::time::{advance, timeout};
 
     use super::*;
     use crate::book::DISCARD_AFTER;
@@ -606,6 +609,21 @@ mod tests {
 
         drop(switch);
         task.await.expect("the task ends when the switch is dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_price_too_old_to_show_is_dropped_soon_after_the_machine_wakes() {
+        let harness = answering_everything();
+        harness.poller.poll_once().await;
+        let waiting = harness.poller.expire_during(Duration::from_mins(15));
+        tokio::pin!(waiting);
+        timeout(Duration::from_secs(1), &mut waiting).await.unwrap_err();
+        assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS);
+
+        let suspended_millis = duration_millis(Duration::from_hours(25));
+        harness.clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + suspended_millis);
+        timeout(Duration::from_mins(2), &mut waiting).await.unwrap_err();
+        assert!(harness.feed.snapshot().is_empty(), "a day-old price is shown after waking");
     }
 
     #[tokio::test(start_paused = true)]

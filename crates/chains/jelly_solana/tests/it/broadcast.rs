@@ -340,7 +340,7 @@ mod overlapping_pass {
     }
 
     #[tokio::test]
-    async fn a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
+    async fn a_pass_never_resends_a_send_whose_first_attempt_is_still_out() {
         let node = FakeNode::new();
         node.priced();
         let held = Arc::new(SlowRefusal {
@@ -372,21 +372,11 @@ mod overlapping_pass {
         let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
         progress.unwrap();
 
-        let forwarded = node
-            .calls_to(Method::SendTransaction)
-            .iter()
-            .filter(|call| call.contains(r#""skipPreflight":true"#))
-            .count();
-        let is_reported_unsent = sent
-            .as_ref()
-            .is_err_and(|error| rejection(error).is_some_and(|(_, retry)| retry.proves_absent()));
-        assert!(
-            forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
-            "expected bytes a resend forwarded to stay followed and not be reported as never \
-             sent; {forwarded} resend reached an endpoint, the broadcast answered {sent:?}, and \
-             {} sends are still followed",
-            adapter.in_flight()
-        );
+        assert_eq!(node.count(Method::SendTransaction), 0, "the pass resent it");
+        let refused = sent.expect_err("the first attempt was refused");
+        let expected = (RejectionKind::StaleReference, RetryPolicy::DidNotLand);
+        assert_eq!(rejection(&refused), Some(expected), "{refused}");
+        assert_eq!(adapter.in_flight(), 0, "no node has it");
     }
 }
 

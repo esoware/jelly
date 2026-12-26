@@ -23,11 +23,11 @@ impl Decoded {
 }
 
 pub(crate) fn recognize(input: &str) -> Option<&'static str> {
-    decode(input).filter(Decoded::has_key_length).map(|decoded| decoded.format)
+    decode(input).ok().filter(Decoded::has_key_length).map(|decoded| decoded.format)
 }
 
 pub(crate) fn import(input: &str) -> Result<KeyMaterial, KeyError> {
-    let decoded = decode(input).ok_or(KeyError::UnknownFormat)?;
+    let decoded = decode(input)?;
     let seed = keypair_seed(decoded.bytes())?;
     Ok(KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec())))
 }
@@ -48,25 +48,30 @@ fn keypair_bytes(key: &Ed25519Key) -> Zeroizing<[u8; KEYPAIR_BYTES]> {
 }
 
 /// Tries hex before base58, because their alphabets overlap.
-fn decode(input: &str) -> Option<Decoded> {
+fn decode(input: &str) -> Result<Decoded, KeyError> {
     let trimmed = input.trim();
     if trimmed.starts_with('[') {
-        return json(trimmed);
+        return json(trimmed).ok_or(KeyError::UnknownFormat);
     }
     if let Some(seed) = decode_secret_hex(trimmed) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
         raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
-        return Some(Decoded { format: HEX_KEY_FORMAT, raw, count: SEED_BYTES });
+        return Ok(Decoded { format: HEX_KEY_FORMAT, raw, count: SEED_BYTES });
     }
     let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
     if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        hex::decode_to_slice(body, raw.as_mut_slice()).ok()?;
-        return Some(Decoded { format: KEYPAIR_FORMAT, raw, count: KEYPAIR_BYTES });
+        hex::decode_to_slice(body, raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+        return Ok(Decoded { format: KEYPAIR_FORMAT, raw, count: KEYPAIR_BYTES });
     }
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-    let count = bs58::decode(trimmed).onto(raw.as_mut_slice()).ok()?;
-    Some(Decoded { format: KEYPAIR_FORMAT, raw, count })
+    let count =
+        bs58::decode(trimmed).onto(raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+    // Every Solana address is 32 bytes of base58, so a seed spelled that way can't be told apart.
+    if count == SEED_BYTES {
+        return Err(KeyError::LooksLikeAddress);
+    }
+    Ok(Decoded { format: KEYPAIR_FORMAT, raw, count })
 }
 
 /// Parsed by hand, because `serde_json` would leave the key in a `Vec<u8>` that's never

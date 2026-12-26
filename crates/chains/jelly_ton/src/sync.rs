@@ -303,7 +303,7 @@ impl Pass<'_> {
                     address_id,
                     signed.txid.clone(),
                     TxDirection::Outgoing,
-                    Amount::ZERO,
+                    payment.amount(),
                 )
                 .counterparty(&payment.to)
                 .outcome(TxOutcome::Failed)

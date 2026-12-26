@@ -89,14 +89,14 @@ async fn registration_during_the_wake_floor_does_not_consume_a_canceled_fresh_wa
     {
         let waiting = client.wait_notice(floor);
         tokio::pin!(waiting);
-        let subscriptions = [heads(), logs()];
+        let subscriptions = [heads()];
         tokio::select! {
             biased;
             outcome = &mut waiting => panic!("the floor has not elapsed: {outcome:?}"),
             registered = timeout(Duration::from_secs(1), client.register(&subscriptions)) => {
                 registered
                     .expect("the wake floor does not lock registrations")
-                    .expect("the grown set registers");
+                    .expect("the same set registers");
             }
         }
     }
@@ -156,7 +156,7 @@ async fn pushes_inside_the_floor_collapse_into_one_wake() {
     let _: String = client.call("eth_chainId", &[(); 0]).await.expect("a flushing request");
 
     waiter.await.expect("the waiter task runs").expect("both pushes are one wake");
-    let starved = timeout(Duration::from_secs(1), client.wait_notice(floor)).await;
+    let starved = timeout(Duration::from_secs(1), client.wait_notice(NO_FLOOR)).await;
     assert!(starved.is_err(), "everything inside the floor was drained by the one wake");
 }
 

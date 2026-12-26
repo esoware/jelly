@@ -31,6 +31,7 @@ async fn a_server_push_wakes_a_waiting_watch() {
     let fake = watching_fake();
     let client = Arc::new(fake.client().await.expect("the fake negotiates"));
     client.watch(&[]).await.expect("the registration pass");
+    timeout(Duration::from_secs(5), client.watch(&[])).await.expect_err("nothing happened since");
 
     let waiter = tokio::spawn({
         let client = Arc::clone(&client);

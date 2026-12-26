@@ -58,12 +58,22 @@ pub(crate) fn sign(
 
 /// Expects a validated `payment`.
 pub(crate) fn verify(payment: &Payment, signed: &SignedTx) -> Result<(), TonError> {
+    verify_body(payment, signed, &message::body(payment)?)
+}
+
+/// Also accepts the message an older release signed for the payment.
+pub(crate) fn verify_stored(payment: &Payment, signed: &SignedTx) -> Result<(), TonError> {
+    verify(payment, signed)
+        .or_else(|_| verify_body(payment, signed, &message::older_body(payment)?))
+}
+
+fn verify_body(payment: &Payment, signed: &SignedTx, unsigned: &Cell) -> Result<(), TonError> {
     let cell = boc::root(signed.raw.as_bytes())?;
     let wallet = ton_wallet(&payment.pubkey, payment.version);
     let external = Message::from_cell(&cell)?;
     let body = &external.body.value;
     let signature = signature_of(payment.version, body).ok_or(MISMATCH)?;
-    let expected = VersionHelper::sign_msg(wallet.version, &message::body(payment)?, &signature)?;
+    let expected = VersionHelper::sign_msg(wallet.version, unsigned, &signature)?;
     if *body.as_ref() != expected
         || signed.txid.value() != normalized_hash(&wallet.address, body)?
         || wallet.wrap_signed_body(expected, payment.is_deploy)? != *cell
@@ -223,7 +233,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert!(signed_count >= 15, "only {signed_count} vectors are payments Jelly builds");
+        assert_eq!(signed_count, 20, "the vectors that are payments Jelly builds");
     }
 
     #[test]

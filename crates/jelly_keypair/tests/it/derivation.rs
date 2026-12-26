@@ -1,4 +1,3 @@
-use curve25519_dalek::Scalar;
 use jelly_core::{KeyError, KeyKind};
 use jelly_keypair::{parse_path, test_util::test_seed};
 use serde::Deserialize;
@@ -47,9 +46,12 @@ fn each_kind_derives_thirty_two_bytes_of_its_own_scheme() {
         assert_eq!(material.kind(), kind);
         assert_eq!(material.len(), 32);
     }
+    // Computed outside this crate.
     monero.with_bytes(|bytes| {
-        let again = Scalar::from_bytes_mod_order(bytes.try_into().unwrap());
-        assert_eq!(again.as_bytes().as_slice(), bytes);
+        assert_eq!(
+            hex::encode(bytes),
+            "8f2d521d4334f4d5d174c47aacb346e7633516416fae089d74ecfd0c389a6b08"
+        );
     });
 }
 

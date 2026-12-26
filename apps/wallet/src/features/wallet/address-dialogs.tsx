@@ -12,7 +12,7 @@ import {
     keyHolders,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { trimmedOrNull } from "@/lib/format.ts"
+import { phraseWords, trimmedOrNull } from "@/lib/format.ts"
 import { holdsFunds } from "@/lib/portfolio.ts"
 import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
@@ -50,23 +50,31 @@ type ScriptChoice = ScriptKind | "default"
 const DEFAULT_CHOICE = "default"
 const DEFAULT_LABEL = "Chain default"
 
-function defaultLabel(chain: ChainId): string {
+type TypeSource = "path" | "key"
+
+function defaultLabel(chain: ChainId, typeSource: TypeSource | undefined): string {
     const kind = chainMeta(chain).defaultScript
-    return kind === null ? DEFAULT_LABEL : `${DEFAULT_LABEL}, ${SCRIPT_LABELS[kind]}`
+    if (kind === null) {
+        return DEFAULT_LABEL
+    }
+    return typeSource === undefined || chain === "ton"
+        ? `${DEFAULT_LABEL}, ${SCRIPT_LABELS[kind]}`
+        : `From the ${typeSource}, otherwise ${SCRIPT_LABELS[kind]}`
 }
 
 interface ScriptKindSelectProps {
     chain: ChainId
+    typeSource?: TypeSource | undefined
     value: ScriptKind | null
     onValueChange: (value: ScriptKind | null) => void
 }
 
-function ScriptKindSelect({ chain, value, onValueChange }: ScriptKindSelectProps) {
+function ScriptKindSelect({ chain, typeSource, value, onValueChange }: ScriptKindSelectProps) {
     if (!hasScriptChoice(chain)) {
         return null
     }
     const kinds = chainMeta(chain).scriptKinds
-    const chainDefault = defaultLabel(chain)
+    const defaultText = defaultLabel(chain, typeSource)
 
     return (
         <Field label="Address type">
@@ -77,10 +85,10 @@ function ScriptKindSelect({ chain, value, onValueChange }: ScriptKindSelectProps
                 }}
             >
                 <SelectTrigger className="w-full">
-                    {value === null ? chainDefault : SCRIPT_LABELS[value]}
+                    {value === null ? defaultText : SCRIPT_LABELS[value]}
                 </SelectTrigger>
                 <SelectPopup>
-                    <SelectItem value={DEFAULT_CHOICE}>{chainDefault}</SelectItem>
+                    <SelectItem value={DEFAULT_CHOICE}>{defaultText}</SelectItem>
                     {kinds.map((kind) => (
                         <SelectItem key={kind} value={kind}>
                             {SCRIPT_LABELS[kind]}
@@ -185,11 +193,6 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             {...dialog}
             size="sm"
             title="Address at a custom path"
-            description={
-                hasScriptChoice(chain)
-                    ? "The path determines the address type unless you choose one below."
-                    : undefined
-            }
             submitLabel="Add"
             isSubmitDisabled={trimmedPath === ""}
             isBusy={add.isPending}
@@ -214,7 +217,12 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
                 />
             </Field>
 
-            <ScriptKindSelect chain={chain} value={script} onValueChange={setScript} />
+            <ScriptKindSelect
+                chain={chain}
+                typeSource="path"
+                value={script}
+                onValueChange={setScript}
+            />
 
             <OptionalLabelField value={label} onValueChange={setLabel} />
         </FormDialog>
@@ -281,7 +289,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
 
     const trimmedMaterial = material.trim()
     const isKeystore = trimmedMaterial.startsWith("{") && /"[cC]rypto"/u.test(trimmedMaterial)
-    const isTonPhrase = chain === "ton" && trimmedMaterial.split(/\s+/u).length > 1
+    const isTonPhrase = chain === "ton" && phraseWords(trimmedMaterial).length > 1
     const hasPasswordField = isKeystore || isTonPhrase
 
     const importKey = useIpcMutation<null>({
@@ -344,7 +352,12 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 </Field>
             ) : null}
 
-            <ScriptKindSelect chain={chain} value={script} onValueChange={setScript} />
+            <ScriptKindSelect
+                chain={chain}
+                typeSource="key"
+                value={script}
+                onValueChange={setScript}
+            />
 
             <OptionalLabelField value={label} onValueChange={setLabel} />
         </FormDialog>

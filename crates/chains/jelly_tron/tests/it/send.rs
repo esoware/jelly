@@ -181,7 +181,7 @@ async fn an_address_the_engine_has_not_pushed_cannot_spend() {
 }
 
 #[tokio::test]
-async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
+async fn a_recipient_that_is_not_a_tron_address_is_refused_before_a_block_is_read() {
     let harness = ready(&funded(100_000_000)).await;
     harness.fake.forget_calls();
     let error = harness
@@ -190,7 +190,7 @@ async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
         .await
         .expect_err("a bare twenty byte address");
     assert!(matches!(error, ChainError::InvalidAddress(_)), "{error:?}");
-    assert_eq!(harness.fake.count(Route::NowBlock), 0, "nothing is read for a bad recipient");
+    assert_eq!(harness.fake.count(Route::NowBlock), 0, "no build starts for a bad recipient");
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
     let harness = ready(&fake).await;
     let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(
-        built.is_err(),
+        matches!(built, Err(ChainError::InvalidInput { .. })),
         "the network refuses a transfer only this key signs, so none is built: {built:?}"
     );
 }
@@ -299,7 +299,7 @@ async fn bug_a_node_hours_behind_is_refused_instead_of_dating_a_send_in_the_past
     harness.clock.set_unix_millis(head_millis + 6 * 3_600_000);
     let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(
-        built.is_err(),
+        matches!(built, Err(ChainError::InvalidInput { .. })),
         "a ten-minute window counted from a six-hour-old head is over before it is signed: \
          {built:?}"
     );

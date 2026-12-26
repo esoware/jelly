@@ -162,13 +162,15 @@ impl From<StartupError> for IpcError {
                 (ErrorCode::Storage.into(), Some(IpcErrorDetail::SchemaTooNew { found, supported }))
             }
             StartupError::KeychainUnavailable => (ErrorCode::Keychain.into(), None),
-            StartupError::SettingsInvalid { .. } | StartupError::NetworkSettings { .. } => {
-                (ErrorCode::InvalidInput.into(), None)
+            StartupError::DatabaseLocked | StartupError::Corrupt => {
+                (ErrorCode::Storage.into(), None)
             }
-            StartupError::DatabaseLocked
+            // The frontend shows the message only for `InvalidInput`, and its text for `Storage`
+            // can't name what failed.
+            StartupError::SettingsInvalid { .. }
+            | StartupError::NetworkSettings { .. }
             | StartupError::DataDirUnwritable { .. }
-            | StartupError::Corrupt
-            | StartupError::Failed { .. } => (ErrorCode::Storage.into(), None),
+            | StartupError::Failed { .. } => (ErrorCode::InvalidInput.into(), None),
         };
         Self { code, message, detail: detail.map(Box::new) }
     }

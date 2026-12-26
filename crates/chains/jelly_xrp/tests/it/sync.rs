@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, CursorScope, CursorStore as _, Deadline, ScanStream,
-    WalletEvent,
+    ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _, Deadline,
+    ScanStream, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::common::{Node, OWNER, RECIPIENT, transaction, watched};
+use super::common::{Node, OWNER, RECIPIENT, request, transaction, watched};
 
 #[tokio::test]
 async fn history_pages_resume_across_adapter_restarts() {
@@ -60,18 +60,56 @@ async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones
     let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
     adapter.set_watch_set(&[watched(), second]).await.unwrap();
     let sink = FakeEventSink::new();
-    for _ in 0..3 {
-        node.state.lock().pages.push_back(json!({"account":RECIPIENT,"validated":true,
-            "ledger_index_min":32570,"ledger_index_max":90_000_000,"transactions":[]}));
-        let _ = adapter.sync(Deadline::NEVER, &sink).await;
-    }
-    let updated: HashSet<i64> =
-        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    node.state.lock().pages.push_back(json!({"account":RECIPIENT,"validated":true,
+        "ledger_index_min":32570,"ledger_index_max":90_000_000,"transactions":[]}));
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
     assert_eq!(
-        updated,
-        HashSet::from([1, 2]),
+        balance_ids(&sink),
+        [1, 2],
         "expected both addresses to report a balance while the first one's history cannot be read"
     );
+}
+
+fn balance_ids(sink: &FakeEventSink) -> Vec<i64> {
+    balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect()
+}
+
+#[tokio::test]
+async fn each_pass_starts_one_address_further_on() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    for order in [[1, 2], [2, 1], [1, 2]] {
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_eq!(balance_ids(&sink), order);
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_history_cursor_walks_the_address_again_and_blocks_no_payment() {
+    for bytes in [
+        b"not json".as_slice(),
+        br#"{"version":99,"next_ledger":null,"last_ledger":null,"marker":null}"#,
+        br#"{"version":1,"next_ledger":"invalid"}"#,
+    ] {
+        let node = Node::new();
+        let scope = CursorScope::Address(1);
+        node.cursors
+            .advance(scope, ScanStream::XrpTransactions, CursorBytes::copied(bytes))
+            .await
+            .unwrap();
+        let adapter = node.adapter().await;
+        for _ in 0..2 {
+            let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+            assert!(progress.is_history_complete);
+        }
+        let history = node.calls_to(Method::AccountTx);
+        assert_eq!(history.len(), 1, "the first pass stored a readable cursor");
+        assert_eq!(history[0]["ledger_index_min"], 32_570);
+        adapter.build_tx(&request()).await.unwrap();
+    }
 }
 
 #[tokio::test]

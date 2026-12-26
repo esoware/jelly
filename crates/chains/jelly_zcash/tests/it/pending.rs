@@ -1,12 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, SendAmount, TxOutcome, WalletEvent,
-    test_util::{
-        ControlledCursorStore, FakeEventSink, MemoryCursorStore,
-        assert_failed_reads_can_be_retried, assert_refused,
-    },
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _};
@@ -75,12 +73,45 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
 
 #[tokio::test]
 async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
-    assert_failed_reads_can_be_retried(
-        |cursors| Node::new().adapter_over(cursors),
-        &watched(),
-        &request(),
-    )
-    .await;
+    for is_scan in [false, true] {
+        for is_initial in [true, false] {
+            let cursors = Arc::new(ControlledCursorStore::default());
+            let adapter = Node::new().adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+            if !is_initial {
+                adapter.set_watch_set(&[watched()]).await.expect("the address is watchable");
+                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect("a pass");
+            }
+            let failure =
+                if is_scan { cursors.scan_failure() } else { cursors.reservation_failure() };
+            failure.store(true, Ordering::SeqCst);
+            if is_scan && !is_initial {
+                adapter
+                    .set_watch_set(&[watched()])
+                    .await
+                    .expect("an unchanged watch set reads no scan");
+                adapter
+                    .sync(Deadline::NEVER, &FakeEventSink::new())
+                    .await
+                    .expect_err("a pass reads the scan");
+            } else {
+                adapter
+                    .set_watch_set(&[watched()])
+                    .await
+                    .expect_err("the watch set reads the failing state");
+            }
+            if is_initial {
+                assert!(
+                    adapter.build_tx(&request()).await.is_err(),
+                    "failed admission must not publish a watch"
+                );
+            }
+            failure.store(false, Ordering::SeqCst);
+            let retried = adapter.set_watch_set(&[watched()]).await;
+            assert!(retried.is_ok(), "temporary read failure must be retryable: {retried:?}");
+            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect("a pass");
+            adapter.build_tx(&request()).await.expect("a payment builds");
+        }
+    }
 }
 
 #[tokio::test]
@@ -117,7 +148,7 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
         matches!(event, WalletEvent::TxDetected(record)
             if record.txid == signed.txid
                 && record.outcome == TxOutcome::Failed
-                && record.amount == Amount::ZERO
+                && record.amount == Amount::from_base_units(500_000)
                 && record.fee == Some(Amount::ZERO))
     };
     assert!(sink.drain().iter().any(is_failed_send));
@@ -158,6 +189,46 @@ async fn a_stored_send_whose_txid_was_changed_is_refused_on_restart() {
         .set_watch_set(&[watched()])
         .await
         .unwrap_err();
+}
+
+#[tokio::test]
+async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
+    // Written by v0.1.0, which knew no height for NU7: one payment built just before its start at
+    // 3543405, and one built at it on a server that never upgraded.
+    let stored = include_str!("../vectors/v0.1.0-sends.json");
+    let stored: Vec<serde_json::Value> = serde_json::from_str(stored).unwrap();
+    assert_eq!(stored.len(), 2);
+    for sends in stored {
+        let send = &sends["pending"][0];
+        let expiry_height = send["payment"]["expiry_height"].as_u64().unwrap();
+        let node = Node::new();
+        node.state.lock().height = u32::try_from(expiry_height).unwrap();
+        let payload = CursorBytes::new(serde_json::to_vec(&sends).unwrap());
+        node.cursors
+            .reserve(CursorScope::Address(1), ReservationSlot::ZcashSends, payload)
+            .await
+            .unwrap();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
+        let restored = adapter.set_watch_set(&[watched()]).await;
+        assert!(
+            restored.is_ok(),
+            "expected the send built for height {} to be read back, got {restored:?}",
+            send["payment"]["target_height"]
+        );
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
+        node.state.lock().height += 1;
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        let outcomes: Vec<TxOutcome> = sink
+            .records()
+            .into_iter()
+            .filter(|record| record.txid.value() == send["txid"])
+            .map(|record| record.outcome)
+            .collect();
+        assert_eq!(outcomes, [TxOutcome::Unknown, TxOutcome::Failed]);
+        adapter.build_tx(&request()).await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -14,8 +14,8 @@ use crate::sync::Pass;
 
 const TARGET: &str = "jelly::monero::pending";
 
-/// Its inputs stay reserved until a key image lands on chain. Otherwise a rebuild could
-/// spend different outputs and land alongside it, paying twice.
+/// Its inputs stay reserved until a key image lands on chain or no node can still hold it.
+/// Otherwise a rebuild could spend different outputs and land alongside it, paying twice.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct InFlight {
     pub txid: [u8; 32],

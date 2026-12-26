@@ -78,7 +78,7 @@ impl Tracked {
     }
 
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
-        self.record(Amount::ZERO, TxOutcome::Failed, Amount::ZERO).seen_at(head_unix_secs).build()
+        self.record(self.amount, TxOutcome::Failed, Amount::ZERO).seen_at(head_unix_secs).build()
     }
 }
 

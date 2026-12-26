@@ -57,17 +57,28 @@ fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
 
 #[test]
 fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_are_read() {
-    for value in [
-        "",
-        "   ",
-        "175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W",
-        "t1RygJmrLdNGgi98gUgEJDTVaELTAYWoMBz",
-        "zs1shielded",
-        "zcSprout",
-        "u1unified",
-        "textest1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte",
+    let invalid = AddressError::Invalid { chain: CHAIN };
+    let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
+    let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
+    for (value, refusal) in [
+        ("", AddressError::Empty { chain: CHAIN }),
+        ("   ", AddressError::Empty { chain: CHAIN }),
+        ("t1RygJmrLdNGgi98gUgEJDTVaELTAYWoMBz", invalid),
+        ("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", invalid),
+        ("tm9iMLAuYMzJ6jtFLcA7rzUmfreGuKvr7Ma", wrong_network),
+        ("textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy", wrong_network),
+        (
+            "zc8E5gYid86n4bo2Usdq1cpr7PpfoJGzttwBHEEgGhGkLUg7SPPVFNB2AkRFXZ7usfphup5426dt1buMmY3fk\
+             YeRrQGLa8y",
+            unsupported,
+        ),
+        (
+            "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt2\
+             7ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf",
+            unsupported,
+        ),
     ] {
-        assert!(ENTRY.validate_address(value).is_err(), "{value}");
+        assert_eq!(ENTRY.validate_address(value), Err(refusal), "{value}");
     }
     for uri in [
         format!("zcash:{OWNER}?amount=1.25&label=Payment"),
@@ -87,16 +98,12 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
     ] {
         assert_eq!(
             ENTRY.validate_address(&format!("zcash:{OWNER}?{query}")),
-            Err(AddressError::UnsupportedRequest { chain: CHAIN }),
+            Err(unsupported),
             "{query}"
         );
     }
     for uri in ["zcash:", "zcash:?amount=1", "zcash:?address=", "zcash:?address=a&address=b"] {
-        assert_eq!(
-            ENTRY.validate_address(uri),
-            Err(AddressError::UnsupportedRequest { chain: CHAIN }),
-            "{uri}"
-        );
+        assert_eq!(ENTRY.validate_address(uri), Err(unsupported), "{uri}");
     }
     ENTRY.validate_address(&format!("bitcoin:{OWNER}")).unwrap_err();
 }

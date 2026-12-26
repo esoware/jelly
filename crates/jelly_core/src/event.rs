@@ -55,7 +55,7 @@ pub enum WalletEvent {
     TxUpdated(TxRecord),
     /// Lossless and in order.
     TxConfirmed(TxId),
-    /// Lossless and in order. A reorganization removed the block of every row the transaction has.
+    /// Lossless and in order. A reorganization removed the block of every row this wallet has of it.
     TxDropped(TxId),
     /// Lossless and in order. Repeated whenever the transaction is read again.
     TxRetracted(TxRetraction),

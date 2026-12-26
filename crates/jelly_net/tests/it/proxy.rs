@@ -263,38 +263,22 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
 #[tokio::test]
 async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_plaintext() {
     let (address, listening) = listener().await.expect("a loopback port");
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let recorder = Arc::clone(&seen);
     let proxy_task = tokio::spawn(async move {
         let (mut stream, _) = listening.accept().await?;
-        let mut chunk = [0u8; 1024];
-        loop {
-            let read = stream.read(&mut chunk).await?;
-            if read == 0 {
-                return Ok::<(), io::Error>(());
-            }
-            let is_done = {
-                let mut recorded = recorder.lock();
-                recorded.extend_from_slice(&chunk[..read]);
-                recorded.first() != Some(&b'C') || recorded.ends_with(b"\r\n\r\n")
-            };
-            if is_done {
-                return Ok(());
-            }
-        }
+        stream.read_u8().await
     });
 
     let proxy = ProxySetting::Http { url: format!("https://user:secret@{address}") };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes an https proxy");
     let _ = dialer(proxy).connect(&target()).await.expect_err("the fake proxy closes the socket");
-    proxy_task.abort();
 
-    let sent = String::from_utf8_lossy(&seen.lock()).into_owned();
-    assert!(
-        !sent.contains("dXNlcjpzZWNyZXQ=") && !sent.starts_with("CONNECT "),
-        "an https proxy should only ever see a tls handshake, but the tunnel request and \
-         the proxy credentials crossed the wire in plaintext: {sent:?}"
-    );
+    let first_byte = timeout(Duration::from_secs(5), proxy_task)
+        .await
+        .expect("the dialer reached the proxy")
+        .expect("the proxy task ran")
+        .expect("the proxy read a byte");
+    // RFC 8446, section 5.1: 0x16 is a handshake record.
+    assert_eq!(first_byte, 0x16, "an https proxy should only ever see a tls handshake");
 }
 
 #[tokio::test]

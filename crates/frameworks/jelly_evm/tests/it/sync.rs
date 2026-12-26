@@ -105,11 +105,7 @@ async fn a_window_covers_every_watched_address_in_two_requests() {
         "every watched address rides in one topic array: {}",
         sending.params
     );
-    assert_eq!(
-        harness.node.calls_to(Method::Call).len(),
-        1,
-        "one aggregate covers twenty-seven balances"
-    );
+    assert_eq!(harness.node.calls_to(Method::Call).len(), 1, "one aggregate covers every balance");
 }
 
 #[tokio::test]
@@ -849,6 +845,7 @@ async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_netwo
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 50_000))));
     harness.sync().await.unwrap();
 
+    let mut highest = 0;
     for call in harness.node.calls_to(Method::GetLogs) {
         let params: Value = serde_json::from_str(&call.params).unwrap();
         let bound = |name: &str| {
@@ -861,7 +858,9 @@ async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_netwo
             "blocks {from} to {to} are {} blocks",
             to - from + 1
         );
+        highest = highest.max(to);
     }
+    assert!(highest > TIP, "the second pass reads on from the tip of the first");
 }
 
 #[tokio::test]

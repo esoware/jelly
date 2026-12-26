@@ -1,19 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::error::Error;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
+/// Returning a failure prints it. A log line would be lost, since the log opens in `setup`.
+fn main() -> Result<ExitCode, Box<dyn Error>> {
     #[cfg(windows)]
-    if let Some(code) = relaunch_without_webview2_overrides() {
-        return code;
+    if let Some(code) = relaunch_without_webview2_overrides()? {
+        return Ok(code);
     }
-    match jelly_lib::run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!(target: "jelly::app", %error, "jelly couldn't run");
-            ExitCode::FAILURE
-        }
-    }
+    jelly_lib::run()?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The Windows webview reads `WEBVIEW2_*` variables at startup, so another program could set
@@ -21,7 +18,7 @@ fn main() -> ExitCode {
 ///
 /// Removing them in this process would take `unsafe`, so a clean copy runs instead.
 #[cfg(windows)]
-fn relaunch_without_webview2_overrides() -> Option<ExitCode> {
+fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
     use std::env;
     use std::ffi::OsString;
     use std::process::Command;
@@ -31,16 +28,13 @@ fn relaunch_without_webview2_overrides() -> Option<ExitCode> {
         .filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_"))
         .collect();
     if overrides.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let status = env::current_exe().and_then(|executable| {
-        let mut relaunch = Command::new(executable);
-        relaunch.args(env::args_os().skip(1));
-        for name in &overrides {
-            relaunch.env_remove(name);
-        }
-        relaunch.status()
-    });
-    let is_success = status.is_ok_and(|exit| exit.success());
-    Some(if is_success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    let mut relaunch = Command::new(env::current_exe()?);
+    relaunch.args(env::args_os().skip(1));
+    for name in &overrides {
+        relaunch.env_remove(name);
+    }
+    let is_success = relaunch.status()?.success();
+    Ok(Some(if is_success { ExitCode::SUCCESS } else { ExitCode::FAILURE }))
 }

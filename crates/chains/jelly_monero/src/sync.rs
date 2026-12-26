@@ -153,14 +153,20 @@ async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result
     let mut rewinds = 0;
     loop {
         let Some(fork) = scan_forward(pass, carried, tip, overlap).await? else { return Ok(()) };
-        let removed = pass.state.lock().txids_from(fork);
+        rewinds += 1;
+        let (should_rescan, removed) = {
+            let state = pass.state.lock();
+            let should_rescan = rewinds > MAX_REWINDS || !state.has_block_below(fork);
+            // The rescan reports again what the new chain holds, but reads nothing under the
+            // birthday.
+            let floor = if should_rescan { fork.min(state.restore_height()) } else { fork };
+            (should_rescan, state.txids_from(floor))
+        };
         for txid in removed {
             let txid = TxId::new(CHAIN, hex::encode(txid));
             pass.events.emit(WalletEvent::TxDropped(txid)).await;
         }
-        rewinds += 1;
-        let can_look_under = pass.state.lock().has_block_below(fork);
-        if rewinds > MAX_REWINDS || !can_look_under {
+        if should_rescan {
             pass.state.lock().reset_scan();
             tracing::warn!(
                 target: TARGET,

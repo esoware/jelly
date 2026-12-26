@@ -123,17 +123,18 @@ mod tests {
 
     #[test]
     fn nothing_may_be_signed_that_the_preview_does_not_state() {
-        let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
-        tx.preview.amount = Amount::from_base_units(2_000_000);
-        let error = sign(&tx, &material(OWNER_KEY)).expect_err("only what was previewed");
-        assert!(matches!(error, TronError::PreviewMismatch), "{error:?}");
-
-        let mut wrong_asset = unsigned(OWNER, RECIPIENT, 1_000_000);
-        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20.into());
-        assert!(matches!(
-            sign(&wrong_asset, &material(OWNER_KEY)),
-            Err(TronError::PreviewMismatch)
-        ));
+        let changes: [fn(&mut TxPreview); 4] = [
+            |preview| preview.from = vec![RECIPIENT.to_owned()],
+            |preview| preview.to = OWNER.to_owned(),
+            |preview| preview.amount = Amount::from_base_units(2_000_000),
+            |preview| preview.asset = AssetId::Token(TokenId::UsdtTrc20.into()),
+        ];
+        for change in changes {
+            let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
+            change(&mut tx.preview);
+            let signed = sign(&tx, &material(OWNER_KEY));
+            assert!(matches!(signed, Err(TronError::PreviewMismatch)), "{:?}", tx.preview);
+        }
 
         let mut foreign = unsigned(OWNER, RECIPIENT, 1_000_000);
         foreign.preview.chain = ChainId::Ethereum;

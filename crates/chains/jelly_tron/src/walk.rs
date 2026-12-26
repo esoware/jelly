@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use jelly_core::{Deadline, EventSink, TxId, TxRecordBuilder, WalletEvent};
+use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
 use crate::config::CHAIN;
@@ -508,9 +509,18 @@ impl AddressWalk<'_> {
             return Ok(known.clone());
         }
         self.ensure_time()?;
+        let PassInputs { client, clock, .. } = self.inputs;
         // A backfill never comes back to a row, so it asks every endpoint.
         let mined_millis = row.timestamp_millis().filter(|_| is_forward);
-        let receipt = self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row;
+        let receipt = match client.receipt(row.txid(), mined_millis, self.head).await {
+            // The sender's history names the block without the logs.
+            Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
+                let mined_millis = row.timestamp_millis().ok_or(error)?;
+                let sent = client.parent(row.txid(), mined_millis, self.deadline, clock).await?;
+                TransactionInfo::without_logs(sent.as_ref().and_then(Recorded::height))
+            }
+            other => other?.row,
+        };
         if receipt.height().is_some_and(|height| self.head.block.has_settled(height)) {
             let lookups = self.gate.lookups.entry(stream).or_default();
             lookups.receipts.insert(row.txid().to_owned(), receipt.clone());

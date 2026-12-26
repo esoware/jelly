@@ -400,6 +400,11 @@ async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
         slow.released.notify_one();
     };
     let (sent, ()) = tokio::join!(adapter.broadcast(&signed), pass);
+    assert_eq!(
+        node.calls_to(Method::SendRawTransaction).len(),
+        2,
+        "the pass resent it before the first attempt was answered"
+    );
     assert!(
         !matches!(sent, Err(ChainError::Rejected(_))),
         "the bytes are in a block, so the user must not be told to send again: {sent:?}"

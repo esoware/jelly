@@ -25,8 +25,21 @@ const COMMENT_TAIL_BYTES: usize = 127;
 
 /// Expects a validated `payment`.
 pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
+    body_naming(payment, |address| MsgAddress::Int(address.to_msg_address_int()))
+}
+
+/// As Jelly 0.4.0 and older signed it. `to_msg_address` writes the zero account, which users burn
+/// to, as no address at all.
+pub(crate) fn older_body(payment: &Payment) -> Result<Cell, TonError> {
+    body_naming(payment, TonAddress::to_msg_address)
+}
+
+fn body_naming(
+    payment: &Payment,
+    account: fn(&TonAddress) -> MsgAddress,
+) -> Result<Cell, TonError> {
     let wallet = ton_wallet(&payment.pubkey, payment.version);
-    let (message, mode) = internal_message(payment)?;
+    let (message, mode) = internal_message(payment, account)?;
     let cell = match payment.version {
         Version::V5r1 => WalletExtMsgBodyV5 {
             wallet_id: wallet.wallet_id,
@@ -57,7 +70,10 @@ pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
     Ok(cell)
 }
 
-fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
+fn internal_message(
+    payment: &Payment,
+    account: fn(&TonAddress) -> MsgAddress,
+) -> Result<(ArcCell, u8), TonError> {
     let to = TonDestination::parse(&payment.to).expect("a payment's recipient parses").address;
     let (target, is_bounceable, value, mode, body) = match payment.transfer {
         Transfer::Native { amount_nanogram, is_bounceable, ref comment } => {
@@ -112,11 +128,6 @@ fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
     }
     .to_cell()?;
     Ok((message.to_arc(), mode))
-}
-
-/// `to_msg_address` writes the zero account, which users burn to, as no address at all.
-fn account(address: &TonAddress) -> MsgAddress {
-    MsgAddress::Int(address.to_msg_address_int())
 }
 
 fn comment_body(comment: Option<&str>) -> Result<Cell, TonError> {

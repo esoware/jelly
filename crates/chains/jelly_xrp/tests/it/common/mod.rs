@@ -188,8 +188,9 @@ impl XrpNode for Node {
             )),
             Method::AccountTx => Ok(state.pages.pop_front().unwrap_or_else(|| {
                 json!({
-                    "account":OWNER,"validated":true,"ledger_index_min":params["ledger_index_min"],
-                    "ledger_index_max":params["ledger_index_max"],"transactions":[],
+                    "account":params["account"],"validated":true,"transactions":[],
+                    "ledger_index_min":params["ledger_index_min"],
+                    "ledger_index_max":params["ledger_index_max"],
                 })
             })),
             Method::ServerInfo | Method::Submit => {

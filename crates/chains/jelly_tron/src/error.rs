@@ -166,7 +166,7 @@ mod tests {
             ChainError::from(TronError::invalid_address("recipient", "wrong length")),
             ChainError::InvalidAddress(_)
         ));
-        let net = TronError::Net(NetError::Status { endpoint: endpoint(), status: 500 });
-        assert!(!matches!(ChainError::from(net), ChainError::Internal { .. }));
+        let net = TronError::Net(NetError::NoEndpoints { chain: CHAIN });
+        assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));
     }
 }

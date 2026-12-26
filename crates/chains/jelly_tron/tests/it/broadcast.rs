@@ -189,13 +189,12 @@ async fn a_node_without_the_hex_route_takes_the_json_form_in_the_same_attempt() 
             .and_then(Value::as_str),
         Some("type.googleapis.com/protocol.TransferContract")
     );
-    let signature = sent
-        .get("signature")
-        .and_then(Value::as_array)
-        .and_then(|entries| entries.first())
-        .and_then(Value::as_str)
-        .expect("one signature");
+    let signature = sent.pointer("/signature/0").and_then(Value::as_str).expect("one signature");
     assert_eq!(signature.len(), 130, "a tron signature is sixty-five bytes");
+    assert!(
+        hex::encode(signed.raw.as_bytes()).ends_with(signature),
+        "the signed bytes end with the signature"
+    );
 
     let value = sent.pointer("/raw_data/contract/0/parameter/value").unwrap();
     let owner = hex::encode(body_of(OWNER));
@@ -287,15 +286,9 @@ async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
     harness.adapter.broadcast(&first).await.unwrap();
 
     harness.clock.advance(Duration::from_secs(30));
-    let second = harness
-        .adapter
-        .build_tx(&request(TRX, RECIPIENT, 1_000_000))
-        .await
-        .and_then(|unsigned| harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]))
-        .map(|signed| signed.txid);
+    let second = signed(&harness).await;
     assert_ne!(
-        second.ok(),
-        Some(first.txid),
+        second.txid, first.txid,
         "a second payment built on the same head has an id of its own, since the network answers \
          one under the first's id as a duplicate and never makes it"
     );
@@ -391,12 +384,7 @@ async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forw
     let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
     progress.unwrap();
 
-    let forwarded = fake.count(Route::BroadcastHex);
-    let is_reported_unsent = matches!(sent, Err(ChainError::Rejected(_)));
-    assert!(
-        forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
-        "bytes a resend forwarded stay followed and are not reported as never sent; {forwarded} \
-         resend was accepted, the broadcast answered {sent:?}, and {} sends are still followed",
-        adapter.in_flight()
-    );
+    assert_eq!(fake.count(Route::BroadcastHex), 1, "the pass resent the bytes");
+    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "a node took the resend: {sent:?}");
+    assert_eq!(adapter.in_flight(), 1);
 }

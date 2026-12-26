@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, Deadline, FiatCurrency};
+use jelly_core::{AssetId, Clock, FiatCurrency, duration_millis};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -33,7 +33,8 @@ pub(crate) struct PriceCharts {
 #[derive(Debug)]
 struct Held {
     candles: Arc<[Candle]>,
-    fresh_until: Deadline,
+    /// Wall-clock time, since a `Deadline` stands still while Linux or macOS is suspended.
+    fetched_unix_millis: u64,
 }
 
 impl PriceCharts {
@@ -63,16 +64,20 @@ impl PriceCharts {
             self.slots.lock().await.entry((request.market(), request.interval())).or_default(),
         );
         let mut held = slot.lock().await;
-        if let Some(fresh) =
-            held.as_ref().filter(|cached| !cached.fresh_until.is_expired(self.clock.as_ref()))
-        {
+        let now_unix_millis = self.clock.now_millis()?;
+        let fresh_millis = duration_millis(freshness(request.interval()));
+        if let Some(fresh) = held.as_ref().filter(|cached| {
+            now_unix_millis
+                .checked_sub(cached.fetched_unix_millis)
+                .is_some_and(|age_millis| age_millis < fresh_millis)
+        }) {
             return Ok(Arc::clone(&fresh.candles));
         }
         let body = self.fetch.fetch_candles(&request).await?;
         let candles: Arc<[Candle]> = request.decode(&body, self.clock.now_secs()?)?.into();
         *held = Some(Held {
             candles: Arc::clone(&candles),
-            fresh_until: self.clock.deadline_in(freshness(request.interval())),
+            fetched_unix_millis: self.clock.now_millis()?,
         });
         Ok(candles)
     }
@@ -253,6 +258,16 @@ mod tests {
         charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Eur).await.unwrap();
         charts.chart(BTC, CandleInterval::Week, FiatCurrency::Eur).await.unwrap();
         assert_eq!(fetch.calls().len(), 7, "only the hourly candles went stale");
+    }
+
+    #[tokio::test]
+    async fn bug_candles_held_while_the_machine_sleeps_are_stale_when_it_wakes() {
+        let Harness { charts, fetch, clock } = harness();
+        charts.chart(BTC, CandleInterval::Week, FiatCurrency::Usd).await.unwrap();
+        let suspended_millis = duration_millis(Duration::from_hours(24 * 7));
+        clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + suspended_millis);
+        charts.chart(BTC, CandleInterval::Week, FiatCurrency::Usd).await.unwrap();
+        assert_eq!(fetch.calls().len(), 2, "the chart ends a week ago");
     }
 
     #[tokio::test]

@@ -63,10 +63,9 @@ impl Record {
         self.expiry_height.is_some_and(|expiry_height| tip_height > expiry_height)
     }
 
-    /// An expired transaction moved nothing and paid no fee.
+    /// An expired transaction paid no fee. The amount stays what it tried to move.
     pub(crate) fn failed(&self, address_id: i64, tip_height: u32) -> TxRecord {
         let mut failed = self.tx_record(address_id, tip_height, TxOutcome::Failed);
-        failed.amount = Amount::ZERO;
         failed.fee = failed.fee.map(|_| Amount::ZERO);
         failed
     }

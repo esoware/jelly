@@ -418,8 +418,8 @@ mod tests {
             ChainError::from(SolanaError::Untracked),
             ChainError::Internal { context: "solana adapter", .. }
         ));
-        let net = SolanaError::Net(NetError::Status { endpoint: endpoint(), status: 500 });
-        assert!(!matches!(ChainError::from(net), ChainError::Internal { .. }));
+        let net = SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana });
+        assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));
     }
 
     #[test]

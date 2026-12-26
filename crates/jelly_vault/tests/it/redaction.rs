@@ -18,7 +18,9 @@ const PASSWORD: &str = "distinctive-password-not-in-any-message";
 fn contains_a_secret(rendered: &str) -> bool {
     let haystack = rendered.to_lowercase();
     let plain = String::from_utf8_lossy(SECRET).to_lowercase();
+    let listed = format!("{SECRET:?}");
     haystack.contains(&hex::encode(SECRET))
+        || haystack.contains(listed.trim_matches(['[', ']']))
         || haystack.contains(plain.as_str())
         || haystack.contains(PASSWORD)
 }
@@ -38,7 +40,7 @@ fn a_vault_password_redacts() {
 #[test]
 fn an_open_vault_a_read_blob_and_the_file_show_no_secret() {
     let fixture = TempVault::new(WALLET_ID);
-    let mut vault = fixture.vault().create(&password(PASSWORD)).expect("create");
+    let mut vault = fixture.vault().create(&password(PASSWORD), []).expect("create");
     let id = vault
         .insert(SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(SECRET.to_vec())))
         .expect("insert");
@@ -63,13 +65,13 @@ fn no_error_carries_a_fragment_of_its_input() {
     let missing = fixture.vault().unlock(&password(PASSWORD)).expect_err("no file");
     assert_no_secret("unlock without a file", &rendered(missing));
 
-    let mut vault = fixture.vault().create(&password(PASSWORD)).expect("create");
+    let mut vault = fixture.vault().create(&password(PASSWORD), []).expect("create");
     let id = vault
         .insert(SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(SECRET.to_vec())))
         .expect("insert");
 
     let cases: Vec<(&str, VaultError)> = vec![
-        ("create over an existing file", fixture.vault().create(&password(PASSWORD)).err()),
+        ("create over an existing file", fixture.vault().create(&password(PASSWORD), []).err()),
         ("wrong password", fixture.vault().unlock(&password("nope")).err()),
         ("verify a wrong password", vault.verify_password(&password("nope")).err()),
         (

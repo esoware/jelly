@@ -28,17 +28,16 @@ impl Route {
     pub const fn is_indexer(self) -> bool {
         matches!(self, Self::NativeHistory | Self::TokenHistory | Self::InternalHistory)
     }
-
-    /// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex.
-    pub(crate) const fn max_response_bytes(self) -> usize {
-        if self.is_indexer() || matches!(self, Self::TransactionById) { 4_194_304 } else { 262_144 }
-    }
 }
 
 /// The most rows a `/v1` history page holds.
 const MAX_PAGE_ROWS: u32 = 200;
 
 pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+
+/// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex. The logs of a
+/// receipt have no limit but the energy they cost.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4_194_304;
 
 /// java-tron's `ChainConstant.BLOCK_SIZE` is 2,000,000 bytes. `TronGrid` writes each twice in hex.
 const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
@@ -101,7 +100,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
-            max_response_bytes: route.max_response_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 
@@ -127,14 +126,13 @@ impl Request {
             query.push_str("&fingerprint=");
             query.push_str(cursor);
         }
-        let route = stream.route();
         Self {
-            route,
+            route: stream.route(),
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
             wanted: Wanted::Anything,
-            max_response_bytes: route.max_response_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 
@@ -322,7 +320,7 @@ mod tests {
     #[test]
     fn a_transaction_read_by_id_fits_at_the_largest_size_java_tron_accepts() {
         let answer_bytes = 512_000 * 4;
-        assert!(Route::TransactionById.max_response_bytes() > answer_bytes);
+        assert!(Request::transaction_by_id("aa").max_response_bytes() > answer_bytes);
     }
 
     #[test]

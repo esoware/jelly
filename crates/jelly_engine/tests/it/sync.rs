@@ -315,8 +315,9 @@ async fn the_synced_height_survives_a_lock() {
     let (wallet_id, _) = watching(&harness).await;
     record_first_row(&harness).await;
 
+    // Locking clears the status board, and with no pass finishing only the store can refill it.
     harness.engine.lock_wallet().await;
-    // Locking clears the status board.
+    harness.builder.state(CHAIN).should_hang_sync.store(true, Ordering::SeqCst);
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
     assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));

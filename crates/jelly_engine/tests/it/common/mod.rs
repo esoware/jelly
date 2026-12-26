@@ -124,7 +124,7 @@ pub(crate) struct FakeState {
     broadcasts: AtomicU64,
     pub(crate) signs: AtomicU64,
     pub(crate) signed_key_counts: Mutex<Vec<usize>>,
-    pub(crate) windows: AtomicU64,
+    pub(crate) windows: Mutex<Vec<(u32, u32)>>,
     pass_number: AtomicU64,
     pub(crate) last_watch_set: Mutex<Vec<WatchedAddress>>,
     last_from: Mutex<Vec<String>>,
@@ -565,8 +565,8 @@ impl PendingTracker for FakeAdapter {
 
 #[async_trait]
 impl Subaddresses for FakeAdapter {
-    async fn register_window(&self, _major: u32, _minor: u32) -> Result<(), ChainError> {
-        self.state.windows.fetch_add(1, Ordering::SeqCst);
+    async fn register_window(&self, major: u32, minor: u32) -> Result<(), ChainError> {
+        self.state.windows.lock().push((major, minor));
         Ok(())
     }
 }

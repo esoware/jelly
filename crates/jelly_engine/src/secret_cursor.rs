@@ -233,9 +233,15 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_bytes_are_frozen() {
+        let framed = encode(CursorScope::Address(0x0102), LABEL, b"x");
+        assert_eq!(*framed, b"\x01\x02\x01\0\0\0\0\0\0\x0bmonero.scanx");
+    }
+
+    #[test]
     fn the_wallet_is_scope_zero() {
         let framed = encode(CursorScope::Wallet, LABEL, b"x");
-        assert_eq!(framed[1..=SCOPE_ID_BYTES], WALLET_SCOPE_ID.to_le_bytes());
+        assert_eq!(framed[1..=SCOPE_ID_BYTES], [0u8; 8]);
     }
 
     #[test]
@@ -248,7 +254,13 @@ mod tests {
     fn unreadable_frames_are_refused() {
         assert!(decode(&[]).is_none());
         assert!(decode(&[VERSION]).is_none());
-        assert!(decode(&[VERSION + 1]).is_none());
+    }
+
+    #[test]
+    fn a_whole_frame_of_another_version_is_refused() {
+        let mut framed = encode(CursorScope::Address(1), LABEL, b"x").to_vec();
+        framed[0] = VERSION + 1;
+        assert!(decode(&framed).is_none());
     }
 
     #[test]

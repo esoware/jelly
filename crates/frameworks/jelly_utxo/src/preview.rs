@@ -205,7 +205,7 @@ pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
     TxWarning::new(
         TxWarningKind::Replacement,
         format!(
-            "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one of the two can confirm."
+            "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one payment can go through."
         ),
     )
 }

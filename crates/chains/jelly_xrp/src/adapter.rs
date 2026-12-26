@@ -122,7 +122,9 @@ impl ChainAdapter for XrpAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
-        self.states.mark_sent(tx).await?;
+        self.states.mark_sent(tx).await.map_err(|error| {
+            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
+        })?;
         match self.client.submit(&tx.raw).await.map_err(ChainError::unresolved)? {
             Submission::Accepted => Ok(tx.txid.clone()),
             Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(

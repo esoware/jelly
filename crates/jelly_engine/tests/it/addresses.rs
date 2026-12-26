@@ -1,5 +1,4 @@
 use std::fs;
-use std::sync::atomic::Ordering;
 
 use jelly_core::{ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText};
 use jelly_engine::{AddressRecord, test_util};
@@ -202,7 +201,7 @@ async fn a_new_subaddress_widens_the_scanner_window() {
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     let state = harness.builder.state(ChainId::Monero);
-    assert_eq!(state.windows.load(Ordering::SeqCst), 2);
+    assert_eq!(*state.windows.lock(), [(0, 0), (0, 1)]);
 }
 
 #[tokio::test]
@@ -420,9 +419,6 @@ async fn bug_an_index_whose_address_is_already_imported_is_stepped_over() {
     let imported = harness.engine.import_private_key(CHAIN, key, None, None, None).await.unwrap();
     assert_eq!(imported.address, second.address);
 
-    let added = harness.engine.add_address(CHAIN, None, None).await;
-    assert!(
-        added.is_ok(),
-        "the third account is free, so the imported second one must not block it: {added:?}"
-    );
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    assert_eq!(added.derivation_index, Some(2));
 }

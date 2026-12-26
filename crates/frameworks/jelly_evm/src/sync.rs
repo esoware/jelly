@@ -9,6 +9,7 @@ mod sends;
 
 use std::collections::{BTreeMap, HashMap};
 
+use alloy::primitives::B256;
 use jelly_core::{
     ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
     ScanStream, TxRecord, WalletEvent,
@@ -78,7 +79,7 @@ pub(crate) struct Carried {
     /// The height each address's unstored balance delta was first recorded at, so a retried
     /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
-    expected: HashMap<i64, Expected>,
+    expected: HashMap<B256, Expected>,
     outdated_until: HashMap<i64, Deadline>,
 }
 
@@ -126,9 +127,10 @@ pub(crate) async fn run(
     // Before any row goes out, because the store drops a native row that a token's row explains.
     // After a pass cut short, nothing else says the token was read.
     store_cursors(inputs, &stored, &cursors).await?;
-    let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
-    expect_credits(&mut carried.expected, &credits, inputs.clock);
-    let sheets = read_sheets(inputs, watched).await?;
+    let Polled { spends, credits } =
+        poll_sends(inputs, watched, tip, &mut cursors, &mut carried.expected).await?;
+    expect_credits(&mut carried.expected, credits, inputs.clock);
+    let sheets = read_sheets(inputs, watched, tip).await?;
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
         cursors.entry(entry.address_id).or_default().has_been_unused = true;
     }
@@ -168,11 +170,6 @@ pub(crate) async fn run(
         judge_balances(inputs, watched, &sheets, &mut cursors, &spends, carried, &indexed);
     // A claim needs `from < height <= at`, so `native_since` is a lower bound on the sheets' block
     // and `at` an upper one.
-    for cursor in cursors.values_mut() {
-        if cursor.native_balance.is_some() && cursor.native_since.is_none() {
-            cursor.native_since = Some(tip.min(sheets.height));
-        }
-    }
     let judged_at = tip.max(sheets.height);
     for change in changes {
         let cursor = cursors.entry(change.entry.address_id).or_default();
@@ -274,18 +271,19 @@ async fn store_cursors(
     cursors: &BTreeMap<i64, ScanCursor>,
 ) -> Result<(), EvmError> {
     for (address_id, cursor) in cursors {
-        if stored.get(address_id) == Some(cursor) {
-            continue;
+        if stored.get(address_id) != Some(cursor) {
+            store_cursor(inputs, *address_id, cursor).await?;
         }
-        inputs
-            .cursors
-            .advance(
-                CursorScope::Address(*address_id),
-                SCAN_STREAM,
-                CursorBytes::new(cursor.encode()),
-            )
-            .await
-            .map_err(EvmError::Cursor)?;
     }
     Ok(())
+}
+
+async fn store_cursor(
+    inputs: &PassInputs<'_>,
+    address_id: i64,
+    cursor: &ScanCursor,
+) -> Result<(), EvmError> {
+    let bytes = CursorBytes::new(cursor.encode());
+    let scope = CursorScope::Address(address_id);
+    inputs.cursors.advance(scope, SCAN_STREAM, bytes).await.map_err(EvmError::Cursor)
 }

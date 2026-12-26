@@ -74,7 +74,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const [nonce, setNonce] = useState("")
     const [data, setData] = useState("")
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
-    const [formErrors, setFormErrors] = useState<SendFormErrors>({})
+    const [shouldShowErrors, setShouldShowErrors] = useState(false)
 
     const saveEntry = useSettingMutation<AmountEntry>({
         mutationFn: ipc.setAmountEntry,
@@ -150,6 +150,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const feeQuote = useFeeQuote(quoteTarget, fee)
     const parsedAmount = parseAmount(amount)
     const sendBuilt = requestFor(trimmedTo, parsedAmount, fee)
+    const formErrors: SendFormErrors = shouldShowErrors && !sendBuilt.isOk ? sendBuilt.errors : {}
 
     const flow = useSend<TxRequest>({
         prepare: ipc.prepareTx,
@@ -167,7 +168,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                 <DialogForm
                     onSubmit={() => {
                         if (isReady && !flow.isBusy) {
-                            setFormErrors(sendBuilt.isOk ? {} : sendBuilt.errors)
+                            setShouldShowErrors(!sendBuilt.isOk)
                             if (sendBuilt.isOk) {
                                 flow.start(sendBuilt.request)
                             }

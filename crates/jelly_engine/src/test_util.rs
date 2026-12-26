@@ -114,7 +114,8 @@ pub async fn insert_underived_address(
 }
 
 pub fn event_sink(engine: &WalletEngine) -> Arc<dyn EventSink> {
-    Arc::new(engine.inner.events.sink())
+    let session = engine.inner.session.current().expect("a wallet is open");
+    Arc::new(engine.inner.events.sink(session.wallet_id()))
 }
 
 /// Returns once everything queued before the call is written or given up.

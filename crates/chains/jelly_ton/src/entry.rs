@@ -72,7 +72,7 @@ impl ChainEntry for TonEntry {
     /// An exchange credits a deposit by its comment.
     fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
         let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some_and(|comment| !comment.is_empty()) {
+        if destination.comment.is_some() {
             return Err(AddressError::HasComment);
         }
         CODEC.validate(value)

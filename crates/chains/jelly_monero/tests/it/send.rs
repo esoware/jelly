@@ -76,7 +76,7 @@ async fn spending_more_than_the_wallet_holds_names_the_shortfall() {
     };
     assert_eq!(asset, AssetId::Native(ChainId::Monero));
     assert_eq!(needed, Amount::from_base_units(1_000_000_000));
-    assert!(available < needed);
+    assert_eq!(available, Amount::from_base_units(20_000), "two outputs of 10_000 each");
 }
 
 #[tokio::test]

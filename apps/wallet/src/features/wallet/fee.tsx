@@ -260,7 +260,7 @@ function FeeReadoutBody({ chain, estimate, problem }: FeeReadoutBodyProps) {
                         <FiatAmount
                             amount={quote.fee}
                             asset={native}
-                            className="text-caption text-fg-muted"
+                            className="text-caption not-data-[stale=true]:text-fg-muted"
                         />
                     </span>
                 </div>

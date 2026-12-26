@@ -55,7 +55,7 @@ fn staged() -> TempVault {
 #[ignore = "records a new fixture; run with --ignored after a deliberate format change"]
 fn regenerate_golden() {
     let fixture = TempVault::new(WALLET_ID);
-    let mut vault = fixture.vault().create(&password(PASSWORD)).expect("create");
+    let mut vault = fixture.vault().create(&password(PASSWORD), []).expect("create");
     for (_, content, byte, length) in CONTENTS {
         vault.insert(blob(content, byte, length)).expect("insert");
     }

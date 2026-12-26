@@ -139,6 +139,20 @@ async fn a_poll_interval_change_keeps_the_adapters() {
 }
 
 #[tokio::test]
+async fn a_poll_interval_is_listed_with_its_wallet() {
+    let harness = harness().await;
+    harness.seed_wallet("chains").await;
+
+    harness.engine.set_poll_interval(CHAIN, Some(5)).await.unwrap();
+    let wallets = harness.engine.list_wallets().await.unwrap();
+    assert_eq!(wallets[0].poll_secs, BTreeMap::from([(CHAIN, 5)]));
+
+    harness.engine.set_poll_interval(CHAIN, None).await.unwrap();
+    let wallets = harness.engine.list_wallets().await.unwrap();
+    assert!(wallets[0].poll_secs.is_empty());
+}
+
+#[tokio::test]
 async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);

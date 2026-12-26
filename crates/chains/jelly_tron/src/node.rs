@@ -51,7 +51,7 @@ const fn classify(_error: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
-const fn classify_indexer(error: &NetError) -> Outcome {
+const fn classify_unbounded(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
@@ -210,14 +210,10 @@ impl PooledNode {
 #[async_trait]
 impl TronNode for PooledNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
-        type Classify = fn(&NetError) -> Outcome;
-        type Rank = fn(&Endpoint) -> Standing;
         let route = request.route();
-        let (classify, standing): (Classify, Rank) = if route.is_indexer() {
-            (classify_indexer, indexer_standing)
-        } else {
-            (classify, wallet_standing)
-        };
+        let standing = if route.is_indexer() { indexer_standing } else { wallet_standing };
+        let is_unbounded = route.is_indexer() || matches!(route, Route::TransactionInfoById);
+        let classify = if is_unbounded { classify_unbounded } else { classify };
         let best = BestAnswer::default();
         let called = self
             .pool
@@ -274,7 +270,7 @@ impl TronNode for PooledNode {
 #[cfg(test)]
 mod tests {
     use jelly_core::{ChainId, Transport, test_util::FakeClock};
-    use jelly_net::test_util::{LoopbackHttp, http_pool};
+    use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool};
 
     use super::*;
     use crate::fixtures::answered;
@@ -297,6 +293,29 @@ mod tests {
             let answer = node.broadcast(&preferred, &fallback).await.unwrap();
             assert_eq!(answer.is_reoffer(), is_reoffer, "{status}");
             assert_eq!(first.requests().len(), 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_the_hex_route_is_sent_the_json_form() {
+        for status in ["404 Not Found", "405 Method Not Allowed"] {
+            let server = LoopbackHttp::start(move |request| match request.path() {
+                "/wallet/broadcasttransaction" => ("200 OK", r#"{"result":true}"#.to_owned()),
+                _ => (status, "{}".to_owned()),
+            })
+            .await
+            .unwrap();
+            let clock = Arc::new(FakeClock::default());
+            let pool = http_pool(ChainId::Tron, Transport::TronHttp, clock, &[server.url()]);
+            let node = PooledNode::new(pool, None);
+            let [preferred, fallback] =
+                [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
+            let answer = node.broadcast(&preferred, &fallback).await.unwrap();
+            assert_eq!(answer.body, r#"{"result":true}"#, "{status}");
+            assert!(!answer.is_reoffer(), "{status}");
+            let requests = server.requests();
+            let paths: Vec<&str> = requests.iter().map(ServedRequest::path).collect();
+            assert_eq!(paths, [preferred.path(), fallback.path()], "{status}");
         }
     }
 

@@ -180,6 +180,7 @@ impl SendRawAnswer {
 mod tests {
     use jelly_core::{RejectionKind, test_util::endpoint};
     use monero_interface::FeeRate;
+    use serde_json::json;
 
     use super::*;
     use crate::fee::{MoneroPriority, estimate_fee, estimate_weight};
@@ -263,16 +264,18 @@ mod tests {
         let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
         assert_eq!(ok.read(), BroadcastReply::Accepted);
 
-        let double: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","double_spend":true,"reason":"unhelpful"}"#)
-                .expect("parses");
-        let refused = double.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::DoubleSpend
-                    && rejection.detail == "unhelpful"),
-            "{refused:?}"
-        );
+        // The words alone would give `DidNotLand`, which frees the inputs of a first attempt.
+        let reason = "transaction fee is too low";
+        for (boolean, refusal) in [
+            ("not_relayed", BroadcastRefusal::NotRelayed),
+            ("double_spend", BroadcastRefusal::DoubleSpend),
+        ] {
+            let answer: SendRawAnswer = serde_json::from_value(
+                json!({"status": "Failed", boolean: true, "reason": reason}),
+            )
+            .expect("parses");
+            assert_eq!(answer.read(), BroadcastReply::Refused(refusal.into_rejection(reason)));
+        }
 
         let textual: SendRawAnswer =
             serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)

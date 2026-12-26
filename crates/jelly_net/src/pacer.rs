@@ -249,30 +249,29 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_with_no_header_backs_off_within_the_configured_band() {
+    fn a_first_failure_with_no_header_waits_out_the_floor() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
         pacer.record_failure(URL, None);
-        let first = pacer.ready_in(URL);
-        assert!(first >= policy().backoff_floor, "at least the floor, got {first:?}");
-        assert!(first <= policy().backoff_ceiling, "at most the ceiling, got {first:?}");
+        assert_eq!(pacer.ready_in(URL), policy().backoff_floor);
 
-        clock.advance(policy().backoff_ceiling);
+        clock.advance(policy().backoff_floor);
         pacer.record_success(URL);
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
     #[test]
-    fn a_run_of_failures_stays_inside_the_ceiling() {
+    fn a_run_of_failures_backs_off_past_the_floor_but_never_the_ceiling() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
         for _ in 0..24u8 {
             pacer.record_failure(URL, None);
-            let wait = pacer.ready_in(URL);
-            assert!(wait <= policy().backoff_ceiling, "{wait:?}");
         }
+        let wait = pacer.ready_in(URL);
+        assert!(wait > policy().backoff_floor, "{wait:?}");
+        assert!(wait <= policy().backoff_ceiling, "{wait:?}");
     }
 
     fn rate_limited_with_one_in_flight() -> Pacer {

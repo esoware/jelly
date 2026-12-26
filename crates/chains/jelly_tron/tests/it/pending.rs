@@ -127,10 +127,8 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
 }
 
 #[tokio::test]
-async fn a_send_with_no_receipt_that_a_node_still_holds_is_resent_not_rebuilt() {
-    let fake = sender()
-        .on(Route::TransactionInfoById, Answer::body("{}"))
-        .on(Route::TransactionById, Answer::body(r#"{"txID":"aa"}"#));
+async fn a_send_with_no_receipt_inside_its_window_is_resent_not_rebuilt() {
+    let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
     let harness = ready(&fake).await;
     let signed = sent(&harness).await;
     harness.fake.forget_calls();
@@ -145,6 +143,21 @@ async fn a_send_with_no_receipt_that_a_node_still_holds_is_resent_not_rebuilt() 
         resent.contains(&hex::encode(signed.raw.as_bytes())),
         "a resend is the same bytes, because a rebuild would be a second transaction"
     );
+}
+
+#[tokio::test]
+async fn a_send_whose_window_has_closed_and_that_a_node_still_holds_is_not_reported_dead() {
+    let fake = sender()
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body(r#"{"txID":"aa"}"#))
+        .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
+
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    assert_eq!(records(&sink.drain()), []);
+    assert_eq!(harness.adapter.in_flight(), 1);
 }
 
 #[tokio::test]
@@ -164,7 +177,7 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
     let record = reported.first().expect("a dead send is reported");
     assert_eq!(record.txid, signed.txid);
     assert_eq!(record.outcome, TxOutcome::Failed);
-    assert_eq!(record.amount, Amount::ZERO);
+    assert_eq!(record.amount, Amount::from_base_units(1_000_000), "what was attempted");
     assert_eq!(record.fee, Some(Amount::ZERO), "nothing was charged, because nothing ran");
     assert_eq!(record.height, None);
     assert_eq!(
@@ -259,6 +272,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
     let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(Deadline::EXPIRED, &sink).await.unwrap();
+    assert_eq!(harness.fake.count(Route::TransactionInfoById), 0);
     assert_eq!(harness.adapter.in_flight(), 1);
     assert!(records(&sink.drain()).is_empty());
 }

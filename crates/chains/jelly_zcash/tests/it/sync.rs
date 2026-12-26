@@ -348,10 +348,13 @@ async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_
     for _ in 0..5 {
         outcomes.push(timed_pass(&node, &adapter, &sink).await);
     }
+    assert!(!balances(&sink.drain()).is_empty(), "{outcomes:?}");
     assert!(
-        !balances(&sink.drain()).is_empty(),
-        "expected five passes, time enough for 300 reads, to get through 81 pages and report the \
-         balance, but each one started over: {outcomes:?}"
+        outcomes
+            .iter()
+            .any(|outcome| outcome.as_ref().is_ok_and(|progress| progress.is_history_complete)),
+        "expected five passes, time enough for 300 reads, to get through 81 pages, but each one \
+         started over: {outcomes:?}"
     );
 }
 

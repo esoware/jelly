@@ -59,6 +59,7 @@ mod clock {
     #[test]
     fn a_budget_beyond_the_representable_range_saturates() {
         let clock = FakeClock::default();
+        clock.advance(Duration::from_millis(1));
         assert_eq!(clock.deadline_in(Duration::from_secs(u64::MAX)), Deadline::NEVER);
     }
 

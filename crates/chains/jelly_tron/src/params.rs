@@ -199,15 +199,23 @@ mod tests {
     fn a_full_answer_is_read_from_the_chain() {
         let params = ChainParams::from(&reported(
             r#"{"chainParameter":[
-                {"key":"getTransactionFee","value":1000},
-                {"key":"getEnergyFee","value":210},
-                {"key":"getCreateAccountFee","value":100000},
-                {"key":"getCreateNewAccountFeeInSystemContract","value":1000000},
-                {"key":"getCreateNewAccountBandwidthRate","value":1},
-                {"key":"getMaxFeeLimit","value":15000000000}]}"#,
+                {"key":"getTransactionFee","value":11},
+                {"key":"getEnergyFee","value":12},
+                {"key":"getCreateAccountFee","value":13},
+                {"key":"getCreateNewAccountFeeInSystemContract","value":14},
+                {"key":"getCreateNewAccountBandwidthRate","value":15},
+                {"key":"getMaxFeeLimit","value":16}]}"#,
         ));
-        assert!(params.is_from_chain);
-        assert_eq!(params.energy_price_sun, 210, "a moved price is read, never assumed");
+        let moved = ChainParams {
+            bandwidth_price_sun: 11,
+            energy_price_sun: 12,
+            create_account_fee_sun: 13,
+            create_account_contract_fee_sun: 14,
+            create_account_bandwidth_rate: 15,
+            max_fee_limit_sun: 16,
+            is_from_chain: true,
+        };
+        assert_eq!(params, moved, "a moved figure is read, never assumed");
     }
 
     #[test]

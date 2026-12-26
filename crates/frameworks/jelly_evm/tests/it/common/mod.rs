@@ -3,6 +3,7 @@ use std::fs;
 use std::iter::repeat_n;
 use std::slice::from_ref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use alloy::hex;
@@ -251,6 +252,7 @@ pub(crate) struct FakeNode {
     queued: Mutex<HashMap<Method, VecDeque<Answer>>>,
     standing: Mutex<HashMap<Method, Answer>>,
     calls: Mutex<Vec<Call>>,
+    batches: AtomicUsize,
     delay: Mutex<Option<Duration>>,
 }
 
@@ -284,6 +286,10 @@ impl FakeNode {
 
     pub(crate) fn calls_to(&self, method: Method) -> Vec<Call> {
         self.calls().into_iter().filter(|call| call.method == method).collect()
+    }
+
+    pub(crate) fn batch_count(&self) -> usize {
+        self.batches.load(Ordering::SeqCst)
     }
 
     pub(crate) fn forget_calls(&self) {
@@ -389,6 +395,7 @@ impl EvmNode for FakeNode {
     /// Has every block a log query asks about, whatever heights are scripted for other reads.
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
         self.wait().await;
+        self.batches.fetch_add(1, Ordering::SeqCst);
         let window_end = calls.iter().find(|call| call.method() == Method::GetLogs).map(|call| {
             let filter: serde_json::Value =
                 serde_json::from_str(call.params().get()).expect("a log filter is json");

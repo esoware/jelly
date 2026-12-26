@@ -204,7 +204,6 @@ fn every_keypair_encoding_imports_the_documented_address() {
     assert_eq!(bs58::decode(exported.as_str()).into_vec().expect("base58"), keypair);
     for (input, format) in [
         (exported.to_string(), "Solana keypair"),
-        (bs58::encode(&keypair[..32]).into_string(), "Solana keypair"),
         (encoded.clone(), "Solana keypair"),
         (format!("0x{}", encoded.to_uppercase()), "Solana keypair"),
         (json(&keypair), "Solana keypair file"),
@@ -216,6 +215,16 @@ fn every_keypair_encoding_imports_the_documented_address() {
         let imported = ENTRY.import_key(&input, None).expect("import");
         assert_eq!(imported.named_script, None);
         assert_eq!(address_of(&imported.material), ADDRESS, "{input}");
+    }
+}
+
+#[test]
+fn bug_an_address_pasted_as_a_private_key_is_not_imported_as_its_seed() {
+    let padded = format!("  {ADDRESS}\n");
+    for input in [ADDRESS, USDC_MINT, padded.as_str()] {
+        let refused = ENTRY.import_key(input, None);
+        assert!(matches!(refused, Err(KeyError::LooksLikeAddress)), "{input}: {refused:?}");
+        assert_eq!(ENTRY.recognize_key(input), None, "{input}: no other chain calls it a keypair");
     }
 }
 

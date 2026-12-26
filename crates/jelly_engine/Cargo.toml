@@ -32,7 +32,6 @@ serde       = { workspace = true }
 serde_json  = { workspace = true }
 sha2        = { workspace = true }
 specta      = { workspace = true, optional = true }
-tempfile    = { workspace = true }
 thiserror   = { workspace = true }
 tokio       = { workspace = true }
 tokio-util  = { workspace = true }
@@ -46,4 +45,5 @@ jelly_engine  = { workspace = true, features = ["test-util"] }
 jelly_net     = { workspace = true, features = ["test-util"] }
 jelly_vault   = { workspace = true, features = ["test-util"] }
 jelly_keypair = { workspace = true, features = ["test-util"] }
+tempfile      = { workspace = true }
 tokio         = { workspace = true, features = ["test-util"] }

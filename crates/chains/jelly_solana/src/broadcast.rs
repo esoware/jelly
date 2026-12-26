@@ -50,7 +50,7 @@ impl BroadcastRefusal {
 
     fn classify(name: &str) -> Self {
         match name {
-            "AlreadyProcessed" | "AlreadyProcessedInBlock" => Self::AlreadyProcessed,
+            "AlreadyProcessed" => Self::AlreadyProcessed,
             "BlockhashNotFound" => Self::BlockhashNotFound,
             "AccountNotFound" | "ProgramAccountNotFound" | "AddressLookupTableNotFound" => {
                 Self::AccountMissing

@@ -528,11 +528,11 @@ async fn bug_a_rescan_keeps_a_settled_send_under_the_address_it_was_sent_from() 
     let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
     subaddresses.register_window(9, 9).await.unwrap();
     let (_, rescanned) = harness.sync().await;
-    let filed = filed_under(&rescanned, &paid);
-    assert!(
-        filed.iter().all(|address_id| *address_id == PRIMARY_ID),
-        "expected a rescan to file the send only under address {PRIMARY_ID}, which it was sent \
-         from, not under the subaddress that funded it, but it was filed under {filed:?}"
+    assert_eq!(
+        filed_under(&rescanned, &paid),
+        [PRIMARY_ID],
+        "expected a rescan to file the send once, under the address it was sent from and not the \
+         subaddress that funded it"
     );
 }
 

@@ -7,7 +7,7 @@ use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletE
 use super::balances::{Explained, Sheet, Sheets};
 use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, TARGET};
-use crate::cursor::{Frontier, ScanCursor, Window};
+use crate::cursor::{Frontier, Newest, ScanCursor, Window};
 use crate::error::EvmError;
 use crate::etherscan::HistoryRefusal;
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
@@ -259,9 +259,13 @@ pub(super) async fn indexed_history(
             && sheet.native.is_some()
             && sheet.nonce.is_some()
             && (cursor.native_balance, cursor.native_nonce) != (sheet.native, sheet.nonce);
-        if has_coin_change && native_rows.iter().any(|row| !cursor.judged_txids.contains(&row.txid))
-        {
-            let read_again = native_rows.iter().filter(|row| row.height >= next_start);
+        let is_judged = |row: &Newest| {
+            cursor.judged_txids.contains(&row.txid)
+                || cursor.native_since.is_some_and(|since| row.height < since)
+        };
+        if has_coin_change && !native_rows.iter().all(is_judged) {
+            let read_again =
+                native_rows.iter().filter(|row| (next_start..=sheets.height).contains(&row.height));
             outcome.new_txids.insert(address_id, read_again.map(|row| row.txid).collect());
             state.delta_at = None;
             outcome.explanations.insert(address_id, Explained::Wholly);

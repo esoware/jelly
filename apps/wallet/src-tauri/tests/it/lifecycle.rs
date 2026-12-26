@@ -346,6 +346,38 @@ async fn proxy_repair_is_unavailable_while_starting_or_ready() {
 }
 
 #[tokio::test]
+async fn an_unreadable_settings_file_is_not_blamed_on_the_database() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir(directory.path().join("settings.json")).unwrap();
+
+    let state = AppState::new(deps(directory.path()));
+    state.finish(Services::start(config(), deps(directory.path())).await);
+
+    let StartupStatus::Failed { error, .. } = state.status() else {
+        panic!("the settings cannot be read");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput.into());
+    assert_eq!(error.message, "Startup failed while reading the settings.");
+}
+
+#[tokio::test]
+async fn an_unwritable_data_directory_is_not_blamed_on_the_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let occupied = directory.path().join("occupied");
+    fs::write(&occupied, b"a file, not a directory").unwrap();
+    let blocked = ShellDeps { data_dir: occupied, ..deps(directory.path()) };
+
+    let state = AppState::new(blocked.clone());
+    state.finish(Services::start(config(), blocked).await);
+
+    let StartupStatus::Failed { error, .. } = state.status() else {
+        panic!("the data directory cannot be created");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidInput.into());
+    assert_eq!(error.message, "The data directory cannot be written to.");
+}
+
+#[tokio::test]
 async fn shutting_down_twice_is_harmless() {
     let directory = tempfile::tempdir().unwrap();
     let services = Services::start(config(), deps(directory.path())).await.unwrap();

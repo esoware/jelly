@@ -171,6 +171,7 @@ mod tests {
                 created_at_unix_secs: 0,
                 passphrase_policy: PassphrasePolicy::None,
                 restore_heights: BTreeMap::new(),
+                poll_secs: BTreeMap::new(),
                 enabled_chains: Vec::new(),
             },
             phrase: Zeroizing::new(String::from(MARKER_PHRASE)),

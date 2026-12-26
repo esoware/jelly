@@ -399,6 +399,7 @@ async fn bug_a_pass_never_sends_out_again_what_the_user_canceled() {
     harness.sync().await.unwrap();
     let canceled = hex::encode(sent.signed.raw.as_bytes());
     let resent = harness.node.calls_to(Method::SendRawTransaction);
+    assert_eq!(resent.len(), 1, "the pass sends the cancel again");
     assert!(
         resent.iter().all(|call| !call.params.contains(&canceled)),
         "the canceled payment went back out, where it can still be mined"

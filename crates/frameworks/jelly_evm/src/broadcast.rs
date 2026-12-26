@@ -64,9 +64,9 @@ impl BroadcastRefusal {
             "alreadyknown",
             "already in the tx pool",
             "txpool: already exists",
-            "known transaction",
             "duplicate transaction",
-        ]) {
+        ]) || (has(&["known transaction"]) && !has(&["unknown transaction"]))
+        {
             Self::AlreadyKnown
         } else if has(&[
             "replacement transaction underpriced",
@@ -239,6 +239,19 @@ mod tests {
             BroadcastRefusal::classify("some brand new client wording"),
             BroadcastRefusal::Unclassified,
             "wording no row matches is kept verbatim and tried elsewhere"
+        );
+    }
+
+    #[test]
+    fn bug_a_refusal_that_calls_the_transaction_unknown_is_not_read_as_already_known() {
+        assert_eq!(
+            BroadcastRefusal::classify("unknown transaction type"),
+            BroadcastRefusal::Unclassified,
+            "the node took nothing, so the send must not be reported as sent"
+        );
+        assert_eq!(
+            BroadcastRefusal::classify("known transaction: 0x5c50"),
+            BroadcastRefusal::AlreadyKnown
         );
     }
 }

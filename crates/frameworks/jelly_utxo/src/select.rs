@@ -919,7 +919,7 @@ mod tests {
                         selection.input_total(),
                         sum([selection.output_total(), selection.fee])
                     );
-                    prop_assert!(selection.recipient_value >= units(target));
+                    prop_assert_eq!(selection.recipient_value, units(target));
                     prop_assert!(!selection.inputs.is_empty());
                     if let Some(change) = selection.change {
                         prop_assert!(selection.donated.is_zero());

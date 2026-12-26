@@ -1,4 +1,9 @@
-use jelly_core::{Amount, ChainAdapter as _, WalletEvent, test_util::records};
+use std::time::Duration;
+
+use jelly_core::{
+    Amount, ChainAdapter as _, ChainId, Clock as _, TxId, WalletEvent,
+    test_util::{FakeEventSink, records},
+};
 use jelly_monero::{
     MoneroConfig,
     test_util::{account_balance, key_images},
@@ -7,7 +12,7 @@ use monero_interface::ScannableBlock;
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, Harness, PRIMARY_ID, balances_announced, base_chain, config,
-    recorded, recorded_block,
+    recorded, recorded_block, reopen,
 };
 
 /// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
@@ -199,6 +204,55 @@ async fn a_reorganization_deeper_than_the_window_drops_a_payment_the_new_chain_l
         "expected a rescan from the birthday to drop the payment the new chain does not \
          contain, but the wallet still counts {:?}",
         after.total()
+    );
+}
+
+#[tokio::test]
+async fn bug_a_reorganization_past_the_window_unconfirms_a_payment_until_it_is_found_again() {
+    for is_on_new_chain in [false, true] {
+        let harness = Harness::new().await;
+        let paid = TxId::new(ChainId::Monero, &harness.recorded.tx_hash);
+        let (blocks, tip) = if is_on_new_chain {
+            diverging(harness.height, 100, 4, 9)
+        } else {
+            replaced(harness.height, 4, 9)
+        };
+        harness.node.serve(blocks);
+        harness.node.set_tip(tip);
+
+        let (_, events) = harness.sync().await;
+        assert!(
+            events.contains(&WalletEvent::TxDropped(paid.clone())),
+            "expected the payment to lose its block, since no remembered block shows that the \
+             chain still holds it, but nothing corrected its history: {events:?}"
+        );
+
+        let (_, events) = harness.sync().await;
+        assert_eq!(
+            records(&events).iter().any(|row| row.txid == paid),
+            is_on_new_chain,
+            "the rescan reports the payment only if the new chain holds it: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payment_below_a_raised_birthday_keeps_its_block_because_no_rescan_reads_it_again() {
+    let harness = Harness::new().await;
+    let (blocks, tip) = replaced(harness.height, 4, 9);
+    harness.node.serve(blocks);
+    harness.node.set_tip(tip);
+
+    let birthday = harness.height + 1;
+    let adapter = reopen(&harness, harness.account.clone(), birthday, config()).await;
+    let events = FakeEventSink::new();
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let progress = adapter.sync(deadline, &events).await.unwrap();
+    assert_eq!(progress.synced_height, Some(birthday), "the reorganization forced a rescan");
+    let events = events.drain();
+    assert!(
+        !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
+        "nothing would ever report the payment again: {events:?}"
     );
 }
 

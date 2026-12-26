@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::mem::take;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,13 +10,12 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use crate::adapter::ChainAdapter;
 use crate::address::{Address, DerivationPath, KeySource, WatchedAddress};
 use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::build::BuildRequest;
 use crate::chain::ChainId;
-use crate::clock::{Clock, ClockError, Deadline, duration_millis};
+use crate::clock::{Clock, ClockError, duration_millis};
 use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
@@ -291,52 +289,6 @@ impl CursorStore for ControlledCursorStore {
 
     async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
         self.committed.reserve_all(reservations).await
-    }
-}
-
-pub async fn assert_failed_reads_can_be_retried<A: ChainAdapter>(
-    adapter_over: impl Fn(Arc<ControlledCursorStore>) -> A,
-    watched: &WatchedAddress,
-    request: &TxRequest,
-) {
-    for is_scan in [false, true] {
-        for is_initial in [true, false] {
-            let cursors = Arc::new(ControlledCursorStore::default());
-            let adapter = adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
-            if !is_initial {
-                adapter.set_watch_set(from_ref(watched)).await.expect("the address is watchable");
-                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect("a pass");
-            }
-            let failure =
-                if is_scan { cursors.scan_failure() } else { cursors.reservation_failure() };
-            failure.store(true, Ordering::SeqCst);
-            if is_scan && !is_initial {
-                adapter
-                    .set_watch_set(from_ref(watched))
-                    .await
-                    .expect("an unchanged watch set reads no scan");
-                adapter
-                    .sync(Deadline::NEVER, &FakeEventSink::new())
-                    .await
-                    .expect_err("a pass reads the scan");
-            } else {
-                adapter
-                    .set_watch_set(from_ref(watched))
-                    .await
-                    .expect_err("the watch set reads the failing state");
-            }
-            if is_initial {
-                assert!(
-                    adapter.build_tx(request).await.is_err(),
-                    "failed admission must not publish a watch"
-                );
-            }
-            failure.store(false, Ordering::SeqCst);
-            let retried = adapter.set_watch_set(from_ref(watched)).await;
-            assert!(retried.is_ok(), "temporary read failure must be retryable: {retried:?}");
-            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.expect("a pass");
-            adapter.build_tx(request).await.expect("a payment builds");
-        }
     }
 }
 

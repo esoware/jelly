@@ -14,7 +14,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     )];
     if payment.is_deploy {
         warnings.push(TxWarning::new(
-            TxWarningKind::AccountActivation,
+            TxWarningKind::Other,
             "This payment also deploys your wallet contract. Its deployment fee is included in the estimate.",
         ));
     }
@@ -43,15 +43,12 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             details.push(TxDetail::new("Gas for the token wallets", attached));
         }
     }
-    let comment = payment.comment();
-    if let Some(comment) = comment {
-        details.push(TxDetail::new("Comment", comment));
-    }
-    if comment.is_none_or(str::is_empty) {
-        warnings.push(TxWarning::new(
+    match payment.comment() {
+        Some(comment) => details.push(TxDetail::new("Comment", comment)),
+        None => warnings.push(TxWarning::new(
             TxWarningKind::Other,
             "No comment is included. Some exchanges require a comment to credit your deposit.",
-        ));
+        )),
     }
     TxPreview {
         chain: CHAIN,

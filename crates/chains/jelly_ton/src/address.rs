@@ -65,6 +65,7 @@ impl TonDestination {
         if !matches!(address.workchain, 0 | -1) {
             return Err(AddressError::WrongNetwork { chain: CHAIN });
         }
+        let comment = comment.filter(|comment| !comment.is_empty());
         Ok(Self { address, is_bounceable, comment })
     }
 

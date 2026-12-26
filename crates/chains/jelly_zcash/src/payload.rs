@@ -3,7 +3,14 @@ use std::collections::BTreeSet;
 use jelly_core::TxPayload;
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
+use zcash_protocol::{
+    TxId,
+    consensus::{
+        BLOSSOM_DEFAULT_TX_EXPIRY_DELTA, BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade,
+        Parameters as _,
+    },
+    value::Zatoshis,
+};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::address::{is_key_address, script};
@@ -58,8 +65,12 @@ pub(crate) struct Payment {
 }
 
 impl Payment {
+    fn has_current_expiry(&self) -> bool {
+        expiry_at(self.target_height).ok() == Some(self.expiry_height)
+    }
+
     pub(crate) fn branch(&self) -> BranchId {
-        branch_at(self.target_height)
+        if self.has_current_expiry() { branch_at(self.target_height) } else { BranchId::Nu6_3 }
     }
 
     pub(crate) fn change_address(&self) -> &str {
@@ -75,6 +86,19 @@ impl Payment {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ZcashError> {
+        if !self.has_current_expiry() {
+            return Err(INVALID_PAYMENT);
+        }
+        self.validate_stored()
+    }
+
+    pub(crate) fn validate_stored(&self) -> Result<(), ZcashError> {
+        // v0.1.0 to v0.3.0 knew no upgrade after NU6.3, so what they built is signed for it and
+        // expires 40 blocks on, even past the start of NU7.
+        let has_older_expiry = MAIN_NETWORK
+            .is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(self.target_height))
+            && self.expiry_height.checked_sub(self.target_height)
+                == Some(BLOSSOM_DEFAULT_TX_EXPIRY_DELTA);
         let is_canonical = |address: &str| {
             ENTRY.validate_address(address).is_ok_and(|checked| checked.value() == address)
         };
@@ -88,7 +112,7 @@ impl Payment {
             || self.inputs.is_empty()
             || self.inputs.len() > MAX_INPUTS
             || !TxVersion::V5.valid_in_branch(self.branch())
-            || expiry_at(self.target_height).ok() != Some(self.expiry_height)
+            || !(self.has_current_expiry() || has_older_expiry)
             || self.amount_zat < DUST_ZAT
             || (self.change_zat != 0 && self.change_zat < DUST_ZAT)
             || !self
@@ -165,4 +189,48 @@ pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {
     hex::decode_to_slice(hash, &mut bytes).map_err(|_| ZcashError::Protocol)?;
     bytes.reverse();
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{OWNER, RECIPIENT};
+
+    #[test]
+    fn only_a_stored_send_can_have_the_expiry_older_releases_gave_it_around_nu7() {
+        // NU6.3 starts at 3428143 and NU7 at 3543405.
+        for (target_height, expiry_blocks, is_valid, is_valid_stored) in [
+            (3_428_142, 0, true, true),
+            (3_428_142, 40, false, false),
+            (3_543_364, 40, true, true),
+            (3_543_365, 39, true, true),
+            (3_543_365, 40, false, true),
+            (3_543_365, 41, false, false),
+            (3_543_405, 120, true, true),
+            (3_543_405, 40, false, true),
+            (3_543_405, 41, false, false),
+        ] {
+            let payment = Payment {
+                sources: vec![Source { address_id: 1, address: OWNER.to_owned() }],
+                to: RECIPIENT.to_owned(),
+                target_height,
+                expiry_height: target_height + expiry_blocks,
+                inputs: vec![Utxo {
+                    txid: "11".repeat(32),
+                    index: 0,
+                    value_zat: 100_000,
+                    address: OWNER.to_owned(),
+                }],
+                amount_zat: 90_000,
+                change_zat: 0,
+                fee_zat: 10_000,
+                dropped_change_zat: 0,
+            };
+            assert_eq!(
+                (payment.validate().is_ok(), payment.validate_stored().is_ok()),
+                (is_valid, is_valid_stored),
+                "{expiry_blocks} blocks from height {target_height}"
+            );
+        }
+    }
 }

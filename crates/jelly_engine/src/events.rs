@@ -13,10 +13,17 @@ use tokio::sync::{broadcast, mpsc, oneshot};
     reason = "nearly every item is an event, so boxing one would allocate for each item"
 )]
 pub(crate) enum Inbound {
-    Event(WalletEvent),
+    Event(Emitted),
     Advance { losses_seen: u64, advance: ScanAdvance },
     SecretAdvance { wallet_id: i64, losses_seen: u64, advance: ScanAdvance },
     Settle(oneshot::Sender<()>),
+}
+
+/// The wallet whose pass emitted `event`, which may no longer be the open one when it's written.
+#[derive(Debug)]
+pub(crate) struct Emitted {
+    pub(crate) wallet_id: i64,
+    pub(crate) event: WalletEvent,
 }
 
 impl Inbound {
@@ -58,8 +65,8 @@ impl Events {
         self.losses.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn sink(&self) -> EngineSink {
-        EngineSink { sender: self.sender.clone() }
+    pub(crate) fn sink(&self, wallet_id: i64) -> EngineSink {
+        EngineSink { wallet_id, sender: self.sender.clone() }
     }
 
     /// Waits for room instead of dropping, because losing the cursor would cost a rescan.
@@ -87,18 +94,21 @@ impl Events {
 
 #[derive(Debug)]
 pub(crate) struct EngineSink {
+    wallet_id: i64,
     sender: mpsc::Sender<Inbound>,
 }
 
 #[async_trait]
 impl EventSink for EngineSink {
     async fn emit(&self, event: WalletEvent) {
+        let emitted = Emitted { wallet_id: self.wallet_id, event };
         // An error means the pump has stopped for shutdown.
-        let _ = self.sender.send(Inbound::Event(event)).await;
+        let _ = self.sender.send(Inbound::Event(emitted)).await;
     }
 
     fn try_emit(&self, event: WalletEvent) {
-        let _ = self.sender.try_send(Inbound::Event(event));
+        let emitted = Emitted { wallet_id: self.wallet_id, event };
+        let _ = self.sender.try_send(Inbound::Event(emitted));
     }
 }
 
@@ -118,7 +128,7 @@ mod tests {
     #[test]
     fn a_full_sink_drops_what_does_not_fit() {
         let (events, mut inbound) = Events::new(1);
-        let sink = events.sink();
+        let sink = events.sink(1);
         let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, false);
         sink.try_emit(WalletEvent::SyncProgress(progress));
         sink.try_emit(WalletEvent::SyncProgress(progress));

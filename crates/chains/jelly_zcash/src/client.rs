@@ -168,7 +168,7 @@ struct Unspent {
     txid: String,
     vout: u32,
     value: String,
-    confirmations: Option<u32>,
+    confirmations: u32,
 }
 
 #[derive(Debug)]
@@ -372,7 +372,7 @@ impl ZcashClient {
         }
         let (unconfirmed, rows): (Vec<Unspent>, Vec<Unspent>) = rows
             .into_iter()
-            .partition(|row| row.confirmations == Some(0) && !states.is_own_send(&row.txid));
+            .partition(|row| row.confirmations == 0 && !states.is_own_send(&row.txid));
         let mut unconfirmed_zat = 0;
         for row in unconfirmed {
             unconfirmed_zat = add(unconfirmed_zat, decimal_zat(&row.value)?)?;

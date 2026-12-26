@@ -77,7 +77,7 @@ export function clockText(at: Date): string {
     return `${pad2(at.getHours())}:${pad2(at.getMinutes())}`
 }
 
-function startOfDayMs(at: Date, offsetDays = 0): number {
+export function startOfDayMs(at: Date, offsetDays = 0): number {
     return new Date(at.getFullYear(), at.getMonth(), at.getDate() + offsetDays).getTime()
 }
 

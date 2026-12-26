@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use jelly_core::{ChainId, CoreError, PhraseLength, SecretText, WalletColor};
@@ -10,14 +11,16 @@ use jelly_engine::{
     test_util,
 };
 use jelly_vault::{
-    Argon2Params, MasterKey, MasterKeyStore, Vault, VaultError,
+    Argon2Params, BlobKind, MasterKey, MasterKeyStore, Vault, VaultError,
     test_util::{MemoryKeyStore, password},
 };
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::common::{OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_keystore, secret};
+use crate::common::{
+    OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_keystore, secret, stored,
+};
 
 #[tokio::test]
 async fn a_new_seed_wallet_opens_and_reopens() {
@@ -40,6 +43,38 @@ async fn a_new_seed_wallet_opens_and_reopens() {
         harness.engine.lock_state_now(),
         LockState::Unlocked { wallet_id: created.wallet.id, wallet_name: "first".to_owned() }
     );
+}
+
+#[tokio::test]
+async fn bug_a_crash_during_creation_never_leaves_a_seed_without_its_verifier() {
+    let harness = harness().await;
+    let path = test_util::vault_path(harness.scratch.path(), 1);
+    let first_saved = {
+        let path = path.clone();
+        thread::spawn(move || {
+            loop {
+                if let Ok(bytes) = fs::read(&path) {
+                    return bytes;
+                }
+                thread::yield_now();
+            }
+        })
+    };
+    let created = harness.seed_wallet_with("new", stored("eleven marmots")).await;
+    assert_eq!(created.wallet.id, 1);
+
+    fs::write(&path, first_saved.join().unwrap()).unwrap();
+    let vault = Vault::new(
+        path,
+        "1",
+        Arc::<MemoryKeyStore>::clone(&harness.keystore),
+        Argon2Params::MINIMUM,
+    )
+    .unlock(&password(PASSWORD))
+    .unwrap();
+    for kind in [BlobKind::SeedEntropy, BlobKind::SeedPassphrase, BlobKind::PassphraseVerifier] {
+        assert!(vault.read_first(kind).is_some(), "the first file on disk holds no {kind}");
+    }
 }
 
 #[tokio::test]

@@ -75,7 +75,7 @@ statements! {
         "UPDATE txs SET height = NULL, timestamp = NULL, \
            outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
              ELSE outcome END \
-         WHERE chain = ?1 AND txid = ?2";
+         WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,9 +192,13 @@ impl Writer<'_> {
         Ok(deleted > 0)
     }
 
-    /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.
-    pub fn clear_tx_inclusion(&self, txid: &TxId) -> Result<(), StoreError> {
-        sql::run(self.connection, CLEAR_INCLUSION, params![txid.chain().as_str(), txid.value()])?;
+    /// Another wallet's own cursors find the blocks a reorg took from it.
+    pub fn clear_tx_inclusion(&self, wallet_id: i64, txid: &TxId) -> Result<(), StoreError> {
+        sql::run(
+            self.connection,
+            CLEAR_INCLUSION,
+            params![txid.chain().as_str(), txid.value(), wallet_id],
+        )?;
         Ok(())
     }
 }

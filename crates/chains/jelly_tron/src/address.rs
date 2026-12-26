@@ -111,7 +111,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::route::Route;
+    use crate::route::MAX_RESPONSE_BYTES;
     use crate::test_util::RECIPIENT;
 
     const RECIPIENT_HEX: &str = "41e28b3cfd4e0e909077821478e9fcb86b84be786e";
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
-        let longest = "2".repeat(Route::TransactionById.max_response_bytes());
+        let longest = "2".repeat(MAX_RESPONSE_BYTES);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || sender.send(Body::parse("history row", &longest).is_err()));
         assert_eq!(

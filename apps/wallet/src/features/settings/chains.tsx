@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
@@ -8,7 +9,7 @@ import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
-import { patchWallet, useActiveWallet, walletKeys } from "@/query/wallet.ts"
+import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -16,6 +17,7 @@ import { Input } from "@/ui/input.tsx"
 import { Row } from "@/ui/row.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { Switch } from "@/ui/switch.tsx"
+import { ListStatus } from "@/widgets/list-status.tsx"
 import { ChainLogo } from "@/widgets/logos.tsx"
 
 interface SavePollInterval {
@@ -24,25 +26,41 @@ interface SavePollInterval {
 }
 
 interface ChainRowProps {
+    wallet: WalletRecord
     chain: ChainId
     isEnabled: boolean
     onEnabledChange: (isEnabled: boolean) => void
 }
 
-function ChainRow({ chain, isEnabled, onEnabledChange }: ChainRowProps) {
-    const [pollDraft, setPollDraft] = useState("")
-    const parsedDraft = parseOptionalWhole(pollDraft, MAX_U32, "Enter whole seconds.")
+function ChainRow({ wallet, chain, isEnabled, onEnabledChange }: ChainRowProps) {
+    const [draft, setDraft] = useState<string | null>(null)
+    const storedSecs = wallet.pollSecs[chain] ?? null
+    const value = draft ?? (storedSecs === null ? "" : String(storedSecs))
+    const parsedDraft = parseOptionalWhole(value, MAX_U32, "Enter whole seconds.")
     const parsed: Parsed<number | null> =
         parsedDraft.isOk && parsedDraft.value === 0
             ? { isOk: false, error: "Enter at least one second." }
             : parsedDraft
     const savePoll = useIpcMutation<null, SavePollInterval>({
         mutationFn: (variables) => ipc.setPollInterval(chain, variables.pollSecs),
+        invalidates: [walletKeys.root],
+        optimistic: (client, variables) => {
+            patchWallet(client, wallet.id, (row) => {
+                const { [chain]: _stored, ...pollSecs } = row.pollSecs
+                return {
+                    ...row,
+                    pollSecs:
+                        variables.pollSecs === null
+                            ? pollSecs
+                            : { ...pollSecs, [chain]: variables.pollSecs },
+                }
+            })
+        },
         successToast: (_data, variables) =>
             `${chainName(chain)} poll interval ${variables.pollSecs === null ? "reset" : "saved"}`,
         errorTitle: "Could not save the poll interval",
         onDone: (_data, variables) => {
-            setPollDraft((current) => (current === variables.draft ? "" : current))
+            setDraft((current) => (current === variables.draft ? null : current))
         },
     })
 
@@ -63,7 +81,7 @@ function ChainRow({ chain, isEnabled, onEnabledChange }: ChainRowProps) {
                     onSubmit={(e) => {
                         e.preventDefault()
                         if (parsed.isOk && !savePoll.isPending) {
-                            savePoll.mutate({ draft: pollDraft, pollSecs: parsed.value })
+                            savePoll.mutate({ draft: value, pollSecs: parsed.value })
                         }
                     }}
                 >
@@ -74,9 +92,9 @@ function ChainRow({ chain, isEnabled, onEnabledChange }: ChainRowProps) {
                         className="w-16"
                         inputMode="numeric"
                         placeholder="Default"
-                        value={pollDraft}
+                        value={value}
                         onChange={(e) => {
-                            setPollDraft(e.target.value)
+                            setDraft(e.target.value)
                         }}
                     />
                     <span className="text-caption text-fg-faint">s</span>
@@ -106,12 +124,12 @@ interface SaveRestoreHeight {
 }
 
 interface RestoreHeightFormProps {
-    wallet: WalletRecord | null
+    wallet: WalletRecord
 }
 
 function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     const [draft, setDraft] = useState<string | null>(null)
-    const storedHeight = wallet?.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null
+    const storedHeight = wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null
     const value = draft ?? (storedHeight === null ? "" : String(storedHeight))
     const parsed = parseOptionalWhole(value, Number.MAX_SAFE_INTEGER, "Enter a whole block height.")
 
@@ -119,7 +137,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
         mutationFn: (variables) => ipc.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height),
         invalidates: [walletKeys.root],
         optimistic: (client, variables) => {
-            patchWallet(client, wallet?.id ?? null, (row) => {
+            patchWallet(client, wallet.id, (row) => {
                 const { [RESTORE_HEIGHT_CHAIN]: _stored, ...restoreHeights } = row.restoreHeights
                 return {
                     ...row,
@@ -191,14 +209,16 @@ interface ChainToggle {
     isEnabled: boolean
 }
 
-export function ChainsView() {
-    const { wallet } = useActiveWallet()
+interface WalletChainsProps {
+    wallet: WalletRecord
+}
 
+function WalletChains({ wallet }: WalletChainsProps) {
     const toggle = useIpcMutation<null, ChainToggle>({
         mutationFn: (variables) => ipc.setChainEnabled(variables.chain, variables.isEnabled),
         invalidates: [chainKeys.root, walletKeys.root, txKeys.root],
         optimistic: (client, variables) => {
-            patchWallet(client, wallet?.id ?? null, (row) => {
+            patchWallet(client, wallet.id, (row) => {
                 const others = row.enabledChains.filter((entry) => entry !== variables.chain)
                 return {
                     ...row,
@@ -209,7 +229,32 @@ export function ChainsView() {
         errorTitle: "Could not change the chain",
     })
 
-    const enabledChains = new Set(wallet?.enabledChains)
+    const enabledChains = new Set(wallet.enabledChains)
+
+    return (
+        <div className="space-y-3">
+            <div className="-mx-2">
+                {allChains().map((chain) => (
+                    <ChainRow
+                        key={chain}
+                        wallet={wallet}
+                        chain={chain}
+                        isEnabled={enabledChains.has(chain)}
+                        onEnabledChange={(isEnabled) => {
+                            toggle.mutate({ chain, isEnabled })
+                        }}
+                    />
+                ))}
+            </div>
+
+            <RestoreHeightForm wallet={wallet} />
+        </div>
+    )
+}
+
+export function ChainsView() {
+    const wallets = useQuery(walletQueries.all())
+    const { wallet } = useActiveWallet()
 
     return (
         <>
@@ -219,22 +264,17 @@ export function ChainsView() {
                 description="Disabling a chain stops updates but keeps its addresses and history."
             />
 
-            <div className="space-y-3">
-                <div className="-mx-2">
-                    {allChains().map((chain) => (
-                        <ChainRow
-                            key={chain}
-                            chain={chain}
-                            isEnabled={enabledChains.has(chain)}
-                            onEnabledChange={(isEnabled) => {
-                                toggle.mutate({ chain, isEnabled })
-                            }}
-                        />
-                    ))}
-                </div>
-
-                <RestoreHeightForm wallet={wallet} />
-            </div>
+            <ListStatus
+                state={wallets}
+                isEmpty={wallet === null}
+                errorTitle="Could not load the chains"
+                emptyTitle="Wallet not found"
+                skeletonRowCount={allChains().length}
+                skeletonClassName="h-6"
+                isCompact
+            >
+                {wallet === null ? null : <WalletChains wallet={wallet} />}
+            </ListStatus>
         </>
     )
 }

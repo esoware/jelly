@@ -315,6 +315,10 @@ struct Receipt {
 }
 
 impl TransactionInfo {
+    pub(crate) fn without_logs(block_number: Option<u64>) -> Self {
+        Self { block_number, ..Self::default() }
+    }
+
     pub(crate) const fn height(&self) -> Option<u64> {
         self.block_number
     }

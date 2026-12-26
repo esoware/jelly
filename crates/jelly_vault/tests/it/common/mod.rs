@@ -28,9 +28,7 @@ pub(crate) fn key() -> SecretBlob {
 
 pub(crate) fn filled() -> TempVault {
     let fixture = TempVault::new(WALLET_ID);
-    let mut vault = fixture.create().expect("create");
-    vault.insert(seed()).expect("insert the seed");
-    vault.insert(key()).expect("insert the key");
+    fixture.vault.create(&password(TEST_PASSWORD), [seed(), key()]).expect("create");
     fixture
 }
 
@@ -95,7 +93,7 @@ impl TempVault {
     }
 
     pub(crate) fn create(&self) -> Result<UnlockedVault, VaultError> {
-        self.vault.create(&password(TEST_PASSWORD))
+        self.vault.create(&password(TEST_PASSWORD), [])
     }
 
     pub(crate) fn unlock(&self) -> Result<UnlockedVault, VaultError> {

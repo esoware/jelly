@@ -3,28 +3,36 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitcoin::{OutPoint, Transaction};
 use jelly_core::{
-    ChainAdapter as _, ChainError, FailureKind, RawTx, RejectionKind, RetryPolicy, SignedTx, TxId,
+    ChainAdapter as _, ChainError, FailureKind, RawTx, RejectionKind, RetryPolicy, ScriptKind,
+    SignedTx, TxId, UnsignedTx,
 };
 use jelly_electrum::{ElectrumClient, Method, test_util::Answer};
 use jelly_net::{Connect, Endpoint, Identity, NetError};
 use jelly_utxo::{UtxoParams, test_util::MINED_AT};
 
 use crate::common::{
-    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, Setup, Wallet, decode, kind_of, quoted, synced,
+    AUCTIONED, BITCOIN, BITCOIN_CASH, CHAINS, CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup,
+    Wallet, decode, kind_of, payload, quoted, synced,
 };
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 
-async fn signed(params: &UtxoParams) -> (Harness, Wallet, SignedTx) {
-    let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await;
+async fn pay(harness: &Harness, wallet: &Wallet) -> (UnsignedTx, SignedTx) {
     let unsigned = harness
         .adapter
         .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
         .await
         .expect("the payment builds");
     let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).expect("ours signs");
+    (unsigned, signed)
+}
+
+async fn signed(params: &UtxoParams) -> (Harness, Wallet, SignedTx) {
+    let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await;
+    let (_, signed) = pay(&harness, &wallet).await;
     (harness, wallet, signed)
 }
 
@@ -137,13 +145,111 @@ async fn a_refusal_of_a_send_another_server_took_leaves_it_unresolved() {
     wallet.ledger().serve(&harness);
     harness.sync().await.unwrap();
 
-    let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
-    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let again = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let (_, again) = pay(&harness, &wallet).await;
     assert_eq!(again.txid, tx.txid, "the same coin, payment, and fee");
     refuse(&harness, "min relay fee not met, 100 < 141");
     let error = harness.adapter.broadcast(&again).await.unwrap_err();
     assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+}
+
+/// Each of `sent` spends the change of the one before it.
+async fn sees(harness: &Harness, wallet: &Wallet, sent: &[Transaction]) {
+    let newest = sent.last().expect("a payment was sent");
+    let change = newest.output[CHANGE_VOUT as usize].value.to_sat();
+    let confirmed = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    sent.iter()
+        .fold(confirmed, Ledger::mempool)
+        .unconfirmed(newest, CHANGE_VOUT, change)
+        .serve(harness);
+    harness.sync().await.expect("the pass sees what was sent");
+}
+
+#[tokio::test]
+async fn bug_a_payment_built_again_after_a_server_lost_it_keeps_its_change_spendable() {
+    for (params, kind) in [
+        (BITCOIN_CASH, ScriptKind::P2pkh),
+        (BITCOIN, ScriptKind::P2pkh),
+        (BITCOIN, ScriptKind::P2wpkh),
+    ] {
+        for count in [1, 2] {
+            let (harness, wallet) = synced(Setup::on(&params), kind, &[FUNDING_SAT]).await;
+            let mut sent: Vec<Transaction> = Vec::new();
+            for _ in 0..count {
+                let (_, signed) = pay(&harness, &wallet).await;
+                sent.push(decode(signed.raw.as_bytes()));
+                sees(&harness, &wallet, &sent).await;
+            }
+            wallet.ledger().serve(&harness);
+            harness.sync().await.unwrap();
+
+            let (_, again) = pay(&harness, &wallet).await;
+            assert_eq!(decode(again.raw.as_bytes()), sent[0], "the same coin, payment, and fee");
+            harness.serve(Method::Broadcast, &quoted(again.txid.value()));
+            harness.adapter.broadcast(&again).await.unwrap();
+            sees(&harness, &wallet, &sent).await;
+
+            let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
+            let next = harness.adapter.build_tx(&request).await.unwrap_or_else(|error| {
+                panic!(
+                    "{} {kind:?}: the balance holds the change of {count} payments, but the next \
+                     one fails: {error}",
+                    params.chain
+                )
+            });
+            let change = OutPoint { txid: sent[count - 1].compute_txid(), vout: CHANGE_VOUT };
+            assert_eq!(payload(&next).tx.input[0].previous_output, change);
+        }
+    }
+}
+
+fn unconfirmed_named(unsigned: &UnsignedTx) -> Vec<&str> {
+    unsigned
+        .preview
+        .warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .filter(|message| message.contains("is not confirmed yet"))
+        .collect()
+}
+
+#[tokio::test]
+async fn bug_a_payment_built_again_never_claims_to_be_a_second_transaction() {
+    for params in CHAINS {
+        let (harness, wallet, first) = signed(&params).await;
+        sees(&harness, &wallet, &[decode(first.raw.as_bytes())]).await;
+        wallet.ledger().serve(&harness);
+        harness.sync().await.unwrap();
+
+        let (unsigned, again) = pay(&harness, &wallet).await;
+        assert_eq!(again.txid, first.txid, "the same coin, payment, and fee");
+        let expected = format!(
+            "Transaction {} is not confirmed yet and needs a coin this payment spends. Only one \
+             payment can go through.",
+            first.txid.value()
+        );
+        assert_eq!(unconfirmed_named(&unsigned), [expected.as_str()], "{}", params.chain);
+    }
+}
+
+/// A legacy transaction has no known id before it is signed, so those chains name both.
+#[tokio::test]
+async fn a_payment_built_again_does_not_name_the_later_one_it_leaves_valid() {
+    for params in AUCTIONED {
+        let (harness, wallet, first) = signed(&params).await;
+        let mut sent = vec![decode(first.raw.as_bytes())];
+        sees(&harness, &wallet, &sent).await;
+        let (_, later) = pay(&harness, &wallet).await;
+        sent.push(decode(later.raw.as_bytes()));
+        sees(&harness, &wallet, &sent).await;
+        wallet.ledger().serve(&harness);
+        harness.sync().await.unwrap();
+
+        let (unsigned, again) = pay(&harness, &wallet).await;
+        assert_eq!(again.txid, first.txid, "the same coin, payment, and fee");
+        let named = unconfirmed_named(&unsigned);
+        assert_eq!(named.len(), 1, "{}: {named:?}", params.chain);
+        assert!(named[0].contains(first.txid.value()), "{named:?}");
+    }
 }
 
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
