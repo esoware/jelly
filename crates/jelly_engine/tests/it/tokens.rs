@@ -162,7 +162,9 @@ async fn a_token_change_rebuilds_its_own_chain_and_leaves_the_others_running() {
     harness.builder.install(&[CHAIN, OTHER]);
     harness.seed_wallet("tokens").await;
     answer(&harness, 18, "ApeCoin", "APE");
-    test_util::wait_for_pass(&harness.engine, OTHER, 0).await;
+    for chain in [CHAIN, OTHER] {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+    }
     let other = harness.builder.weak(OTHER);
     let passes = test_util::sync_passes(&harness.engine, OTHER);
 
