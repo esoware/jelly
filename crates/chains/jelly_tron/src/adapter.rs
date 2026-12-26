@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, RetryPolicy, SignedTx, TokenFacts,
-    TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
+    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
+    TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -111,10 +111,6 @@ impl TronAdapter {
 
 #[async_trait]
 impl ChainAdapter for TronAdapter {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
         let resolved = watched::resolve(addresses)?;
@@ -140,7 +136,6 @@ impl ChainAdapter for TronAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut gates = self.pass.lock().await;
-        self.states.ensure_readable()?;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let cutoff = deadline.cutoff(self.clock.as_ref());
@@ -217,9 +212,6 @@ impl ChainAdapter for TronAdapter {
                         "the endpoint echoed a txid other than the one it was sent"
                     );
                 }
-                Ok(tx.txid.clone())
-            }
-            BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
                 Ok(tx.txid.clone())
             }
             BroadcastReply::Refused(rejection) => {

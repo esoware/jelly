@@ -44,7 +44,6 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         explorer_tx_url: Some(explorer_tx_url),
         explorer_address_url: Some(explorer_address_url),
         transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],
-        primary_transport: Transport::HttpJsonrpc,
         can_bump_fee: true,
         can_cancel: true,
         can_track_sends: true,

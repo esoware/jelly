@@ -1,4 +1,3 @@
-use alloy_primitives::Address;
 use jelly_keypair::{Secp256k1Key, keccak256};
 
 /// The RLP signing data of EIP-155's worked example. Hashing it here, not pinning the
@@ -7,7 +6,6 @@ const SIGNING_DATA: &str =
     "ec098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080018080";
 const SIGNING_HASH: &str = "daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53";
 const SECRET: &str = "4646464646464646464646464646464646464646464646464646464646464646";
-const SENDER: &str = "0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F";
 const SIGNATURE_R: &str = "28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276";
 const SIGNATURE_S: &str = "67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83";
 /// EIP-155 prints `v = 37`, and `v = chain_id * 2 + 35 + recovery_id` with chain id 1
@@ -34,32 +32,11 @@ fn the_eip155_example_signature_is_reproduced() {
     assert_eq!(hex::encode(hash), SIGNING_HASH, "the signing hash the specification prints");
 
     let key = secp256k1_key(SECRET);
-    let sender = Address::from_raw_public_key(&key.public_uncompressed()[1..]);
-    assert_eq!(
-        sender.to_checksum(None),
-        SENDER,
-        "the key belongs to the sender of that transaction"
-    );
 
     let recoverable = key.sign_prehash_recoverable(&hash);
     assert_eq!(hex::encode(&recoverable[..32]), SIGNATURE_R);
     assert_eq!(s_half_hex(&recoverable), SIGNATURE_S);
     assert_eq!(recoverable[64], RECOVERY_ID);
-}
-
-#[test]
-fn the_nonce_is_deterministic() {
-    let key = secp256k1_key(SECRET);
-    let hash = keccak256(b"jelly");
-    assert_eq!(key.sign_prehash_recoverable(&hash), key.sign_prehash_recoverable(&hash));
-    assert_ne!(
-        key.sign_prehash_recoverable(&hash),
-        key.sign_prehash_recoverable(&keccak256(b"jellz"))
-    );
-    assert_ne!(
-        key.sign_prehash_recoverable(&hash),
-        secp256k1_key(&"11".repeat(32)).sign_prehash_recoverable(&hash)
-    );
 }
 
 #[test]

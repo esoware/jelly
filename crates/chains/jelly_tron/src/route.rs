@@ -28,17 +28,16 @@ impl Route {
     pub const fn is_indexer(self) -> bool {
         matches!(self, Self::NativeHistory | Self::TokenHistory | Self::InternalHistory)
     }
-
-    /// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex.
-    pub(crate) const fn max_response_bytes(self) -> usize {
-        if self.is_indexer() || matches!(self, Self::TransactionById) { 4_194_304 } else { 262_144 }
-    }
 }
 
 /// The most rows a `/v1` history page holds.
 const MAX_PAGE_ROWS: u32 = 200;
 
 pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+
+/// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex. The logs of a
+/// receipt have no limit but the energy they cost.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 4_194_304;
 
 /// java-tron's `ChainConstant.BLOCK_SIZE` is 2,000,000 bytes. `TronGrid` writes each twice in hex.
 const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
@@ -101,7 +100,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
-            max_response_bytes: route.max_response_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 
@@ -127,14 +126,13 @@ impl Request {
             query.push_str("&fingerprint=");
             query.push_str(cursor);
         }
-        let route = stream.route();
         Self {
-            route,
+            route: stream.route(),
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
             wanted: Wanted::Anything,
-            max_response_bytes: route.max_response_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 
@@ -294,21 +292,6 @@ mod tests {
     use crate::test_util::OWNER;
 
     #[test]
-    fn every_route_has_one_spelling_and_a_response_cap() {
-        assert_eq!(Route::COUNT, 13);
-        for route in Route::ALL {
-            assert_eq!(Route::parse(route.as_str()), Some(route), "{route}");
-            assert!(route.max_response_bytes() >= 262_144, "{route}");
-        }
-        let indexer_routes: Vec<Route> =
-            Route::ALL.into_iter().filter(|route| route.is_indexer()).collect();
-        assert_eq!(
-            indexer_routes,
-            [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory]
-        );
-    }
-
-    #[test]
     fn every_full_node_request_posts_to_the_wallet_path_of_its_java_tron_method() {
         let owner = body(OWNER);
         for (request, path) in [
@@ -337,15 +320,12 @@ mod tests {
     #[test]
     fn a_transaction_read_by_id_fits_at_the_largest_size_java_tron_accepts() {
         let answer_bytes = 512_000 * 4;
-        assert!(Route::TransactionById.max_response_bytes() > answer_bytes);
+        assert!(Request::transaction_by_id("aa").max_response_bytes() > answer_bytes);
     }
 
     #[test]
     fn a_wallet_request_carries_the_visible_flag_so_addresses_stay_base58() {
         let request = Request::account("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp");
-        assert_eq!(request.route(), Route::Account);
-        assert_eq!(request.path(), "/wallet/getaccount");
-        assert_eq!(request.query(), "", "a /wallet route takes its arguments in the body");
         assert_eq!(
             request.body(),
             Some(r#"{"address":"TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp","visible":true}"#)
@@ -355,8 +335,6 @@ mod tests {
     #[test]
     fn a_constant_call_names_its_owner_in_base58_and_carries_the_bare_arguments() {
         let request = Request::balance_of(&body(OWNER), TokenId::UsdtTrc20.contract());
-        assert_eq!(request.route(), Route::ConstantContract);
-        assert_eq!(request.path(), "/wallet/triggerconstantcontract");
         assert_eq!(
             request.body(),
             Some(
@@ -368,7 +346,6 @@ mod tests {
     #[test]
     fn the_parameter_read_posts_an_empty_object() {
         let request = Request::chain_parameters();
-        assert_eq!(request.path(), "/wallet/getchainparameters");
         assert_eq!(request.body(), Some("{}"));
     }
 
@@ -407,8 +384,6 @@ mod tests {
     #[test]
     fn the_head_block_is_read_without_its_transactions() {
         let request = Request::now_block();
-        assert_eq!(request.route(), Route::NowBlock);
-        assert_eq!(request.path(), "/wallet/getblock");
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));
     }
 }

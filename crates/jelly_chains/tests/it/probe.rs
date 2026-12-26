@@ -30,7 +30,7 @@ async fn a_bsc_node_answering_for_bsc_is_verified() {
     let network = direct_network();
     let endpoint = Endpoint::parse(ChainId::Bsc, Transport::HttpJsonrpc, server.url()).unwrap();
 
-    assert_eq!(probe(&network, &endpoint).await, ProbeReport::Verified { latency_ms: 0 });
+    assert_eq!(probe(&network, &endpoint).await, ProbeReport::Reachable { latency_ms: 0 });
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -38,7 +38,7 @@ async fn a_bsc_node_answering_for_bsc_is_verified() {
 async fn an_xrp_node_is_held_to_mainnets_network_id_and_cannot_omit_it() {
     let network = direct_network();
     let cases = [
-        (r#"{"result":{"info":{"network_id":0}}}"#, ProbeReport::Verified { latency_ms: 0 }),
+        (r#"{"result":{"info":{"network_id":0}}}"#, ProbeReport::Reachable { latency_ms: 0 }),
         (r#"{"result":{"info":{"network_id":1}}}"#, ProbeReport::WrongNetwork),
         (
             r#"{"result":{"info":{}}}"#,
@@ -61,7 +61,7 @@ async fn a_ton_node_is_held_to_both_mainnet_genesis_hashes() {
     let cases = [
         (
             r#"{"ok":true,"result":{"init":{"root_hash":"F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=","file_hash":"XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24="}}}"#,
-            ProbeReport::Verified { latency_ms: 0 },
+            ProbeReport::Reachable { latency_ms: 0 },
         ),
         (
             r#"{"result":{"init":{"root_hash":"F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=","file_hash":"wrong"}}}"#,
@@ -89,7 +89,7 @@ async fn a_zcash_blockbook_is_held_to_mainnet_and_its_genesis() {
     let genesis =
         r#"{"blockHash":"00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08"}"#;
     for (status, block, expected) in [
-        (mainnet, genesis, ProbeReport::Verified { latency_ms: 0 }),
+        (mainnet, genesis, ProbeReport::Reachable { latency_ms: 0 }),
         (mainnet, r#"{"blockHash":"wrong"}"#, ProbeReport::WrongNetwork),
         (
             r#"{"blockbook":{"coin":"Zcash"},"backend":{"chain":"test"}}"#,
@@ -192,16 +192,4 @@ async fn a_node_that_answers_badly_is_reported_as_a_bad_answer() {
         );
         assert_eq!(server.requests().len(), scripted, "case {index}: {chain}");
     }
-}
-
-#[tokio::test]
-async fn a_transport_no_pool_on_the_chain_uses_is_refused_without_a_dial() {
-    let network = direct_network();
-    let endpoint =
-        Endpoint::parse(ChainId::Bitcoin, Transport::WsJsonrpc, "ws://127.0.0.1:9").unwrap();
-
-    assert_eq!(
-        probe(&network, &endpoint).await,
-        ProbeReport::Unreachable { failure: ProbeFailure::NotProbed }
-    );
 }

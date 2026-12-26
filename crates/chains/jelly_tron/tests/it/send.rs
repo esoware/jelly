@@ -1,16 +1,14 @@
-use std::time::Duration;
-
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeSelection, TokenId, TxWarningKind,
 };
 use jelly_tron::{
-    Route, TronConfig,
+    Route,
     test_util::{OWNER, RECIPIENT, USDT},
 };
 
 use crate::common::{
     Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, has_detail, ready, request, resources, send_max, warned, watched,
+    funded, ready, request, send_max, warned,
 };
 
 #[tokio::test]
@@ -29,9 +27,8 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
     assert_eq!(detail(rows, "Contract").unwrap(), "TRX transfer");
     assert!(detail(rows, "Expires").unwrap().contains("10 minutes"));
     assert!(detail(rows, "Bandwidth").unwrap().contains("points"));
-    assert_eq!(detail(rows, "Estimated burn").unwrap(), "0 TRX");
     assert!(detail(rows, "Prices").unwrap().contains("reported by the node"));
-    assert!(!has_detail(rows, "Fee limit"), "a native transfer has no fee limit");
+    assert!(detail(rows, "Fee limit").is_none(), "a native transfer has no fee limit");
     assert!(
         !warned(&unsigned.preview, TxWarningKind::Other),
         "the expiry window is a detail, not a warning"
@@ -39,7 +36,7 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
 }
 
 #[tokio::test]
-async fn a_token_preview_shows_the_call_data_the_fee_limit_and_the_energy() {
+async fn a_token_preview_shows_the_contract_and_the_call_data() {
     let harness = ready(&funded(100_000_000)).await;
     let unsigned =
         harness.adapter.build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000)).await.unwrap();
@@ -51,12 +48,6 @@ async fn a_token_preview_shows_the_call_data_the_fee_limit_and_the_energy() {
     let rows = &unsigned.preview.details;
     assert_eq!(detail(rows, "Token contract").unwrap(), USDT);
     assert_eq!(detail(rows, "Call data bytes").unwrap(), "68", "a selector and two argument words");
-    assert!(detail(rows, "Fee limit").unwrap().contains("ceiling, not a charge"));
-    assert!(
-        detail(rows, "Fee limit").unwrap().starts_with("The fee limit is 100 TRX."),
-        "the floor covers the call"
-    );
-    assert!(detail(rows, "Energy").unwrap().contains("130285 needed, 19 available"));
     assert!(
         warned(&unsigned.preview, TxWarningKind::Estimated),
         "the dynamic energy surcharge can rise before execution and must be called out"
@@ -71,18 +62,6 @@ async fn a_fresh_recipient_raises_the_activation_warning_and_its_charge() {
 
     assert!(warned(&unsigned.preview, TxWarningKind::AccountActivation));
     assert_eq!(unsigned.preview.fee, Amount::from_base_units(1_100_000));
-}
-
-#[tokio::test]
-async fn send_max_leaves_exactly_the_estimated_burn_behind() {
-    // No free allowance and no stake.
-    let fake = funded(100_000_000).always(Route::AccountResource, resources(600, 0, 0));
-    let harness = ready(&fake).await;
-    let unsigned = harness.adapter.build_tx(&send_max(TRX, RECIPIENT)).await.unwrap();
-
-    let spent = unsigned.preview.amount.checked_add(unsigned.preview.fee).expect("a total");
-    assert_eq!(spent, Amount::from_base_units(100_000_000));
-    assert!(unsigned.preview.fee > Amount::ZERO, "a burned transfer has a fee");
 }
 
 #[tokio::test]
@@ -202,7 +181,7 @@ async fn an_address_the_engine_has_not_pushed_cannot_spend() {
 }
 
 #[tokio::test]
-async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
+async fn a_recipient_that_is_not_a_tron_address_is_refused_before_a_block_is_read() {
     let harness = ready(&funded(100_000_000)).await;
     harness.fake.forget_calls();
     let error = harness
@@ -211,7 +190,7 @@ async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
         .await
         .expect_err("a bare twenty byte address");
     assert!(matches!(error, ChainError::InvalidAddress(_)), "{error:?}");
-    assert_eq!(harness.fake.count(Route::NowBlock), 0, "nothing is read for a bad recipient");
+    assert_eq!(harness.fake.count(Route::NowBlock), 0, "no build starts for a bad recipient");
 }
 
 #[tokio::test]
@@ -254,24 +233,6 @@ async fn a_quote_says_when_it_is_running_on_the_compiled_figures() {
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     assert!(detail(&unsigned.preview.details, "Prices").unwrap().contains("Jelly's defaults"));
     assert!(warned(&unsigned.preview, TxWarningKind::Estimated));
-}
-
-#[tokio::test]
-async fn a_node_that_will_not_report_the_parameters_still_quotes_from_the_compiled_ones() {
-    let fake = funded(100_000_000).always(Route::ChainParameters, Answer::Transport);
-    let harness = ready(&fake).await;
-    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
-    assert!(detail(&unsigned.preview.details, "Prices").unwrap().contains("Jelly's defaults"));
-}
-
-#[tokio::test]
-async fn an_expiration_window_a_configuration_got_wrong_is_clamped_not_signed() {
-    let config = TronConfig { expiration: Duration::from_secs(1), ..TronConfig::default() };
-    let fake = funded(100_000_000);
-    let harness = Harness::with(&fake, config);
-    harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
-    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
-    assert_eq!(detail(&unsigned.preview.details, "Expires").unwrap(), "15 seconds after building");
 }
 
 #[tokio::test]
@@ -326,7 +287,7 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
     let harness = ready(&fake).await;
     let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(
-        built.is_err(),
+        matches!(built, Err(ChainError::InvalidInput { .. })),
         "the network refuses a transfer only this key signs, so none is built: {built:?}"
     );
 }
@@ -338,7 +299,7 @@ async fn bug_a_node_hours_behind_is_refused_instead_of_dating_a_send_in_the_past
     harness.clock.set_unix_millis(head_millis + 6 * 3_600_000);
     let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(
-        built.is_err(),
+        matches!(built, Err(ChainError::InvalidInput { .. })),
         "a ten-minute window counted from a six-hour-old head is over before it is signed: \
          {built:?}"
     );

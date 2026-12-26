@@ -167,7 +167,6 @@ async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
 async fn an_open_wallet_locks_by_itself_soon_after_a_suspend() {
     let harness = harness().await;
     harness.seed_wallet("asleep").await;
-    harness.engine.set_auto_lock_minutes(15).await.unwrap();
     harness.clock.suspend(Duration::from_hours(8));
 
     pause();

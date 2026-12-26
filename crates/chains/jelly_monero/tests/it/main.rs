@@ -1,7 +1,6 @@
 mod common;
 
 mod broadcast;
-mod capabilities;
 mod entry;
 mod fee;
 mod pending;

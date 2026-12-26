@@ -90,7 +90,7 @@ impl Seen<'_> {
             (TxDirection::SelfTransfer, u128::from(amount), Some(self.address.to_owned()))
         } else {
             let party = token_counterparty(self.metadata, self.address, &mint, delta);
-            (direction(delta, party.as_deref(), self.address), delta.unsigned_abs(), party)
+            (direction(delta), delta.unsigned_abs(), party)
         };
         let rent_lamports: u128 =
             self.opened_accounts(&mint).map(|(_, lamports)| u128::from(lamports)).sum();
@@ -100,7 +100,7 @@ impl Seen<'_> {
                 direction,
                 amount: Amount::from_base_units(amount),
                 counterparty,
-                is_decoded: has_token_transfer(self.tx),
+                is_decoded: all_instructions(self.tx).any(is_token_transfer),
                 outcome: TxOutcome::Success,
             })
             .rent(Amount::from_base_units(rent_lamports))
@@ -157,12 +157,7 @@ impl Seen<'_> {
             let is_decoded = named.is_some();
             let party = named
                 .or_else(|| native_counterparty(self.metadata, keys, self.address, moved, &opened));
-            (
-                direction(moved, party.as_deref(), self.address),
-                moved.unsigned_abs(),
-                party,
-                is_decoded,
-            )
+            (direction(moved), moved.unsigned_abs(), party, is_decoded)
         };
         let record = self
             .record(Parts {
@@ -250,10 +245,7 @@ fn lamport_delta(metadata: &TransactionMeta, index: usize) -> i128 {
     post - pre
 }
 
-fn direction(delta: i128, counterparty: Option<&str>, address: &str) -> TxDirection {
-    if counterparty == Some(address) {
-        return TxDirection::SelfTransfer;
-    }
+const fn direction(delta: i128) -> TxDirection {
     if delta > 0 { TxDirection::Incoming } else { TxDirection::Outgoing }
 }
 
@@ -342,10 +334,6 @@ fn is_token_transfer(instruction: &ParsedInstruction) -> bool {
             .is_some_and(|body| TOKEN_TRANSFERS.contains(&body.kind.as_str()))
 }
 
-fn has_token_transfer(tx: &TransactionRow) -> bool {
-    all_instructions(tx).any(is_token_transfer)
-}
-
 fn decoded_native_counterparty(
     tx: &TransactionRow,
     address: &str,
@@ -394,6 +382,21 @@ mod tests {
             mint: mint.to_owned(),
             owner: Some(owner.to_owned()),
             ui_token_amount: UiTokenAmount { amount },
+        }
+    }
+
+    fn transaction(
+        accounts: &[&str],
+        instructions: Vec<ParsedInstruction>,
+        metadata: TransactionMeta,
+    ) -> TransactionRow {
+        TransactionRow {
+            slot: 100,
+            block_time: Some(1_700_000_000),
+            transaction: ParsedTransaction {
+                message: ParsedMessage { account_keys: keys(accounts), instructions },
+            },
+            meta: Some(metadata),
         }
     }
 
@@ -471,26 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn a_direction_reads_the_sign_unless_the_counterparty_is_the_address_itself() {
-        assert_eq!(direction(5, Some("peer"), "me"), TxDirection::Incoming);
-        assert_eq!(direction(-5, Some("peer"), "me"), TxDirection::Outgoing);
-        assert_eq!(direction(0, None, "me"), TxDirection::Outgoing);
-        assert_eq!(direction(-5, Some("me"), "me"), TxDirection::SelfTransfer);
-    }
-
-    #[test]
     fn a_token_movement_of_nothing_is_never_recorded() {
         let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-        let poisoned = TransactionRow {
-            slot: 100,
-            block_time: Some(1_700_000_000),
-            transaction: ParsedTransaction {
-                message: ParsedMessage {
-                    account_keys: keys(&["lookalike", "me"]),
-                    instructions: Vec::new(),
-                },
-            },
-            meta: Some(TransactionMeta {
+        let poisoned = transaction(
+            &["lookalike", "me"],
+            Vec::new(),
+            TransactionMeta {
                 pre_balances: vec![10_000, 7],
                 post_balances: vec![5_000, 7],
                 pre_token_balances: vec![
@@ -502,8 +491,8 @@ mod tests {
                     balance(3, "me", mint, 9),
                 ],
                 ..sample_metadata()
-            }),
-        };
+            },
+        );
         assert!(of_transaction(&poisoned, "sig", "me", 4, &listed_tokens(), 100).is_empty());
     }
 
@@ -550,23 +539,17 @@ mod tests {
         post_balances: Vec<u64>,
     ) -> TransactionRow {
         let mint = TokenId::UsdcSpl.contract();
-        TransactionRow {
-            slot: 100,
-            block_time: Some(1_700_000_000),
-            transaction: ParsedTransaction {
-                message: ParsedMessage {
-                    account_keys: keys(&["me", "mine", "opened", "other"]),
-                    instructions,
-                },
-            },
-            meta: Some(TransactionMeta {
+        transaction(
+            &["me", "mine", "opened", "other"],
+            instructions,
+            TransactionMeta {
                 pre_balances,
                 post_balances,
                 pre_token_balances: vec![balance(1, "me", mint, 50)],
                 post_token_balances: vec![balance(1, "me", mint, 40), balance(2, "peer", mint, 10)],
                 ..sample_metadata()
-            }),
-        }
+            },
+        )
     }
 
     #[test]
@@ -611,16 +594,10 @@ mod tests {
     fn the_rent_is_on_the_record_of_the_token_whose_account_it_opened() {
         let usdt = TokenId::UsdtSpl.contract();
         let usdc = TokenId::UsdcSpl.contract();
-        let tx = TransactionRow {
-            slot: 100,
-            block_time: Some(1_700_000_000),
-            transaction: ParsedTransaction {
-                message: ParsedMessage {
-                    account_keys: keys(&["me", "my_usdt", "my_usdc", "pool_usdt", "pool_usdc"]),
-                    instructions: vec![create_account("my_usdc", 2_000)],
-                },
-            },
-            meta: Some(TransactionMeta {
+        let tx = transaction(
+            &["me", "my_usdt", "my_usdc", "pool_usdt", "pool_usdc"],
+            vec![create_account("my_usdc", 2_000)],
+            TransactionMeta {
                 pre_balances: vec![100_000, 2_000, 0, 2_000, 2_000],
                 post_balances: vec![93_000, 2_000, 2_000, 2_000, 2_000],
                 pre_token_balances: vec![
@@ -635,8 +612,8 @@ mod tests {
                     balance(4, "pool", usdc, 40),
                 ],
                 ..sample_metadata()
-            }),
-        };
+            },
+        );
         let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(records.len(), 2, "a record of each token and none of SOL: {records:?}");
         let rent_of = |token: TokenId| {
@@ -674,14 +651,11 @@ mod tests {
         pre_balances: Vec<u64>,
         post_balances: Vec<u64>,
     ) -> TxRecord {
-        let tx = TransactionRow {
-            slot: 100,
-            block_time: Some(1_700_000_000),
-            transaction: ParsedTransaction {
-                message: ParsedMessage { account_keys: keys(accounts), instructions },
-            },
-            meta: Some(TransactionMeta { pre_balances, post_balances, ..sample_metadata() }),
-        };
+        let tx = transaction(
+            accounts,
+            instructions,
+            TransactionMeta { pre_balances, post_balances, ..sample_metadata() },
+        );
         let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(records.len(), 1, "{records:?}");
         records.into_iter().next().expect("one record")
@@ -721,20 +695,14 @@ mod tests {
     }
 
     fn failed_transfer() -> TransactionRow {
-        TransactionRow {
-            slot: 100,
-            block_time: Some(1_700_000_000),
-            transaction: ParsedTransaction {
-                message: ParsedMessage {
-                    account_keys: keys(&["me", "peer"]),
-                    instructions: Vec::new(),
-                },
-            },
-            meta: Some(TransactionMeta {
+        transaction(
+            &["me", "peer"],
+            Vec::new(),
+            TransactionMeta {
                 err: Some(TransactionFailure::new("InstructionError")),
                 ..sample_metadata()
-            }),
-        }
+            },
+        )
     }
 
     #[test]

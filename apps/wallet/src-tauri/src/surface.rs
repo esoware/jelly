@@ -16,34 +16,19 @@ macro_rules! jelly_commands {
 
 include!("../commands.rs");
 
-macro_rules! jelly_events {
-    ( $( $name:ident ),+ $(,)? ) => {
-        #[cfg(feature = "test-util")]
-        pub const EVENT_NAMES: &[&str] =
-            &[ $( <crate::event::$name as tauri_specta::Event>::NAME ),+ ];
-
-        fn events(builder: Builder<Wry>) -> Builder<Wry> {
-            builder.events(collect_events![
-                $( crate::event::$name ),+
-            ])
-        }
-    };
-}
-
-jelly_events! {
-    BalanceChanged,
-    TxDetected,
-    TxUpdated,
-    TxConfirmed,
-    LoadingChainsChanged,
-    LockChanged,
-    StartupChanged,
-    PricesChanged,
-    PriceHistoryChanged,
-}
-
 pub(crate) fn builder() -> Builder<Wry> {
-    events(commands(Builder::new()))
+    commands(Builder::new())
+        .events(collect_events![
+            crate::event::BalanceChanged,
+            crate::event::TxDetected,
+            crate::event::TxUpdated,
+            crate::event::TxConfirmed,
+            crate::event::LoadingChainsChanged,
+            crate::event::LockChanged,
+            crate::event::StartupChanged,
+            crate::event::PricesChanged,
+            crate::event::PriceHistoryChanged,
+        ])
         // Every type has one shape in both directions.
         .disable_serde_phases()
         // `Amount` and `Price` cross as decimal strings that the frontend parses as bigint,

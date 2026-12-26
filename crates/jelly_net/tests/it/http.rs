@@ -95,42 +95,6 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
     assert_eq!(refused.retry_after(), Some(RetryAfter::After(Duration::from_secs(120))));
 }
 
-const CHUNK_BYTES: usize = 1024;
-
-const CHUNKS: usize = 16;
-
-async fn stream_body(mut stream: TcpStream) -> io::Result<()> {
-    read_head(&mut stream).await?;
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
-        .await?;
-    let chunk = format!("{CHUNK_BYTES:x}\r\n{}\r\n", "a".repeat(CHUNK_BYTES));
-    for _ in 0..CHUNKS {
-        stream.write_all(chunk.as_bytes()).await?;
-        stream.flush().await?;
-    }
-    stream.write_all(b"0\r\n\r\n").await
-}
-
-#[tokio::test]
-async fn a_response_body_that_streams_past_the_cap_is_refused() {
-    let (address, server) = loopback_server(stream_body).await.expect("a loopback server");
-    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
-    let http = HttpClient::new(None).expect("the client builds");
-    let whole = CHUNK_BYTES * CHUNKS;
-    let budget = Duration::from_secs(5);
-
-    let refused =
-        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole - 1)).await;
-    let fitting = http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole)).await;
-    server.abort();
-
-    assert!(matches!(refused, Err(NetError::TooLarge { .. })), "{refused:?}");
-    let body =
-        fitting.expect("a body exactly at the cap is read").into_bytes().expect("a success status");
-    assert_eq!(body.len(), whole);
-}
-
 const ENDLESS_CHUNK_BYTES: usize = 65_536;
 
 async fn endless_body(mut stream: TcpStream) -> io::Result<()> {

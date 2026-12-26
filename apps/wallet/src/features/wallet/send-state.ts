@@ -14,9 +14,9 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { attempt, hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { chainMeta, isSameAsset } from "@/lib/chain.ts"
+import { assetChain, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { MAX_U32, WHOLE_NUMBER } from "@/lib/format.ts"
+import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -46,36 +46,19 @@ type SendRequestResult =
     | { isOk: true; request: TxRequest }
     | { isOk: false; errors: SendFormErrors }
 
-function parseNonce(raw: string): Parsed<number | null> {
-    const text = raw.trim()
-    if (text === "") {
-        return { isOk: true, value: null }
-    }
-    if (!WHOLE_NUMBER.test(text)) {
-        return { isOk: false, error: "Enter the nonce as a whole number." }
-    }
-    const value = Number(text)
-    if (!Number.isSafeInteger(value)) {
-        return { isOk: false, error: "Enter a smaller nonce." }
-    }
-    return { isOk: true, value }
-}
-
 function parseData(raw: string): Parsed<string | null> {
     const text = raw.trim()
-    if (text === "") {
-        return { isOk: true, value: null }
-    }
     const body = text.startsWith("0x") || text.startsWith("0X") ? text.slice(2) : text
     if (!HEX_BODY.test(body) || body.length % 2 !== 0) {
         return { isOk: false, error: "Enter the data as an even number of hex digits." }
     }
-    return { isOk: true, value: `0x${body.toLowerCase()}` }
+    return { isOk: true, value: body === "" ? null : `0x${body.toLowerCase()}` }
 }
 
 export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendRequestResult {
     const errors: SendFormErrors = {}
     const { sources } = values
+    const chainFacts = chainMeta(assetChain(values.asset))
     const to = values.to.trim()
 
     if (sources.length === 0) {
@@ -85,10 +68,18 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         errors.to = "Enter a recipient address."
     }
 
+    const data = parseData(values.data)
+    if (!data.isOk) {
+        errors.data = data.error
+    }
+    const isCall = chainFacts.canCarryData && (!data.isOk || data.value !== null)
+
     let amount: SendAmount = { kind: "max" }
     if (!values.shouldSendMax && !values.shouldDeleteAccount) {
         const parsed = values.amount
-        if (!parsed.isOk) {
+        if (isCall) {
+            amount = { kind: "exact", value: "0" }
+        } else if (!parsed.isOk) {
             errors.amount = parsed.error
         } else if (isZeroAmount(parsed.value)) {
             errors.amount = "Enter an amount above zero."
@@ -107,21 +98,19 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         }
     }
 
-    const nonce = parseNonce(values.nonce)
+    const nonce = parseOptionalWhole(
+        values.nonce,
+        Number.MAX_SAFE_INTEGER,
+        "Enter the nonce as a whole number.",
+    )
     if (!nonce.isOk) {
         errors.nonce = nonce.error
     }
-    const data = parseData(values.data)
-    if (!data.isOk) {
-        errors.data = data.error
-    }
 
-    const lead = sources.at(0)
-    if (lead === undefined || !nonce.isOk || !data.isOk || Object.keys(errors).length > 0) {
+    if (!nonce.isOk || !data.isOk || Object.keys(errors).length > 0) {
         return { isOk: false, errors }
     }
 
-    const chainFacts = chainMeta(lead.chain)
     return {
         isOk: true,
         request: {
@@ -145,7 +134,7 @@ type SendState =
     | { status: "preview"; prepared: PreparedTx; hasChanged: boolean; passwordError: string | null }
     | { status: "submitting"; prepared: PreparedTx; approved: TxPreview }
     | { status: "rebuilding"; approved: TxPreview }
-    | { status: "submitted" }
+    | { status: "submitted"; prepared: PreparedTx }
     | { status: "unresolved"; message: string }
     | { status: "error"; prepared: PreparedTx | null; message: string }
 
@@ -167,13 +156,13 @@ export function preparedOf(state: SendState): PreparedTx | null {
     switch (state.status) {
         case "preview":
         case "submitting":
+        case "submitted":
         case "error": {
             return state.prepared
         }
         case "idle":
         case "preparing":
         case "rebuilding":
-        case "submitted":
         case "unresolved": {
             return null
         }
@@ -255,7 +244,9 @@ function sendReducer(state: SendState, action: SendAction): SendState {
         }
 
         case "submitted": {
-            return { status: "submitted" }
+            return state.status === "submitting"
+                ? { status: "submitted", prepared: state.prepared }
+                : state
         }
 
         case "unresolved": {
@@ -278,6 +269,8 @@ function sendReducer(state: SendState, action: SendAction): SendState {
         }
     }
 }
+
+let lastPreparation: Promise<void> = Promise.resolve()
 
 const MAX_AUTO_REBUILDS = 2
 
@@ -323,6 +316,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
 
     useEffect(
         () => () => {
+            generationRef.current += 1
             if (discardableRef.current !== null) {
                 discardPending(discardableRef.current.id)
             }
@@ -379,7 +373,12 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         },
     })
 
-    async function runPrepare(next: TIntent, startedGeneration: number): Promise<void> {
+    async function runPrepare(
+        next: TIntent,
+        startedGeneration: number,
+        earlier: Promise<void>,
+    ): Promise<void> {
+        await earlier
         try {
             const prepared = await prepare.mutateAsync(next)
             if (startedGeneration !== generationRef.current) {
@@ -421,7 +420,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         intentRef.current = next
         generationRef.current += 1
         dispatch({ type: "prepare" })
-        void runPrepare(next, generationRef.current)
+        lastPreparation = runPrepare(next, generationRef.current, lastPreparation)
     }
 
     function reset(): void {
@@ -452,7 +451,10 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         isBusy: state.status === "preparing" || isSubmitting(state),
         isSubmitting: isSubmitting(state),
         isReviewing:
-            isSubmitting(state) || state.status === "preview" || state.status === "unresolved",
+            isSubmitting(state) ||
+            state.status === "preview" ||
+            state.status === "submitted" ||
+            state.status === "unresolved",
         error: state.status === "error" ? state.message : null,
         start,
         reset,

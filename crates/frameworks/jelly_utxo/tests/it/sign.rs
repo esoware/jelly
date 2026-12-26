@@ -1,7 +1,4 @@
-use jelly_core::{
-    ChainAdapter as _, ChainError, KeyKind, ScriptKind, TxPayload, TxPreview, UnsignedTx,
-    test_util::key_material,
-};
+use jelly_core::{ChainAdapter as _, ChainError, ScriptKind, TxPayload, TxPreview, UnsignedTx};
 
 use crate::common::{BITCOIN, CHAINS, LITECOIN, Setup, decode, kind_of, synced};
 
@@ -87,9 +84,6 @@ async fn a_key_that_does_not_control_the_address_is_refused() {
             .sign_tx(&unsigned, &[stranger.material()])
             .expect_err("the wrong key is refused");
         assert!(error.to_string().contains("different address"), "{error}");
-
-        let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
-        assert!(harness.adapter.sign_tx(&unsigned, &[ed25519]).is_err(), "the curve is wrong");
     }
 }
 

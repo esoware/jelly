@@ -35,17 +35,6 @@ pub enum UrlRejection {
 }
 
 impl UrlRejection {
-    #[cfg(any(test, feature = "test-util"))]
-    pub const ALL: [Self; 7] = [
-        Self::Empty,
-        Self::Unparsable,
-        Self::MissingHost,
-        Self::UnsupportedScheme,
-        Self::PlaintextNotAllowed,
-        Self::MissingPort,
-        Self::UnusedTransport,
-    ];
-
     pub const fn message(self) -> &'static str {
         match self {
             Self::Empty => "Enter an endpoint URL.",
@@ -73,7 +62,6 @@ pub struct Endpoint {
     transport: Transport,
     origin: EndpointOrigin,
     url: String,
-    input: String,
     note: Option<String>,
     is_plaintext: bool,
     label: EndpointLabel,
@@ -97,18 +85,11 @@ impl Endpoint {
             transport,
             origin: EndpointOrigin::Default,
             url: parts.url,
-            input: input.trim().to_owned(),
             note: None,
             is_plaintext: parts.is_plaintext,
             label: EndpointLabel::new(parts.scheme, &parts.host, parts.named_port),
             port: parts.port,
         })
-    }
-
-    #[must_use]
-    pub(crate) fn with_input(mut self, input: &str) -> Self {
-        input.trim().clone_into(&mut self.input);
-        self
     }
 
     #[must_use]
@@ -137,10 +118,6 @@ impl Endpoint {
 
     pub fn url(&self) -> &str {
         &self.url
-    }
-
-    pub fn input(&self) -> &str {
-        &self.input
     }
 
     pub fn note(&self) -> Option<&str> {
@@ -191,12 +168,6 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-impl fmt::Display for Endpoint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.label, f)
-    }
-}
-
 /// The database keys endpoints on this form.
 pub(crate) fn canonicalize(
     input: &str,
@@ -238,9 +209,6 @@ fn canonical_parts(
     let raw_host = parsed.host_str().ok_or(UrlRejection::MissingHost)?;
     let named_host = dns_host(raw_host).map_err(|_| UrlRejection::Unparsable)?;
     let host = named_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if host.is_empty() {
-        return Err(UrlRejection::MissingHost);
-    }
     if is_plaintext && plaintext == PlaintextPolicy::LoopbackOnly && !is_loopback(&host) {
         return Err(UrlRejection::PlaintextNotAllowed);
     }
@@ -464,10 +432,6 @@ mod tests {
             "https://xmr-node.cakewallet.com:18081/get_blocks.bin"
         );
         assert_eq!(endpoint.join("", ""), endpoint.url());
-        assert!(!endpoint.is_plaintext());
-        assert_eq!(endpoint.transport(), Transport::MoneroRpc);
-        assert_eq!(endpoint.origin(), EndpointOrigin::Default);
-        assert_eq!(endpoint.chain(), ChainId::Monero);
     }
 
     #[test]

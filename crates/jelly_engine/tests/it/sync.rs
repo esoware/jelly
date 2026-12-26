@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress, WalletEvent};
+use jelly_core::{ChainId, ChainSyncProgress, TxId, WalletEvent};
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
 use tokio::time::{pause, sleep};
@@ -22,6 +22,16 @@ async fn watching(harness: &Harness) -> (i64, i64) {
     state.tip.store(TIP, Ordering::SeqCst);
     state.emit_for(added.id);
     (created.wallet.id, added.id)
+}
+
+/// The pass announces confirmations only if the pump wrote the row before it looked, so
+/// whatever it announced is dropped.
+async fn record_first_row(harness: &Harness) -> broadcast::Receiver<WalletEvent> {
+    let mut events = harness.engine.subscribe();
+    run_pass(harness, CHAIN).await;
+    next_detected(&mut events).await;
+    drain(&mut events);
+    events
 }
 
 #[tokio::test]
@@ -66,7 +76,6 @@ async fn the_watch_set_hands_the_adapter_the_stored_address() {
         stored.address,
         "an adapter is handed the stored address and nothing derived"
     );
-    assert!(state.watch_set_count() >= 1);
 }
 
 /// Every pass hands over its watch set first, so a second pass would show as a second
@@ -111,14 +120,7 @@ async fn a_pass_reads_the_cursor_the_pass_before_it_saved() {
 async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     let harness = harness().await;
     watching(&harness).await;
-    let mut events = harness.engine.subscribe();
-    let before = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    next_detected(&mut events).await;
-    // That pass announces only if the pump wrote the row before it looked, so drop
-    // whatever it announced.
-    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
-    drain(&mut events);
+    let mut events = record_first_row(&harness).await;
 
     // Stop new rows, so the announcement can't depend on whether the pump wrote one before
     // the pass read the store.
@@ -127,8 +129,8 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     state.tip.store(TIP + 1, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
 
-    let announced = confirmations_in(drain(&mut events));
-    assert_eq!(announced, vec![2], "the deeper count is announced once, unprompted");
+    let announced = confirmed_in(drain(&mut events));
+    assert_eq!(announced.len(), 1, "the deeper count is announced once, unprompted");
 
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.first().map(|row| row.confirmations), Some(2));
@@ -143,30 +145,21 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
 async fn a_tip_that_jumps_past_settled_announces_what_was_unsettled() {
     let harness = harness().await;
     watching(&harness).await;
-    let mut events = harness.engine.subscribe();
-    let before = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    next_detected(&mut events).await;
-    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
-    drain(&mut events);
+    let mut events = record_first_row(&harness).await;
 
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
     state.tip.store(TIP + 50, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
 
-    assert_eq!(confirmations_in(drain(&mut events)), vec![51]);
+    assert_eq!(confirmed_in(drain(&mut events)).len(), 1);
 }
 
 #[tokio::test]
 async fn history_read_before_the_adapters_are_built_counts_from_the_stored_height() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
-    let mut events = harness.engine.subscribe();
-    let before = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    next_detected(&mut events).await;
-    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
+    record_first_row(&harness).await;
 
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
@@ -187,11 +180,11 @@ async fn history_read_before_the_adapters_are_built_counts_from_the_stored_heigh
     assert_eq!(page.unwrap().rows.first().map(|row| row.confirmations), Some(100));
 }
 
-fn confirmations_in(events: Vec<WalletEvent>) -> Vec<u32> {
+fn confirmed_in(events: Vec<WalletEvent>) -> Vec<TxId> {
     events
         .into_iter()
         .filter_map(|event| match event {
-            WalletEvent::TxConfirmed(confirmation) => Some(confirmation.confirmations),
+            WalletEvent::TxConfirmed(txid) => Some(txid),
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
@@ -300,12 +293,7 @@ async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<W
 async fn a_tip_first_reported_in_flight_is_still_announced() {
     let harness = harness().await;
     watching(&harness).await;
-    let mut events = harness.engine.subscribe();
-    let before = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    next_detected(&mut events).await;
-    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
-    drain(&mut events);
+    let mut events = record_first_row(&harness).await;
 
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
@@ -317,23 +305,19 @@ async fn a_tip_first_reported_in_flight_is_still_announced() {
     run_pass(&harness, CHAIN).await;
 
     received.extend(drain(&mut events));
-    let announced = confirmations_in(received);
-    assert_eq!(announced, vec![2], "the block this pass found was never announced");
+    let announced = confirmed_in(received);
+    assert_eq!(announced.len(), 1, "the block this pass found was never announced");
 }
 
 #[tokio::test]
 async fn the_synced_height_survives_a_lock() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
-    let mut events = harness.engine.subscribe();
-    let before = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    next_detected(&mut events).await;
-    // The pass can still be recording its height when the transaction is announced.
-    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
+    record_first_row(&harness).await;
 
+    // Locking clears the status board, and with no pass finishing only the store can refill it.
     harness.engine.lock_wallet().await;
-    // Locking clears the status board.
+    harness.builder.state(CHAIN).should_hang_sync.store(true, Ordering::SeqCst);
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
     assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));
@@ -356,18 +340,6 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     assert!(is_loading_after_a_pass(true).await);
     harness.engine.lock_wallet().await;
     assert!(loading.borrow().is_empty(), "a locked wallet loads nothing");
-}
-
-#[tokio::test]
-async fn a_chain_is_loading_before_its_first_pass_finishes() {
-    let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
-    harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
-    harness.seed_wallet("loading").await;
-    harness.engine.add_address(CHAIN, None, None).await.expect("the address is added");
-    run_pass(&harness, CHAIN).await;
-
-    assert!(harness.engine.loading_chains().borrow().contains(&CHAIN));
 }
 
 #[tokio::test]

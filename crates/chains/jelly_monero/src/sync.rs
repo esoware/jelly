@@ -57,12 +57,12 @@ pub(crate) struct Carried {
 
 impl Carried {
     pub(crate) const fn new(config: &MoneroConfig) -> Self {
-        Self { announced: BTreeMap::new(), request_blocks: config.batch() }
+        Self { announced: BTreeMap::new(), request_blocks: config.batch_blocks }
     }
 
     fn note_answer(&mut self, config: &MoneroConfig, took_millis: u64) {
         if took_millis <= duration_millis(QUICK_FETCH) {
-            self.request_blocks = (self.request_blocks * 2).min(config.batch());
+            self.request_blocks = (self.request_blocks * 2).min(config.batch_blocks);
         }
     }
 
@@ -153,14 +153,20 @@ async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result
     let mut rewinds = 0;
     loop {
         let Some(fork) = scan_forward(pass, carried, tip, overlap).await? else { return Ok(()) };
-        let removed = pass.state.lock().txids_from(fork);
+        rewinds += 1;
+        let (should_rescan, removed) = {
+            let state = pass.state.lock();
+            let should_rescan = rewinds > MAX_REWINDS || !state.has_block_below(fork);
+            // The rescan reports again what the new chain holds, but reads nothing under the
+            // birthday.
+            let floor = if should_rescan { fork.min(state.restore_height()) } else { fork };
+            (should_rescan, state.txids_from(floor))
+        };
         for txid in removed {
             let txid = TxId::new(CHAIN, hex::encode(txid));
             pass.events.emit(WalletEvent::TxDropped(txid)).await;
         }
-        rewinds += 1;
-        let can_look_under = pass.state.lock().has_block_below(fork);
-        if rewinds > MAX_REWINDS || !can_look_under {
+        if should_rescan {
             pass.state.lock().reset_scan();
             tracing::warn!(
                 target: TARGET,
@@ -198,7 +204,7 @@ async fn scan_forward(
     if start > tip || pass.deadline.is_expired(pass.clock.as_ref()) {
         return Ok(None);
     }
-    let budget_end = next.saturating_add(pass.config.pass_blocks() - 1).min(tip);
+    let budget_end = next.saturating_add(pass.config.blocks_per_pass - 1).min(tip);
 
     let account = Arc::clone(pass.account);
     let mut scanner = spawn_blocking(move || scanner_for(&account, lookahead))
@@ -211,8 +217,7 @@ async fn scan_forward(
     spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
-        let Fetched { from: asked_from, answer, took_millis } =
-            joined.map_err(|_| MoneroError::ScanTask)?;
+        let Fetched { answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
         let mut blocks = match answer {
             Ok(blocks) => {
                 carried.note_answer(pass.config, took_millis);
@@ -226,9 +231,7 @@ async fn scan_forward(
         if blocks.is_empty() {
             break;
         }
-        // Measure the batch rather than assume it. A node that answers short or from
-        // elsewhere would otherwise leave unscanned blocks marked scanned.
-        let links = links_of(&blocks, asked_from)?;
+        let links = links_of(&blocks);
         let batch_end = links.last().expect("a batch with blocks has links").height;
         let frontier = batch_end + 1;
         if frontier <= budget_end && !pass.deadline.is_expired(pass.clock.as_ref()) {
@@ -276,7 +279,6 @@ async fn scan_forward(
 }
 
 struct Fetched {
-    from: u64,
     answer: Result<Vec<ScannableBlock>, MoneroError>,
     took_millis: u64,
 }
@@ -294,7 +296,7 @@ fn spawn_fetch(
     fetching.spawn(async move {
         let started_millis = clock.elapsed_millis();
         let answer = node.blocks(from..=to).await;
-        Fetched { from, answer, took_millis: clock.elapsed_millis() - started_millis }
+        Fetched { answer, took_millis: clock.elapsed_millis() - started_millis }
     });
 }
 
@@ -343,7 +345,7 @@ async fn reread(
     output: &DoubtedOutput,
     source: BlockSource<'_>,
 ) -> Result<Option<bool>, MoneroError> {
-    let request_blocks = pass.config.batch();
+    let request_blocks = pass.config.batch_blocks;
     let (restore_height, tip, lookahead) = {
         let state = pass.state.lock();
         (state.restore_height(), state.tip_height(), state.lookahead())
@@ -447,24 +449,16 @@ fn balance_changes(
     updates
 }
 
-/// A short run is allowed. A node may have fewer blocks than it claimed, and the next
-/// batch resumes where this one stopped.
-fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, MoneroError> {
+fn links_of(blocks: &[ScannableBlock]) -> Vec<BlockLink> {
     let mut links = Vec::with_capacity(blocks.len());
-    let mut expected = from;
     for block in blocks {
-        let height = block.block.number() as u64;
-        if height != expected {
-            return Err(MoneroError::BlockRange { expected, found: height });
-        }
-        expected = height + 1;
         links.push(BlockLink {
-            height,
+            height: block.block.number() as u64,
             hash: block.block.hash(),
             previous: block.block.header.previous,
         });
     }
-    Ok(links)
+    links
 }
 
 fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {

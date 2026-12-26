@@ -44,6 +44,9 @@ async fn a_new_head_push_resolves_the_activity_listener() {
     let registered = fake.calls_to("eth_subscribe");
     assert_eq!(registered.len(), 1);
     assert!(registered[0].params.contains("newHeads"), "the new-heads subscription was registered");
+    timeout(Duration::from_secs(5), adapter.wait_activity())
+        .await
+        .expect_err("nothing happened since");
 
     let waiter = tokio::spawn({
         let adapter = Arc::clone(&adapter);

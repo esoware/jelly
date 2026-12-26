@@ -5,12 +5,13 @@ use jelly_core::{
     Amount, AssetId, ChainId, CursorScope, DerivationPath, KeySource, PassphrasePolicy, ScanStream,
     TxDirection, TxId, TxRecord, WalletColor, test_util::FakeClock,
 };
-use jelly_store::{AddressRow, NewAddress, NewWallet, Recovered, Store, StoreError, WalletRow};
+use jelly_store::{
+    AddressRow, NewAddress, NewWallet, Recovered, Store, StoreError, TxGroupFilter, WalletRow,
+};
 use tempfile::TempDir;
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
-/// A real file, so tests run the shipped pragmas.
 #[derive(Debug)]
 pub(crate) struct Harness {
     pub(crate) store: Store,
@@ -68,7 +69,6 @@ pub(crate) fn new_wallet(name: &str) -> NewWallet {
         name: name.to_owned(),
         color: WalletColor::default(),
         passphrase_policy: PassphrasePolicy::None,
-        account_index: 0,
     }
 }
 
@@ -112,6 +112,10 @@ pub(crate) fn record(address_id: i64, txid: &str, timestamp: Option<i64>) -> TxR
         Some(stamp) => builder.confirmed_at(800_000, Some(stamp), 800_000).build(),
         None => builder.build(),
     }
+}
+
+pub(crate) const fn group_filter(wallet_id: i64) -> TxGroupFilter {
+    TxGroupFilter { wallet_id, chain: None, asset: None, txid: None, direction: None, cursor: None }
 }
 
 pub(crate) async fn scan(store: &Store, address_id: i64, stream: ScanStream) -> Option<Vec<u8>> {

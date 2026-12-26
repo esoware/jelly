@@ -20,43 +20,6 @@ fn nonsense_is_refused_without_echoing_it_back() {
     }
 }
 
-const fn position(reason: UrlRejection) -> usize {
-    match reason {
-        UrlRejection::Empty => 0,
-        UrlRejection::Unparsable => 1,
-        UrlRejection::MissingHost => 2,
-        UrlRejection::UnsupportedScheme => 3,
-        UrlRejection::PlaintextNotAllowed => 4,
-        UrlRejection::MissingPort => 5,
-        UrlRejection::UnusedTransport => 6,
-    }
-}
-
-#[test]
-fn every_rejection_is_listed_once_and_has_its_own_sentence() {
-    let positions: Vec<usize> = UrlRejection::ALL.into_iter().map(position).collect();
-    assert_eq!(positions, (0..UrlRejection::ALL.len()).collect::<Vec<_>>());
-    for (index, reason) in UrlRejection::ALL.into_iter().enumerate() {
-        assert!(!reason.message().is_empty());
-        for other in UrlRejection::ALL.into_iter().skip(index + 1) {
-            assert_ne!(reason.message(), other.message());
-        }
-    }
-}
-
-#[test]
-fn the_input_keeps_what_the_user_typed() {
-    let endpoint =
-        Endpoint::parse(ChainId::Ethereum, Transport::HttpJsonrpc, "  HTTPS://Example.com/eth/  ")
-            .expect("a user address")
-            .with_origin(EndpointOrigin::User);
-
-    assert_eq!(endpoint.url(), "https://example.com/eth");
-    assert_eq!(endpoint.input(), "HTTPS://Example.com/eth/");
-    assert_eq!(endpoint.origin(), EndpointOrigin::User);
-    assert_eq!(endpoint.note(), None);
-}
-
 #[test]
 fn declaration_order_is_preference_order_among_origins() {
     assert!(EndpointOrigin::Pinned < EndpointOrigin::User);

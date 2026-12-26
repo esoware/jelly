@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use jelly_core::{ChainId, CoreError, PinStore, SpkiPin};
+use jelly_core::{ChainId, PinStore, SpkiPin};
 use jelly_store::{PinRow, Store, StoreError};
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
@@ -34,13 +34,13 @@ pub(crate) struct PinCache {
 type Pins = HashMap<(ChainId, Option<u16>), HashMap<String, SpkiPin>>;
 
 impl PinStore for PinCache {
-    fn get(&self, chain: ChainId, host: &str, port: u16) -> Result<Option<SpkiPin>, CoreError> {
+    fn get(&self, chain: ChainId, host: &str, port: u16) -> Option<SpkiPin> {
         let pins = self.pins.read();
         let pinned = |port| pins.get(&(chain, port)).and_then(|hosts| hosts.get(host)).copied();
-        Ok(pinned(Some(port)).or_else(|| pinned(None)))
+        pinned(Some(port)).or_else(|| pinned(None))
     }
 
-    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) -> Result<(), CoreError> {
+    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) {
         self.pins.write().entry((chain, Some(port))).or_default().insert(host.to_owned(), pin);
         let row = PinRow { chain, host: host.to_owned(), port: Some(port), pin };
         if self.writes.try_send(row).is_err() {
@@ -50,7 +50,6 @@ impl PinStore for PinCache {
                 "a tls pin was not queued for the database"
             );
         }
-        Ok(())
     }
 }
 
@@ -119,20 +118,20 @@ mod tests {
     #[test]
     fn a_pin_is_answered_per_chain_host_and_port() {
         let (store, _incoming) = pins();
-        let pin = SpkiPin { sha256: [7u8; 32], first_seen_unix_secs: 1 };
-        store.put(ChainId::Bitcoin, "one.example", PORT, pin).expect("the map accepts a pin");
+        let pin = SpkiPin { sha256: [7u8; 32] };
+        store.put(ChainId::Bitcoin, "one.example", PORT, pin);
 
-        assert_eq!(store.get(ChainId::Bitcoin, "one.example", PORT).expect("a read"), Some(pin));
-        assert_eq!(store.get(ChainId::Bitcoin, "one.example", 50001).expect("a read"), None);
-        assert_eq!(store.get(ChainId::Bitcoin, "two.example", PORT).expect("a read"), None);
-        assert_eq!(store.get(ChainId::Litecoin, "one.example", PORT).expect("a read"), None);
+        assert_eq!(store.get(ChainId::Bitcoin, "one.example", PORT), Some(pin));
+        assert_eq!(store.get(ChainId::Bitcoin, "one.example", 50001), None);
+        assert_eq!(store.get(ChainId::Bitcoin, "two.example", PORT), None);
+        assert_eq!(store.get(ChainId::Litecoin, "one.example", PORT), None);
     }
 
     #[test]
     fn a_recorded_pin_is_queued_once() {
         let (store, mut incoming) = pins();
-        let pin = SpkiPin { sha256: [1u8; 32], first_seen_unix_secs: 2 };
-        store.put(ChainId::Monero, "node.example", PORT, pin).expect("the map accepts a pin");
+        let pin = SpkiPin { sha256: [1u8; 32] };
+        store.put(ChainId::Monero, "node.example", PORT, pin);
 
         let row = incoming.try_recv().expect("the write was queued");
         assert_eq!(row.chain, ChainId::Monero);
@@ -145,25 +144,22 @@ mod tests {
     #[test]
     fn a_full_queue_still_records_the_pin_in_memory() {
         let (store, _incoming) = pins();
-        let pin = SpkiPin { sha256: [2u8; 32], first_seen_unix_secs: 3 };
+        let pin = SpkiPin { sha256: [2u8; 32] };
         for n in 0..QUEUE_DEPTH + 4 {
             let host = format!("host-{n}.example");
-            store.put(ChainId::Ethereum, &host, PORT, pin).expect("a full queue is not a failure");
+            store.put(ChainId::Ethereum, &host, PORT, pin);
         }
         let last = format!("host-{}.example", QUEUE_DEPTH + 3);
-        assert_eq!(store.get(ChainId::Ethereum, &last, PORT).expect("a read"), Some(pin));
+        assert_eq!(store.get(ChainId::Ethereum, &last, PORT), Some(pin));
     }
 
     #[tokio::test]
     async fn a_recorded_pin_is_answered_again_by_the_next_engine() {
         let directory = tempfile::tempdir().expect("a scratch directory");
-        let pin = SpkiPin { sha256: [3u8; 32], first_seen_unix_secs: 4 };
+        let pin = SpkiPin { sha256: [3u8; 32] };
 
         let engine = engine_on(directory.path()).await;
-        engine
-            .pin_store()
-            .put(ChainId::Bitcoin, "node.example", PORT, pin)
-            .expect("the map accepts it");
+        engine.pin_store().put(ChainId::Bitcoin, "node.example", PORT, pin);
         // The writer signals nothing. Each read yields to it, so the loop ends once the row
         // lands.
         let stored = loop {
@@ -184,17 +180,14 @@ mod tests {
         engine.shutdown().await.expect("the engine shuts down");
 
         let engine = engine_on(directory.path()).await;
-        assert_eq!(
-            engine.pin_store().get(ChainId::Bitcoin, "node.example", PORT).expect("a read"),
-            Some(pin)
-        );
+        assert_eq!(engine.pin_store().get(ChainId::Bitcoin, "node.example", PORT), Some(pin));
         engine.shutdown().await.expect("the engine shuts down");
     }
 
     #[tokio::test]
     async fn a_pin_from_before_ports_holds_for_every_port_without_a_pin_of_its_own() {
         let directory = tempfile::tempdir().expect("a scratch directory");
-        let earlier = SpkiPin { sha256: [8u8; 32], first_seen_unix_secs: 5 };
+        let earlier = SpkiPin { sha256: [8u8; 32] };
         let engine = engine_on(directory.path()).await;
         let row = PinRow {
             chain: ChainId::Bitcoin,
@@ -208,15 +201,15 @@ mod tests {
         let engine = engine_on(directory.path()).await;
         let pins = engine.pin_store();
         for port in [50001, PORT] {
-            assert_eq!(pins.get(ChainId::Bitcoin, "node.example", port).unwrap(), Some(earlier));
+            assert_eq!(pins.get(ChainId::Bitcoin, "node.example", port), Some(earlier));
         }
-        assert_eq!(pins.get(ChainId::Bitcoin, "other.example", PORT).unwrap(), None);
-        assert_eq!(pins.get(ChainId::Litecoin, "node.example", PORT).unwrap(), None);
+        assert_eq!(pins.get(ChainId::Bitcoin, "other.example", PORT), None);
+        assert_eq!(pins.get(ChainId::Litecoin, "node.example", PORT), None);
 
-        let replaced = SpkiPin { sha256: [9u8; 32], first_seen_unix_secs: 6 };
-        pins.put(ChainId::Bitcoin, "node.example", PORT, replaced).unwrap();
-        assert_eq!(pins.get(ChainId::Bitcoin, "node.example", PORT).unwrap(), Some(replaced));
-        assert_eq!(pins.get(ChainId::Bitcoin, "node.example", 50001).unwrap(), Some(earlier));
+        let replaced = SpkiPin { sha256: [9u8; 32] };
+        pins.put(ChainId::Bitcoin, "node.example", PORT, replaced);
+        assert_eq!(pins.get(ChainId::Bitcoin, "node.example", PORT), Some(replaced));
+        assert_eq!(pins.get(ChainId::Bitcoin, "node.example", 50001), Some(earlier));
         engine.shutdown().await.expect("the engine shuts down");
     }
 
@@ -229,7 +222,7 @@ mod tests {
             chain: ChainId::Bitcoin,
             host: "node.example".to_owned(),
             port: Some(PORT),
-            pin: SpkiPin { sha256: [5u8; 32], first_seen_unix_secs: 6 },
+            pin: SpkiPin { sha256: [5u8; 32] },
         };
         writes.try_send(row.clone()).expect("the queue has room");
         let cancel = CancellationToken::new();

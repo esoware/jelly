@@ -170,52 +170,34 @@ export function ConfirmationMark({ chain, confirmations }: ConfirmationMarkProps
 
 interface TxFactProps {
     label: string
-    copy?: string | undefined
     children: ReactNode
 }
 
-function TxFact({ label, copy, children }: TxFactProps) {
+function TxFact({ label, children }: TxFactProps) {
     return (
         <div className="flex min-w-0 items-baseline gap-2">
             <span className="w-24 shrink-0 text-fg-faint">{label}</span>
-            <span className="flex min-w-0 flex-1 items-start gap-1 text-fg-muted">
-                {copy === undefined ? (
-                    children
-                ) : (
-                    <>
-                        <span className="min-w-0 font-mono break-all select-text">{children}</span>
-                        <CopyButton value={copy} />
-                    </>
-                )}
-            </span>
+            <span className="flex min-w-0 flex-1 items-start gap-1 text-fg-muted">{children}</span>
         </div>
     )
 }
 
-interface TxAddressesFactProps {
+interface TxCopyFactProps {
     label: string
-    addresses: readonly string[]
+    values: readonly string[]
 }
 
-function TxAddressesFact({ label, addresses }: TxAddressesFactProps) {
-    const [first, ...rest] = addresses
-    if (first === undefined) {
+function TxCopyFact({ label, values }: TxCopyFactProps) {
+    if (values.length === 0) {
         return null
-    }
-    if (rest.length === 0) {
-        return (
-            <TxFact label={label} copy={first}>
-                {first}
-            </TxFact>
-        )
     }
     return (
         <TxFact label={label}>
             <span className="flex min-w-0 flex-1 flex-col gap-1">
-                {addresses.map((address) => (
-                    <span key={address} className="flex min-w-0 items-start gap-1">
-                        <span className="min-w-0 font-mono break-all select-text">{address}</span>
-                        <CopyButton value={address} />
+                {values.map((value) => (
+                    <span key={value} className="flex min-w-0 items-start gap-1">
+                        <span className="min-w-0 font-mono break-all select-text">{value}</span>
+                        <CopyButton value={value} />
                     </span>
                 ))}
             </span>
@@ -270,21 +252,16 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     return (
         <div className="space-y-1 text-caption">
             <TxFact label="Chain">{chainName(chain)}</TxFact>
-            {contract === null ? null : (
-                <TxFact label="Token contract" copy={contract}>
-                    {contract}
-                </TxFact>
-            )}
-            <TxFact label="Transaction" copy={row.txid}>
-                {row.txid}
-            </TxFact>
-            {row.paysFor === null ? null : (
-                <TxFact label="Speeds up" copy={row.paysFor}>
-                    {row.paysFor}
-                </TxFact>
-            )}
-            <TxAddressesFact label="From" addresses={fromAddresses} />
-            <TxAddressesFact label="To" addresses={toAddresses} />
+            {contract === null ? null : <TxCopyFact label="Token contract" values={[contract]} />}
+            <TxCopyFact
+                label="Transaction"
+                values={
+                    row.detection === "balance_delta" && row.outcome === "unknown" ? [] : [row.txid]
+                }
+            />
+            {row.paysFor === null ? null : <TxCopyFact label="Speeds up" values={[row.paysFor]} />}
+            <TxCopyFact label="From" values={fromAddresses} />
+            <TxCopyFact label="To" values={toAddresses} />
             <TxFact label="Time">{time}</TxFact>
             <TxFact label="Status">
                 <span className="flex items-baseline gap-1.5">

@@ -1,10 +1,10 @@
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, FeeSelection, SendAmount, TxDirection, TxId, TxRecord,
-    TxRequest, WalletEvent,
+    Amount, AssetId, ChainId, CoreError, TxDirection, TxId, TxRecord, TxRequest, WalletEvent,
+    test_util::TxRequestBuilder,
 };
 use jelly_engine::{TxEntry, TxQuery, test_util};
 
-use crate::common::{Harness, PASSWORD, harness, run_pass, secret};
+use crate::common::{Harness, PASSWORD, detected_so_far, harness, run_pass, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -28,18 +28,8 @@ async fn wallet(chains: &[ChainId], count: usize) -> (Harness, Vec<Vec<i64>>) {
 }
 
 fn send(chain: ChainId, sources: &[i64]) -> TxRequest {
-    TxRequest {
-        from_address_ids: sources.to_vec(),
-        to: RECIPIENT.to_owned(),
-        destination_tag: None,
-        comment: None,
-        should_delete_account: false,
-        asset: AssetId::Native(chain),
-        amount: SendAmount::Exact { value: Amount::from_base_units(10_000) },
-        fee: FeeSelection::NORMAL,
-        nonce: None,
-        data: None,
-    }
+    let amount = Amount::from_base_units(10_000);
+    TxRequestBuilder::new(0, RECIPIENT, AssetId::Native(chain), amount).sources(sources).build()
 }
 
 #[tokio::test]
@@ -69,13 +59,14 @@ async fn a_send_names_its_sources_once_each_on_one_chain() {
     let (harness, ids) = wallet(&[CHAIN, ChainId::Litecoin], 2).await;
     let (bitcoin, litecoin) = (&ids[0], &ids[1]);
     for (sources, wanted) in [
-        (Vec::new(), "fromAddressIds"),
-        (vec![bitcoin[0], bitcoin[0]], "fromAddressIds"),
-        (vec![bitcoin[0], litecoin[0]], "asset"),
+        (Vec::new(), "Choose an address to send from."),
+        (vec![bitcoin[0], bitcoin[0]], "Choose each address once."),
+        (vec![bitcoin[0], litecoin[0]], "Choose an asset on this chain."),
+        (vec![litecoin[0]], "Choose an asset on this chain."),
     ] {
         let refused = harness.engine.prepare_tx(send(CHAIN, &sources)).await;
         assert!(
-            matches!(refused, Err(CoreError::InvalidInput { field, .. }) if field == wanted),
+            matches!(&refused, Err(CoreError::InvalidInput { detail }) if detail == wanted),
             "{sources:?}: {refused:?}"
         );
     }
@@ -85,10 +76,9 @@ async fn a_send_names_its_sources_once_each_on_one_chain() {
 async fn an_account_chain_sends_from_exactly_one_address() {
     let (harness, ids) = wallet(&[ChainId::Ethereum], 2).await;
     let refused = harness.engine.prepare_tx(send(ChainId::Ethereum, &ids[0])).await;
-    let Err(CoreError::InvalidInput { field, detail }) = refused else {
+    let Err(CoreError::InvalidInput { detail }) = refused else {
         panic!("expected an invalid input refusal, got {refused:?}");
     };
-    assert_eq!(field, "fromAddressIds");
     assert_eq!(detail, "Choose one address to send from.");
     let quote = harness.engine.quote_fees(send(ChainId::Ethereum, &ids[0])).await;
     assert!(matches!(quote, Err(CoreError::InvalidInput { .. })), "{quote:?}");
@@ -140,22 +130,8 @@ async fn the_history_lists_a_shared_transaction_once_and_each_address_its_share(
     ] {
         sink.emit(WalletEvent::TxDetected(record)).await;
     }
-    let mut detected = Vec::new();
-    let mut announced = 0;
-    while announced < 6 {
-        match events.recv().await.unwrap() {
-            WalletEvent::TxDetected(record) => {
-                detected.push(record.txid.value().to_owned());
-                announced += 1;
-            }
-            WalletEvent::TxUpdated(_) => announced += 1,
-            WalletEvent::BalanceChanged(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::TxDropped(_)
-            | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => {}
-        }
-    }
+    test_util::settled(&harness.engine).await;
+    let mut detected = detected_so_far(&mut events);
     detected.sort();
     assert_eq!(detected, ["moved", "paid", "pooled"], "another address's share is no news");
 

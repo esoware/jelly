@@ -318,42 +318,53 @@ mod tests {
     fn malformed_documents_are_rejected() {
         let suite = vectors();
         let cases = [
-            suite.pbkdf2.replace(r#""version":3"#, r#""version":1"#),
-            suite.pbkdf2.replace("aes-128-ctr", "aes-256-cbc"),
-            suite.pbkdf2.replace(r#""kdf":"pbkdf2""#, r#""kdf":"argon2id""#),
-            suite.pbkdf2.replace("hmac-sha256", "hmac-sha512"),
-            suite.pbkdf2.replace(r#""dklen":32"#, r#""dklen":16"#),
-            suite.pbkdf2.replace("6087dab2f9fdbbfaddc31a909735c1e6", "zzzz"),
-            String::from(r#"{"version":3}"#),
-            String::from("{\"crypto\": "),
-            suite.pbkdf2.replace(r#""c":262144"#, r#""c":4000000000"#),
-            suite.scrypt.replace(r#""n":262144"#, r#""n":1099511627776"#),
-            suite.scrypt.replace(r#""n":262144"#, r#""n":262143"#),
-            // Within the memory cap but about a terabyte of work.
-            suite
-                .scrypt
-                .replace(r#""n":262144"#, r#""n":2"#)
-                .replace(r#""r":1"#, r#""r":65536"#)
-                .replace(r#""p":8"#, r#""p":65536"#),
-            // A long derived key multiplies the rounds.
-            suite
-                .pbkdf2
-                .replace(r#""c":262144"#, r#""c":9000000"#)
-                .replace(r#""dklen":32"#, r#""dklen":1024"#),
+            (
+                KeyError::KeystoreVersion { version: 1 },
+                vec![suite.pbkdf2.replace(r#""version":3"#, r#""version":1"#)],
+            ),
+            (
+                KeyError::KeystoreUnsupported,
+                vec![
+                    suite.pbkdf2.replace("aes-128-ctr", "aes-256-cbc"),
+                    suite.pbkdf2.replace(r#""kdf":"pbkdf2""#, r#""kdf":"argon2id""#),
+                    suite.pbkdf2.replace("hmac-sha256", "hmac-sha512"),
+                ],
+            ),
+            (
+                KeyError::KeystoreMalformed,
+                vec![
+                    suite.pbkdf2.replace("6087dab2f9fdbbfaddc31a909735c1e6", "zzzz"),
+                    String::from(r#"{"version":3}"#),
+                    String::from("{\"crypto\": "),
+                ],
+            ),
+            (
+                KeyError::KeystoreParams,
+                vec![
+                    suite.pbkdf2.replace(r#""dklen":32"#, r#""dklen":16"#),
+                    suite.pbkdf2.replace(r#""c":262144"#, r#""c":4000000000"#),
+                    suite.scrypt.replace(r#""n":262144"#, r#""n":1099511627776"#),
+                    suite.scrypt.replace(r#""n":262144"#, r#""n":262143"#),
+                    // Within the memory cap but about a terabyte of work.
+                    suite
+                        .scrypt
+                        .replace(r#""n":262144"#, r#""n":2"#)
+                        .replace(r#""r":1"#, r#""r":65536"#)
+                        .replace(r#""p":8"#, r#""p":65536"#),
+                    // A long derived key multiplies the rounds.
+                    suite
+                        .pbkdf2
+                        .replace(r#""c":262144"#, r#""c":9000000"#)
+                        .replace(r#""dklen":32"#, r#""dklen":1024"#),
+                ],
+            ),
         ];
-        for (index, document) in cases.iter().enumerate() {
-            let error = decrypt_keystore_v3(document, &secret_text(&suite.password))
-                .expect_err("the case is rejected");
-            assert!(
-                matches!(
-                    error,
-                    KeyError::KeystoreMalformed
-                        | KeyError::KeystoreVersion { .. }
-                        | KeyError::KeystoreUnsupported
-                        | KeyError::KeystoreParams
-                ),
-                "case {index}: {error:?}"
-            );
+        for (expected, documents) in cases {
+            for document in documents {
+                let error = decrypt_keystore_v3(&document, &secret_text(&suite.password))
+                    .expect_err("the case is rejected");
+                assert_eq!(error.to_string(), expected.to_string(), "{document}");
+            }
         }
     }
 
@@ -461,9 +472,6 @@ mod tests {
         let outcome = receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("a terabyte of work is refused before it starts");
-        assert!(
-            matches!(outcome, Err(KeyError::KeystoreParams | KeyError::KeystoreMalformed)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Err(KeyError::KeystoreParams)), "{outcome:?}");
     }
 }

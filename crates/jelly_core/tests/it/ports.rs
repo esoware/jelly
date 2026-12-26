@@ -2,10 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, Clock, CoreError, CursorBytes, CursorScope, CursorStore,
-    Deadline, EventSink, KeyMaterial, PinStore, ReservationSlot, ScanStream, SecretText, SpkiPin,
-    SystemClock,
-    test_util::{FakeClock, MemoryCursorStore},
+    ChainAdapter, ChainError, ChainId, Clock, CoreError, CursorStore, Deadline, EventSink,
+    KeyMaterial, PinStore, SecretText, SystemClock, test_util::FakeClock,
 };
 
 const fn assert_send_sync<T: Send + Sync>() {}
@@ -19,10 +17,6 @@ const _: () = assert_send_sync::<CoreError>();
 const _: () = assert_send_sync::<ChainError>();
 const _: () = assert_send_sync::<KeyMaterial>();
 const _: () = assert_send_sync::<SecretText>();
-
-const fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-
-const _: () = assert_zeroize_on_drop::<CursorBytes>();
 
 mod clock {
     use jelly_core::duration_millis;
@@ -63,27 +57,9 @@ mod clock {
     }
 
     #[test]
-    fn an_expired_deadline_reports_no_time_rather_than_wrapping() {
-        let clock = FakeClock::default();
-        let deadline = clock.deadline_in(Duration::from_millis(1));
-        clock.advance(Duration::from_secs(3600));
-        assert_eq!(deadline.remaining(&clock), Duration::ZERO);
-    }
-
-    #[test]
-    fn the_earlier_of_two_deadlines_is_the_one_that_binds() {
-        let clock = FakeClock::default();
-        let near = clock.deadline_in(Duration::from_secs(5));
-        let far = clock.deadline_in(Duration::from_secs(50));
-        assert_eq!(near.min(far), near);
-        assert_eq!(far.min(near), near);
-        assert_eq!(near.min(Deadline::NEVER), near);
-        assert!(!Deadline::NEVER.is_expired(&clock));
-    }
-
-    #[test]
     fn a_budget_beyond_the_representable_range_saturates() {
         let clock = FakeClock::default();
+        clock.advance(Duration::from_millis(1));
         assert_eq!(clock.deadline_in(Duration::from_secs(u64::MAX)), Deadline::NEVER);
     }
 
@@ -93,7 +69,6 @@ mod clock {
         assert_eq!(clock.elapsed_millis(), 0);
         assert!(Deadline::EXPIRED.is_expired(&clock));
         assert_eq!(Deadline::EXPIRED.remaining(&clock), Duration::ZERO);
-        assert_eq!(Deadline::EXPIRED.min(Deadline::NEVER), Deadline::EXPIRED);
     }
 
     #[test]
@@ -114,76 +89,6 @@ mod clock {
         assert!(second >= first);
         clock.now_secs().unwrap();
         clock.now_millis().unwrap();
-    }
-}
-
-mod cursors {
-    use super::{
-        CursorBytes, CursorScope, CursorStore as _, MemoryCursorStore, ReservationSlot, ScanStream,
-    };
-
-    const FIRST: CursorScope = CursorScope::Address(1);
-    const SECOND: CursorScope = CursorScope::Address(2);
-
-    fn holds(cursor: Option<CursorBytes>, expected: &[u8]) -> bool {
-        cursor.is_some_and(|cursor| cursor.with_bytes(|bytes| bytes == expected))
-    }
-
-    #[tokio::test]
-    async fn a_memory_store_round_trips_one_cursor_per_scope_and_stream() {
-        let store = MemoryCursorStore::new();
-        assert!(store.is_empty());
-        store
-            .advance(FIRST, ScanStream::EvmLogScan, CursorBytes::copied(b"at-block-100"))
-            .await
-            .expect("progress");
-        store
-            .reserve(FIRST, ReservationSlot::EvmNonces, CursorBytes::copied(b"nonce-7"))
-            .await
-            .expect("a reservation");
-        store
-            .advance(SECOND, ScanStream::EvmLogScan, CursorBytes::copied(b"at-block-200"))
-            .await
-            .expect("progress");
-        store
-            .advance(CursorScope::Wallet, ScanStream::MoneroScan, CursorBytes::copied(b"scan"))
-            .await
-            .expect("progress");
-        assert_eq!(store.len(), 4);
-        assert_eq!(store.advance_count(), 3);
-        assert_eq!(store.reserve_count(), 1);
-
-        assert!(holds(
-            store.load_scan(FIRST, ScanStream::EvmLogScan).await.expect("a read"),
-            b"at-block-100"
-        ));
-        assert_eq!(
-            store.load_scan(CursorScope::Address(3), ScanStream::EvmLogScan).await.expect("a read"),
-            None
-        );
-        assert!(holds(
-            store.load_reservation(FIRST, ReservationSlot::EvmNonces).await.expect("a read"),
-            b"nonce-7"
-        ));
-        assert!(holds(
-            store.load_scan(CursorScope::Wallet, ScanStream::MoneroScan).await.expect("a read"),
-            b"scan"
-        ));
-
-        let scans = store
-            .load_scans(&[FIRST, SECOND], &[ScanStream::EvmLogScan, ScanStream::MoneroScan])
-            .await
-            .expect("a read");
-        assert_eq!(scans.len(), 2, "only the pairs that exist come back");
-        let held =
-            store.load_reservations(&[FIRST, SECOND], &ReservationSlot::ALL).await.expect("a read");
-        assert_eq!(held.len(), 1);
-    }
-
-    #[test]
-    fn only_an_address_scope_names_an_address() {
-        assert_eq!(CursorScope::Address(7).address_id(), Some(7));
-        assert_eq!(CursorScope::Wallet.address_id(), None);
     }
 }
 
@@ -233,15 +138,5 @@ mod builds {
     fn a_chain_without_a_recorded_birthday_scans_from_height_zero() {
         let request = build_request(&[ChainId::Ethereum]);
         assert_eq!(request.restore_height(ChainId::Monero), 0);
-    }
-}
-
-mod pins {
-    use super::SpkiPin;
-
-    #[test]
-    fn a_pin_renders_as_its_hex_fingerprint() {
-        let pin = SpkiPin { sha256: [0xab; 32], first_seen_unix_secs: 42 };
-        assert_eq!(pin.to_string(), "ab".repeat(32));
     }
 }

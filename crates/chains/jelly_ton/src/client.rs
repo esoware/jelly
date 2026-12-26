@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jelly_core::{Amount, Clock, Token, TokenFacts};
+use jelly_core::{Amount, Clock, RawTx, Token, TokenFacts};
 use jelly_net::{NetError, PublicLink};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -90,13 +90,6 @@ pub(crate) struct Account {
     pub(crate) state: AccountState,
     pub(crate) sync_utime: u32,
     pub(crate) last_transaction_id: Position,
-}
-
-#[derive(Debug, Deserialize)]
-struct Usage {
-    balance: String,
-    state: AccountState,
-    last_transaction_id: Position,
 }
 
 impl Account {
@@ -256,10 +249,11 @@ impl TonClient {
 
     pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<bool, TonError> {
         let params = json!({"address": non_bounceable(address)});
-        let usage: Usage = decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(decimal_u64(&usage.balance)? > 0
-            || usage.state != AccountState::Uninitialized
-            || usage.last_transaction_id.lt > 0)
+        let account: Account =
+            decode(self.node.call(Method::GetAddressInformation, params).await?)?;
+        Ok(account.balance_nanogram()? > 0
+            || account.state != AccountState::Uninitialized
+            || account.last_transaction_id.lt > 0)
     }
 
     async fn run_get_method(
@@ -442,8 +436,8 @@ impl TonClient {
         Ok(rows)
     }
 
-    pub(crate) async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
-        self.node.broadcast(boc).await
+    pub(crate) async fn broadcast(&self, raw: &RawTx) -> Result<(), TonError> {
+        self.node.broadcast(&STANDARD.encode(raw.as_bytes())).await
     }
 }
 
@@ -529,7 +523,7 @@ mod tests {
         let http = HttpClient::new(None).expect("an http client");
         let clock = Arc::new(SystemClock);
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO).unwrap()));
+        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO)));
 
         let page = client.transactions(&TonAddress::NULL, &position).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

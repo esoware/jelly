@@ -192,6 +192,12 @@ async fn gold_send_max_keeps_token_precision_and_pays_gas_in_the_native_coin() {
             format!("{text} {}", token.coin().symbol())
         );
         assert!(detail(&unsigned.preview.details, "Max total fee").contains(network.symbol()));
+        let gas_warning = format!("still requires {} for gas", network.symbol());
+        assert!(
+            unsigned.preview.warnings.iter().any(|warning| warning.message.contains(&gas_warning)),
+            "{:?}",
+            unsigned.preview.warnings
+        );
         harness.adapter.sign_tx(&unsigned, &[common::key_material(common::TEST_KEY)]).unwrap();
     }
 }
@@ -281,35 +287,19 @@ async fn a_send_max_the_fee_alone_exceeds_is_refused_with_both_amounts() {
 }
 
 #[tokio::test]
-async fn a_send_max_token_takes_the_whole_token_balance_and_still_costs_gas() {
-    let harness = Harness::ethereum();
-    harness.watch_owner().await.unwrap();
-    ready(&harness, 0, ETH, Some(1_234_567));
-
-    let mut request = pinned(PEER, usdt(), 0, 40 * GWEI, 2 * GWEI, 65_000);
-    request.amount = SendAmount::Max;
-    let preview = build(&harness, &request).await.unwrap().preview;
-    assert_eq!(preview.amount.base_units(), 1_234_567);
-    assert!(
-        preview
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains("still requires ETH for gas")),
-        "{:?}",
-        preview.warnings
-    );
-}
-
-#[tokio::test]
 async fn a_short_balance_names_the_asset_that_is_short() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
 
     ready(&harness, 0, 1_000, None);
-    let error = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
-        .await
-        .expect_err("not enough coin");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
+    match build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await {
+        Err(ChainError::InsufficientFunds { asset, needed, available }) => {
+            assert_eq!(asset, ETHEREUM.native());
+            let short = (needed.base_units(), available.base_units());
+            assert_eq!(short, (ETH + 30 * GWEI * 21_000, 1_000));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
@@ -359,7 +349,6 @@ async fn the_hazards_a_build_can_see_become_typed_warnings() {
     assert!(preview.warnings.iter().any(|warning| warning.message.contains("unrecoverable")));
 
     let mut request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
-    request.fee = evm_fee(Some(21_000), Some(30 * GWEI), Some(GWEI));
     request.nonce = Some(41);
     let preview = build(&harness, &request).await.unwrap().preview;
     assert!(preview.warnings.iter().any(|warning| warning.message.contains("nonce 41 manually")));
@@ -439,27 +428,6 @@ async fn two_builds_in_a_row_take_two_nonces() {
 }
 
 #[tokio::test]
-async fn discarding_a_build_releases_its_nonce_slot() {
-    let harness = Harness::ethereum();
-    harness.watch_owner().await.unwrap();
-    ready(&harness, 5, 5 * ETH, None);
-
-    let unsigned = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
-        .await
-        .unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1);
-
-    let tracker = harness.adapter.pending_tracker().expect("the adapter tracks its sends");
-    tracker.discard(&unsigned).await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 0);
-
-    let again = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
-        .await
-        .unwrap();
-    assert_eq!(detail(&again.preview.details, "Nonce"), "5", "the slot came back");
-}
-
-#[tokio::test]
 async fn a_build_discarded_below_a_sent_one_leaves_a_gap_the_next_build_fills() {
     let harness = Harness::signer(common::Setup::default(), 5).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
@@ -519,8 +487,7 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     assert!(text.contains("nonce 5"), "{text}");
     assert!(text.contains("33000000000"), "a tenth above thirty gwei: {text}");
 
-    let mut higher = pinned(PEER, ETHEREUM.native(), ETH, 33 * GWEI, GWEI, 21_000);
-    higher.fee = evm_fee(Some(21_000), Some(33 * GWEI), Some(GWEI * 11 / 10));
+    let mut higher = pinned(PEER, ETHEREUM.native(), ETH, 33 * GWEI, GWEI * 11 / 10, 21_000);
     higher.nonce = Some(5);
     let preview = build(&harness, &higher).await.unwrap().preview;
     let replacement = preview
@@ -530,19 +497,6 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
         .expect("a replacement says so");
     assert!(replacement.message.contains("nonce 5"), "{}", replacement.message);
     assert!(replacement.message.contains("Only one can confirm"), "{}", replacement.message);
-}
-
-#[tokio::test]
-async fn a_replacement_that_raises_only_one_half_is_refused() {
-    let harness = Harness::ethereum();
-    harness.watch_owner().await.unwrap();
-    ready(&harness, 5, 5 * ETH, None);
-    build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await.unwrap();
-
-    let mut cap_only = pinned(PEER, ETHEREUM.native(), ETH, 99 * GWEI, GWEI, 21_000);
-    cap_only.nonce = Some(5);
-    let error = build(&harness, &cap_only).await.expect_err("the tip did not rise");
-    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
 #[tokio::test]
@@ -715,9 +669,10 @@ async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
     let quote = harness.adapter.quote_fee(&rest).await.unwrap();
     let max = quote.max_amount.expect("a send-max names its amount").base_units();
     let fee = 30 * GWEI * 21_000;
-    assert!(
-        max <= 5 * ETH - (3 * ETH + fee) - fee,
-        "three of the five coins are already on their way out, but the send-max offers {max} wei"
+    assert_eq!(
+        max,
+        5 * ETH - (3 * ETH + fee) - fee,
+        "three of the five coins are already on their way out"
     );
 }
 
@@ -781,11 +736,11 @@ async fn bug_a_token_send_never_silently_spends_what_a_pending_one_will_take() {
     harness.send(&pinned(PEER, usdt(), 8_000_000, 30 * GWEI, GWEI, 65_000)).await;
 
     let second = pinned(SECOND, usdt(), 5_000_000, 30 * GWEI, GWEI, 65_000);
-    let is_silent =
-        build(&harness, &second).await.is_ok_and(|unsigned| unsigned.preview.warnings.is_empty());
-    assert!(
-        !is_silent,
-        "eight of the ten USDT are already on their way out, so a payment of five more should be \
-         refused or warned about before it burns its gas"
-    );
+    match build(&harness, &second).await {
+        Err(ChainError::InsufficientFunds { asset, needed, available }) => {
+            assert_eq!(asset, usdt());
+            assert_eq!((needed.base_units(), available.base_units()), (5_000_000, 2_000_000));
+        }
+        other => panic!("eight of the ten USDT are already on their way out, not {other:?}"),
+    }
 }

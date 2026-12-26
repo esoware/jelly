@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -15,17 +14,9 @@ const TARGET: &str = "jelly::chains::factory";
 ///
 /// The network is never detached. It reaches the engine only through the pin store, which
 /// doesn't hold the database open.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct AdapterFactory {
     network: OnceLock<Arc<Network>>,
-}
-
-impl fmt::Debug for AdapterFactory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdapterFactory")
-            .field("is_attached", &self.network.get().is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 impl AdapterFactory {

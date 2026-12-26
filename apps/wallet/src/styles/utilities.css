@@ -13,10 +13,6 @@
     @apply border border-edge bg-surface shadow-sm;
 }
 
-@utility overlay-lg {
-    @apply border border-edge bg-surface shadow-lg;
-}
-
 @utility app-region-drag {
     app-region: drag;
 }

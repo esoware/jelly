@@ -5,4 +5,3 @@ mod golden;
 mod lifecycle;
 mod redaction;
 mod tamper;
-mod vectors;

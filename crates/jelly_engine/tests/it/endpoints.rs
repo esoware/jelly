@@ -1,9 +1,8 @@
-use jelly_core::{ChainId, CoreError, EndpointHealth, EndpointHealthRecord, EndpointOverride};
+use jelly_core::{ChainId, CoreError, EndpointHealth, EndpointHealthRecord};
 
 use crate::common::harness;
 
 const CHAIN: ChainId = ChainId::Ethereum;
-const URL: &str = "https://rpc.example.com";
 
 fn health(url: &str, score_permille: u16) -> EndpointHealthRecord {
     EndpointHealthRecord {
@@ -17,35 +16,8 @@ fn health(url: &str, score_permille: u16) -> EndpointHealthRecord {
             latency_ms: Some(80),
             last_success_unix_secs: Some(1_700_000_000),
             last_failure_unix_secs: None,
-            last_error: None,
         },
     }
-}
-
-#[tokio::test]
-async fn endpoint_overrides_are_edited_with_no_wallet_open() {
-    let harness = harness().await;
-    harness.engine.add_endpoint(CHAIN, URL.to_owned(), "my node".to_owned()).await.unwrap();
-    harness.engine.set_endpoint_pinned(CHAIN, URL.to_owned(), true).await.unwrap();
-    harness.engine.set_endpoint_enabled(CHAIN, URL.to_owned(), false).await.unwrap();
-
-    assert_eq!(
-        harness.engine.list_endpoints().await.unwrap(),
-        vec![(
-            CHAIN,
-            EndpointOverride {
-                url: URL.to_owned(),
-                display: "my node".to_owned(),
-                is_enabled: false,
-                is_pinned: true,
-            }
-        )]
-    );
-
-    harness.engine.delete_endpoint(CHAIN, URL.to_owned()).await.unwrap();
-    assert!(harness.engine.list_endpoints().await.unwrap().is_empty());
-    let missing = harness.engine.delete_endpoint(CHAIN, URL.to_owned()).await;
-    assert!(matches!(missing, Err(CoreError::NotFound { .. })), "{missing:?}");
 }
 
 #[tokio::test]

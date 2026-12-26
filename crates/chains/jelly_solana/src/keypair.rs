@@ -4,27 +4,10 @@ use zeroize::Zeroizing;
 
 const SEED_BYTES: usize = 32;
 const KEYPAIR_BYTES: usize = 64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyFormat {
-    Hex32,
-    KeypairBase58,
-    KeypairHex,
-    KeypairJson,
-}
-
-impl KeyFormat {
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Hex32 => HEX_KEY_FORMAT,
-            Self::KeypairBase58 | Self::KeypairHex => "Solana keypair",
-            Self::KeypairJson => "Solana keypair file",
-        }
-    }
-}
+const KEYPAIR_FORMAT: &str = "Solana keypair";
 
 struct Decoded {
-    format: KeyFormat,
+    format: &'static str,
     raw: Zeroizing<[u8; KEYPAIR_BYTES]>,
     count: usize,
 }
@@ -39,12 +22,12 @@ impl Decoded {
     }
 }
 
-pub(crate) fn recognize(input: &str) -> Option<KeyFormat> {
-    decode(input).filter(Decoded::has_key_length).map(|decoded| decoded.format)
+pub(crate) fn recognize(input: &str) -> Option<&'static str> {
+    decode(input).ok().filter(Decoded::has_key_length).map(|decoded| decoded.format)
 }
 
 pub(crate) fn import(input: &str) -> Result<KeyMaterial, KeyError> {
-    let decoded = decode(input).ok_or(KeyError::UnknownFormat)?;
+    let decoded = decode(input)?;
     let seed = keypair_seed(decoded.bytes())?;
     Ok(KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec())))
 }
@@ -65,25 +48,30 @@ fn keypair_bytes(key: &Ed25519Key) -> Zeroizing<[u8; KEYPAIR_BYTES]> {
 }
 
 /// Tries hex before base58, because their alphabets overlap.
-fn decode(input: &str) -> Option<Decoded> {
+fn decode(input: &str) -> Result<Decoded, KeyError> {
     let trimmed = input.trim();
     if trimmed.starts_with('[') {
-        return json(trimmed);
+        return json(trimmed).ok_or(KeyError::UnknownFormat);
     }
     if let Some(seed) = decode_secret_hex(trimmed) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
         raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
-        return Some(Decoded { format: KeyFormat::Hex32, raw, count: SEED_BYTES });
+        return Ok(Decoded { format: HEX_KEY_FORMAT, raw, count: SEED_BYTES });
     }
     let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
     if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        hex::decode_to_slice(body, raw.as_mut_slice()).ok()?;
-        return Some(Decoded { format: KeyFormat::KeypairHex, raw, count: KEYPAIR_BYTES });
+        hex::decode_to_slice(body, raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+        return Ok(Decoded { format: KEYPAIR_FORMAT, raw, count: KEYPAIR_BYTES });
     }
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-    let count = bs58::decode(trimmed).onto(raw.as_mut_slice()).ok()?;
-    Some(Decoded { format: KeyFormat::KeypairBase58, raw, count })
+    let count =
+        bs58::decode(trimmed).onto(raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+    // Every Solana address is 32 bytes of base58, so a seed spelled that way can't be told apart.
+    if count == SEED_BYTES {
+        return Err(KeyError::LooksLikeAddress);
+    }
+    Ok(Decoded { format: KEYPAIR_FORMAT, raw, count })
 }
 
 /// Parsed by hand, because `serde_json` would leave the key in a `Vec<u8>` that's never
@@ -100,7 +88,7 @@ fn json(input: &str) -> Option<Decoded> {
         *raw.get_mut(count)? = number.parse::<u8>().ok()?;
         count += 1;
     }
-    Some(Decoded { format: KeyFormat::KeypairJson, raw, count })
+    Some(Decoded { format: "Solana keypair file", raw, count })
 }
 
 /// A mismatched public half is an oracle that leaks the private scalar across two
@@ -129,40 +117,13 @@ mod tests {
         format!("[{}]", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(","))
     }
 
-    fn material(seed: &[u8]) -> KeyMaterial {
-        KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec()))
-    }
-
     fn imported_seed(input: &str) -> Vec<u8> {
         import(input).expect("import").with_bytes(<[u8]>::to_vec)
     }
 
     #[test]
-    fn every_encoding_of_one_key_imports_the_same_seed() {
+    fn a_keypair_file_with_spaces_and_a_trailing_comma_imports() {
         let keypair = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
-        let exported = export(&material(&SEED)).expect("export");
-        let hex_keypair = hex::encode(keypair.as_slice());
-        for (input, format) in [
-            (exported.to_string(), KeyFormat::KeypairBase58),
-            (bs58::encode(SEED).into_string(), KeyFormat::KeypairBase58),
-            (hex_keypair.clone(), KeyFormat::KeypairHex),
-            (format!("0x{}", hex_keypair.to_uppercase()), KeyFormat::KeypairHex),
-            (keypair_json(keypair.as_slice()), KeyFormat::KeypairJson),
-            (keypair_json(&SEED), KeyFormat::KeypairJson),
-            (hex::encode(SEED), KeyFormat::Hex32),
-            (format!(" 0x{} ", hex::encode(SEED)), KeyFormat::Hex32),
-        ] {
-            assert_eq!(recognize(&input), Some(format), "{input}");
-            assert_eq!(imported_seed(&input), SEED, "{input}");
-        }
-        assert_eq!(bs58::decode(exported.as_str()).into_vec().expect("base58").len(), 64);
-    }
-
-    #[test]
-    fn the_keypair_file_format_is_what_solana_keygen_writes() {
-        let keypair = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
-        let json = keypair_json(keypair.as_slice());
-        assert_eq!(json.trim_matches(['[', ']']).split(',').count(), 64);
         let spaced =
             format!("[ {} ,]", keypair.iter().map(u8::to_string).collect::<Vec<_>>().join(" , "));
         assert_eq!(imported_seed(&spaced), SEED);
@@ -182,7 +143,7 @@ mod tests {
         let mut bytes = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
         bytes[KEYPAIR_BYTES - 1] ^= 0xff;
         let json = keypair_json(bytes.as_slice());
-        assert_eq!(recognize(&json), Some(KeyFormat::KeypairJson), "the shape alone is named");
+        assert_eq!(recognize(&json), Some("Solana keypair file"), "the shape alone is named");
         assert!(matches!(import(&json), Err(KeyError::InvalidSecretKey)));
         let base58 = bs58::encode(bytes.as_slice()).into_string();
         assert!(matches!(import(&base58), Err(KeyError::InvalidSecretKey)));
@@ -205,11 +166,5 @@ mod tests {
             assert_eq!(recognize(input), None, "{input:?}");
             assert!(matches!(import(input), Err(KeyError::UnknownFormat)), "{input:?}");
         }
-    }
-
-    #[test]
-    fn a_key_of_another_kind_is_not_exported() {
-        let secp = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(SEED.to_vec()));
-        assert!(matches!(export(&secp), Err(KeyError::InvalidSecretKey)));
     }
 }

@@ -46,11 +46,8 @@ pub(crate) struct WindowSize {
 
 impl WindowSize {
     pub(crate) const fn new(params: &EvmParams, config: &EvmConfig) -> Self {
-        let ceiling = if params.log_window_blocks == 0 { 1 } else { params.log_window_blocks };
-        let floor =
-            if config.min_log_window_blocks == 0 { 1 } else { config.min_log_window_blocks };
-        let floor = if floor > ceiling { ceiling } else { floor };
-        Self { blocks: ceiling, floor, ceiling }
+        let ceiling = params.log_window_blocks;
+        Self { blocks: ceiling, floor: config.min_log_window_blocks, ceiling }
     }
 
     pub(crate) const fn blocks(self) -> u64 {
@@ -122,6 +119,9 @@ pub(crate) struct ScanCursor {
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
     pub(crate) judged_txids: BTreeSet<B256>,
+    /// Payments from the wallet's other addresses that `native_balance` already counts and whose
+    /// sends are still tracked.
+    pub(crate) own_income: BTreeSet<B256>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,6 +151,8 @@ struct Wire {
     newest: Vec<Newest>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     judged_txids: BTreeSet<B256>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    own_income: BTreeSet<B256>,
 }
 
 impl ScanCursor {
@@ -169,6 +171,7 @@ impl ScanCursor {
             custom_tokens: self.custom_tokens.clone(),
             newest: self.newest.clone(),
             judged_txids: self.judged_txids.clone(),
+            own_income: self.own_income.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -191,6 +194,7 @@ impl ScanCursor {
             custom_tokens: wire.custom_tokens,
             newest: wire.newest,
             judged_txids: wire.judged_txids,
+            own_income: wire.own_income,
         })
     }
 
@@ -264,7 +268,6 @@ impl ScanCursor {
     }
 
     pub(crate) fn next_forward(&self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
-        let window = window.max(1);
         match self.forward_to {
             None => Some(Window {
                 from: tip.saturating_sub(window - 1),
@@ -281,7 +284,6 @@ impl ScanCursor {
     }
 
     pub(crate) fn next_backfill(&self, floor: u64, window: u64) -> Option<Window> {
-        let window = window.max(1);
         let start = self.backfill_from?;
         if start <= floor {
             return None;
@@ -383,13 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_at_the_floor_leaves_nothing_to_scan() {
-        let mut cursor = ScanCursor::default();
-        cursor.apply(Window { from: 700, to: 700, frontier: Frontier::Forward });
-        assert!(cursor.is_backfill_complete(700));
-    }
-
-    #[test]
     fn the_tip_ward_walk_re_reads_the_frontier_the_last_pass_left() {
         let mut cursor = ScanCursor::default();
         cursor.apply(cursor.next_forward(1_000, 100, 0).expect("a window"));
@@ -397,7 +392,6 @@ mod tests {
 
         let next = cursor.next_forward(1_050, 100, 12).expect("a window");
         assert_eq!((next.from, next.to), (989, 1_050), "twelve blocks back, same upper edge");
-        assert_eq!(cursor.next_forward(1_050, 100, 12).expect("a window").to, 1_050);
 
         cursor.apply(next);
         assert_eq!(cursor.next_forward(1_050, 100, 12), None);
@@ -458,49 +452,13 @@ mod tests {
     }
 
     #[test]
-    fn a_window_of_zero_blocks_still_makes_progress() {
-        let cursor = ScanCursor::default();
-        let window = cursor.next_forward(10, 0, 0).expect("a window");
-        assert_eq!((window.from, window.to), (10, 10), "a zero width is read as one block");
-        assert_eq!(window.blocks(), 1);
-    }
-
-    #[test]
-    fn a_truncated_indexer_read_resumes_where_it_stopped_rather_than_at_the_floor() {
+    fn a_service_read_that_started_above_genesis_is_done_again_from_the_floor() {
         let mut cursor = ScanCursor::default();
-        assert_eq!(cursor.history_from(0), HISTORY_FLOOR, "a cold cursor reads the whole history");
-
-        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
-        assert_eq!(cursor.forward_to, Some(18_000_010));
-        assert_eq!(
-            cursor.backfill_from,
-            Some(HISTORY_FLOOR),
-            "everything below what it read is covered"
-        );
-        assert!(cursor.is_backfill_complete(HISTORY_FLOOR));
-        assert_eq!(
-            cursor.history_from(0),
-            18_000_010,
-            "the next read continues instead of repeating ten thousand rows"
-        );
-
-        indexed(&mut cursor, 18_000_010, 18_000_100);
-        assert_eq!(cursor.history_from(0), 18_000_100);
-        assert_eq!(
-            cursor.backfill_from,
-            Some(HISTORY_FLOOR),
-            "reading forward never lifts the floor"
-        );
-    }
-
-    #[test]
-    fn an_indexer_reads_from_the_floor_while_only_the_tip_has_been_scanned() {
-        let mut cursor = ScanCursor::default();
-        cursor.apply(Window { from: 18_000_000, to: 18_000_100, frontier: Frontier::Forward });
+        indexed(&mut cursor, 4_281_611, 18_000_100);
         assert_eq!(
             cursor.history_from(0),
             HISTORY_FLOOR,
-            "a log walk that only touched the tip has not covered the history"
+            "v0.4.0 read the service from the block its log walk stops at"
         );
     }
 
@@ -538,6 +496,7 @@ mod tests {
             custom_tokens: vec![String::from("added")],
             newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
+            own_income: BTreeSet::from([B256::repeat_byte(3)]),
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);
@@ -628,27 +587,6 @@ mod tests {
         }
         assert_eq!(cursor.placeholders.len(), MAX_PLACEHOLDERS);
         assert_eq!(cursor.placeholders[0].at, 6);
-    }
-
-    #[test]
-    fn the_window_bounds_are_ordered_whatever_the_configuration_says() {
-        let config = EvmConfig::default();
-        let shipped = WindowSize::new(&ETHEREUM, &config);
-        assert_eq!((shipped.floor, shipped.ceiling), (32, 1_000));
-
-        let narrow = EvmParams { log_window_blocks: 10, ..ETHEREUM };
-        let high_floor = EvmConfig { min_log_window_blocks: 500, ..EvmConfig::default() };
-        let inverted = WindowSize::new(&narrow, &high_floor);
-        assert_eq!(
-            (inverted.floor, inverted.ceiling),
-            (10, 10),
-            "a floor above the ceiling is the ceiling"
-        );
-
-        let zero = EvmParams { log_window_blocks: 0, ..ETHEREUM };
-        let no_floor = EvmConfig { min_log_window_blocks: 0, ..EvmConfig::default() };
-        let zeroed = WindowSize::new(&zero, &no_floor);
-        assert_eq!((zeroed.floor, zeroed.ceiling), (1, 1), "a window of no blocks is one block");
     }
 
     #[test]

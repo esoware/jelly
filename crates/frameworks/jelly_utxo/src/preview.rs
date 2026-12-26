@@ -1,5 +1,7 @@
-use bitcoin::{OutPoint, Script, Txid};
-use jelly_core::{Amount, AssetId, FeeRate, TxDetail, TxPreview, TxWarning, TxWarningKind};
+use bitcoin::{Script, Txid};
+use jelly_core::{
+    Amount, AssetId, FeeRate, ScriptKind, TxDetail, TxPreview, TxWarning, TxWarningKind,
+};
 
 use crate::error::UtxoError;
 use crate::fee::rate_for;
@@ -7,7 +9,6 @@ use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
 use crate::select::LeftOut;
 use crate::utxo::value_of;
-use crate::weight::vsize;
 
 const HIGH_RATE_MULTIPLE: u64 = 20;
 /// A rate just under the slow rate still confirms.
@@ -15,18 +16,10 @@ const LOW_RATE_DIVISOR: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewQuote {
-    pub(crate) relay_floor: FeeRate,
     pub(crate) fast: FeeRate,
     pub(crate) slow_market: FeeRate,
     pub(crate) evicted: usize,
     pub(crate) left_out: LeftOut,
-}
-
-#[derive(Debug, Clone)]
-struct PreviewInput {
-    outpoint: OutPoint,
-    value: Amount,
-    address: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,10 +32,8 @@ struct PreviewOutput<'a> {
 
 #[derive(Debug, Clone)]
 struct DecodedTx<'a> {
-    inputs: Vec<PreviewInput>,
     outputs: Vec<PreviewOutput<'a>>,
     paid: Amount,
-    fee: Amount,
     vsize: u64,
     rate: FeeRate,
 }
@@ -52,16 +43,6 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
     let change_script_pubkey = params.script_pubkey(&intent.sources[0])?;
     let recipient_script_pubkey = params.script_pubkey(&intent.to)?;
     let tx = payload.unsigned_tx();
-
-    let inputs: Vec<PreviewInput> = payload
-        .inputs()
-        .iter()
-        .map(|input| PreviewInput {
-            outpoint: input.outpoint,
-            value: input.value,
-            address: params.address_of(input.script.script_pubkey()),
-        })
-        .collect();
 
     // A child only pays for its parent, so everything it pays back is change.
     let recipient_index = if intent.pays_for.is_some() {
@@ -91,11 +72,9 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
     let weight = payload.predicted_weight();
 
     Ok(DecodedTx {
-        inputs,
         outputs,
         paid,
-        fee: payload.fee(),
-        vsize: vsize(weight),
+        vsize: weight.to_vbytes_ceil(),
         rate: rate_for(payload.fee(), weight),
     })
 }
@@ -172,7 +151,7 @@ fn warnings(
 
     for note in params.address_notes {
         if intent.to.starts_with(note.prefix) {
-            warnings.push(TxWarning::new(note.kind, note.message));
+            warnings.push(TxWarning::new(TxWarningKind::AmbiguousAddress, note.message));
         }
     }
 
@@ -226,7 +205,7 @@ pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
     TxWarning::new(
         TxWarningKind::Replacement,
         format!(
-            "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one of the two can confirm."
+            "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one payment can go through."
         ),
     )
 }
@@ -241,26 +220,17 @@ pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarnin
     )
 }
 
-/// A child's own rate is high by design, so only the relay floor applies to one.
+/// A child's own rate is high by design.
 fn rate_warning(
     params: &UtxoParams,
     decoded: &DecodedTx<'_>,
     quote: PreviewQuote,
     is_child: bool,
 ) -> Option<TxWarning> {
-    let rate = params.format_rate(decoded.rate);
-    if decoded.rate < quote.relay_floor {
-        return Some(TxWarning::new(
-            TxWarningKind::Other,
-            format!(
-                "The {rate} fee rate is below the {} network minimum. Most nodes will reject it.",
-                params.format_rate(quote.relay_floor)
-            ),
-        ));
-    }
     if is_child {
         return None;
     }
+    let rate = params.format_rate(decoded.rate);
     if decoded.rate.sat_per_kwu() < quote.slow_market.sat_per_kwu() / LOW_RATE_DIVISOR {
         return Some(TxWarning::new(
             TxWarningKind::Other,
@@ -296,10 +266,11 @@ fn flatten(
     if let Some(parent) = intent.pays_for {
         details.push(TxDetail::new("Pays for", parent.to_string()));
     }
-    details.push(TxDetail::new("Inputs", decoded.inputs.len().to_string()));
-    for (index, input) in decoded.inputs.iter().enumerate() {
-        let from =
-            input.address.as_deref().map_or_else(String::new, |address| format!(" from {address}"));
+    details.push(TxDetail::new("Inputs", payload.inputs().len().to_string()));
+    for (index, input) in payload.inputs().iter().enumerate() {
+        let from = params
+            .address_of(input.script.script_pubkey())
+            .map_or_else(String::new, |address| format!(" from {address}"));
         details.push(TxDetail::new(
             format!("Input {index}"),
             format!("{} - {}{from}", input.outpoint, params.chain.format_amount(input.value)),
@@ -314,9 +285,9 @@ fn flatten(
             format!("{} to {to}{note}", params.chain.format_amount(output.value)),
         ));
     }
-    details.push(TxDetail::new("Fee", params.chain.format_amount(decoded.fee)));
+    details.push(TxDetail::new("Fee", params.chain.format_amount(payload.fee())));
     details.push(TxDetail::new("Fee rate", params.format_rate(decoded.rate)));
-    if params.has_segwit {
+    if params.script_kinds.contains(&ScriptKind::P2wpkh) {
         details.push(TxDetail::new("Virtual size", format!("{} vB", decoded.vsize)));
     } else {
         details.push(TxDetail::new("Size", format!("{} bytes", decoded.vsize)));
@@ -332,7 +303,7 @@ fn flatten(
         to: intent.to.clone(),
         destination_tag: None,
         amount: decoded.paid,
-        fee: decoded.fee,
+        fee: payload.fee(),
         rent: None,
         details,
         warnings,
@@ -341,9 +312,6 @@ fn flatten(
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::base58;
-    use jelly_core::ScriptKind;
-
     use super::*;
     use crate::build::build_tx;
     use crate::fee::change_floor;
@@ -351,7 +319,7 @@ mod tests {
         FLOOR_QUOTE, ONE_PER_VB, TEN_PER_VB, bitcoin_cash_scene, bitcoin_scene, incoming,
         litecoin_scene,
     };
-    use crate::test_util::{TIP, test_key, units};
+    use crate::test_util::{test_key, units};
     use crate::utxo::sum;
 
     fn kinds(warnings: &[TxWarning]) -> Vec<TxWarningKind> {
@@ -372,9 +340,9 @@ mod tests {
         assert_eq!(payment.address.as_deref(), Some(scene.theirs.address()));
         assert_eq!(change.address.as_deref(), Some(scene.ours.address()));
         assert_eq!(decoded.paid, units(50_000));
-        let input_total = sum(decoded.inputs.iter().map(|input| input.value));
+        let input_total = sum(built.payload.inputs().iter().map(|input| input.value));
         let output_total = sum(decoded.outputs.iter().map(|output| output.value));
-        assert_eq!(input_total, sum([output_total, decoded.fee]));
+        assert_eq!(input_total, sum([output_total, built.payload.fee()]));
     }
 
     #[test]
@@ -398,19 +366,11 @@ mod tests {
         let built = scene.build(Some(50_000), TEN_PER_VB, &scene.coins(&[200_000])).unwrap();
         let decoded = decode(&scene.params, &built.payload).unwrap();
         let weight = built.payload.predicted_weight();
-        let tx = built.payload.unsigned_tx();
 
-        assert_eq!(weight, built.selection.weight);
         assert_eq!(decoded.vsize, 141);
-        assert_eq!(decoded.fee, built.selection.fee);
-        assert_eq!(decoded.rate, rate_for(decoded.fee, weight));
+        assert_eq!(built.payload.fee(), units(1_410));
+        assert_eq!(decoded.rate, rate_for(built.payload.fee(), weight));
         assert!(decoded.rate >= TEN_PER_VB, "{:?} must not undershoot", decoded.rate);
-        assert!(tx.input.iter().any(|txin| txin.sequence.is_rbf()));
-        assert_eq!(tx.lock_time.to_consensus_u32(), TIP);
-        assert_eq!(
-            tx.input.iter().map(|txin| txin.sequence).collect::<Vec<_>>(),
-            vec![scene.params.replacement.input_sequence()]
-        );
     }
 
     #[test]
@@ -420,7 +380,7 @@ mod tests {
         coins.push(incoming(&scene.ours, 1, 300_000));
 
         let built = scene.build(None, ONE_PER_VB, &coins).unwrap();
-        let left_out = built.selection.left_out;
+        let left_out = built.left_out;
         let quote = PreviewQuote { left_out, ..FLOOR_QUOTE };
         let rendered = preview(&scene.params, &built.payload, quote).unwrap();
 
@@ -440,7 +400,7 @@ mod tests {
             scene.params.chain.format_amount(left_out.overflow)
         );
         assert!(messages.contains(&overflow.as_str()), "{messages:?}");
-        assert_eq!(built.selection.inputs.len() + left_out.overflow_count, 1_600);
+        assert_eq!(built.payload.inputs().len() + left_out.overflow_count, 1_600);
     }
 
     #[test]
@@ -448,9 +408,11 @@ mod tests {
         for scene in [bitcoin_scene(), litecoin_scene()] {
             let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
             let decoded = decode(&scene.params, &built.payload).unwrap();
-            assert!(decoded.inputs.iter().all(|input| input.address.is_some()));
             assert!(decoded.outputs.iter().all(|output| output.address.is_some()));
-            assert_eq!(decoded.inputs[0].address.as_deref(), Some(scene.ours.address()));
+            let rendered = preview(&scene.params, &built.payload, FLOOR_QUOTE).unwrap();
+            let input = rendered.details.iter().find(|detail| detail.label == "Input 0").unwrap();
+            let from = format!(" from {}", scene.ours.address());
+            assert!(input.value.ends_with(&from), "{input:?}");
         }
     }
 
@@ -479,7 +441,7 @@ mod tests {
         let built = scene
             .build(Some(50_000), ONE_PER_VB, &scene.coins(&[50_000 + 110 + leftover]))
             .unwrap();
-        assert_eq!(built.selection.donated, units(leftover));
+        assert_eq!(built.payload.intent().donated, units(leftover));
 
         let rendered = preview(&scene.params, &built.payload, FLOOR_QUOTE).unwrap();
         assert!(
@@ -492,42 +454,6 @@ mod tests {
             "{:?}",
             rendered.details
         );
-    }
-
-    #[test]
-    fn litecoins_bitcoin_shaped_legacy_address_is_flagged_and_bitcoins_is_not() {
-        let ltc = litecoin_scene();
-        let wrapped = test_key(&ltc.params, ScriptKind::P2shP2wpkh, 5);
-        // Litecoin derives P2SH under its own version byte, so the legacy `3...` form
-        // has to be built by hand.
-        let legacy = {
-            let mut payload = vec![0x05u8];
-            payload.extend_from_slice(&wrapped.script().script_pubkey().as_bytes()[2..22]);
-            base58::encode_check(&payload)
-        };
-        assert!(legacy.starts_with('3'), "{legacy}");
-
-        let legacy_script = ltc.params.script_pubkey(&legacy).unwrap();
-        let coins = ltc.coins(&[500_000]);
-        let mut request = ltc.request(Some(50_000), ONE_PER_VB, &coins);
-        request.to = &legacy;
-        request.to_script = &legacy_script;
-        let built = build_tx(&ltc.params, &request).unwrap();
-        let rendered = preview(&ltc.params, &built.payload, FLOOR_QUOTE).unwrap();
-        assert!(
-            kinds(&rendered.warnings).contains(&TxWarningKind::AmbiguousAddress),
-            "{:?}",
-            rendered.warnings
-        );
-
-        let btc = bitcoin_scene();
-        let coins = btc.coins(&[500_000]);
-        let mut request = btc.request(Some(50_000), ONE_PER_VB, &coins);
-        request.to = &legacy;
-        request.to_script = &legacy_script;
-        let built = build_tx(&btc.params, &request).unwrap();
-        let rendered = preview(&btc.params, &built.payload, FLOOR_QUOTE).unwrap();
-        assert!(!kinds(&rendered.warnings).contains(&TxWarningKind::AmbiguousAddress));
     }
 
     #[test]
@@ -589,45 +515,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_below_the_relay_floor_is_flagged_as_unrelayable() {
-        let scene = bitcoin_scene();
-        let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let raised = PreviewQuote {
-            relay_floor: TEN_PER_VB,
-            fast: TEN_PER_VB,
-            slow_market: TEN_PER_VB,
-            ..FLOOR_QUOTE
-        };
-        let rendered = preview(&scene.params, &built.payload, raised).unwrap();
-        assert!(
-            rendered.warnings.iter().any(|warning| warning.message.contains("network minimum")),
-            "{:?}",
-            rendered.warnings
-        );
-        assert!(
-            !kinds(&rendered.warnings).contains(&TxWarningKind::HighFee),
-            "an unrelayably low fee is not a high one: {:?}",
-            rendered.warnings
-        );
-    }
-
-    #[test]
     fn a_rate_warning_counts_in_the_chains_own_unit() {
         let scene = litecoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
-        let raised = PreviewQuote {
-            relay_floor: TEN_PER_VB,
-            fast: TEN_PER_VB,
-            slow_market: TEN_PER_VB,
-            ..FLOOR_QUOTE
-        };
+        let raised = PreviewQuote { fast: TEN_PER_VB, slow_market: TEN_PER_VB, ..FLOOR_QUOTE };
         let rendered = preview(&scene.params, &built.payload, raised).unwrap();
         let warning = rendered
             .warnings
             .iter()
-            .find(|warning| warning.message.contains("network minimum"))
-            .expect("the rate is below the floor");
-        assert!(warning.message.contains("below the 10 lit/vB network minimum"), "{warning:?}");
+            .find(|warning| warning.message.contains("under half"))
+            .expect("the rate is under half the slow rate");
+        assert!(warning.message.contains("slow rate of 10 lit/vB"), "{warning:?}");
         assert!(!warning.message.contains("sat/vB"), "{warning:?}");
     }
 
@@ -642,7 +540,7 @@ mod tests {
         assert_eq!(rendered.from, [scene.ours.address()]);
         assert_eq!(rendered.to, scene.theirs.address());
         assert_eq!(rendered.amount, units(50_000));
-        assert_eq!(rendered.fee, built.selection.fee);
+        assert_eq!(rendered.fee, units(141));
 
         let labels: Vec<&str> =
             rendered.details.iter().map(|detail| detail.label.as_str()).collect();
@@ -670,15 +568,5 @@ mod tests {
         request.to = stranger.address();
         let built = build_tx(&scene.params, &request).unwrap();
         assert!(matches!(decode(&scene.params, &built.payload), Err(UtxoError::RecipientNotFound)));
-    }
-
-    #[test]
-    fn a_send_max_previews_the_whole_balance_less_the_fee() {
-        let scene = bitcoin_scene();
-        let built = scene.build(None, ONE_PER_VB, &scene.coins(&[70_000, 30_000])).unwrap();
-        let rendered = preview(&scene.params, &built.payload, FLOOR_QUOTE).unwrap();
-        assert_eq!(rendered.amount.checked_add(rendered.fee), Some(units(100_000)));
-        assert_eq!(rendered.amount, built.selection.recipient_value);
-        assert!(rendered.amount > Amount::ZERO);
     }
 }

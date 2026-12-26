@@ -73,7 +73,6 @@ impl Cursor {
         for record in cursor.unverified.values_mut() {
             record.height = None;
         }
-        cursor.own.clear();
         cursor.version = SCAN_VERSION;
         Ok(cursor)
     }
@@ -128,8 +127,7 @@ mod tests {
             "records":{"mined":{"txid":"mined","direction":"outgoing","amount_zat":0,"fee_zat":3,
                 "counterparty":null,"height":1,"timestamp":null}},
             "unverified":{"orphaned":{"txid":"orphaned","direction":"incoming","amount_zat":5,
-                "fee_zat":null,"counterparty":null,"height":1,"timestamp":null}},
-            "own":["the address a stranger helped to pay"]});
+                "fee_zat":null,"counterparty":null,"height":1,"timestamp":null}}});
         let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
         assert!(cursor.own.is_empty(), "which no wallet matches");
         assert_eq!(cursor.records["mined"].height, Some(1));

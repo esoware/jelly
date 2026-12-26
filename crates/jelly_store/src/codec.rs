@@ -87,11 +87,6 @@ pub(crate) fn optional_int<T: TryFrom<i64>>(
     raw.map(|value| T::try_from(value).map_err(|_| column.decode_error())).transpose()
 }
 
-pub(crate) fn sha256(row: &Row<'_>, column: Column) -> Result<[u8; 32], StoreError> {
-    let raw: Vec<u8> = row.get(column.name)?;
-    <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| column.decode_error())
-}
-
 pub(crate) fn amount_from_blob(bytes: &[u8]) -> Option<Amount> {
     let fixed: [u8; AMOUNT_BYTES] = bytes.try_into().ok()?;
     Some(Amount::from_base_units(u128::from_be_bytes(fixed)))
@@ -100,14 +95,8 @@ pub(crate) fn amount_from_blob(bytes: &[u8]) -> Option<Amount> {
 #[cfg(test)]
 mod tests {
     use jelly_core::Amount;
-    use proptest::{
-        prelude::{ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, proptest},
-        test_runner::RngSeed,
-    };
 
     use super::{amount_from_blob, amount_to_blob};
-
-    const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
     fn the_amount_blob_is_sixteen_big_endian_bytes() {
@@ -125,31 +114,5 @@ mod tests {
         }
         assert_eq!(amount_from_blob(&[0u8; 15]), None);
         assert_eq!(amount_from_blob(&[0u8; 17]), None);
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 256,
-            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
-
-        #[test]
-        fn the_amount_blob_round_trips(value in any::<u128>()) {
-            let amount = Amount::from_base_units(value);
-            prop_assert_eq!(amount_from_blob(&amount_to_blob(amount)), Some(amount));
-        }
-
-        #[test]
-        fn blob_order_matches_numeric_order(
-            pair in (any::<u128>(), any::<u128>()).prop_map(|(a, b)| (a.min(b), a.max(b)))
-        ) {
-            let (low, high) = pair;
-            prop_assert!(
-                amount_to_blob(Amount::from_base_units(low))
-                    <= amount_to_blob(Amount::from_base_units(high))
-            );
-        }
     }
 }

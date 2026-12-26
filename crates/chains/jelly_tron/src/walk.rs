@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use jelly_core::{Deadline, EventSink, TxId, TxRecordBuilder, WalletEvent};
+use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
 use crate::config::CHAIN;
@@ -142,7 +143,7 @@ impl AddressWalk<'_> {
         let mut oldest_millis = None;
         let mut is_caught_up = false;
         let mut has_ended = false;
-        for _ in 0..self.inputs.config.forward_budget() {
+        for _ in 0..self.inputs.config.forward_pages {
             let page = match self.read_page(stream, position.as_ref(), Some(&*cursor)).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -469,9 +470,9 @@ impl AddressWalk<'_> {
         is_forward: bool,
     ) -> Result<(), TronError> {
         let tip = self.head.block;
-        let height = match row.height() {
+        let height = match row.height().or_else(|| self.heights.get(row.txid()).copied()) {
             Some(height) => Some(height),
-            None => self.height_of(stream, row, is_forward).await?,
+            None => self.receipt(stream, row, is_forward).await?.height(),
         };
         if height.is_none() {
             self.unplaced_txids.insert(row.txid().to_owned());
@@ -497,18 +498,6 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    async fn height_of<T: Recorded + Sync>(
-        &mut self,
-        stream: Stream,
-        row: &T,
-        is_forward: bool,
-    ) -> Result<Option<u64>, TronError> {
-        if let Some(height) = self.heights.get(row.txid()) {
-            return Ok(Some(*height));
-        }
-        Ok(self.receipt(stream, row, is_forward).await?.height())
-    }
-
     async fn receipt<T: Recorded + Sync>(
         &mut self,
         stream: Stream,
@@ -520,9 +509,18 @@ impl AddressWalk<'_> {
             return Ok(known.clone());
         }
         self.ensure_time()?;
+        let PassInputs { client, clock, .. } = self.inputs;
         // A backfill never comes back to a row, so it asks every endpoint.
         let mined_millis = row.timestamp_millis().filter(|_| is_forward);
-        let receipt = self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row;
+        let receipt = match client.receipt(row.txid(), mined_millis, self.head).await {
+            // The sender's history names the block without the logs.
+            Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
+                let mined_millis = row.timestamp_millis().ok_or(error)?;
+                let sent = client.parent(row.txid(), mined_millis, self.deadline, clock).await?;
+                TransactionInfo::without_logs(sent.as_ref().and_then(Recorded::height))
+            }
+            other => other?.row,
+        };
         if receipt.height().is_some_and(|height| self.head.block.has_settled(height)) {
             let lookups = self.gate.lookups.entry(stream).or_default();
             lookups.receipts.insert(row.txid().to_owned(), receipt.clone());

@@ -68,13 +68,10 @@ impl NowBlock {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Account {
-    #[serde(default)]
     address: Option<String>,
     #[serde(default)]
     balance: u64,
-    #[serde(default)]
     create_time: Option<i64>,
-    #[serde(default)]
     owner_permission: Option<Permission>,
 }
 
@@ -147,7 +144,6 @@ impl Resources {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct SmartContract {
-    #[serde(default)]
     origin_address: Option<String>,
     #[serde(default)]
     consume_user_resource_percent: u64,
@@ -185,7 +181,6 @@ pub(crate) struct ChainParameters {
 #[derive(Debug, Clone, Deserialize)]
 struct ChainParameter {
     key: String,
-    #[serde(default)]
     value: Option<i64>,
 }
 
@@ -212,7 +207,6 @@ pub(crate) struct ConstantCall {
 struct CallResult {
     #[serde(default)]
     result: bool,
-    #[serde(default)]
     message: Option<String>,
 }
 
@@ -317,11 +311,14 @@ pub(crate) struct EventLog {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Receipt {
-    #[serde(default)]
     result: Option<String>,
 }
 
 impl TransactionInfo {
+    pub(crate) fn without_logs(block_number: Option<u64>) -> Self {
+        Self { block_number, ..Self::default() }
+    }
+
     pub(crate) const fn height(&self) -> Option<u64> {
         self.block_number
     }

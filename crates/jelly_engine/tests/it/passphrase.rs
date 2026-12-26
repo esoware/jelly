@@ -1,7 +1,6 @@
-use jelly_core::{ChainId, CoreError, PassphrasePolicy, PhraseLength, SecretText, WalletColor};
-use jelly_engine::{PassphraseInput, WalletRecord};
+use jelly_core::{ChainId, CoreError, PassphrasePolicy, SecretText, WalletColor};
 
-use crate::common::{Harness, PASSWORD, harness, prompt, secret, stored};
+use crate::common::{PASSWORD, harness, prompt, secret, stored};
 
 const PASSPHRASE: &str = "eleven marmots";
 
@@ -14,25 +13,10 @@ fn a_passphrase_input_never_prints_its_value() {
     }
 }
 
-async fn seed_with(harness: &Harness, passphrase: PassphraseInput) -> WalletRecord {
-    let created = harness
-        .engine
-        .create_seed_wallet(
-            "passphrased",
-            WalletColor::default(),
-            secret(PASSWORD),
-            PhraseLength::Twelve,
-            passphrase,
-        )
-        .await
-        .expect("the wallet is created");
-    created.wallet
-}
-
 #[tokio::test]
 async fn a_prompted_passphrase_is_checked_against_the_verifier() {
     let harness = harness().await;
-    let wallet = seed_with(&harness, prompt(PASSPHRASE)).await;
+    let wallet = harness.seed_wallet_with("passphrased", prompt(PASSPHRASE)).await.wallet;
     assert_eq!(wallet.passphrase_policy, PassphrasePolicy::Prompt);
     harness.engine.lock_wallet().await;
 
@@ -67,7 +51,7 @@ async fn a_prompted_passphrase_is_checked_against_the_verifier() {
 #[tokio::test]
 async fn a_prompted_passphrase_is_checked_against_a_stored_address() {
     let harness = harness().await;
-    let wallet = seed_with(&harness, prompt(PASSPHRASE)).await;
+    let wallet = harness.seed_wallet_with("passphrased", prompt(PASSPHRASE)).await.wallet;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.lock_wallet().await;
 
@@ -93,7 +77,7 @@ async fn a_prompted_passphrase_is_checked_against_a_stored_address() {
 #[tokio::test]
 async fn a_stored_passphrase_needs_no_prompt() {
     let harness = harness().await;
-    let wallet = seed_with(&harness, stored(PASSPHRASE)).await;
+    let wallet = harness.seed_wallet_with("passphrased", stored(PASSPHRASE)).await.wallet;
     assert_eq!(wallet.passphrase_policy, PassphrasePolicy::Stored);
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.lock_wallet().await;

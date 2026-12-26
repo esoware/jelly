@@ -142,7 +142,7 @@ function compareStacking(lower: Stacked, upper: Stacked): number {
 
 function paint(): void {
     const app = document.querySelector<HTMLElement>(APP_SELECTOR)
-    if (surfaces.size === 0 || app === null) {
+    if (app === null) {
         return
     }
     const stack = [...surfaces]
@@ -181,9 +181,6 @@ export function frost(surface: HTMLDivElement): () => void {
         if (surfaces.size === 0) {
             cancelAnimationFrame(frame)
             frame = 0
-            for (const layer of cuts.keys()) {
-                release(layer)
-            }
         }
     }
 }

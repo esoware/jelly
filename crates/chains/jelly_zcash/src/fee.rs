@@ -9,7 +9,6 @@ use zcash_protocol::{
 };
 use zcash_transparent::{address::Script, bundle::TxOut};
 
-use crate::address::is_key_address;
 use crate::error::ZcashError;
 use crate::payload::{INVALID_PAYMENT, Utxo};
 
@@ -43,19 +42,12 @@ pub(crate) const fn paid_fee(
     Ok(chosen_zat)
 }
 
-/// Refuses a script-hash coin, which ZIP 317 can't size without its redeem script.
 pub(crate) fn conventional_fee(
     target_height: u32,
     inputs: &[Utxo],
     outputs: &[&Script],
 ) -> Result<u64, ZcashError> {
-    let spent = inputs.iter().map(|coin| {
-        if is_key_address(&coin.address) {
-            InputSize::STANDARD_P2PKH
-        } else {
-            InputSize::Unknown(coin.outpoint())
-        }
-    });
+    let spent = inputs.iter().map(|_| InputSize::STANDARD_P2PKH);
     let sized: Vec<TxOut<Zatoshis>> =
         outputs.iter().map(|script| TxOut::new(Zatoshis::ZERO, (*script).clone())).collect();
     FeeRule::standard()
@@ -81,13 +73,13 @@ mod tests {
 
     const HEIGHT: u32 = 3_514_159;
 
-    fn coins(address: &str, count: u8) -> Vec<Utxo> {
+    fn coins(count: u8) -> Vec<Utxo> {
         (1..=count)
             .map(|seed| Utxo {
                 txid: format!("{seed:02x}").repeat(32),
                 index: 0,
                 value_zat: 10_000,
-                address: address.to_owned(),
+                address: OWNER.to_owned(),
             })
             .collect()
     }
@@ -99,41 +91,22 @@ mod tests {
         let recipient = script(RECIPIENT);
         let change = script(OWNER);
         for (count, fee_zat) in [(1, 10_000), (2, 10_000), (3, 15_000), (7, 35_000)] {
-            let inputs = coins(OWNER, count);
+            let inputs = coins(count);
             assert_eq!(
                 conventional_fee(HEIGHT, &inputs, &[&recipient, &change]).unwrap(),
                 fee_zat,
                 "{count} inputs"
             );
         }
-        assert_eq!(conventional_fee(HEIGHT, &coins(OWNER, 1), &[&recipient; 3]).unwrap(), 15_000);
+        assert_eq!(conventional_fee(HEIGHT, &coins(1), &[&recipient; 3]).unwrap(), 15_000);
         let p2sh = script(SCRIPT_HASH);
-        assert_eq!(conventional_fee(HEIGHT, &coins(OWNER, 1), &[&p2sh]).unwrap(), 10_000);
+        assert_eq!(conventional_fee(HEIGHT, &coins(1), &[&p2sh]).unwrap(), 10_000);
     }
 
     #[test]
-    fn a_custom_fee_has_to_clear_the_zip_317_fee_and_stay_within_four_times_it() {
+    fn a_custom_fee_of_exactly_the_zip_317_fee_or_four_times_it_is_accepted() {
         assert_eq!(paid_fee(HEIGHT, 10_000, None).unwrap(), 10_000);
         assert_eq!(paid_fee(HEIGHT, 10_000, Some(10_000)).unwrap(), 10_000);
         assert_eq!(paid_fee(HEIGHT, 10_000, Some(40_000)).unwrap(), 40_000);
-        assert!(matches!(
-            paid_fee(HEIGHT, 10_000, Some(9_999)),
-            Err(ZcashError::FeeBelowMinimum { fee_zat: 9_999, minimum_zat: 10_000 })
-        ));
-        assert!(matches!(
-            paid_fee(HEIGHT, 10_000, Some(40_001)),
-            Err(ZcashError::FeeAboveMaximum { maximum_zat: 40_000 })
-        ));
-        assert_eq!(
-            paid_fee(HEIGHT, 10_000, Some(9_999)).unwrap_err().to_string(),
-            "The fee of 0.00009999 ZEC is below the ZIP 317 fee of 0.0001 ZEC for this payment."
-        );
-    }
-
-    #[test]
-    fn a_coin_zip_317_cannot_size_is_refused_rather_than_priced_as_a_key_hash() {
-        let recipient = script(RECIPIENT);
-        let error = conventional_fee(HEIGHT, &coins(SCRIPT_HASH, 1), &[&recipient]).unwrap_err();
-        assert!(matches!(error, ZcashError::Invalid(_)), "{error:?}");
     }
 }

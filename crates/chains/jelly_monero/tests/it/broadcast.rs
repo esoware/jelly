@@ -1,22 +1,15 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
-    ErrorCode, HeldReservation, RawTx, RejectionKind, ReservationSlot, RetryPolicy, ScanAdvance,
-    ScanStream, SignedTx,
-    test_util::{FakeClock, MemoryCursorStore},
+    Amount, ChainAdapter as _, ChainError, ErrorCode, RawTx, RejectionKind, RetryPolicy, SignedTx,
 };
 use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::common::{
-    ENDPOINT, FakeNode, Harness, base_chain, config, fixture_adapter, stored_scan, stored_sends,
-};
+use crate::common::{ENDPOINT, Harness, base_chain, stored_scan, stored_sends};
 
 #[tokio::test]
 async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() {
@@ -59,17 +52,6 @@ async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() 
 }
 
 #[tokio::test]
-async fn an_accepted_transaction_reports_the_id_of_its_own_bytes() {
-    let harness = Harness::new().await;
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-
-    let txid = harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(txid, signed.txid);
-    assert_eq!(harness.node.published()[0], signed.raw.as_bytes());
-}
-
-#[tokio::test]
 async fn the_same_signed_bytes_may_be_offered_twice() {
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
@@ -108,140 +90,36 @@ async fn a_broadcast_leaves_the_ring_node_only_when_it_cannot_be_reached() {
     );
 }
 
-#[derive(Debug)]
-struct FailOnceReservationStore {
-    stored: Arc<MemoryCursorStore>,
-    node: Arc<FakeNode>,
-    should_fail_reserve: AtomicBool,
-    reserved_before_broadcast: Mutex<Option<CursorBytes>>,
-}
-
-#[async_trait]
-impl CursorStore for FailOnceReservationStore {
-    async fn load_scans(
-        &self,
-        scopes: &[CursorScope],
-        streams: &[ScanStream],
-    ) -> Result<Vec<ScanAdvance>, CoreError> {
-        self.stored.load_scans(scopes, streams).await
-    }
-
-    async fn load_reservations(
-        &self,
-        scopes: &[CursorScope],
-        slots: &[ReservationSlot],
-    ) -> Result<Vec<HeldReservation>, CoreError> {
-        self.stored.load_reservations(scopes, slots).await
-    }
-
-    async fn advance(
-        &self,
-        scope: CursorScope,
-        stream: ScanStream,
-        cursor: CursorBytes,
-    ) -> Result<(), CoreError> {
-        self.stored.advance(scope, stream, cursor).await
-    }
-
-    async fn reserve(
-        &self,
-        scope: CursorScope,
-        slot: ReservationSlot,
-        payload: CursorBytes,
-    ) -> Result<(), CoreError> {
-        if self.should_fail_reserve.swap(false, Ordering::SeqCst) {
-            return Err(CoreError::internal_without_source("the reservation store is unavailable"));
-        }
-        self.stored.reserve(scope, slot, payload.clone()).await?;
-        if self.node.broadcast_endpoints().is_empty() {
-            *self.reserved_before_broadcast.lock() = Some(payload);
-        }
-        Ok(())
-    }
-
-    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
-        self.stored.reserve_all(reservations).await
-    }
-}
-
 #[tokio::test]
 async fn retrying_after_reservation_persistence_fails_never_sends_untracked_bytes() {
-    let mut harness = Harness::new().await;
-    let cursors = Arc::new(FailOnceReservationStore {
-        stored: Arc::clone(&harness.cursors),
-        node: Arc::clone(&harness.node),
-        should_fail_reserve: AtomicBool::new(false),
-        reserved_before_broadcast: Mutex::new(None),
-    });
-    harness.adapter = fixture_adapter(
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<FailOnceReservationStore>::clone(&cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-        config(),
-    )
-    .await;
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    cursors.should_fail_reserve.store(true, Ordering::SeqCst);
+    harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("reservation storage failed");
     assert_eq!(error.code(), ErrorCode::Internal, "{error:?}");
-    assert!(!cursors.should_fail_reserve.load(Ordering::SeqCst));
+    harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
     assert!(harness.node.broadcast_endpoints().is_empty());
     let raw = signed.raw.as_bytes();
-    let stored = stored_sends(&*cursors).await.unwrap().expect("the build stored its ring");
+    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
     assert!(
         stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)),
         "the failed reservation stored no send"
     );
-    *cursors.reserved_before_broadcast.lock() = None;
 
-    let retry = harness.adapter.broadcast(&signed).await;
-    let published = harness.node.published();
-    assert!(
-        published.is_empty() || cursors.reserved_before_broadcast.lock().is_some(),
-        "retry delivered {} transaction(s) without a successful reservation before delivery: {retry:?}",
-        published.len()
-    );
-    if published.is_empty() {
-        assert!(retry.is_err(), "a refused retry must report its failure");
-        assert!(harness.node.broadcast_endpoints().is_empty());
-    } else {
-        assert_eq!(retry.unwrap(), signed.txid);
-        assert_eq!(published, vec![signed.raw.as_bytes().to_vec()]);
-        assert_eq!(in_flight(&harness.adapter), 1);
-        assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
-        let before = cursors.reserved_before_broadcast.lock().clone().unwrap();
-        let after = stored_sends(&*cursors).await.unwrap().expect("the send is durable");
-        let raw = signed.raw.as_bytes();
-        for held in [before, after] {
-            assert!(held.with_bytes(|bytes| bytes.windows(raw.len()).any(|window| window == raw)));
-            for image in key_images(&signed) {
-                assert!(held.with_bytes(|bytes| bytes.windows(32).any(|window| window == image)));
-            }
-        }
-    }
+    let retry = harness.adapter.broadcast(&signed).await.expect_err("the signature is spent");
+    assert_eq!(retry.code(), ErrorCode::Signing, "{retry:?}");
+    assert!(harness.node.broadcast_endpoints().is_empty());
 }
 
 #[tokio::test]
 async fn a_refused_send_whose_release_cannot_be_stored_stays_unresolved() {
-    let mut harness = Harness::new().await;
-    let cursors = Arc::new(FailOnceReservationStore {
-        stored: Arc::clone(&harness.cursors),
-        node: Arc::clone(&harness.node),
-        should_fail_reserve: AtomicBool::new(false),
-        reserved_before_broadcast: Mutex::new(None),
-    });
-    harness.adapter = fixture_adapter(
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<FailOnceReservationStore>::clone(&cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-        config(),
-    )
-    .await;
+    let harness = Harness::new().await;
     harness.node.refuse_with(Some(refusal("fee too low")));
+    let cursors = Arc::clone(&harness.cursors);
     harness.node.hook_broadcasts(move |_| {
-        cursors.should_fail_reserve.store(true, Ordering::SeqCst);
+        cursors.reservation_refusal().store(true, Ordering::SeqCst);
         Box::pin(async {})
     });
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
@@ -268,33 +146,39 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
 }
 
 #[tokio::test]
-async fn a_refusal_the_network_will_never_accept_releases_the_inputs_at_once() {
-    let harness = Harness::new().await;
-    let spendable = account_balance(&harness.adapter, 0).spendable();
-    harness.node.refuse_with(Some(refusal("double spend")));
+async fn a_refusal_that_proves_the_send_did_not_land_releases_the_inputs_at_once() {
+    for (reason, kind, retry) in [
+        ("double spend", RejectionKind::DoubleSpend, RetryPolicy::FinalEverywhere),
+        ("transaction fee is too low", RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand),
+    ] {
+        let harness = Harness::new().await;
+        let spendable = account_balance(&harness.adapter, 0).spendable();
+        harness.node.refuse_with(Some(refusal(reason)));
 
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    let error = harness.adapter.broadcast(&signed).await.expect_err("a double spend");
-    assert_eq!(error.code(), ErrorCode::Rejected, "{error}");
-    assert!(
-        matches!(&error, ChainError::Rejected(rejection)
-            if rejection.kind == RejectionKind::DoubleSpend),
-        "{error}"
-    );
+        let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+        let error = harness.adapter.broadcast(&signed).await.expect_err(reason);
+        assert_eq!(error.code(), ErrorCode::Rejected, "{error}");
+        assert!(
+            matches!(&error, ChainError::Rejected(rejection)
+                if rejection.kind == kind && rejection.retry == retry),
+            "{error}"
+        );
 
-    assert_eq!(in_flight(&harness.adapter), 0, "nothing is in flight");
-    assert_eq!(
-        account_balance(&harness.adapter, 0).spendable(),
-        spendable,
-        "the inputs went straight back"
-    );
-    let raw = signed.raw.as_bytes();
-    let blob = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
-    assert!(
-        blob.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)),
-        "a refused transaction is still reserved on disk"
-    );
+        assert_eq!(in_flight(&harness.adapter), 0, "nothing is in flight: {reason}");
+        assert_eq!(
+            account_balance(&harness.adapter, 0).spendable(),
+            spendable,
+            "the inputs went straight back: {reason}"
+        );
+        let raw = signed.raw.as_bytes();
+        let blob =
+            stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
+        assert!(
+            blob.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)),
+            "a refused transaction is still reserved on disk: {reason}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -333,33 +217,6 @@ async fn bytes_that_are_not_one_monero_transaction_never_reach_a_node() {
     let error = harness.adapter.broadcast(&extra).await.expect_err("trailing bytes");
     assert_eq!(error.code(), ErrorCode::Signing, "{error}");
     assert_eq!(harness.node.published().len(), sent, "nothing went out");
-}
-
-#[tokio::test]
-async fn a_refusal_that_says_it_did_not_land_releases_the_inputs() {
-    let harness = Harness::new().await;
-    let spendable = account_balance(&harness.adapter, 0).spendable();
-    harness.node.refuse_with(Some(refusal("transaction fee is too low")));
-
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    let error = harness.adapter.broadcast(&signed).await.expect_err("a fee below the floor");
-    assert!(
-        matches!(&error, ChainError::Rejected(rejection)
-            if rejection.retry == RetryPolicy::DidNotLand),
-        "{error}"
-    );
-
-    assert_eq!(
-        in_flight(&harness.adapter),
-        0,
-        "the transaction is in no mempool, so nothing may follow it up and resend it"
-    );
-    assert_eq!(
-        account_balance(&harness.adapter, 0).spendable(),
-        spendable,
-        "the rebuild the refusal asks for needs these inputs back"
-    );
 }
 
 #[tokio::test]

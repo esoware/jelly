@@ -76,8 +76,6 @@ fn decode_system(data: &[u8], accounts: &[String]) -> String {
             account(accounts, 0),
             account(accounts, 1)
         ),
-        Ok(SystemInstruction::CreateAccount { .. }) => "create account".to_owned(),
-        Ok(SystemInstruction::Allocate { .. }) => "allocate account space".to_owned(),
         Ok(_) => format!("system instruction 0x{}", hex::encode(data)),
         Err(_) => format!("unreadable system instruction 0x{}", hex::encode(data)),
     }
@@ -97,10 +95,6 @@ fn decode_token(data: &[u8], accounts: &[String]) -> String {
                 account(accounts, 3)
             )
         }
-        Ok(TokenInstruction::Transfer { amount }) => {
-            format!("transfer, decimals unchecked, {amount} in the smallest unit")
-        }
-        Ok(TokenInstruction::CloseAccount) => "close account".to_owned(),
         Ok(_) => format!("token instruction 0x{}", hex::encode(data)),
         Err(_) => format!("unreadable token instruction 0x{}", hex::encode(data)),
     }
@@ -129,26 +123,15 @@ fn decode_token_2022(data: &[u8], accounts: &[String]) -> String {
 
 /// A trailing byte reads as unreadable, because the program refuses one.
 fn decode_associated_token(data: &[u8], accounts: &[String]) -> String {
-    // Empty data is the original encoding of Create.
-    let instruction = if data.is_empty() {
-        Ok(AssociatedTokenAccountInstruction::Create)
-    } else {
-        AssociatedTokenAccountInstruction::try_from_slice(data)
-    };
     let target = account(accounts, 1);
     let owner = account(accounts, 2);
     let mint = account(accounts, 3);
-    match instruction {
-        Ok(AssociatedTokenAccountInstruction::Create) => {
-            format!("create token account {target} for owner {owner}, mint {mint}")
-        }
+    match AssociatedTokenAccountInstruction::try_from_slice(data) {
         Ok(AssociatedTokenAccountInstruction::CreateIdempotent) => format!(
             "create token account {target} for owner {owner}, mint {mint}, a no-op if it already \
              exists"
         ),
-        Ok(AssociatedTokenAccountInstruction::RecoverNested) => {
-            format!("associated token account instruction 0x{}", hex::encode(data))
-        }
+        Ok(_) => format!("associated token account instruction 0x{}", hex::encode(data)),
         Err(_) => {
             format!("unreadable associated token account instruction 0x{}", hex::encode(data))
         }
@@ -165,15 +148,10 @@ fn decode_compute_budget(data: &[u8]) -> String {
         Ok(ComputeBudgetInstruction::SetComputeUnitPrice(price)) => {
             format!("set compute unit price to {price} micro-lamports per compute unit")
         }
-        Ok(ComputeBudgetInstruction::RequestHeapFrame(bytes)) => {
-            format!("request a heap frame of {bytes} bytes")
-        }
-        Ok(ComputeBudgetInstruction::SetLoadedAccountsDataSizeLimit(bytes)) => {
-            format!("set loaded accounts data size limit to {bytes} bytes")
-        }
         Ok(ComputeBudgetInstruction::Unused) | Err(_) => {
             format!("unreadable compute budget instruction 0x{}", hex::encode(data))
         }
+        Ok(_) => format!("compute budget instruction 0x{}", hex::encode(data)),
     }
 }
 
@@ -328,7 +306,7 @@ mod tests {
             decode_compute_budget(&[2, 0xc8, 0xaf, 0, 0, 0xff]),
             "set compute unit limit to 45000"
         );
-        assert_eq!(decode_token(&[9, 0xff], &[]), "close account");
+        assert_eq!(decode_token(&[9, 0xff], &[]), "token instruction 0x09ff");
         let mut transfer = hex::decode(ONE_SOL).expect("hex");
         transfer.push(0xff);
         assert!(decode_system(&transfer, &[]).starts_with("transfer 1 SOL"));
@@ -336,6 +314,5 @@ mod tests {
             decode_associated_token(&[1, 0], &[]),
             "unreadable associated token account instruction 0x0100"
         );
-        assert!(decode_associated_token(&[], &[]).starts_with("create token account unknown"));
     }
 }

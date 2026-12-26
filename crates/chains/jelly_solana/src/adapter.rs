@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader,
-    TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
+    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
+    TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -146,10 +146,6 @@ impl SolanaAdapterBuilder {
 
 #[async_trait]
 impl ChainAdapter for SolanaAdapter {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
         let resolved = watched::resolve(addresses)?;
@@ -175,7 +171,6 @@ impl ChainAdapter for SolanaAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let _pass = self.pass.lock().await;
-        self.states.ensure_readable()?;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let cutoff = deadline.cutoff(self.clock.as_ref());

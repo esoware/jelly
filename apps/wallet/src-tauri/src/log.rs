@@ -23,7 +23,7 @@ const DEFAULT_FILTER: &str = "warn,jelly=info";
 
 const KEEP_DAYS: usize = 14;
 
-/// The writer's worker stops and loses buffered lines when its guard drops.
+/// Dropping the guard stops the writer, and later lines are lost.
 static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 
 pub(crate) fn install_panic_hook() {
@@ -60,15 +60,11 @@ pub(crate) fn install(data_dir: &Path) {
 
     let filter =
         EnvFilter::try_from_env(FILTER_ENV).unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
-    let is_installed = tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_env_filter(filter)
         .with_writer(writer)
-        .try_init()
-        .is_ok();
-    if !is_installed {
-        return;
-    }
+        .try_init();
 
     // Only a debug build's stderr can carry this.
     if let Some(error) = failure {
@@ -90,8 +86,6 @@ fn file_writer(directory: &Path) -> BoxMakeWriter {
         return BoxMakeWriter::new(io::sink);
     };
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    if GUARD.set(guard).is_err() {
-        return BoxMakeWriter::new(io::sink);
-    }
+    let _ = GUARD.set(guard);
     BoxMakeWriter::new(writer)
 }

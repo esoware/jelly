@@ -138,14 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn a_normal_component_is_refused_at_its_position() {
-        assert!(matches!(
-            master(VECTOR_1_SEED).derive(&path("m/0'/1")),
-            Err(KeyError::PathNotHardened { component: 1 })
-        ));
-    }
-
-    #[test]
     fn a_slip10_node_redacts_its_debug() {
         let node = master(VECTOR_1_SEED);
         let debug = format!("{node:?}");

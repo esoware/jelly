@@ -34,10 +34,6 @@ pub(crate) fn number_at(value: &Value, pointer: &str) -> u64 {
     at(value, pointer).as_u64().unwrap_or_else(|| panic!("{pointer} is not a u64"))
 }
 
-pub(crate) fn numbers_at(value: &Value, pointer: &str) -> Vec<u64> {
-    rows(value, pointer).iter().map(|row| row.as_u64().expect("a u64")).collect()
-}
-
 pub(crate) fn strings_at(value: &Value, pointer: &str) -> Vec<String> {
     rows(value, pointer).iter().map(|row| row.as_str().expect("a string").to_owned()).collect()
 }

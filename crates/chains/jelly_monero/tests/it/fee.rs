@@ -20,22 +20,6 @@ fn rate(level: FeeLevel) -> FeeRate {
 }
 
 #[tokio::test]
-async fn a_normal_quote_prices_the_tier_the_node_settled_on_and_names_its_rate() {
-    let harness = Harness::new().await;
-    let quote = harness
-        .adapter
-        .quote_fee(&at(harness.request(Some(1_000)), FeeLevel::Normal))
-        .await
-        .unwrap();
-    assert_eq!(
-        quote.custom,
-        Some(FeeSelection::Rate { rate: String::from("4") }),
-        "a custom fee starts from the rate the level paid"
-    );
-    assert_eq!(quote.fee, estimated_fee(rate(FeeLevel::Normal), 1));
-}
-
-#[tokio::test]
 async fn each_level_is_priced_on_its_own_and_faster_ones_cost_more() {
     let harness = Harness::new().await;
     let mut fees = Vec::new();
@@ -81,6 +65,7 @@ async fn a_quote_counts_the_inputs_the_build_will_actually_spend() {
     assert_eq!(harness.outputs.len(), 2, "the wallet holds more than this payment needs");
     assert_eq!(row(&preview.details, "Inputs"), Some("1"));
     assert_eq!(quote.fee, estimated_fee(rate(FeeLevel::Normal), 1));
+    assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: String::from("4") }));
 }
 
 #[tokio::test]

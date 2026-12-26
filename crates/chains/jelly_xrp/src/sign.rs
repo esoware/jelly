@@ -86,11 +86,13 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{Amount, test_util::key_material_of};
+    use jelly_core::{
+        Amount,
+        test_util::{assert_refused, key_material_of},
+    };
     use serde::Deserialize;
 
     use super::*;
-    use crate::fixtures::assert_refused;
 
     #[derive(Deserialize)]
     struct Vectors {
@@ -159,16 +161,16 @@ mod tests {
             let mut changed = unsigned.clone();
             changed.preview.amount = Amount::from_base_units(20);
             assert_refused(
-                &sign(&changed, &key(&vector, KeyKind::Secp256k1)).unwrap_err(),
+                &sign(&changed, &key(&vector, KeyKind::Secp256k1)).unwrap_err().into(),
                 "The XRP payment does not match its preview.",
             );
             let other_key = key_material_of(KeyKind::Secp256k1, vec![1; 32]);
             assert_refused(
-                &sign(&unsigned, &other_key).unwrap_err(),
+                &sign(&unsigned, &other_key).unwrap_err().into(),
                 "The signing key does not belong to this XRP account.",
             );
             assert_refused(
-                &sign(&unsigned, &key(&vector, KeyKind::Ed25519Seed)).unwrap_err(),
+                &sign(&unsigned, &key(&vector, KeyKind::Ed25519Seed)).unwrap_err().into(),
                 "The signing key does not belong to this XRP account.",
             );
         }

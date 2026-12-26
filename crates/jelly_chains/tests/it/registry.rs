@@ -100,7 +100,7 @@ fn a_user_endpoint_sorts_ahead_of_the_curated_defaults() {
     let first = configured.first().unwrap();
     assert_eq!(first.endpoint.url(), MINE);
     assert_eq!(first.endpoint.origin(), EndpointOrigin::User);
-    assert_eq!(first.endpoint.transport(), chains().spec(CHAIN).primary_transport);
+    assert_eq!(first.endpoint.transport(), chains().spec(CHAIN).primary_transport());
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn an_unknown_address_resolves_as_a_canonical_user_endpoint_on_the_primary_trans
 
     assert_eq!(resolved.url(), MINE);
     assert_eq!(resolved.origin(), EndpointOrigin::User);
-    assert_eq!(resolved.transport(), chains().spec(CHAIN).primary_transport);
+    assert_eq!(resolved.transport(), chains().spec(CHAIN).primary_transport());
 }
 
 #[test]
@@ -263,11 +263,17 @@ fn a_stored_row_on_a_transport_the_chain_never_uses_is_skipped_when_overrides_lo
 #[test]
 fn a_stored_row_is_kept_for_every_shipped_endpoint_but_not_for_a_url_in_an_old_form() {
     let registry = registry();
+    let old_form = "ssl://b%C3%BCcher.example:50002";
+    let mut rows = vec![
+        (ChainId::Bitcoin, EndpointOverride::new("ssl://xn--bcher-kva.example:50002")),
+        (ChainId::Bitcoin, EndpointOverride::new(old_form)),
+    ];
     for chain in ChainId::ALL {
         for entry in &registry.defaults(chain).unwrap().endpoints {
-            registry.parse_stored(chain, &entry.url).expect(&entry.url);
+            rows.push((chain, EndpointOverride::new(entry.url.clone())));
         }
     }
-    registry.parse_stored(ChainId::Bitcoin, "ssl://xn--bcher-kva.example:50002").unwrap();
-    registry.parse_stored(ChainId::Bitcoin, "ssl://b%C3%BCcher.example:50002").unwrap_err();
+    let refused: Vec<(ChainId, String)> =
+        registry.load_overrides(rows).into_iter().map(|(chain, url, _)| (chain, url)).collect();
+    assert_eq!(refused, [(ChainId::Bitcoin, old_form.to_owned())]);
 }

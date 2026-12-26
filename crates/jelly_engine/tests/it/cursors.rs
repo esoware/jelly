@@ -2,8 +2,8 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, HeldReservation, ReservationSlot, ScanStream, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainId, CoreError, CursorBytes, CursorScope, HeldReservation,
+    ReservationSlot, ScanStream, WalletEvent,
 };
 use jelly_engine::{
     EngineConfig, TxQuery,
@@ -177,6 +177,8 @@ async fn reservations_written_together_all_land_or_none_do() {
     cursors.reserve_all(vec![row(scopes[0], b"one"), row(scopes[1], b"two")]).await.unwrap();
     let rows = test_util::stored_reservations(&harness.engine, &scopes, &[slot]).await;
     assert_eq!(rows.len(), 2, "both rows are durable before the call returns");
+    assert!(is_holding(cursors.load_reservation(scopes[0], slot).await.unwrap(), b"one"));
+    assert!(is_holding(cursors.load_reservation(scopes[1], slot).await.unwrap(), b"two"));
 
     let secret = HeldReservation {
         scope: WALLET,
@@ -247,10 +249,9 @@ async fn a_refused_window_advances_no_cursor() {
     let scope = CursorScope::Address(id);
     let cursors = harness.builder.cursors();
     let sink = test_util::event_sink(&harness.engine);
-    let mut events = harness.engine.subscribe();
 
     // The database refuses a balance for an unknown address, taking down the window's row
-    // and cursor. The window's progress is published either way, so it marks the attempt.
+    // and cursor.
     sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
         address_id: 987_654,
         asset: AssetId::Native(ChainId::Bitcoin),
@@ -259,14 +260,6 @@ async fn a_refused_window_advances_no_cursor() {
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "refused"))).await;
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"past refused")).await.unwrap();
-    let progress = ChainSyncProgress {
-        chain: ChainId::Bitcoin,
-        synced_height: None,
-        tip_height: None,
-        is_history_complete: false,
-    };
-    sink.emit(WalletEvent::SyncProgress(progress)).await;
-    while !matches!(events.recv().await.unwrap(), WalletEvent::SyncProgress(_)) {}
 
     assert!(
         cursors.load_scans(&[scope], &[PLAIN]).await.unwrap().is_empty(),

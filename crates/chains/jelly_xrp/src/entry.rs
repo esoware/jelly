@@ -30,7 +30,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://livenet.xrpl.org/transactions/{txid}"),
     explorer_address_url: Some("https://livenet.xrpl.org/accounts/{address}"),
     transports: &[Transport::HttpJsonrpc],
-    primary_transport: Transport::HttpJsonrpc,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,
@@ -67,7 +66,6 @@ impl ChainEntry for XrpEntry {
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        // The default would drop the destination tag an `xrpl:` request carries.
         CODEC.validate(value)
     }
 

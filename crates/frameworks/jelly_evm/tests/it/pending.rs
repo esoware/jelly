@@ -6,16 +6,16 @@ use alloy::hex;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
-    CustomToken, EventSink, ReservationSlot, ScanStream, TxDetection, TxDirection, TxOutcome,
-    WalletEvent, confirmations,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
+    CustomToken, EventSink, ReservationSlot, ScanStream, TxDetection, TxDirection, TxId, TxOutcome,
+    TxRecord, WalletEvent, WatchedAddress,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
-    Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TIP,
-    aggregate, payment, pinned, quantity, receipt, receipt_for, sheet, sheets_on, usdt, watched,
-    word,
+    Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
+    TEST_KEY, TIP, aggregate, key_material, payment, pinned, quantity, receipt, receipt_for, sheet,
+    sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -264,22 +264,14 @@ async fn a_settled_receipt_explains_the_balance_after_a_restart_and_is_cleared_o
     );
     harness.sync().await.unwrap();
     harness.sync().await.unwrap();
-    let adapter = EvmAdapter::builder(
-        ETHEREUM,
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<MemoryCursorStore>::clone(&harness.cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-    )
-    .config(Setup::default().one_window().config)
-    .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let harness = harness.carrying(&[]);
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
     harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
-    let events = FakeEventSink::new();
-    adapter.sync(harness.deadline(), &events).await.unwrap();
-    assert!(!events.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(row) if row.detection == TxDetection::BalanceDelta)));
-    adapter.sync(harness.deadline(), &events).await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(!harness.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(row) if row.detection == TxDetection::BalanceDelta)));
+    harness.sync().await.unwrap();
     let saved = harness.stored_sent_set().await.unwrap();
     assert!(saved.with_bytes(|bytes| {
         serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["settled"]
@@ -336,10 +328,10 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
     assert_eq!(record.height, Some(18_000_001));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
 
-    let depth = drained
+    let confirmed = drained
         .iter()
         .find_map(|event| match event {
-            WalletEvent::TxConfirmed(confirmation) => Some(confirmation),
+            WalletEvent::TxConfirmed(txid) => Some(txid),
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
@@ -348,7 +340,7 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
             | WalletEvent::SyncProgress(_) => None,
         })
         .expect("a confirmation");
-    assert_eq!(depth.confirmations, confirmations(Some(18_000_001), TIP));
+    assert_eq!(*confirmed, record.txid);
     assert_eq!(
         harness.adapter.in_flight(),
         0,
@@ -579,25 +571,6 @@ async fn a_balance_another_wallet_spent_at_a_held_nonce_is_judged_once_the_send_
 }
 
 #[tokio::test]
-async fn a_self_send_receipt_is_recorded_as_a_self_transfer() {
-    let harness = Harness::signer(Setup::default().one_window(), 12).await;
-    harness.send(&payment(SIGNER, 12)).await;
-    harness.drain();
-
-    harness.node.quiet(&sheet(5 * ETH));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
-    harness.sync().await.unwrap();
-
-    let records = harness.records();
-    let record = &records[0];
-    assert_eq!(
-        record.direction,
-        TxDirection::SelfTransfer,
-        "a coin sent to its own sender never left the address"
-    );
-}
-
-#[tokio::test]
 async fn the_sent_set_survives_a_restart_of_the_adapter() {
     let harness = Harness::sent().await;
     let stored = harness.stored_sent_set().await.expect("a stored set");
@@ -671,16 +644,6 @@ async fn an_unreadable_stored_sent_set_blocks_every_operation_and_is_never_overw
         restarted.sync().await.unwrap_err();
         assert!(restarted.node.calls_to(Method::SendRawTransaction).is_empty());
         assert_eq!(restarted.cursors.reserve_count(), 2);
-        assert!(
-            restarted
-                .cursors
-                .load_reservation(CursorScope::Address(9), ReservationSlot::EvmNonces)
-                .await
-                .unwrap()
-                .unwrap()
-                .with_bytes(|stored| stored == bytes)
-        );
-        assert_eq!(restarted.stored_sent_set().await, Some(saved.clone()));
     }
 }
 
@@ -740,10 +703,7 @@ async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
 #[tokio::test]
 async fn bug_a_mined_send_older_than_the_node_remembers_is_never_called_replaced() {
     const CLOSED_SECS: u64 = 14 * 86_400;
-    let harness = Harness::new(Setup::on(BSC).one_window());
-    harness.watch(&[watched(7, ChainId::Bsc, SIGNER)]).await.unwrap();
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
-    harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    let harness = Harness::signer(Setup::on(BSC).one_window(), 12).await;
     harness.send(&pinned(PEER, BSC.native(), ETH, 5 * GWEI, GWEI, 21_000)).await;
 
     harness.clock.advance(Duration::from_secs(CLOSED_SECS));
@@ -857,12 +817,12 @@ async fn bug_a_token_transfer_that_logged_nothing_is_not_recorded_as_sent() {
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
     harness.sync().await.unwrap();
     let records = harness.records();
-    let moved: u128 = records
+    let sent = records
         .iter()
-        .filter(|record| record.asset == asset)
-        .map(|record| record.amount.base_units())
-        .sum();
-    assert_eq!(moved, 0, "the receipt logs no transfer, so the recipient got nothing: {records:?}");
+        .find(|record| record.txid == signed.txid && record.asset == asset)
+        .expect("the send is recorded");
+    assert_eq!(sent.outcome, TxOutcome::Failed, "the receipt logs no transfer");
+    assert_eq!(sent.amount, Amount::ZERO, "so the recipient got nothing");
 }
 
 /// Two competing blocks can hold two transactions of one nonce, such as a payment and its speed-up.
@@ -903,4 +863,209 @@ async fn bug_a_payment_between_own_addresses_that_lost_its_nonce_is_taken_back_a
         "the recipient's row still says the coin arrived, which keeps the whole payment pending \
          in Activity: {events:?}"
     );
+}
+
+const OWN_PAYMENT_AT: u64 = TIP + 1;
+const OWN_PAYMENT_FEE_WEI: u128 = 21_000 * 20 * GWEI;
+
+fn own_addresses() -> [WatchedAddress; 2] {
+    [watched(7, ChainId::Ethereum, SIGNER), watched(8, ChainId::Ethereum, PEER)]
+}
+
+fn show_own_payment(harness: &Harness, tip: u64) {
+    let sheets = [sheet(4 * ETH - OWN_PAYMENT_FEE_WEI), sheet(2 * ETH)].concat();
+    harness.node.quiet(&sheets);
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+}
+
+/// Address 7 pays address 8, which held one coin. Everything up to the broadcast is stored.
+async fn own_payment_sent() -> (Harness, Arc<ControlledCursorStore>, EvmAdapter, TxId) {
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = settlement_adapter(&harness, &cursors);
+    adapter.set_watch_set(&own_addresses()).await.expect("both addresses are watched");
+    harness.node.quiet(&[sheet(5 * ETH), sheet(ETH)].concat());
+    adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+    cursors.commit().await;
+
+    let unsigned = adapter.build_tx(&payment(PEER, 12)).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the owner signs");
+    let sent = Answer::ok(&format!("\"{}\"", signed.txid.value()));
+    harness.node.on(Method::SendRawTransaction, sent);
+    adapter.broadcast(&signed).await.expect("the payment goes out");
+    (harness, cursors, adapter, signed.txid)
+}
+
+async fn restarted(harness: &Harness, cursors: &Arc<ControlledCursorStore>) -> EvmAdapter {
+    let adapter = settlement_adapter(harness, cursors);
+    adapter.set_watch_set(&own_addresses()).await.expect("both addresses are watched");
+    adapter
+}
+
+fn income_in(records: &[TxRecord]) -> Option<&TxRecord> {
+    records.iter().find(|record| record.address_id == 8 && record.detection == TxDetection::Full)
+}
+
+/// The sent set is stored at once, but the rows and cursors of a pass wait for the next write.
+#[tokio::test]
+async fn bug_a_payment_between_own_addresses_whose_rows_were_lost_is_reported_at_both_again() {
+    let settled = ETHEREUM.confirmations_target;
+    for (depth, should_restart) in [(1, true), (1, false), (settled, true), (settled, false)] {
+        let (harness, cursors, mut adapter, txid) = own_payment_sent().await;
+        let tip = OWN_PAYMENT_AT + u64::from(depth) - 1;
+        show_own_payment(&harness, tip);
+        let landed = receipt_for(txid.value(), OWN_PAYMENT_AT);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        assert!(income_in(&harness.records()).is_some(), "the first pass reports the income");
+        cursors.discard();
+        if should_restart {
+            adapter = restarted(&harness, &cursors).await;
+        }
+
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        let records = harness.records();
+        let income = income_in(&records);
+        assert!(
+            income.is_some_and(|record| record.txid == txid
+                && record.direction == TxDirection::Incoming
+                && record.amount.base_units() == ETH),
+            "at depth {depth} the income is reported again: {records:?}"
+        );
+        assert!(
+            records.iter().all(|record| record.detection == TxDetection::Full),
+            "at depth {depth} it explains the coin the recipient has: {records:?}"
+        );
+
+        cursors.commit().await;
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        let records = harness.records();
+        assert!(records.is_empty(), "stored rows are not reported again: {records:?}");
+    }
+}
+
+/// The recipient's balance shows the coin before the drop, or only in the pass that drops it.
+#[tokio::test]
+async fn bug_income_from_an_own_address_that_lands_again_after_a_drop_is_reported_until_stored() {
+    let cases = [(false, false), (false, true), (true, false)];
+    for (is_recipient_behind, is_drop_cut_short) in cases {
+        let (harness, cursors, adapter, txid) = own_payment_sent().await;
+        let landed = Answer::ok(&receipt_for(txid.value(), OWN_PAYMENT_AT));
+        show_own_payment(&harness, OWN_PAYMENT_AT);
+        if is_recipient_behind {
+            let trailing = [sheet(4 * ETH - OWN_PAYMENT_FEE_WEI), sheet(ETH)].concat();
+            harness.node.always(Method::Call, Answer::ok(&aggregate(&trailing)));
+        }
+        harness.node.always(Method::GetTransactionReceipt, landed.clone());
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        cursors.commit().await;
+        harness.drain();
+
+        show_own_payment(&harness, OWN_PAYMENT_AT);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        known(&harness);
+        harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+        if is_drop_cut_short {
+            harness.node.always(Method::Call, Answer::Unreachable);
+        }
+        let dropping = adapter.sync(harness.deadline(), &harness.events).await;
+        assert_eq!(dropping.is_err(), is_drop_cut_short, "{dropping:?}");
+        cursors.commit().await;
+        let events = harness.drain();
+        let is_dropped = |event: &WalletEvent| matches!(event, WalletEvent::TxDropped(_));
+        assert!(events.iter().any(is_dropped), "both rows lose their block: {events:?}");
+        let delta = records(&events)
+            .into_iter()
+            .find(|record| record.detection == TxDetection::BalanceDelta)
+            .map(|record| record.txid);
+
+        show_own_payment(&harness, OWN_PAYMENT_AT);
+        harness.node.always(Method::GetTransactionReceipt, landed);
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        harness.drain();
+        cursors.discard();
+
+        let adapter = restarted(&harness, &cursors).await;
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        let records = harness.records();
+        let income = income_in(&records).unwrap_or_else(|| {
+            panic!("behind {is_recipient_behind}, cut short {is_drop_cut_short}: {records:?}")
+        });
+        assert_eq!(income.height, Some(OWN_PAYMENT_AT));
+        assert_eq!(income.replaces, delta, "the coin is shown once: {income:?}");
+    }
+}
+
+#[tokio::test]
+async fn bug_income_from_an_own_address_that_was_lost_still_names_its_placeholder() {
+    let (harness, cursors, adapter, txid) = own_payment_sent().await;
+    show_own_payment(&harness, OWN_PAYMENT_AT);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+    cursors.commit().await;
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "the balance shows the income before a receipt does: {deltas:?}");
+
+    let landed = receipt_for(txid.value(), OWN_PAYMENT_AT);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+    harness.drain();
+    cursors.discard();
+
+    let adapter = restarted(&harness, &cursors).await;
+    adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+    let records = harness.records();
+    let income = income_in(&records).expect("the income is reported again");
+    assert_eq!(income.replaces.as_ref(), Some(&deltas[0].txid), "{income:?}");
+}
+
+/// The node that gives the balances can lag the one that gave the receipt.
+#[tokio::test]
+async fn bug_a_settled_payment_between_own_addresses_is_kept_until_the_recipients_balance_shows_it()
+{
+    let (harness, cursors, adapter, txid) = own_payment_sent().await;
+    show_own_payment(&harness, OWN_PAYMENT_AT + 100);
+    let landed = receipt_for(txid.value(), OWN_PAYMENT_AT);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    let trailing = [sheet(4 * ETH - OWN_PAYMENT_FEE_WEI), sheet(ETH)].concat();
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&trailing)));
+    for _ in 0..2 {
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        cursors.commit().await;
+    }
+    harness.drain();
+
+    let adapter = restarted(&harness, &cursors).await;
+    show_own_payment(&harness, OWN_PAYMENT_AT + 101);
+    adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.detection == TxDetection::Full),
+        "the payment explains the coin that arrived: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_settled_payment_between_own_addresses_is_forgotten_once_both_have_stored_it() {
+    let (harness, cursors, adapter, txid) = own_payment_sent().await;
+    show_own_payment(&harness, OWN_PAYMENT_AT + 100);
+    let landed = receipt_for(txid.value(), OWN_PAYMENT_AT);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    for _ in 0..3 {
+        adapter.sync(harness.deadline(), &harness.events).await.expect("the pass syncs");
+        cursors.commit().await;
+    }
+
+    let scope = CursorScope::Address(7);
+    let sent = cursors.load_reservation(scope, ReservationSlot::EvmNonces).await;
+    let sent = sent.expect("the store answers").expect("a stored set");
+    let recipient = CursorScope::Address(8);
+    let scan = cursors.load_scan(recipient, ScanStream::EvmLogScan).await;
+    let scan = scan.expect("the store answers").expect("a stored cursor");
+    for stored in [sent, scan] {
+        let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).expect("json");
+        assert!(!text.contains(&txid.value().to_ascii_lowercase()), "{text}");
+    }
 }

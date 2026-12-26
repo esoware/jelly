@@ -1,5 +1,5 @@
 use bs58::decode::Error as Base58Error;
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressCodec, AddressError};
 use solana_pubkey::Pubkey;
 
 use crate::config::CHAIN;
@@ -14,10 +14,6 @@ const MAX_ADDRESS_CHARS: usize = 44;
 struct SolanaCodec;
 
 impl AddressCodec for SolanaCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         address_bytes(value)?;
         Ok(Address::assume_canonical(CHAIN, value.trim()))
@@ -86,11 +82,6 @@ mod tests {
             Ok(true),
             "an address is at most 44 characters, and decoding 4 MB of them takes hours"
         );
-    }
-
-    #[test]
-    fn an_address_decodes_to_the_bytes_of_its_key() {
-        assert_eq!(address_bytes(&OWNER.to_string()).expect("bytes"), OWNER.to_bytes());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { Outlet, useLocation, useNavigate } from "@tanstack/react-router"
+import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router"
 
 import { Segmented } from "@/ui/segmented.tsx"
 
@@ -15,9 +15,14 @@ const SECTIONS = [
 
 export function SettingsLayout() {
     const navigate = useNavigate()
-    const pathname = useLocation({ select: (location) => location.pathname })
-    const selected =
-        SECTIONS.find((section) => section.value === pathname)?.value ?? SECTIONS[0].value
+    const selected = useRouterState({
+        select: ({ location, resolvedLocation }) =>
+            (
+                SECTIONS.find((section) => section.value === location.pathname) ??
+                SECTIONS.find((section) => section.value === resolvedLocation?.pathname) ??
+                SECTIONS[0]
+            ).value,
+    })
 
     return (
         <div className="flex h-full flex-col">

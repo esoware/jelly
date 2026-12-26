@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{BuildError, BuildRequest, ChainAdapter, ChainError, Transport};
+use jelly_core::{BuildError, BuildRequest, ChainAdapter, Transport};
 use jelly_net::{Endpoint, HttpConnector, NetError, Network, ProbeReport, WsConnector};
 
 use crate::adapter::SolanaAdapter;
@@ -13,7 +13,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, rpc_connector(network))?;
-    let node = PooledNode::new(pool, Arc::clone(network.clock())).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, Arc::clone(network.clock()));
 
     let mut builder = SolanaAdapter::builder(
         Arc::new(node),

@@ -1,19 +1,8 @@
 {
     "_source": {
-        "derived": "No published vector. Reproduced by an independent implementation over the standard test phrase and pinned here as a regression.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46, and Tron/AddressTests.cpp.",
         "keystore": "The Test Vectors section of the Web3 Secret Storage Definition. TRON reads the same document, so the address is the EVM address behind TRON's prefix byte."
     },
-    "derived": [
-        {
-            "path": "m/44'/195'/0'/0/0",
-            "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"
-        },
-        {
-            "path": "m/44'/195'/0'/0/1",
-            "address": "TSeJkUh4Qv67VNFwY8LaAxERygNdy6NQZK"
-        }
-    ],
     "raw": [
         {
             "secret": "4646464646464646464646464646464646464646464646464646464646464646",
@@ -28,8 +17,6 @@
             "address": "THRF3GuPnvvPzKoaT8pJex5XHmo8NNbCb3"
         }
     ],
-    "body_hex": "415a523b449890854c8fc460ab602df9f31fe4293f",
-    "body_address": "TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW",
     "valid": ["TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW"],
     "invalid": [
         { "address": "TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMX", "why": "checksum" },

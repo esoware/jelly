@@ -1,14 +1,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use jelly_core::{
-    ChainId, CoreError, CursorBytes, CursorScope, KeyService, ProxySetting, ReservationSlot,
-    SecretText, SkipReason,
-};
-use jelly_engine::{LockState, test_util};
+use jelly_core::{ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason};
+use jelly_engine::test_util;
 use tokio::time::{pause, sleep};
 
-use crate::common::{Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, harness};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -26,19 +23,6 @@ async fn a_rebuild_publishes_one_generation() {
     let request = harness.builder.last_request();
     assert!(request.chains.contains(&CHAIN));
     assert!(request.account_key(ChainId::Monero).is_some(), "a seed wallet has a monero account");
-}
-
-#[tokio::test]
-async fn a_chain_nothing_was_installed_for_has_no_adapter() {
-    let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await;
-
-    let missing = test_util::adapter(&harness.engine, ChainId::Solana);
-    assert!(
-        matches!(missing, Err(CoreError::NoAdapter { chain: ChainId::Solana, reason: None })),
-        "{missing:?}"
-    );
 }
 
 #[tokio::test]
@@ -97,17 +81,6 @@ async fn a_chain_without_an_adapter_is_built_when_another_one_changes() {
 }
 
 #[tokio::test]
-async fn a_disabled_chain_is_not_in_the_build_request() {
-    let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await;
-    harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
-
-    let request = harness.builder.last_request();
-    assert!(!request.chains.contains(&CHAIN));
-}
-
-#[tokio::test]
 async fn locking_retires_the_generation() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -149,31 +122,6 @@ async fn a_rebuild_that_outlives_its_session_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn a_rebuild_cannot_publish_into_a_reopened_session_of_the_same_wallet() {
-    let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
-    let created = harness.seed_wallet("chains").await;
-
-    harness.builder.hold_next_build();
-    let engine = harness.engine.clone();
-    let rebuilding = tokio::spawn(async move { test_util::rebuild_adapters(&engine).await });
-    harness.builder.build_started().await;
-    harness.engine.lock_wallet().await;
-
-    let mut states = harness.engine.lock_state();
-    let engine = harness.engine.clone();
-    let reopening = tokio::spawn(async move {
-        engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await
-    });
-    states.wait_for(LockState::is_unlocked).await.unwrap();
-    harness.builder.release();
-
-    assert!(matches!(rebuilding.await.unwrap(), Err(CoreError::Locked)));
-    reopening.await.unwrap().unwrap();
-    test_util::adapter(&harness.engine, CHAIN).unwrap();
-}
-
-#[tokio::test]
 async fn a_poll_interval_change_keeps_the_adapters() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -191,6 +139,20 @@ async fn a_poll_interval_change_keeps_the_adapters() {
 }
 
 #[tokio::test]
+async fn a_poll_interval_is_listed_with_its_wallet() {
+    let harness = harness().await;
+    harness.seed_wallet("chains").await;
+
+    harness.engine.set_poll_interval(CHAIN, Some(5)).await.unwrap();
+    let wallets = harness.engine.list_wallets().await.unwrap();
+    assert_eq!(wallets[0].poll_secs, BTreeMap::from([(CHAIN, 5)]));
+
+    harness.engine.set_poll_interval(CHAIN, None).await.unwrap();
+    let wallets = harness.engine.list_wallets().await.unwrap();
+    assert!(wallets[0].poll_secs.is_empty());
+}
+
+#[tokio::test]
 async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -198,7 +160,8 @@ async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
 
     let refused = harness.engine.set_poll_interval(CHAIN, Some(0)).await;
     assert!(
-        matches!(refused, Err(CoreError::InvalidInput { field: "pollSecs", .. })),
+        matches!(&refused, Err(CoreError::InvalidInput { detail })
+            if detail == "Enter at least one second."),
         "{refused:?}"
     );
     harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
@@ -273,28 +236,6 @@ async fn endpoint_edits_are_debounced_into_one_rebuild() {
     // Any extra rebuild would have run by now.
     sleep(Duration::from_millis(500)).await;
     assert_eq!(harness.builder.builds(), builds + 1);
-}
-
-#[tokio::test]
-async fn a_build_is_handed_a_cursor_store_that_reaches_the_vault() {
-    let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await;
-
-    let cursors = harness.builder.cursors();
-    // Only the vault side can store a wallet-scoped write, so success proves the build got
-    // the routing port.
-    cursors
-        .reserve(
-            CursorScope::Wallet,
-            ReservationSlot::MoneroSends,
-            CursorBytes::copied(b"key images"),
-        )
-        .await
-        .unwrap();
-    let held =
-        cursors.load_reservation(CursorScope::Wallet, ReservationSlot::MoneroSends).await.unwrap();
-    assert!(held.is_some_and(|bytes| bytes.with_bytes(|read| read == b"key images")));
 }
 
 #[tokio::test]

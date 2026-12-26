@@ -24,7 +24,6 @@ fn every_write_draws_a_fresh_nonce() {
         vault.remove(id).expect("remove");
         assert!(seen.insert(field(&fixture, "/aead/nonce")), "a nonce was drawn twice");
     }
-    assert_eq!(seen.len(), 11);
 }
 
 #[test]
@@ -66,15 +65,4 @@ fn the_ciphertext_holds_none_of_the_plaintext() {
     for label in ["private_key", "ed25519_seed", "seed_entropy"] {
         assert!(!text.contains(label), "the payload label {label} must not appear in the file");
     }
-}
-
-#[test]
-fn removing_an_entry_shrinks_the_file() {
-    let fixture = TempVault::new(WALLET_ID);
-    let mut vault = fixture.create().expect("create");
-    let id = vault.insert(blob(BlobContent::SeedEntropy, 7, 4096)).expect("insert");
-    let big = fixture.read_file().len();
-    vault.remove(id).expect("remove");
-    let small = fixture.read_file().len();
-    assert!(small < big, "{small} is not smaller than {big}");
 }

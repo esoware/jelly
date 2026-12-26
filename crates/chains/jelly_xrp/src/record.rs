@@ -257,11 +257,10 @@ mod tests {
                 "FinalFields":{"Account":account,"Balance":"1578506696"}}},
         ]}});
         let watched = Watched { address_id: 1, address: account.to_owned() };
-        let record = of_transaction(&row, &watched, 108_738_788).unwrap();
-        assert!(
-            record.as_ref().is_none_or(|record| record.amount.is_zero()),
-            "expected a transaction that left the account's balance alone to move nothing, got \
-             {record:?}"
+        let record = of_transaction(&row, &watched, 108_738_788).unwrap().unwrap();
+        assert_eq!(
+            (record.direction, record.amount, record.fee),
+            (TxDirection::Outgoing, Amount::ZERO, None)
         );
     }
 

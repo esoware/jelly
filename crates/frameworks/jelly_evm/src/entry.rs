@@ -64,11 +64,8 @@ impl ChainEntry for EvmEntry {
         Ok(contract.to_checksum(None))
     }
 
-    fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
+    fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
         let chain = self.params.chain;
-        if script.is_some() {
-            return Err(KeyError::ScriptNotApplicable { chain });
-        }
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain });
         }

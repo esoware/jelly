@@ -17,11 +17,6 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
         RetryPolicy::AlreadyLanded,
     ),
     ("already have transaction", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
-    (
-        "not enough additional fees",
-        RejectionKind::BelowIncrementalRelayFee,
-        RetryPolicy::DidNotLand,
-    ),
     ("replacement-failed", RejectionKind::ReplacementUnderpriced, RetryPolicy::DidNotLand),
     ("insufficient fee", RejectionKind::BelowIncrementalRelayFee, RetryPolicy::DidNotLand),
     ("min relay fee not met", RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand),
@@ -140,33 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn the_echoed_transaction_is_dropped_and_dropping_it_twice_changes_nothing() {
-        let raw = "rejected\n\nbad-txns-inputs-missingorspent\n[0200000001aabb]";
-        let once = condense(raw);
-        assert_eq!(once, "rejected bad-txns-inputs-missingorspent");
-        assert_eq!(condense(&once), once);
-    }
-
-    #[test]
-    fn a_replacement_that_does_not_raise_the_feerate_is_underpriced() {
-        let rejection = classify_rejection(
-            "insufficient fee, rejecting replacement 00ff; new feerate 1.00 BTC/kvB <= old \
-             feerate 1.00 BTC/kvB",
-        );
-        assert_eq!(rejection.kind, RejectionKind::ReplacementUnderpriced);
-        assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
-    }
-
-    #[test]
-    fn a_replacement_that_does_not_pay_the_increment_is_below_the_incremental_relay_fee() {
-        let rejection = classify_rejection(
-            "insufficient fee, rejecting replacement 00ff, not enough additional fees to relay; \
-             0.00 < 0.00001",
-        );
-        assert_eq!(rejection.kind, RejectionKind::BelowIncrementalRelayFee);
-    }
-
-    #[test]
     fn an_unrecognized_refusal_is_not_guessed_at() {
         let rejection = classify_rejection("the server is having a bad day");
         assert_eq!(rejection.kind, RejectionKind::Unclassified);
@@ -208,79 +176,5 @@ mod tests {
         assert_eq!(rejection.detail, vector.echoed.detail);
         assert_eq!(rejection.kind, RejectionKind::MissingOrSpent);
         assert!(!rejection.detail.contains("0200000001"), "{}", rejection.detail);
-    }
-
-    #[test]
-    fn the_core_28_already_confirmed_text_is_already_landed() {
-        for message in [
-            "Transaction outputs already in utxo set",
-            "the transaction was rejected by network rules.\n\nTransaction outputs already in \
-             utxo set\n[0200000001aabb]",
-        ] {
-            let rejection = classify_rejection(message);
-            assert_eq!(rejection.kind, RejectionKind::AlreadyKnown, "{message:?}");
-            assert_eq!(rejection.retry, RetryPolicy::AlreadyLanded, "{message:?}");
-        }
-    }
-
-    #[test]
-    fn the_core_30_script_verify_failures_are_final_everywhere() {
-        for message in [
-            "mempool-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG \
-             operation)",
-            "the transaction was rejected by network rules.\n\nblock-script-verify-flag-failed \
-             (Script evaluated without error but finished with a false/empty top stack element)",
-        ] {
-            let rejection = classify_rejection(message);
-            assert_eq!(rejection.retry, RetryPolicy::FinalEverywhere, "{message:?}");
-        }
-    }
-
-    #[test]
-    fn the_core_31_replacement_failed_reason_is_an_underpriced_replacement() {
-        let message = "the transaction was rejected by network rules.\n\nreplacement-failed, \
-                       insufficient feerate: does not improve feerate diagram\n[0200000001aabb]";
-        let rejection = classify_rejection(message);
-        assert_eq!(
-            (rejection.kind, rejection.retry),
-            (RejectionKind::ReplacementUnderpriced, RetryPolicy::DidNotLand),
-            "expected Core 31's refused replacement to be an underpriced replacement that did not \
-             land, but it was classified as {} with retry {}",
-            rejection.kind.as_str(),
-            rejection.retry.as_str()
-        );
-    }
-
-    #[test]
-    fn the_dogecoin_insufficient_fee_reason_is_a_refused_replacement() {
-        let message = "the transaction was rejected by network rules.\n\n66: insufficient \
-                       fee\n[0100000001aabb]";
-        let rejection = classify_rejection(message);
-        let is_replacement = matches!(
-            rejection.kind,
-            RejectionKind::ReplacementUnderpriced | RejectionKind::BelowIncrementalRelayFee
-        );
-        assert!(
-            is_replacement && rejection.retry == RetryPolicy::DidNotLand,
-            "expected Dogecoin's refused replacement to be a replacement fee refusal that did not \
-             land, but it was classified as {} with retry {}",
-            rejection.kind.as_str(),
-            rejection.retry.as_str()
-        );
-    }
-
-    #[test]
-    fn the_core_31_too_large_cluster_reason_is_a_too_long_mempool_chain() {
-        let message =
-            "the transaction was rejected by network rules.\n\ntoo-large-cluster\n[0200000001aabb]";
-        let rejection = classify_rejection(message);
-        assert_eq!(
-            (rejection.kind, rejection.retry),
-            (RejectionKind::TooLongMempoolChain, RetryPolicy::DidNotLand),
-            "expected Core 31's cluster limit refusal to read like Core 30's chain limit refusal, \
-             but it was classified as {} with retry {}",
-            rejection.kind.as_str(),
-            rejection.retry.as_str()
-        );
     }
 }

@@ -14,9 +14,9 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::WalletEngine;
 use crate::error::{blocking, derivation_slot, task_error};
 use crate::seed::SeedKeys;
-use crate::{WalletEngine, WalletRecord};
 
 const TARGET: &str = "jelly::engine::session";
 
@@ -147,10 +147,6 @@ impl Session {
         &self.keys.seed
     }
 
-    pub(crate) const fn account(&self) -> u32 {
-        self.keys.account
-    }
-
     pub(crate) fn account_key(&self, chain: ChainId) -> Result<&KeyMaterial, CoreError> {
         self.keys
             .account_keys
@@ -222,7 +218,6 @@ impl Session {
         .await
     }
 
-    /// `jelly_vault` performs the check itself, so a caller can't skip it.
     pub(crate) async fn verify_password(&self, password: SecretString) -> Result<(), CoreError> {
         let password = VaultPassword::new(password);
         self.vault_reauth(move |vault| vault.verify_password(&password)).await
@@ -266,14 +261,6 @@ impl SessionSlot {
         }
     }
 
-    fn install(&self, session: Arc<Session>) {
-        *self.current.write() = Some(session);
-    }
-
-    fn take(&self) -> Option<Arc<Session>> {
-        self.current.write().take()
-    }
-
     pub(crate) fn state(&self) -> LockState {
         self.state.borrow().clone()
     }
@@ -290,20 +277,8 @@ impl SessionSlot {
         });
     }
 
-    fn subscribe(&self) -> watch::Receiver<LockState> {
-        self.state.subscribe()
-    }
-
-    fn timeout(&self) -> Duration {
-        *self.timeout.borrow()
-    }
-
     pub(crate) fn set_timeout(&self, timeout: Duration) {
         self.timeout.send_replace(timeout);
-    }
-
-    fn subscribe_timeout(&self) -> watch::Receiver<Duration> {
-        self.timeout.subscribe()
     }
 }
 
@@ -317,7 +292,7 @@ enum Idle {
 
 impl WalletEngine {
     pub fn lock_state(&self) -> watch::Receiver<LockState> {
-        self.inner.session.subscribe()
+        self.inner.session.state.subscribe()
     }
 
     pub fn lock_state_now(&self) -> LockState {
@@ -363,15 +338,13 @@ impl WalletEngine {
             .ok_or(CoreError::Locked)
     }
 
-    pub(crate) fn install_session(&self, session: Arc<Session>, wallet: &WalletRecord) {
+    pub(crate) fn install_session(&self, session: Arc<Session>, wallet_name: String) {
         let cancel = session.cancel.clone();
-        self.inner.session.install(session);
-        self.inner.session.publish(LockState::Unlocked {
-            wallet_id: wallet.id,
-            wallet_name: wallet.name.clone(),
-        });
+        let wallet_id = session.wallet_id();
+        *self.inner.session.current.write() = Some(session);
+        self.inner.session.publish(LockState::Unlocked { wallet_id, wallet_name });
         self.spawn_idle_watch(cancel);
-        tracing::info!(target: TARGET, wallet_id = wallet.id, "wallet unlocked");
+        tracing::info!(target: TARGET, wallet_id, "wallet unlocked");
     }
 
     /// The caller holds the transition lock. The retiring task keeps the send guard even
@@ -382,7 +355,7 @@ impl WalletEngine {
             session.cancel.cancel();
         }
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
-        let Some(session) = self.inner.session.take() else {
+        let Some(session) = self.inner.session.current.write().take() else {
             return;
         };
         self.inner.session.publish(LockState::Locked { reason });
@@ -408,7 +381,7 @@ impl WalletEngine {
     }
 
     fn idle_check(&self) -> Idle {
-        let timeout = self.inner.session.timeout();
+        let timeout = *self.inner.session.timeout.borrow();
         let Some(session) = self.inner.session.current() else {
             return Idle::NoSession;
         };
@@ -423,7 +396,7 @@ impl WalletEngine {
     /// `lock_inner`, which waits for the session's tracker to drain.
     fn spawn_idle_watch(&self, cancel: CancellationToken) {
         let weak = Arc::downgrade(&self.inner);
-        let mut retuned = self.inner.session.subscribe_timeout();
+        let mut retuned = self.inner.session.timeout.subscribe();
         self.inner.tasks.spawn(async move {
             loop {
                 let Some(inner) = weak.upgrade() else {

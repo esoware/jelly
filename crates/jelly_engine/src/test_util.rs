@@ -114,7 +114,8 @@ pub async fn insert_underived_address(
 }
 
 pub fn event_sink(engine: &WalletEngine) -> Arc<dyn EventSink> {
-    Arc::new(engine.inner.events.sink())
+    let session = engine.inner.session.current().expect("a wallet is open");
+    Arc::new(engine.inner.events.sink(session.wallet_id()))
 }
 
 /// Returns once everything queued before the call is written or given up.
@@ -157,10 +158,6 @@ pub fn synced_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
 
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.tip_height
-}
-
-pub fn dropped_events(engine: &WalletEngine) -> u64 {
-    engine.inner.events.dropped()
 }
 
 pub const PENDING_TTL: Duration = pending::PENDING_TTL;

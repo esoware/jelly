@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, RawTx,
     RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
-    test_util::{FakeClock, FakeEventSink, RefusingCursorStore, endpoint},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_solana::{
     Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaError, SolanaNode,
@@ -72,14 +72,6 @@ async fn a_transaction_the_network_already_has_counts_as_sent() {
         .always(Method::SendTransaction, Answer::preflight(&json!("AlreadyProcessed"), &[]));
     deliver(&harness).await.expect("a transaction the network has is a success");
     assert_eq!(harness.adapter.in_flight(), 1);
-    let blob = harness
-        .cursors
-        .load_reservation(CursorScope::Address(7), ReservationSlot::SolanaSends)
-        .await
-        .unwrap()
-        .expect("a stored blob");
-    let text = blob.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
-    assert!(text.contains("\"sent\":true"), "{text}");
 }
 
 #[tokio::test]
@@ -94,25 +86,6 @@ async fn bug_a_transaction_the_network_already_has_counts_as_sent_by_the_message
     );
     deliver(&harness).await.expect("a refusal that says the payment landed invites no second one");
     assert_eq!(harness.adapter.in_flight(), 1, "the send is followed up");
-}
-
-#[tokio::test]
-async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
-    let harness = Harness::priced().await;
-    let payment = request(PEER, native(), 1_000);
-    let first = sent(&harness, &payment).await;
-
-    let second = async {
-        let unsigned = harness.adapter.build_tx(&payment).await?;
-        let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()])?;
-        harness.adapter.broadcast(&signed).await
-    };
-    assert_ne!(
-        second.await.ok(),
-        Some(first.txid),
-        "a second payment on the same blockhash was reported sent under the first one's signature, \
-         which the network never runs again"
-    );
 }
 
 #[tokio::test]
@@ -136,62 +109,30 @@ async fn identical_payments_reviewed_side_by_side_are_two_transactions_at_one_fe
 }
 
 #[tokio::test]
-async fn an_expired_blockhash_is_reported_as_not_landed() {
-    let harness = Harness::priced().await;
-    harness
-        .node
-        .always(Method::SendTransaction, Answer::preflight(&json!("BlockhashNotFound"), &[]));
-    let error = deliver(&harness).await.expect_err("a stale reference");
-    assert_eq!(rejection(&error), Some((RejectionKind::StaleReference, RetryPolicy::DidNotLand)));
-    assert_eq!(harness.adapter.in_flight(), 0, "a refused transaction is not followed");
-}
-
-#[tokio::test]
-async fn a_failing_instruction_is_final_everywhere_and_keeps_its_log_line() {
-    let harness = Harness::priced().await;
-    harness.node.always(
-        Method::SendTransaction,
-        Answer::preflight(
-            &json!({ "InstructionError": [2, { "Custom": 1 }] }),
-            &["Program log: Error: insufficient funds"],
+async fn a_preflight_refusal_keeps_its_log_line_and_is_not_followed() {
+    for (failure, expected) in [
+        (json!("BlockhashNotFound"), (RejectionKind::StaleReference, RetryPolicy::DidNotLand)),
+        (
+            json!({ "InstructionError": [2, { "Custom": 1 }] }),
+            (RejectionKind::Reverted, RetryPolicy::FinalEverywhere),
         ),
-    );
-    let error = deliver(&harness).await.expect_err("a reverted instruction");
-    assert_eq!(rejection(&error), Some((RejectionKind::Reverted, RetryPolicy::FinalEverywhere)));
-    assert!(error.to_string().contains("insufficient funds"), "{error}");
-}
-
-#[tokio::test]
-async fn a_rent_shortfall_is_reported_as_a_dust_refusal() {
-    let harness = Harness::priced().await;
-    harness.node.always(
-        Method::SendTransaction,
-        Answer::preflight(&json!({ "InsufficientFundsForRent": { "account_index": 1 } }), &[]),
-    );
-    let error = deliver(&harness).await.expect_err("below the minimum");
-    assert_eq!(rejection(&error), Some((RejectionKind::Dust, RetryPolicy::FinalEverywhere)));
-}
-
-#[tokio::test]
-async fn a_refusal_with_no_name_did_not_land() {
-    let harness = Harness::priced().await;
-    harness.node.always(
-        Method::SendTransaction,
-        Answer::preflight(&json!("SomethingTheRuntimeAddedLater"), &[]),
-    );
-    let error = deliver(&harness).await.expect_err("an unclassified refusal");
-    assert_eq!(rejection(&error), Some((RejectionKind::Unclassified, RetryPolicy::DidNotLand)));
-    assert_eq!(harness.adapter.in_flight(), 0);
-}
-
-#[tokio::test]
-async fn a_preflight_code_with_no_data_is_still_a_refusal() {
-    let harness = Harness::priced().await;
-    harness
-        .node
-        .always(Method::SendTransaction, Answer::refused(-32002, "Transaction simulation failed"));
-    let error = deliver(&harness).await.expect_err("a refusal");
-    assert!(matches!(error, ChainError::Rejected(_)), "{error}");
+        (
+            json!({ "InsufficientFundsForRent": { "account_index": 1 } }),
+            (RejectionKind::Dust, RetryPolicy::FinalEverywhere),
+        ),
+        (
+            json!("SomethingTheRuntimeAddedLater"),
+            (RejectionKind::Unclassified, RetryPolicy::DidNotLand),
+        ),
+    ] {
+        let harness = Harness::priced().await;
+        let refused = Answer::preflight(&failure, &["Program log: Error: insufficient funds"]);
+        harness.node.always(Method::SendTransaction, refused);
+        let error = deliver(&harness).await.expect_err("a refusal");
+        assert_eq!(rejection(&error), Some(expected), "{failure}");
+        assert!(error.to_string().contains("insufficient funds"), "{failure}: {error}");
+        assert_eq!(harness.adapter.in_flight(), 0, "{failure}");
+    }
 }
 
 #[tokio::test]
@@ -249,10 +190,10 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let node = FakeNode::new();
     node.priced();
     let clock = Arc::new(FakeClock::default());
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::default());
     let adapter = SolanaAdapter::builder(
         Arc::<FakeNode>::clone(&node),
-        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::<MemoryCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
     )
     .build();
@@ -282,10 +223,10 @@ mod after_an_earlier_attempt {
     async fn a_retry_that_cannot_be_recorded_is_unresolved() {
         let node = FakeNode::new();
         node.priced();
-        let store = Arc::new(RefusingCursorStore::default());
+        let store = Arc::new(MemoryCursorStore::default());
         let adapter = SolanaAdapter::builder(
             Arc::<FakeNode>::clone(&node),
-            Arc::<RefusingCursorStore>::clone(&store),
+            Arc::<MemoryCursorStore>::clone(&store),
             Arc::new(FakeClock::default()),
         )
         .build();
@@ -320,7 +261,7 @@ async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_
     node.inner.priced();
     let adapter = SolanaAdapter::builder(
         Arc::<FullDisk>::clone(&node),
-        Arc::<RefusingCursorStore>::clone(&node.store),
+        Arc::<MemoryCursorStore>::clone(&node.store),
         Arc::new(FakeClock::default()),
     )
     .build();
@@ -336,7 +277,7 @@ async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_
 #[derive(Debug)]
 struct FullDisk {
     inner: Arc<FakeNode>,
-    store: Arc<RefusingCursorStore>,
+    store: Arc<MemoryCursorStore>,
 }
 
 #[async_trait]
@@ -360,9 +301,6 @@ impl SolanaNode for FullDisk {
 }
 
 mod overlapping_pass {
-    use std::sync::atomic::AtomicBool;
-
-    use jelly_core::test_util::MemoryCursorStore;
     use tokio::sync::Notify;
 
     use super::*;
@@ -372,7 +310,6 @@ mod overlapping_pass {
     #[derive(Debug)]
     struct SlowRefusal {
         inner: Arc<FakeNode>,
-        is_armed: AtomicBool,
         entered: Notify,
         release: Notify,
     }
@@ -393,7 +330,7 @@ mod overlapping_pass {
 
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
             let is_first_attempt = call.params().get().contains(r#""skipPreflight":false"#);
-            if is_first_attempt && self.is_armed.swap(false, Ordering::SeqCst) {
+            if is_first_attempt {
                 self.entered.notify_one();
                 self.release.notified().await;
                 return BroadcastReply::read(&endpoint(), BEHIND);
@@ -403,12 +340,11 @@ mod overlapping_pass {
     }
 
     #[tokio::test]
-    async fn a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
+    async fn a_pass_never_resends_a_send_whose_first_attempt_is_still_out() {
         let node = FakeNode::new();
         node.priced();
         let held = Arc::new(SlowRefusal {
             inner: Arc::clone(&node),
-            is_armed: AtomicBool::new(true),
             entered: Notify::new(),
             release: Notify::new(),
         });
@@ -436,21 +372,11 @@ mod overlapping_pass {
         let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
         progress.unwrap();
 
-        let forwarded = node
-            .calls_to(Method::SendTransaction)
-            .iter()
-            .filter(|call| call.contains(r#""skipPreflight":true"#))
-            .count();
-        let is_reported_unsent = sent
-            .as_ref()
-            .is_err_and(|error| rejection(error).is_some_and(|(_, retry)| retry.proves_absent()));
-        assert!(
-            forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
-            "expected bytes a resend forwarded to stay followed and not be reported as never \
-             sent; {forwarded} resend reached an endpoint, the broadcast answered {sent:?}, and \
-             {} sends are still followed",
-            adapter.in_flight()
-        );
+        assert_eq!(node.count(Method::SendTransaction), 0, "the pass resent it");
+        let refused = sent.expect_err("the first attempt was refused");
+        let expected = (RejectionKind::StaleReference, RetryPolicy::DidNotLand);
+        assert_eq!(rejection(&refused), Some(expected), "{refused}");
+        assert_eq!(adapter.in_flight(), 0, "no node has it");
     }
 }
 

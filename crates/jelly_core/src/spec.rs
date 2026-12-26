@@ -37,7 +37,6 @@ pub struct ChainSpec {
     /// [`ChainSpec::primary_transport`] first. The endpoint registry refuses an endpoint on
     /// any other.
     pub transports: &'static [Transport],
-    pub primary_transport: Transport,
     pub can_bump_fee: bool,
     pub can_cancel: bool,
     /// Sync passes follow each send until they report how it ends, even one no node kept.
@@ -52,6 +51,10 @@ pub struct ChainSpec {
 }
 
 impl ChainSpec {
+    pub const fn primary_transport(&self) -> Transport {
+        self.transports[0]
+    }
+
     /// A scanner that watches only the wallet's own account never sees a standalone key's
     /// funds.
     pub const fn can_hold_standalone_keys(&self) -> bool {
@@ -90,6 +93,6 @@ impl ChainSpec {
             let scheme = scheme.trim();
             scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("ws")
         });
-        if is_websocket { Transport::WsJsonrpc } else { self.primary_transport }
+        if is_websocket { Transport::WsJsonrpc } else { self.primary_transport() }
     }
 }

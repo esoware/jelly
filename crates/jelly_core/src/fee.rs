@@ -14,6 +14,18 @@ wire_enum! {
     }
 }
 
+impl FeeLevel {
+    /// `prices` is in [`FeeLevel::ALL`] order.
+    pub const fn pick<T: Copy>(self, prices: [T; 3]) -> T {
+        let [slow, normal, fast] = prices;
+        match self {
+            Self::Slow => slow,
+            Self::Normal => normal,
+            Self::Fast => fast,
+        }
+    }
+}
+
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
     pub enum CustomFee {
@@ -35,13 +47,11 @@ wire_enum! {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeeSelection {
     /// A chain with a protocol-fixed fee pays it at every level.
-    #[serde(rename_all = "camelCase")]
     Level { level: FeeLevel },
     /// Decimal text in the chain's fee rate unit.
-    #[serde(rename_all = "camelCase")]
     Rate { rate: String },
-    /// Integers in decimal or `0x`-prefixed hex. An absent field takes the normal level's
-    /// value, and an absent gas limit is estimated.
+    /// Integers in decimal. An absent field takes the normal level's value, and an absent gas
+    /// limit is estimated.
     #[serde(rename_all = "camelCase")]
     Evm {
         gas_limit: Option<String>,

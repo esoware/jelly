@@ -1,5 +1,3 @@
-#![deny(clippy::float_arithmetic)]
-
 mod adapter;
 mod address;
 mod amount;
@@ -63,9 +61,7 @@ pub use crate::entry::{ChainEntry, ImportedKey};
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };
-pub use crate::event::{
-    BalanceUpdate, ChainSyncProgress, EventSink, TxConfirmation, TxRetraction, WalletEvent,
-};
+pub use crate::event::{BalanceUpdate, ChainSyncProgress, EventSink, TxRetraction, WalletEvent};
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
 pub use crate::lag::is_too_young_to_lag;
@@ -73,15 +69,15 @@ pub use crate::news::TokenNews;
 pub use crate::phrase::{PhraseLength, phrase_words};
 pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;
-pub use crate::random::{EntropyError, random_bytes, random_fill};
+pub use crate::random::{EntropyError, full_jitter, random_bytes, random_fill};
 pub use crate::record::{
     TxDetection, TxDirection, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
 };
 pub use crate::script::ScriptKind;
 pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
-    RawTx, SendAmount, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest, TxWarning,
-    TxWarningKind, UnsignedTx,
+    HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest,
+    TxWarning, TxWarningKind, UnsignedTx,
 };
 pub use crate::spec::ChainSpec;
 pub use crate::table::ChainTable;

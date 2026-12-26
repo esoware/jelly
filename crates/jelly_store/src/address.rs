@@ -8,7 +8,6 @@ use crate::store::{Reader, Writer};
 use crate::wallet::WALLET;
 
 pub(crate) const ADDRESS: &str = "address";
-const UNIQUE_COLUMNS: &str = "wallet_id, chain, address";
 
 // The schema's CHECK on `key_source` repeats these.
 const DERIVED: &str = "derived";
@@ -184,7 +183,7 @@ impl Writer<'_> {
             "an insert returned no address",
         )
         .referring_to(WALLET, *wallet_id)
-        .constrained(ADDRESS, UNIQUE_COLUMNS)
+        .constrained(ADDRESS)
     }
 
     pub(crate) fn address_owner(&self, address_id: i64) -> Result<AddressOwner, StoreError> {

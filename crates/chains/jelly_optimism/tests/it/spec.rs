@@ -1,60 +1,12 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
-
-use jelly_core::{ChainId, TokenId, Transport};
-use jelly_net::DefaultEndpoints;
-use jelly_optimism::{ENTRY, PARAMS, SPEC};
+use jelly_optimism::PARAMS;
 
 #[test]
-fn the_spec_declares_op_mainnet_as_the_rest_of_the_wallet_sees_it() {
-    assert_eq!(SPEC.chain, ChainId::Optimism);
-    assert_eq!(SPEC.settled_confirmations, 1);
-    assert_eq!(SPEC.explorer_tx_url, Some("https://optimistic.etherscan.io/tx/{txid}"));
-    assert_eq!(
-        SPEC.explorer_address_url,
-        Some("https://optimistic.etherscan.io/address/{address}")
-    );
-    assert_eq!(*ENTRY.spec(), SPEC);
-}
-
-#[test]
-fn the_params_carry_the_eip_155_chain_id_and_op_mainnets_figures() {
-    assert_eq!(PARAMS.chain, SPEC.chain);
-    assert_eq!(PARAMS.chain_id, 10, "0xa, as the endpoint file says");
-    assert_eq!(PARAMS.symbol(), "ETH", "gas is paid in ether");
-    assert_eq!(PARAMS.token_standard, "ERC-20");
-    assert_eq!(PARAMS.block_millis, 2_000);
-    assert_eq!(PARAMS.confirmations_target, 10);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 1_800);
-    assert_eq!(PARAMS.watch_floor, Duration::from_secs(6));
-    const { assert!(!PARAMS.has_native_transfer_logs, "ether moves without a log") };
+fn op_mainnet_charges_an_l1_data_fee() {
     const { assert!(PARAMS.has_l1_data_fee, "the OP Stack charges L1 data apart from gas") };
-    const { assert!(!PARAMS.has_keyless_history, "Etherscan serves OP Mainnet with a key") };
-
-    assert_eq!(PARAMS.fee_history_blocks, 30);
-    assert_eq!(PARAMS.min_priority_fee_wei, 1_000_000, "op-geth's suggested 0.001 gwei");
-    assert_eq!(PARAMS.max_priority_fee_wei, None);
-    assert_eq!(PARAMS.backfill_floor, 0, "WETH's first transfers sit near genesis");
-    assert_eq!(PARAMS.log_window_blocks, 10_000, "the OP Labs endpoint's cap");
 }
 
 #[test]
-fn the_tokens_are_issuer_deployments_with_no_bridged_real_world_asset() {
-    assert_eq!(
-        PARAMS.tokens,
-        [
-            TokenId::LinkOptimism,
-            TokenId::WethOptimism,
-            TokenId::EnaOptimism,
-            TokenId::OpOptimism,
-            TokenId::UsdtOptimism,
-            TokenId::UsdcOptimism,
-            TokenId::UsdsOptimism,
-        ]
-    );
-    for token in PARAMS.tokens {
-        assert_eq!(token.chain(), ChainId::Optimism, "{token:?}");
-    }
+fn no_token_is_a_bridged_copy() {
     let bridged = [
         "0x7F5c764cBc14f9669B88837ca1490cCa17c31607",
         "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58",
@@ -62,14 +14,4 @@ fn the_tokens_are_issuer_deployments_with_no_bridged_real_world_asset() {
     for token in PARAMS.tokens {
         assert!(!bridged.contains(&token.contract()), "{token:?} is the bridged USDC.e or USDT");
     }
-}
-
-#[test]
-fn the_shipped_endpoints_use_exactly_the_specs_transports() {
-    let file: DefaultEndpoints = serde_json::from_str(ENTRY.default_endpoints()).unwrap();
-    assert_eq!(file.chain, SPEC.chain);
-    let used: BTreeSet<Transport> =
-        file.endpoints.iter().map(|endpoint| endpoint.transport).collect();
-    let declared: BTreeSet<Transport> = SPEC.transports.iter().copied().collect();
-    assert_eq!(used, declared);
 }

@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainId, Clock, PinStore, ProxySetting};
+use jelly_core::{ChainId, PinStore, ProxySetting};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
@@ -40,12 +40,11 @@ impl fmt::Debug for Dialer {
 impl Dialer {
     pub fn pinned(
         pins: Arc<dyn PinStore>,
-        clock: Arc<dyn Clock>,
         chain: ChainId,
         proxy: Option<ProxySetting>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
-        let trust = Trust::Pinned(Arc::new(PinnedTls::new(pins, clock, chain)?));
+        let trust = Trust::Pinned(Arc::new(PinnedTls::new(pins, chain)?));
         Ok(Self { trust, proxy, connect_timeout })
     }
 

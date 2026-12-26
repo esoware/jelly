@@ -29,7 +29,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://tronscan.org/#/transaction/{txid}"),
     explorer_address_url: Some("https://tronscan.org/#/address/{address}"),
     transports: &[Transport::TronHttp],
-    primary_transport: Transport::TronHttp,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,
@@ -72,10 +71,7 @@ impl ChainEntry for TronEntry {
         CODEC.validate(target)
     }
 
-    fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if script.is_some() {
-            return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
-        }
+    fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }

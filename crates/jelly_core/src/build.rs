@@ -38,8 +38,6 @@ pub struct BuildRequest {
 }
 
 impl BuildRequest {
-    /// Reads a blank key as none. Clearing a key stores an empty string, which a history
-    /// client would reject.
     pub fn with_api_key<R>(&self, service: KeyService, read: impl FnOnce(Option<&str>) -> R) -> R {
         match self.api_keys.get(&service) {
             Some(key) => key.with_str(|key| read(Some(key.trim()).filter(|key| !key.is_empty()))),

@@ -1,17 +1,11 @@
-//! The four tables copy the chain crates' own, since this crate's unit tests can't name
-//! a chain crate.
-//!
-//! The integration tests check each copy against its chain crate's table. Bitcoin Cash's
-//! copy reads only legacy addresses, because `CashAddr` lives in its chain crate.
-
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
 use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
-use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Weight, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
-    Amount, ChainEntry, ChainId, FeeRate, KeyError, KeyKind, KeyMaterial, ScanStream, ScriptKind,
-    TxWarningKind, test_util::key_material_of,
+    AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, ScriptKind,
+    test_util::key_material_of,
 };
 use jelly_electrum::{
     Method,
@@ -21,14 +15,9 @@ use jelly_keypair::{Secp256k1Key, parse_path, purpose_of, test_util::key_at};
 use serde::Deserialize;
 
 use crate::adapter::UtxoAdapter;
-use crate::address::UtxoCodec;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
-use crate::legacy::Base58Versions;
-use crate::params::{
-    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, Replacement,
-    UtxoParams,
-};
+use crate::params::{Auction, FeeMarket, UtxoParams};
 use crate::payload::UtxoPayload;
 use crate::script::SpendableScript;
 
@@ -54,59 +43,111 @@ pub fn auction(params: &UtxoParams) -> Auction {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Vectors {
-    pub derived: Vec<Derived>,
-    pub raw: Vec<Raw>,
-    pub scripts: Vec<ScriptRow>,
-    pub valid: Vec<String>,
-    pub invalid: Vec<Invalid>,
-    pub uris: Uris,
+#[derive(Deserialize)]
+struct Vectors {
+    derived: Vec<Derived>,
+    raw: Vec<Raw>,
+    scripts: Vec<ScriptRow>,
+    invalid: Vec<Invalid>,
+    uris: Uris,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Derived {
-    pub path: String,
-    pub script: Option<ScriptKind>,
-    pub address: String,
+#[derive(Deserialize)]
+struct Derived {
+    path: String,
+    script: Option<ScriptKind>,
+    address: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Raw {
-    pub secret: String,
-    pub script: Option<ScriptKind>,
-    pub address: String,
+#[derive(Deserialize)]
+struct Raw {
+    secret: String,
+    script: Option<ScriptKind>,
+    address: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ScriptRow {
-    pub address: String,
-    pub script_kind: Option<ScriptKind>,
-    pub script_pubkey: String,
+#[derive(Deserialize)]
+struct ScriptRow {
+    address: String,
+    script_pubkey: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Invalid {
-    pub address: String,
-    pub why: String,
+#[derive(Deserialize)]
+struct Invalid {
+    address: String,
+    why: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct Uris {
-    pub accepted: Vec<AcceptedUri>,
-    pub unsupported: Vec<UnsupportedUri>,
+#[derive(Deserialize)]
+struct Uris {
+    accepted: Vec<AcceptedUri>,
+    unsupported: Vec<UnsupportedUri>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AcceptedUri {
-    pub uri: String,
-    pub address: String,
+#[derive(Deserialize)]
+struct AcceptedUri {
+    uri: String,
+    address: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct UnsupportedUri {
-    pub uri: String,
-    pub why: String,
+#[derive(Deserialize)]
+struct UnsupportedUri {
+    uri: String,
+    why: String,
+}
+
+/// `json` is a chain crate's `tests/vectors/addresses.json`.
+pub fn assert_address_vectors(
+    entry: &dyn ChainEntry,
+    json: &str,
+    derived_count: usize,
+    script_count: usize,
+) {
+    let vectors: Vectors = serde_json::from_str(json).expect("the vectors parse");
+    let chain = entry.spec().chain;
+
+    assert_eq!(vectors.derived.len(), derived_count, "the derived rows");
+    for row in &vectors.derived {
+        let address = address_at(entry, &row.path, row.script).expect("a derived row derives");
+        assert_eq!(address, row.address, "{}", row.path);
+    }
+    for row in &vectors.raw {
+        let secret = hex::decode(&row.secret).expect("a raw key is hex");
+        let key = key_material_of(KeyKind::Secp256k1, secret);
+        let address = entry.address(&key, row.script).expect("a raw key has an address");
+        assert_eq!(address, row.address, "the address of a raw key");
+    }
+
+    assert_eq!(vectors.scripts.len(), script_count, "the script rows");
+    for ScriptRow { address, script_pubkey } in &vectors.scripts {
+        let script = entry.codec().script_pubkey(address).expect("a script row has a script");
+        assert_eq!(hex::encode(script), *script_pubkey, "{address}");
+        for spelling in [address.clone(), format!("  {address}  ")] {
+            let validated = entry.validate_address(&spelling).expect("a script row validates");
+            assert_eq!(validated.value(), address, "{spelling:?}");
+            assert_eq!(validated.chain(), chain, "{spelling:?}");
+        }
+    }
+
+    for row in &vectors.invalid {
+        assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
+    }
+    for blank in ["", "   "] {
+        assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");
+    }
+    for row in &vectors.uris.accepted {
+        let paid = entry.validate_address(&row.uri).expect("an accepted request validates");
+        assert_eq!(paid.value(), row.address, "{}", row.uri);
+    }
+    for row in &vectors.uris.unsupported {
+        assert_eq!(
+            entry.validate_address(&row.uri),
+            Err(AddressError::UnsupportedRequest { chain }),
+            "{}: {}",
+            row.uri,
+            row.why
+        );
+    }
 }
 
 pub fn address_at(
@@ -146,10 +187,6 @@ impl TestKey {
 
 #[cfg(test)]
 impl TestKey {
-    pub(crate) const fn secret(&self) -> &[u8; 32] {
-        &self.secret
-    }
-
     pub(crate) const fn script(&self) -> &SpendableScript {
         &self.script
     }
@@ -195,6 +232,15 @@ pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Tra
             })
             .collect(),
     }
+}
+
+/// `CashTokens` puts a prefix, here a category and an amount, before the locking script.
+pub fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
+    let mut bytes = vec![0xef];
+    bytes.extend_from_slice(&[0xbb; 32]);
+    bytes.extend_from_slice(&[0x10, 0x01]);
+    bytes.extend_from_slice(script.as_bytes());
+    ScriptBuf::from(bytes)
 }
 
 pub(crate) fn fixture_txid(seed: usize) -> Txid {
@@ -310,7 +356,6 @@ pub struct DecodedPayload {
     pub sources: Vec<String>,
     pub to: String,
     pub fee: Amount,
-    pub strategy: &'static str,
     pub donated: Amount,
     pub replaces: Option<Txid>,
     pub pays_for: Option<Txid>,
@@ -325,7 +370,6 @@ pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
         sources: intent.sources.clone(),
         to: intent.to.clone(),
         fee: payload.fee(),
-        strategy: intent.strategy.as_str(),
         donated: intent.donated,
         replaces: intent.replaces.map(|replaced| replaced.txid),
         pays_for: intent.pays_for,
@@ -349,227 +393,3 @@ pub fn cursor_summary(bytes: &[u8]) -> Option<(Amount, usize)> {
     let cursor = SyncCursor::decode(bytes)?;
     Some((cursor.balance(), cursor.coins().len()))
 }
-
-pub const BITCOIN: UtxoParams = UtxoParams {
-    chain: ChainId::Bitcoin,
-    codec: &UtxoCodec {
-        chain: ChainId::Bitcoin,
-        segwit_hrp: Some("bc"),
-        base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
-    },
-    script_kinds: &[
-        ScriptKind::P2tr,
-        ScriptKind::P2wpkh,
-        ScriptKind::P2shP2wpkh,
-        ScriptKind::P2pkh,
-    ],
-    fee_rate_unit: "sat/vB",
-    genesis: [
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0xd6, 0x68, 0x9c, 0x08, 0x5a, 0xe1, 0x65, 0x83, 0x1e,
-        0x93, 0x4f, 0xf7, 0x63, 0xae, 0x46, 0xa2, 0xa6, 0xc1, 0x72, 0xb3, 0xf1, 0xb6, 0x0a, 0x8c,
-        0xe2, 0x6f,
-    ],
-    checkpoint: Some(KnownBlock {
-        height: 975_000,
-        hash: [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xbe, 0x5a, 0x79, 0xad,
-            0xba, 0x90, 0x6d, 0x80, 0xe7, 0x5f, 0x34, 0xb8, 0xfe, 0x8b, 0x42, 0x98, 0x3b, 0xa1,
-            0x27, 0xfa, 0xef, 0xd0,
-        ],
-    }),
-    is_merge_mined: false,
-    has_segwit: true,
-    scan_stream: ScanStream::BitcoinElectrumStatus,
-    dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
-    min_relay_fee: FeeRate::from_sat_per_kwu(25),
-    incremental_relay_fee: FeeRate::from_sat_per_kwu(25),
-    max_money: Amount::from_base_units(21_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
-    min_tx_fee: FeeRate::from_sat_per_kwu(250),
-    fee_market: FeeMarket::Auction(Auction {
-        target_blocks: [6, 3, 1],
-        block_vsize: 1_000_000,
-        api_route: "/v1/fees/precise",
-        api_fallback_route: Some("/v1/fees/recommended"),
-    }),
-    replacement: Replacement::ByDefault,
-    bump_method: Some(BumpMethod::Replace),
-    has_height_locktime: true,
-    sighash_fork_id: None,
-    has_cash_tokens: false,
-    has_slp_tokens: false,
-    confirmation_watch_depth: 6,
-    block_interval_seconds: 600,
-    coinbase_maturity: 100,
-    pegout_maturity: 0,
-    address_notes: &[],
-    address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(2_000_000),
-    long_term_fee_rate: FeeRate::from_sat_per_kwu(2_500),
-};
-
-pub const LITECOIN: UtxoParams = UtxoParams {
-    chain: ChainId::Litecoin,
-    codec: &UtxoCodec {
-        chain: ChainId::Litecoin,
-        segwit_hrp: Some("ltc"),
-        base58: Base58Versions { p2pkh: 0x30, p2sh: 0x32, superseded_p2sh: Some(0x05) },
-    },
-    script_kinds: &[ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh],
-    fee_rate_unit: "lit/vB",
-    genesis: [
-        0x12, 0xa7, 0x65, 0xe3, 0x1f, 0xfd, 0x40, 0x59, 0xba, 0xda, 0x1e, 0x25, 0x19, 0x0f, 0x6e,
-        0x98, 0xc9, 0x9d, 0x97, 0x14, 0xd3, 0x34, 0xef, 0xa4, 0x1a, 0x19, 0x5a, 0x7e, 0x7e, 0x04,
-        0xbf, 0xe2,
-    ],
-    checkpoint: Some(KnownBlock {
-        height: 2_520_000,
-        hash: [
-            0x54, 0xcd, 0x0e, 0xf4, 0x8a, 0x97, 0x7c, 0x5b, 0xb9, 0xc8, 0x45, 0xe0, 0xc6, 0x7a,
-            0x4e, 0x9d, 0x17, 0xa5, 0x89, 0x4b, 0x08, 0x4a, 0xea, 0x4b, 0xf7, 0xe5, 0x94, 0x12,
-            0x2f, 0x5c, 0x0d, 0xc1,
-        ],
-    }),
-    is_merge_mined: false,
-    has_segwit: true,
-    scan_stream: ScanStream::LitecoinElectrumStatus,
-    dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(7_500)),
-    min_relay_fee: FeeRate::from_sat_per_kwu(250),
-    incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
-    max_money: Amount::from_base_units(84_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
-    min_tx_fee: FeeRate::from_sat_per_kwu(2_500),
-    fee_market: FeeMarket::Auction(Auction {
-        target_blocks: [24, 6, 2],
-        block_vsize: 1_000_000,
-        api_route: "/v1/fees/recommended",
-        api_fallback_route: None,
-    }),
-    replacement: Replacement::WhenConfigured,
-    bump_method: Some(BumpMethod::ChildPaysForParent),
-    has_height_locktime: true,
-    sighash_fork_id: None,
-    has_cash_tokens: false,
-    has_slp_tokens: false,
-    confirmation_watch_depth: 6,
-    block_interval_seconds: 150,
-    coinbase_maturity: 100,
-    pegout_maturity: 6,
-    address_notes: &[AddressNote {
-        prefix: "3",
-        kind: TxWarningKind::AmbiguousAddress,
-        message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
-    }],
-    address_refusals: &[
-        AddressRefusal {
-            prefix: "ltcmweb",
-            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1g",
-            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1f",
-            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
-        },
-    ],
-    fee_ceiling: Amount::from_base_units(2_000_000),
-    long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
-};
-
-pub const BITCOIN_CASH: UtxoParams = UtxoParams {
-    chain: ChainId::BitcoinCash,
-    codec: &UtxoCodec {
-        chain: ChainId::BitcoinCash,
-        segwit_hrp: None,
-        base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
-    },
-    script_kinds: &[ScriptKind::P2pkh],
-    fee_rate_unit: "sat/B",
-    genesis: BITCOIN.genesis,
-    checkpoint: Some(KnownBlock {
-        height: 840_000,
-        hash: [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb3, 0xcf, 0xd7, 0x3d, 0xbd,
-            0x87, 0xc5, 0xe6, 0xca, 0xe2, 0x6d, 0x89, 0xa5, 0x95, 0x6e, 0xe7, 0x81, 0x93, 0x73,
-            0x3f, 0x61, 0x34, 0x0e,
-        ],
-    }),
-    is_merge_mined: false,
-    has_segwit: false,
-    scan_stream: ScanStream::BitcoinCashElectrumStatus,
-    dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
-    min_relay_fee: FeeRate::from_sat_per_kwu(250),
-    incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
-    max_money: Amount::from_base_units(21_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
-    min_tx_fee: FeeRate::from_sat_per_kwu(250),
-    fee_market: FeeMarket::Flat,
-    replacement: Replacement::Never,
-    bump_method: None,
-    has_height_locktime: false,
-    sighash_fork_id: Some(0),
-    has_cash_tokens: true,
-    has_slp_tokens: true,
-    confirmation_watch_depth: 6,
-    block_interval_seconds: 60,
-    coinbase_maturity: 100,
-    pegout_maturity: 0,
-    address_notes: &[
-        AddressNote {
-            prefix: "1",
-            kind: TxWarningKind::AmbiguousAddress,
-            message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-        AddressNote {
-            prefix: "3",
-            kind: TxWarningKind::AmbiguousAddress,
-            message: "This legacy 3... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-    ],
-    address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(2_000_000),
-    long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
-};
-
-pub const DOGECOIN: UtxoParams = UtxoParams {
-    chain: ChainId::Dogecoin,
-    codec: &UtxoCodec {
-        chain: ChainId::Dogecoin,
-        segwit_hrp: None,
-        base58: Base58Versions { p2pkh: 0x1e, p2sh: 0x16, superseded_p2sh: None },
-    },
-    script_kinds: &[ScriptKind::P2pkh],
-    fee_rate_unit: "koinu/B",
-    genesis: [
-        0x1a, 0x91, 0xe3, 0xda, 0xce, 0x36, 0xe2, 0xbe, 0x3b, 0xf0, 0x30, 0xa6, 0x56, 0x79, 0xfe,
-        0x82, 0x1a, 0xa1, 0xd6, 0xef, 0x92, 0xe7, 0xc9, 0x90, 0x2e, 0xb3, 0x18, 0x18, 0x2c, 0x35,
-        0x56, 0x91,
-    ],
-    checkpoint: None,
-    is_merge_mined: true,
-    has_segwit: false,
-    scan_stream: ScanStream::DogecoinElectrumStatus,
-    dust: DustRule::Fixed(Amount::from_base_units(1_000_000)),
-    min_relay_fee: FeeRate::from_sat_per_kwu(25_000),
-    incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
-    max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
-    min_tx_fee: FeeRate::from_sat_per_kwu(250_000),
-    fee_market: FeeMarket::Flat,
-    replacement: Replacement::ByDefault,
-    bump_method: Some(BumpMethod::Replace),
-    has_height_locktime: true,
-    sighash_fork_id: None,
-    has_cash_tokens: false,
-    has_slp_tokens: false,
-    confirmation_watch_depth: 6,
-    block_interval_seconds: 60,
-    coinbase_maturity: 240,
-    pegout_maturity: 0,
-    address_notes: &[],
-    address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(10_000_000_000),
-    long_term_fee_rate: FeeRate::from_sat_per_kwu(250_000),
-};

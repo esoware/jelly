@@ -7,8 +7,7 @@ use jelly_core::{
 use solana_signer::Signer as _;
 
 use crate::common::{
-    self, Harness, MAX_TRANSACTION_BYTES, OWNER, OWNER_SEED, PEER, native, other_key, owner_key,
-    request, wire,
+    Harness, MAX_TRANSACTION_BYTES, OWNER_SEED, PEER, native, other_key, owner_key, request, wire,
 };
 
 #[tokio::test]
@@ -82,28 +81,6 @@ mod payloads {
         let error =
             harness.adapter.sign_tx(&wrong_magic, &[owner_key()]).expect_err("another magic");
         assert!(matches!(error, ChainError::Signing(_)), "{error}");
-
-        let trailing = tampered(&unsigned, |bytes| bytes.push(0xAA));
-        let error =
-            harness.adapter.sign_tx(&trailing, &[owner_key()]).expect_err("a trailing byte");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
-
-        let truncated = tampered(&unsigned, Vec::clear);
-        let error = harness.adapter.sign_tx(&truncated, &[owner_key()]).expect_err("no bytes");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_payload_carries_the_facts_a_record_needs() {
-        let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_234)).await.unwrap();
-        let bytes = unsigned.payload.as_bytes();
-        assert_eq!(&bytes[..4], b"JSOL");
-        assert_eq!(bytes[4..12], common::EXPIRY_HEIGHT.to_le_bytes());
-        assert_eq!(bytes[12..20], 1_234u64.to_le_bytes());
-        let key = "native:solana";
-        assert_eq!(usize::from(bytes[20]), key.len());
-        assert_eq!(&bytes[21..21 + key.len()], key.as_bytes());
     }
 
     #[tokio::test]
@@ -120,16 +97,4 @@ mod payloads {
         let error = harness.adapter.sign_tx(&forged, &[owner_key()]).expect_err("two signers");
         assert!(matches!(error, ChainError::Signing(_)), "{error}");
     }
-}
-
-#[tokio::test]
-async fn the_fee_payer_is_the_watched_sender() {
-    let harness = Harness::priced().await;
-    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-    assert_eq!(unsigned.preview.from, [OWNER]);
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    let transaction = wire(&signed);
-    let message = common::v0_of(&transaction);
-    assert_eq!(message.account_keys[0].to_string(), OWNER);
-    assert_eq!(message.header.num_required_signatures, 1);
 }

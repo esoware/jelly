@@ -116,10 +116,16 @@ impl OutpointClaims {
     }
 
     /// Nothing may build on what `txids` pay until `owner` is released, or one of them confirms.
-    pub(crate) fn evict(&self, owner: Txid, mut txids: BTreeSet<Txid>) {
-        txids.remove(&owner);
+    pub(crate) fn evict(&self, owner: Txid, txids: BTreeSet<Txid>) {
         if !txids.is_empty() {
             self.ledger.lock().evictions.insert(owner, txids);
+        }
+    }
+
+    /// The signed txid is the first to show that `owner` is a payment it evicts, built again.
+    pub(crate) fn spare(&self, owner: Txid, signed: Txid) {
+        if let Some(evicted) = self.ledger.lock().evictions.get_mut(&owner) {
+            evicted.remove(&signed);
         }
     }
 

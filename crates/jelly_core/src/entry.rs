@@ -7,7 +7,6 @@ use crate::error::KeyError;
 use crate::script::ScriptKind;
 use crate::secret::{KeyMaterial, SecretText};
 use crate::spec::ChainSpec;
-use crate::uri::payment_uri;
 
 #[derive(Debug)]
 pub struct ImportedKey {
@@ -30,13 +29,8 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         scheme.eq_ignore_ascii_case(self.spec().uri_scheme)
     }
 
-    /// Accepts a bare address or a payment URI, ignoring its parameters. Override to refuse a
-    /// request that needs something Jelly can't send.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let target = payment_uri(self.spec().uri_scheme, value)
-            .map_or_else(|| value.trim(), |uri| uri.target);
-        self.codec().validate(target)
-    }
+    /// Accepts a bare address or a payment URI.
+    fn validate_address(&self, value: &str) -> Result<Address, AddressError>;
 
     /// Override to keep the request as entered when the adapter must read it, such as a
     /// comment the recipient credits the payment by.

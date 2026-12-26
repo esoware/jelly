@@ -97,18 +97,14 @@ function sectorPath(start: number, end: number, ring: Ring, inset: number): stri
 
 function drawSectors(slices: readonly DonutSlice[], geometry: Geometry): Sector[] {
     const inner = CENTER - geometry.thickness
-    const visibleSlices = slices.filter((slice) => slice.weight > 0)
     const minSweep =
         inner > 0
-            ? Math.min(
-                  2 * Math.asin(Math.min(1, geometry.gap / inner)),
-                  FULL_TURN / visibleSlices.length,
-              )
+            ? Math.min(2 * Math.asin(Math.min(1, geometry.gap / inner)), FULL_TURN / slices.length)
             : 0
     const raisedSlices = new Set<DonutSlice>()
     let freeTurn = FULL_TURN
-    let freeWeight = visibleSlices.reduce((total, slice) => total + slice.weight, 0)
-    for (const slice of visibleSlices.toSorted((a, b) => a.weight - b.weight)) {
+    let freeWeight = slices.reduce((total, slice) => total + slice.weight, 0)
+    for (const slice of slices.toSorted((a, b) => a.weight - b.weight)) {
         if (slice.weight * (freeTurn / freeWeight) >= minSweep) {
             break
         }
@@ -119,9 +115,9 @@ function drawSectors(slices: readonly DonutSlice[], geometry: Geometry): Sector[
     const scale = freeTurn / freeWeight
     const sectors: Sector[] = []
     let angle = 0
-    for (const [i, slice] of visibleSlices.entries()) {
+    for (const [i, slice] of slices.entries()) {
         const sweep = raisedSlices.has(slice) ? minSweep : slice.weight * scale
-        const end = i === visibleSlices.length - 1 ? FULL_TURN : angle + sweep
+        const end = i === slices.length - 1 ? FULL_TURN : angle + sweep
         sectors.push({ key: slice.id, slice, start: angle, end })
         angle = end
     }

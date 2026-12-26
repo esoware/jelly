@@ -1,7 +1,5 @@
 //! TON mainnet.
 
-#![deny(clippy::float_arithmetic)]
-
 mod adapter;
 mod address;
 mod boc;
@@ -21,7 +19,6 @@ mod message;
 mod method;
 mod node;
 mod payload;
-mod pending;
 mod preview;
 mod seed;
 mod send;

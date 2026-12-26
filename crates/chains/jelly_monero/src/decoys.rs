@@ -21,7 +21,8 @@ use crate::params::RING_LEN;
 
 const TARGET: &str = "jelly::monero::decoys";
 
-/// Runs from block zero, tens of megabytes on mainnet, so it's cached for a window.
+/// Covers every block since `RingCT` began, tens of megabytes on mainnet, so it's cached for a
+/// window.
 ///
 /// `endpoint` is the canonical URL, since only the URL tells two endpoints on one host
 /// apart. It can carry credentials, so `Debug` omits it.

@@ -21,15 +21,6 @@ pub(crate) const SIGNATURE_BYTES: usize = 65;
 /// java-tron's `Constant.MAX_RESULT_SIZE_IN_TX`, charged as bandwidth for the `ret` it writes.
 const RESULT_ALLOWANCE_BYTES: u64 = 64;
 
-/// java-tron's `Constant.MAXIMUM_TIME_UNTIL_EXPIRATION`.
-pub(crate) const MAX_EXPIRATION: Duration = Duration::from_hours(24);
-
-/// The transaction has to reach a super representative, and blocks are three seconds apart.
-pub(crate) const MIN_EXPIRATION: Duration = Duration::from_secs(15);
-
-/// java-tron's `Constant.TRANSACTION_MAX_BYTE_SIZE`.
-const MAX_TRANSACTION_BYTES: usize = 512_000;
-
 wire_enum! {
     /// Each spelling is the protobuf message name, which java-tron matches exactly in a `type_url`.
     pub(crate) enum Contract {
@@ -71,8 +62,7 @@ pub(crate) struct Header {
 impl Header {
     /// Uses the head block's time, not the local clock, since the network judges expiry by it.
     pub(crate) fn from_block(tip: &BlockRef, window: Duration) -> Result<Self, TronError> {
-        let window_millis = i64::try_from(window.clamp(MIN_EXPIRATION, MAX_EXPIRATION).as_millis())
-            .expect("at most 24 hours");
+        let window_millis = i64::try_from(window.as_millis()).expect("a ten-minute window");
         let expiration_millis = tip
             .timestamp_millis
             .checked_add(window_millis)
@@ -87,27 +77,8 @@ impl Header {
         })
     }
 
-    pub(crate) fn with_fee_limit(
-        mut self,
-        fee_limit_sun: u64,
-        maximum_sun: u64,
-    ) -> Result<Self, TronError> {
-        let ceiling_sun = maximum_sun.min(i64::MAX.unsigned_abs());
-        if fee_limit_sun > ceiling_sun {
-            return Err(TronError::FeeLimitAboveMaximum {
-                requested_sun: fee_limit_sun,
-                maximum_sun: ceiling_sun,
-            });
-        }
-        self.fee_limit_sun = i64::try_from(fee_limit_sun).expect("at most i64::MAX");
-        Ok(self)
-    }
-
     pub(crate) const fn window_secs(&self) -> i64 {
-        match self.expiration_millis.checked_sub(self.timestamp_millis) {
-            Some(span) => span / 1_000,
-            None => 0,
-        }
+        (self.expiration_millis - self.timestamp_millis) / 1_000
     }
 }
 
@@ -168,17 +139,11 @@ pub(crate) fn txid(raw_data: &[u8]) -> [u8; 32] {
 /// java-tron charges the serialized `Transaction` without `ret`, plus [`RESULT_ALLOWANCE_BYTES`].
 ///
 /// A placeholder signature sizes it exactly, since every signature is 65 bytes.
-pub(crate) fn bandwidth_points(raw_data: &[u8]) -> Result<u64, TronError> {
+pub(crate) fn bandwidth_points(raw_data: &[u8]) -> u64 {
     let size =
         SignedWire { raw_data: raw_data.to_vec(), signature: vec![vec![0u8; SIGNATURE_BYTES]] }
             .encoded_len();
-    if size > MAX_TRANSACTION_BYTES {
-        return Err(TronError::TransactionTooLarge {
-            bytes: size,
-            maximum_bytes: MAX_TRANSACTION_BYTES,
-        });
-    }
-    Ok(size as u64 + RESULT_ALLOWANCE_BYTES)
+    size as u64 + RESULT_ALLOWANCE_BYTES
 }
 
 pub(crate) fn signed_bytes(raw_data: &[u8], signature: &[u8; SIGNATURE_BYTES]) -> Vec<u8> {
@@ -294,7 +259,7 @@ mod tests {
 
     use super::*;
     use crate::abi;
-    use crate::fixtures::{body, contracts};
+    use crate::fixtures::body;
     use crate::proto::protocol::transaction::contract::ContractType;
     use crate::test_util::{TRX_OWNER_HEX, TRX_RECIPIENT_HEX};
 
@@ -371,7 +336,7 @@ mod tests {
             .expect("the recorded bandwidth");
 
         let raw = hex::decode(recorded.raw_data_hex).expect("hex");
-        assert_eq!(bandwidth_points(&raw).expect("points"), net_usage);
+        assert_eq!(bandwidth_points(&raw), net_usage);
     }
 
     #[test]
@@ -390,51 +355,6 @@ mod tests {
     }
 
     #[test]
-    fn an_expiration_window_outside_the_range_this_build_signs_is_clamped_into_it() {
-        let tip = BlockRef { number: 1, block_id: [0u8; 32], timestamp_millis: 0 };
-        let signed = |window: Duration| {
-            let header = Header::from_block(&tip, window).expect("a header");
-            Duration::from_millis(u64::try_from(header.expiration_millis).expect("after the tip"))
-        };
-        assert_eq!(signed(Duration::from_secs(1)), MIN_EXPIRATION);
-        assert_eq!(signed(MIN_EXPIRATION), MIN_EXPIRATION);
-        assert_eq!(signed(MAX_EXPIRATION), MAX_EXPIRATION);
-        assert_eq!(signed(Duration::from_secs(86_401)), MAX_EXPIRATION);
-        assert_eq!(
-            signed(Duration::from_millis(86_400_500)),
-            MAX_EXPIRATION,
-            "a sub-second excess is clamped too"
-        );
-    }
-
-    #[test]
-    fn a_fee_limit_above_the_protocol_maximum_is_refused_before_anything_is_signed() {
-        let header = recorded_header();
-        let error = header
-            .with_fee_limit(15_000_000_001, 15_000_000_000)
-            .expect_err("the protocol caps fee_limit");
-        assert!(matches!(error, TronError::FeeLimitAboveMaximum { .. }), "{error:?}");
-        assert_eq!(
-            error.to_string(),
-            "The fee limit of 15000.000001 TRX exceeds the network maximum of 15000 TRX."
-        );
-        assert_eq!(
-            header.with_fee_limit(40_000_000, 15_000_000_000).expect("in range").fee_limit_sun,
-            40_000_000
-        );
-
-        let error =
-            header.with_fee_limit(u64::MAX, u64::MAX).expect_err("the field itself is a ceiling");
-        assert!(
-            matches!(
-                error,
-                TronError::FeeLimitAboveMaximum { maximum_sun: 9_223_372_036_854_775_807, .. }
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
     fn a_built_transaction_reads_back_to_the_facts_it_states() {
         let raw = transfer(&recorded_header(), &body(TRX_OWNER_HEX), &body(TRX_RECIPIENT_HEX), 7)
             .expect("a transfer builds");
@@ -448,7 +368,7 @@ mod tests {
         assert_eq!(decoded.header, recorded_header());
 
         let calldata = abi::encode_transfer(&body(TRX_RECIPIENT_HEX), 5);
-        let header = recorded_header().with_fee_limit(100_000_000, u64::MAX).expect("in range");
+        let header = Header { fee_limit_sun: 100_000_000, ..recorded_header() };
         let call =
             trigger(&header, &body(TRX_OWNER_HEX), &body(TRX_RECIPIENT_HEX), calldata.clone());
         let decoded = decode(&call).expect("it reads back");
@@ -532,29 +452,5 @@ mod tests {
         };
         let error = signed_parts(&bare.encode_to_vec()).expect_err("no transaction at all");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
-    }
-
-    #[test]
-    fn the_contract_table_is_the_wire_format_it_claims_to_be() {
-        let vectors = contracts();
-        let entries =
-            vectors.get("contracts").and_then(Value::as_array).expect("the contract list");
-        assert_eq!(entries.len(), Contract::COUNT, "only two contract bodies are ever built");
-        for entry in entries {
-            let name = entry.get("name").and_then(Value::as_str).expect("a name");
-            let contract =
-                Contract::parse(name).unwrap_or_else(|| panic!("no contract named {name}"));
-            assert_eq!(
-                entry.get("discriminant").and_then(Value::as_i64),
-                Some(i64::from(contract.discriminant())),
-                "{name}"
-            );
-            assert_eq!(
-                entry.get("typeUrl").and_then(Value::as_str),
-                Some(contract.type_url().as_str()),
-                "{name}"
-            );
-            assert_eq!(contract.as_str(), name);
-        }
     }
 }

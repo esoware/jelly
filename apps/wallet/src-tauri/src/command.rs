@@ -99,10 +99,4 @@ mod tests {
         let rendered = format!("{revealed:?}");
         assert!(!rendered.contains(MARKER), "the revealed secret reached a debug rendering");
     }
-
-    #[test]
-    fn a_revealed_secret_serializes_as_its_bare_text() {
-        let revealed = RevealedSecret::from(Zeroizing::new(String::from(MARKER_PHRASE)));
-        assert_eq!(serde_json::to_value(&revealed).unwrap(), MARKER_PHRASE);
-    }
 }

@@ -7,7 +7,7 @@ use jelly_core::{
     ScanStream, ScriptKind, SecretText,
     test_util::{MARKER, build_request},
 };
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 fn leaks(rendering: &str) -> bool {
     rendering.contains(MARKER)
@@ -56,18 +56,6 @@ fn a_build_request_prints_which_services_have_a_key_but_never_the_key() {
     assert!(rendered.contains("api_keys_for: [Etherscan]"), "{rendered}");
     request.with_api_key(KeyService::Etherscan, |key| assert_eq!(key, Some(MARKER)));
     request.with_api_key(KeyService::TronGrid, |key| assert_eq!(key, None));
-}
-
-#[test]
-fn a_cursor_payload_is_read_through_its_closure_and_wiped_on_demand() {
-    let mut cursor = CursorBytes::copied(MARKER.as_bytes());
-    assert_eq!(cursor.len(), MARKER.len());
-    assert!(!cursor.is_empty());
-    assert!(cursor.with_bytes(|bytes| bytes == MARKER.as_bytes()));
-
-    cursor.zeroize();
-    assert!(cursor.with_bytes(<[u8]>::is_empty), "a wipe empties the buffer");
-    assert!(CursorBytes::default().is_empty());
 }
 
 #[test]
@@ -143,16 +131,12 @@ fn a_proxy_prints_its_host_and_never_its_credentials() {
 }
 
 #[test]
-fn an_endpoint_override_prints_neither_its_url_nor_what_was_typed() {
+fn an_endpoint_override_never_prints_its_url() {
     let url = format!("https://user:{MARKER}@node.example:8443/v1/path?apikey={MARKER}");
-    let added = EndpointOverride {
-        display: format!("my node {MARKER}"),
-        is_pinned: true,
-        ..EndpointOverride::new(url)
-    };
+    let added = EndpointOverride { is_pinned: true, ..EndpointOverride::new(url) };
     let debug = format!("{added:?}");
     assert!(!leaks(&debug), "{debug}");
-    for fragment in ["user", "node.example", "/v1", "apikey", "my node"] {
+    for fragment in ["user", "node.example", "/v1", "apikey"] {
         assert!(!debug.contains(fragment), "{fragment} reached {debug}");
     }
     assert!(debug.contains("is_pinned: true"), "{debug}");

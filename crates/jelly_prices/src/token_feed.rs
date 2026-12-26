@@ -30,8 +30,7 @@ impl TokenPoller {
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let schedule = Schedule::seeded(clock.as_ref());
-        Self { feed, tokens, fetch, clock, schedule }
+        Self { feed, tokens, fetch, clock, schedule: Schedule::default() }
     }
 
     pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
@@ -65,6 +64,7 @@ impl TokenPoller {
     async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
         let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
         let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
+        let mut missing = 0;
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
@@ -77,7 +77,7 @@ impl TokenPoller {
             match answer.and_then(|body| request.decode(&body)) {
                 Ok(prices) => {
                     report.quoted += prices.len();
-                    report.missing += request.len() - prices.len();
+                    missing += request.len() - prices.len();
                     self.feed.publish_tokens(&prices, now_unix_secs);
                 }
                 Err(error) => {
@@ -90,7 +90,7 @@ impl TokenPoller {
         tracing::debug!(
             target: TARGET,
             quoted = report.quoted,
-            missing = report.missing,
+            missing,
             "a token price pass finished"
         );
         report
@@ -109,7 +109,6 @@ mod tests {
 
     use super::*;
     use crate::candle::CandleRequest;
-    use crate::config::PriceFeedConfig;
     use crate::error::PriceError;
     use crate::fixtures::{rate_limited, settle};
     use crate::prices::Prices;
@@ -185,18 +184,9 @@ mod tests {
         is_enabled: bool,
         clock: Arc<FakeClock>,
     ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
-        started_with(&PriceFeedConfig { tickers: BTreeSet::new() }, is_enabled, clock)
-    }
-
-    fn started_with(
-        config: &PriceFeedConfig,
-        is_enabled: bool,
-        clock: Arc<FakeClock>,
-    ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
         let fetch = Arc::new(TokenFetch::default());
         let (tokens, in_use) = watch::channel(BTreeSet::new());
         let (prices, loops) = Prices::new(
-            config,
             FiatCurrency::Usd,
             is_enabled,
             in_use,
@@ -330,8 +320,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bug_a_token_price_past_a_day_is_dropped_while_kraken_asks_to_be_left_alone() {
         let clock = Arc::new(FakeClock::default());
-        let (prices, tokens, fetch) =
-            started_with(&PriceFeedConfig::default(), true, Arc::clone(&clock));
+        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
         *fetch.kraken_retry_after.lock() = Some(Duration::from_hours(12));
         *fetch.price_age_secs.lock() = 20 * 3_600;
         settle().await;

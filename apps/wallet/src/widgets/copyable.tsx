@@ -94,9 +94,6 @@ interface DetailListProps {
 }
 
 export function DetailList({ items }: DetailListProps) {
-    if (items.length === 0) {
-        return null
-    }
     return (
         <Card className="p-1 text-body">
             <dl>

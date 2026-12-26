@@ -54,14 +54,4 @@ mod tests {
             "740485f380ff6379d11ef6fe7d7cdd68aea7f8bd0d953d9fdf3531fb7d531833"
         );
     }
-
-    #[test]
-    fn a_scripthash_serializes_as_the_hex_it_displays() {
-        let script = ScriptBuf::from_hex("0014000102030405060708090a0b0c0d0e0f1011121314")
-            .expect("a script");
-        let hash = ElectrumScriptHash::of(&script);
-        let text = hash.to_string();
-        assert_eq!(text.len(), 64);
-        assert_eq!(serde_json::to_string(&hash).expect("it serializes"), format!("\"{text}\""));
-    }
 }

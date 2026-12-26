@@ -966,29 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn notifications_and_excesses_of_registry_jettons_are_not_gram_receipts() {
-        // The wallet-core test wallet's mainnet history has USDT with a notification, Gram
-        // funding, then two USDT transfers that each returned an excess.
-        let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
-        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
-        let reader = reader(&owner, &wallets);
-        let mut returns = Returns::default();
-        let rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
-        let [commented, first, funding] = walk(&reader, &mut returns, &rows).try_into().unwrap();
-        assert_eq!((commented.asset, commented.amount.base_units()), (USDT, 110_000));
-        assert_eq!(fee(&commented), 7_458_233);
-        assert_eq!((first.asset, first.amount.base_units()), (USDT, 120_000));
-        assert_eq!(
-            first.txid.value(),
-            "d77e0d550b681ef30feb9fbb6e5ca0c67da5f55ef8606b57ddf4fefb07e9b342"
-        );
-        assert_eq!(fee(&first), 16_191_619, "the deployment and the excess both count");
-        assert_eq!((funding.asset, funding.direction), (NATIVE, TxDirection::Incoming));
-        assert_eq!(funding.amount.base_units(), 220_000_000);
-        assert!(reader.settle(&mut returns).unwrap().is_empty());
-    }
-
-    #[test]
     fn only_the_jetton_wallets_of_registry_masters_count() {
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
         let reader = reader(&owner, &[]);
@@ -1147,27 +1124,14 @@ mod tests {
         let tx = row.read(&owner).unwrap();
         let Reading { records, retractions } =
             reader(&owner, &wallets).wallet_tx(&tx, &mut Returns::default()).unwrap();
+        // 180 USDT and 0.003152 USDT.
+        assert_eq!(moved(&records, USDT), [(TxDirection::Outgoing, 180_003_152)]);
         let [sent, income] = records.try_into().unwrap();
         assert_eq!((sent.asset, fee(&sent)), (USDT, 0));
         // 102748738 brought - 102000000 attached - 163381 forwarding - 485354.
         assert_eq!((income.asset, income.amount.base_units(), fee(&income)), (NATIVE, 100_003, 0));
         assert_eq!(income.counterparty, Some(non_bounceable(&relayer)));
         assert!(retractions.is_empty());
-    }
-
-    #[test]
-    fn bug_a_jetton_send_a_relayer_delivers_reads_as_a_jetton_send() {
-        // A mainnet V5R1 wallet's gasless payment of 180 USDT and 0.003152 USDT.
-        let row: AccountTx =
-            serde_json::from_str(include_str!("../tests/fixtures/usdt_relayed.json")).unwrap();
-        let owner = address("0:E4632B5999E921B3962BE294EF5D67B2689FCD55C278159C94761F379BD5FC0A");
-        let wallets = usdt("0:B52D3F2201702A84D2B99428551CAE27B6F75D9C767D6C53DEE07C0EEB7AAC36");
-        let records = walk(&reader(&owner, &wallets), &mut Returns::default(), from_ref(&row));
-        assert_eq!(
-            moved(&records, USDT),
-            [(TxDirection::Outgoing, 180_003_152)],
-            "the USDT that left is in no record: {records:?}"
-        );
     }
 
     #[test]
@@ -1224,18 +1188,14 @@ mod tests {
 
     #[test]
     fn bug_income_is_never_credited_to_a_contract_the_wallet_paid() {
-        // A relayer brings a mainnet V5R1 wallet 0.08 Gram, and it passes 0.05 on to `called`.
+        // A relayer brings a mainnet V5R1 wallet 0.08 Gram, and it passes 0.05 on to a contract.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/relayed_call.json")).unwrap();
         let owner = address("0:0D1B641EA702768F1C9F6C8B07AD3D32CCED70F00B9539B1523744EFCA3170E7");
-        let called = address("0:0DC074AF221F68E258FEF040FEBD63BA8AD325B5C1D414F1C3CA8A5D705D83AE");
-        let records = walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row));
-        assert!(
-            records
-                .iter()
-                .filter(|record| record.direction == TxDirection::Incoming)
-                .all(|record| record.counterparty != Some(non_bounceable(&called))),
-            "the contract the wallet called paid it nothing: {records:?}"
-        );
+        let relayer = address("0:F59582F8571BC8F9629DBCEF46D7A5D8E787A777831CF1A028431CEB0BEE0B38");
+        let record = one(walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row)));
+        assert_eq!((record.asset, record.direction), (NATIVE, TxDirection::Incoming));
+        assert_eq!((record.amount.base_units(), fee(&record)), (30_000_000, 460_336));
+        assert_eq!(record.counterparty, Some(non_bounceable(&relayer)));
     }
 }

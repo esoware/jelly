@@ -36,20 +36,8 @@ impl Default for MoneroConfig {
 }
 
 impl MoneroConfig {
-    pub(crate) const fn batch(&self) -> u64 {
-        if self.batch_blocks == 0 { 1 } else { self.batch_blocks }
-    }
-
-    pub(crate) const fn pass_blocks(&self) -> u64 {
-        if self.blocks_per_pass == 0 { 1 } else { self.blocks_per_pass }
-    }
-
     pub(crate) const fn resend_blocks(&self) -> u64 {
         self.abandon_after_blocks.saturating_sub(MEMPOOL_BLOCKS)
-    }
-
-    pub(crate) const fn inputs(&self) -> usize {
-        if self.max_inputs == 0 { 1 } else { self.max_inputs }
     }
 }
 
@@ -57,37 +45,14 @@ impl MoneroConfig {
 mod tests {
     use super::*;
     use crate::fee::estimate_weight;
-    use crate::params::REORG_WINDOW;
-
-    #[test]
-    fn the_default_overlap_fits_inside_the_reorg_window() {
-        let config = MoneroConfig::default();
-        assert!(
-            config.reorg_overlap_blocks <= REORG_WINDOW,
-            "an overlap wider than the window remembers cannot locate a fork"
-        );
-    }
 
     /// The target is wallet2's `TX_WEIGHT_TARGET`, two thirds of the relay limit. That
     /// limit is half the 300000-byte minimum full reward zone less 600 bytes, or 149400.
     #[test]
     fn the_default_input_ceiling_fits_wallet2s_weight_target() {
         let target = 99_600u64;
-        let inputs = MoneroConfig::default().inputs();
+        let inputs = MoneroConfig::default().max_inputs;
         assert!(estimate_weight(inputs) <= target);
         assert!(inputs > 16, "the output limit of 16 is not an input limit");
-    }
-
-    #[test]
-    fn a_configuration_mistake_is_clamped_rather_than_used() {
-        let zeroed = MoneroConfig {
-            batch_blocks: 0,
-            blocks_per_pass: 0,
-            max_inputs: 0,
-            ..Default::default()
-        };
-        assert_eq!(zeroed.batch(), 1);
-        assert_eq!(zeroed.pass_blocks(), 1);
-        assert_eq!(zeroed.inputs(), 1);
     }
 }

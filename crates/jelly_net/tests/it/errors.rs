@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use jelly_core::{ChainError, ChainId, EndpointLabel, ErrorCode, FailureKind};
+use jelly_core::{ChainError, EndpointLabel, ErrorCode, FailureKind};
 use jelly_net::{NetError, UrlRejection};
 
 #[test]
@@ -9,7 +9,6 @@ fn a_configuration_failure_is_internal_and_a_node_failure_is_an_rpc_failure() {
     let label = EndpointLabel::new("https", "node.example", None);
     let configuration = [
         NetError::InvalidUrl { reason: UrlRejection::Unparsable },
-        NetError::Defaults { chain: ChainId::Bitcoin, detail: "the file does not parse" },
         NetError::config("a request could not be serialized", io::Error::other("broken")),
     ];
     for error in configuration {

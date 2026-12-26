@@ -79,7 +79,6 @@ const PROBE_FAILURE_OUTCOMES: Record<ProbeFailure, ProbeOutcome> = {
 
 function describeProbe(report: ProbeReport): ProbeOutcome {
     switch (report.kind) {
-        case "verified":
         case "reachable": {
             return {
                 tone: "info",
@@ -175,11 +174,11 @@ function EndpointRow({
             >
                 <Icon name={isPinned ? "pinOff" : "pin"} />
             </Button>
-            {endpoint.origin === "default" ? null : (
+            {endpoint.origin === "user" ? (
                 <Button variant="ghost-danger" size="icon-sm" onClick={onRemove}>
                     <Icon name="remove" />
                 </Button>
-            )}
+            ) : null}
             <Switch checked={endpoint.isEnabled} onCheckedChange={onEnabledChange} />
         </Row>
     )

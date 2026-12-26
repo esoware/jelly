@@ -23,6 +23,8 @@ const TARGET: &str = "jelly::net::pool";
 /// Outlasts the first cooldowns after a failure, but not those of an endpoint that is down.
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
 
+const ATTEMPT_FLOOR: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The error is the endpoint's answer.
@@ -73,26 +75,16 @@ const fn everywhere(_endpoint: &Endpoint) -> Standing {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutPolicy {
-    pub connect: Duration,
     pub per_attempt: Duration,
     pub walk: Duration,
-    pub floor: Duration,
 }
 
 impl TimeoutPolicy {
-    const DEFAULT: Self = Self {
-        connect: CONNECT_TIMEOUT,
-        per_attempt: Duration::from_secs(15),
-        walk: Duration::from_secs(45),
-        floor: Duration::from_millis(250),
-    };
+    const DEFAULT: Self =
+        Self { per_attempt: Duration::from_secs(15), walk: Duration::from_secs(45) };
 
     /// Monero daemon block scans and output distribution calls are slow.
-    const SLOW: Self = Self {
-        per_attempt: Duration::from_secs(30),
-        walk: Duration::from_secs(90),
-        ..Self::DEFAULT
-    };
+    const SLOW: Self = Self { per_attempt: Duration::from_secs(30), walk: Duration::from_secs(90) };
 
     pub const fn for_transport(transport: Transport) -> Self {
         match transport {
@@ -311,7 +303,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 if has_sent && rotation == Rotation::Once {
                     break;
                 }
-                if deadline.remaining(self.clock()) < self.timeouts.floor {
+                if deadline.remaining(self.clock()) < ATTEMPT_FLOOR {
                     break;
                 }
                 if self.is_disqualified(endpoint) {
@@ -377,8 +369,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             // Time asleep counts against the walk even on a clock that doesn't see it.
             let Some(wait) = ready_in else { break };
             let left = deadline.remaining(self.clock()).min(sleep_left);
-            if (has_sent && rotation == Rotation::Once)
-                || left.saturating_sub(wait) < self.timeouts.floor
+            if (has_sent && rotation == Rotation::Once) || left.saturating_sub(wait) < ATTEMPT_FLOOR
             {
                 break;
             }
@@ -454,7 +445,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 
     async fn dial(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
-        let budget = turn.remaining(self.clock()).min(self.timeouts.connect);
+        let budget = turn.remaining(self.clock()).min(CONNECT_TIMEOUT);
         within(endpoint.label(), budget, self.connector.connect(endpoint))
             .await
             .map_err(Failed::Dial)
@@ -588,80 +579,4 @@ fn reason(error: &NetError) -> String {
         cause = source.source();
     }
     text
-}
-
-#[cfg(test)]
-mod tests {
-    use async_trait::async_trait;
-    use jelly_core::test_util::FakeClock;
-
-    use super::*;
-    use crate::pacer::PacerPolicy;
-
-    const URL: &str = "https://a.example";
-
-    #[derive(Debug)]
-    struct Connection;
-
-    #[derive(Debug, Default)]
-    struct RecordingConnector {
-        connects: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl Connect<Connection> for RecordingConnector {
-        async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<Connection>, NetError> {
-            self.connects.lock().push(endpoint.url().to_owned());
-            Ok(Arc::new(Connection))
-        }
-
-        async fn identify(
-            &self,
-            _endpoint: &Endpoint,
-            _connection: &Connection,
-        ) -> Result<Identity, NetError> {
-            Ok(Identity::Unchecked)
-        }
-    }
-
-    const fn rotate(_: &NetError) -> Outcome {
-        Outcome::Rotate
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_walk_whose_endpoints_cool_down_past_its_budget_sends_nothing_and_says_so() {
-        let policy = PacerPolicy {
-            min_interval: Duration::from_millis(200),
-            burst: 1,
-            max_concurrent: 1,
-            backoff_floor: Duration::from_secs(50),
-            backoff_ceiling: Duration::from_secs(50),
-        };
-        let runtime = NetRuntime::with_pacing(Arc::new(FakeClock::default()), policy);
-        let connector = Arc::new(RecordingConnector::default());
-        let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::HttpJsonrpc, URL)
-            .expect("a canonical url");
-        let pool = runtime.pool(
-            ChainId::Ethereum,
-            Transport::HttpJsonrpc,
-            Arc::<RecordingConnector>::clone(&connector),
-            vec![endpoint],
-        );
-        runtime.pacer().record_failure(URL, None);
-
-        let error = pool
-            .call("head", rotate, async |_connection| Ok(()))
-            .await
-            .expect_err("the only endpoint is cooling down");
-
-        assert!(matches!(error, NetError::NoneReady { .. }), "{error}");
-        assert!(error.is_unsent(), "{error}");
-        assert!(connector.connects.lock().is_empty(), "nothing was sent");
-        assert_eq!(
-            runtime.health().entry(ChainId::Ethereum, URL).health.failures,
-            0,
-            "no endpoint's health moved"
-        );
-        assert!(runtime.pacer().ready_in(URL) > Duration::ZERO);
-    }
 }

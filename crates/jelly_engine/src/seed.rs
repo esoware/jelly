@@ -13,7 +13,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::error::{blocking, derivation_slot};
-use crate::wallet::PassphraseInput;
+use crate::wallet::{ACCOUNT_INDEX, PassphraseInput};
 
 /// Every existing wallet's verifier was computed under this exact string, so changing it
 /// makes every wallet refuse its own passphrase.
@@ -26,23 +26,22 @@ pub(crate) enum SeedSource {
 
 pub(crate) struct SeedKeys {
     pub(crate) seed: Seed,
-    pub(crate) account: u32,
     pub(crate) account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
 }
 
 impl SeedKeys {
-    fn derive(seed: Seed, account: u32, table: &ChainTable) -> Result<Self, CoreError> {
+    fn derive(seed: Seed, table: &ChainTable) -> Result<Self, CoreError> {
         let mut account_keys = BTreeMap::new();
         for entry in table.entries() {
             let spec = entry.spec();
             if !spec.needs_account_key {
                 continue;
             }
-            let path = PathTemplate::parse(spec.default_path).path_at(account)?;
+            let path = PathTemplate::parse(spec.default_path).path_at(ACCOUNT_INDEX)?;
             let key = seed.key_material_at(spec.key_kind, &path)?;
             account_keys.insert(spec.chain, Arc::new(key));
         }
-        Ok(Self { seed, account, account_keys })
+        Ok(Self { seed, account_keys })
     }
 }
 
@@ -60,7 +59,6 @@ pub(crate) struct NewSeed {
 pub(crate) async fn derive_seed(
     source: SeedSource,
     passphrase: PassphraseInput,
-    account: u32,
     table: &'static ChainTable,
 ) -> Result<(Zeroizing<String>, NewSeed), CoreError> {
     blocking(move || {
@@ -76,7 +74,7 @@ pub(crate) async fn derive_seed(
         let seed = mnemonic.to_seed(&passphrase_text);
         drop(mnemonic);
         let verifier = verifier_tag(&seed);
-        let keys = SeedKeys::derive(seed, account, table)?;
+        let keys = SeedKeys::derive(seed, table)?;
         let stored_passphrase = match passphrase.policy() {
             PassphrasePolicy::Stored => Some(passphrase_text),
             PassphrasePolicy::None | PassphrasePolicy::Prompt => None,
@@ -87,8 +85,6 @@ pub(crate) async fn derive_seed(
     .await
 }
 
-/// Fills the vault in the same blocking pass that creates it, so no caller sees it
-/// half-populated.
 pub(crate) async fn provision(
     handle: Vault,
     password: VaultPassword,
@@ -97,15 +93,16 @@ pub(crate) async fn provision(
     let slot = derivation_slot().await;
     blocking(move || {
         let _slot = slot;
-        let mut vault = handle.create(&password)?;
         let SeedSecrets { entropy, passphrase, verifier } = secrets;
-        vault.insert(SecretBlob::new(BlobContent::SeedEntropy, entropy))?;
-        if let Some(passphrase) = passphrase {
+        let passphrase = passphrase.map(|passphrase| {
             let bytes = Zeroizing::new(passphrase.as_bytes().to_vec());
-            vault.insert(SecretBlob::new(BlobContent::SeedPassphrase, bytes))?;
-        }
-        vault.insert(SecretBlob::new(BlobContent::PassphraseVerifier, verifier))?;
-        Ok::<_, CoreError>(vault)
+            SecretBlob::new(BlobContent::SeedPassphrase, bytes)
+        });
+        let blobs = [
+            SecretBlob::new(BlobContent::SeedEntropy, entropy),
+            SecretBlob::new(BlobContent::PassphraseVerifier, verifier),
+        ];
+        handle.create(&password, blobs.into_iter().chain(passphrase))
     })
     .await
 }
@@ -122,7 +119,7 @@ pub(crate) async fn unlock_vault_and_keys(
         let _slot = slot;
         let vault = handle.unlock(&password)?;
         let seed = open_seed(&vault, settings.passphrase_policy, supplied)?;
-        let keys = SeedKeys::derive(seed, settings.account_index, table)?;
+        let keys = SeedKeys::derive(seed, table)?;
         Ok::<_, CoreError>((vault, keys))
     })
     .await

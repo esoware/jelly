@@ -5,7 +5,7 @@ import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
+import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import { useActiveWallet } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -94,28 +94,26 @@ function ChangePasswordForm() {
                 />
             </Field>
 
-            <div className="grid max-w-56 gap-3">
-                <Field label="New password" error={errors.next}>
-                    <PasswordInput
-                        size="sm"
-                        autoComplete="new-password"
-                        value={next}
-                        onChange={(e) => {
-                            setNext(e.target.value)
-                        }}
-                    />
-                </Field>
-                <Field label="Confirm password" error={errors.confirm}>
-                    <PasswordInput
-                        size="sm"
-                        autoComplete="new-password"
-                        value={confirm}
-                        onChange={(e) => {
-                            setConfirm(e.target.value)
-                        }}
-                    />
-                </Field>
-            </div>
+            <Field label="New password" error={errors.next} className="max-w-56">
+                <PasswordInput
+                    size="sm"
+                    autoComplete="new-password"
+                    value={next}
+                    onChange={(e) => {
+                        setNext(e.target.value)
+                    }}
+                />
+            </Field>
+            <Field label="Confirm password" error={errors.confirm} className="max-w-56">
+                <PasswordInput
+                    size="sm"
+                    autoComplete="new-password"
+                    value={confirm}
+                    onChange={(e) => {
+                        setConfirm(e.target.value)
+                    }}
+                />
+            </Field>
 
             <Button type="submit" variant="secondary" size="sm" isLoading={change.isPending}>
                 Change password
@@ -135,12 +133,9 @@ function AutoLockForm() {
     const value = draft ?? String(settings.data.autoLockMinutes)
     const parsed = parseWhole(value, MAX_U32, "Enter whole minutes.")
 
-    const save = useIpcMutation<null, SaveAutoLock>({
+    const save = useSettingMutation<SaveAutoLock>({
         mutationFn: (variables) => ipc.setAutoLockMinutes(variables.minutes),
-        invalidates: [settingKeys.root],
-        optimistic: (client, variables) => {
-            patchSettings(client, { autoLockMinutes: variables.minutes })
-        },
+        patch: (variables) => ({ autoLockMinutes: variables.minutes }),
         successToast: "Auto-lock saved",
         errorTitle: "Could not save the auto-lock timeout",
         onDone: (_data, variables) => {
@@ -247,9 +242,9 @@ const EXPORTS: readonly SecretExport[] = [
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
     const exportDialog = useDialogPayload<SecretExport>()
-    const hasStoredPassphrase = wallet?.passphrasePolicy === "stored"
+    const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
-        (secretExport) => secretExport.id !== "passphrase" || hasStoredPassphrase,
+        (secretExport) => secretExport.id !== "passphrase" || canHaveStoredPassphrase,
     )
 
     return (

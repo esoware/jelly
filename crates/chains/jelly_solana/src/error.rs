@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
-    KeyKind, Rejection, Token,
+    KeyError, KeyKind, Rejection, Token,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -61,12 +61,7 @@ pub enum SolanaError {
     AmountZero,
     #[error("The amount exceeds Solana's limit.")]
     AmountTooLarge,
-    #[error(
-        "{} needed and only {} available in {}",
-        needed.format(asset.decimals()),
-        available.format(asset.decimals()),
-        asset.symbol()
-    )]
+    #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
@@ -121,8 +116,8 @@ pub enum SolanaError {
 
     #[error("solana signing needs an ed25519 seed, not {}", got.as_str())]
     WrongKeyKind { got: KeyKind },
-    #[error("an ed25519 seed is thirty-two bytes; this is {got}")]
-    WrongKeyLength { got: usize },
+    #[error("the signature could not be produced")]
+    Signing(#[source] KeyError),
     #[error("the signing key does not own the account this transaction pays from")]
     KeyNotOwner,
     #[error("this build signs exactly one signature and this message requires {required}")]
@@ -174,7 +169,6 @@ impl SolanaError {
             | NetError::NoneReady { .. }
             | NetError::AllFailed { .. }
             | NetError::InvalidUrl { .. }
-            | NetError::Defaults { .. }
             | NetError::Config { .. }) => match other.into_source_of::<Self>() {
                 Ok(inner) => inner,
                 Err(other) => Self::Net(other),
@@ -209,7 +203,7 @@ impl SolanaError {
             | Self::TransactionTooLarge { .. }
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
+            | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
             | Self::Untracked
@@ -223,50 +217,6 @@ impl SolanaError {
             | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => None,
-        }
-    }
-
-    const fn kind(&self) -> FailureKind {
-        match *self {
-            Self::Net(ref inner) => inner.kind(),
-            Self::Rpc { .. }
-            | Self::Answer { .. }
-            | Self::EmptyAnswer { .. }
-            | Self::BatchLength { .. }
-            | Self::SignatureEcho { .. }
-            | Self::Rejected(_) => FailureKind::Protocol,
-            Self::Cursor(_)
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::PayerNotWatched
-            | Self::PayerNotAWallet
-            | Self::InvalidAddress { .. }
-            | Self::AmountZero
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::NotAnInteger { .. }
-            | Self::Overflow { .. }
-            | Self::PriorityFeeAboveMaximum
-            | Self::TransactionTooLarge { .. }
-            | Self::Payload { .. }
-            | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
-            | Self::KeyNotOwner
-            | Self::SignerCount { .. }
-            | Self::Untracked
-            | Self::TokenConfiguration
-            | Self::UnreadableTokenAccount { .. }
-            | Self::FrozenSource { .. }
-            | Self::FrozenDestination { .. }
-            | Self::MemoRequired { .. }
-            | Self::ForeignMint
-            | Self::OffCurveRecipient { .. }
-            | Self::ProgramRecipient { .. }
-            | Self::NotARecipient
-            | Self::ForeignTokenAccount { .. } => FailureKind::Client,
         }
     }
 
@@ -296,7 +246,7 @@ impl SolanaError {
             | Self::TransactionTooLarge { .. }
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
+            | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
             | Self::Untracked
@@ -344,7 +294,6 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => {
             error.source_of::<SolanaError>().map_or(Outcome::Rotate, SolanaError::outcome)
         }
@@ -396,7 +345,7 @@ impl From<SolanaError> for ChainError {
 
             error @ (SolanaError::Payload { .. }
             | SolanaError::WrongKeyKind { .. }
-            | SolanaError::WrongKeyLength { .. }
+            | SolanaError::Signing(_)
             | SolanaError::KeyNotOwner
             | SolanaError::SignerCount { .. }) => Self::signing(error),
 
@@ -413,8 +362,7 @@ impl From<SolanaError> for NetError {
         let Some(endpoint) = error.label().cloned() else {
             return Self::config("a solana failure with no endpoint", error);
         };
-        let kind = error.kind();
-        Self::endpoint(&endpoint, kind, error)
+        Self::endpoint(&endpoint, FailureKind::Protocol, error)
     }
 }
 
@@ -470,8 +418,8 @@ mod tests {
             ChainError::from(SolanaError::Untracked),
             ChainError::Internal { context: "solana adapter", .. }
         ));
-        let net = SolanaError::Net(NetError::Status { endpoint: endpoint(), status: 500 });
-        assert!(!matches!(ChainError::from(net), ChainError::Internal { .. }));
+        let net = SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana });
+        assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));
     }
 
     #[test]

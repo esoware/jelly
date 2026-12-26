@@ -246,7 +246,7 @@ function AllocationStage({
                 }}
                 className="size-[100cqmin] max-h-88 max-w-88"
             >
-                {slices.length === 0 || focused === undefined ? (
+                {focused === undefined || isUnvalued(allocation) ? (
                     <span className="mt-2 max-w-3/5 truncate text-body text-fg-muted">
                         {emptyWheelLabel(allocation, isPriceFeedEnabled)}
                     </span>

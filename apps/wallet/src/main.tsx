@@ -131,7 +131,6 @@ trackKeyboardFocus()
 await Promise.all([
     setRootData("backdrop", ipc.getWindowBackdrop()),
     setRootData("windowControls", ipc.getWindowControls()),
-    setRootData("platform", ipc.getPlatform()),
 ])
 
 const container = document.querySelector("#root")

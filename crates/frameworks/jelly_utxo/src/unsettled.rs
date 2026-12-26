@@ -36,8 +36,12 @@ impl Unsettled {
         self.txs.values()
     }
 
-    pub(crate) fn spenders(&self, outpoint: OutPoint) -> impl Iterator<Item = Txid> {
-        self.txs.values().filter(move |tx| tx.spends.contains(&outpoint)).map(|tx| tx.txid)
+    pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
+        self.txs
+            .values()
+            .filter(|tx| tx.spends.iter().any(|outpoint| spends.contains(outpoint)))
+            .map(|tx| tx.txid)
+            .collect()
     }
 
     pub(crate) fn rivals(&self) -> BTreeSet<Txid> {
@@ -66,9 +70,13 @@ impl Unsettled {
         }
     }
 
-    pub(crate) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
-        let spenders = spends.iter().flat_map(|outpoint| self.spenders(*outpoint));
-        self.with_descendants(spenders.collect())
+    /// `owner` can be a payment built again. What spends that one's outputs stays valid.
+    pub(crate) fn conflicts(&self, owner: Txid, spends: &[OutPoint]) -> BTreeSet<Txid> {
+        let mut spenders = self.spenders(spends);
+        let known = spenders.take(&owner);
+        let mut conflicts = self.with_descendants(spenders);
+        conflicts.extend(known);
+        conflicts
     }
 
     pub(crate) fn eviction(&self, original: Txid) -> Result<Eviction, UtxoError> {

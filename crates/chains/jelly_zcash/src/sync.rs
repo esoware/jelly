@@ -22,9 +22,6 @@ use crate::watched::Watched;
 /// Reads are two seconds apart, so this many pages leave room for the rest of the pass.
 const MAX_PAGES_PER_PASS: usize = 40;
 
-/// For transactions read one at a time, when a page doesn't cover them.
-const MAX_FETCHES_PER_PASS: usize = 100;
-
 // Zebra undoes at most this many blocks in a reorganization, and zcashd fewer.
 const MAX_REORG_BLOCKS: u32 = 1_000;
 
@@ -240,7 +237,6 @@ impl Pass<'_> {
     ) -> Result<bool, ZcashError> {
         let tip = self.tip;
         let mut cache = TxCache::new();
-        let mut fetched_count: usize = 0;
         let mut listed = BTreeMap::new();
         let mut read_pages = BTreeSet::new();
         let mut has_unreadable = false;
@@ -261,10 +257,9 @@ impl Pass<'_> {
                 record::summarize(&info.up_to(tip.height), &entry.address, self.own, &spent)
                     .map(Some)
             } else {
-                if fetched_count >= MAX_FETCHES_PER_PASS || self.deadline.is_expired(self.clock) {
+                if self.deadline.is_expired(self.clock) {
                     return Ok(false);
                 }
-                fetched_count += 1;
                 self.record(txid, &entry.address, &mut cache).await
             };
             match read {
@@ -283,7 +278,7 @@ impl Pass<'_> {
             return Err(ZcashError::Protocol);
         }
         // With nothing read since, the only page is as current as another read of it.
-        let is_current = read_pages.is_empty() && fetched_count == 0 && history.is_one_page();
+        let is_current = read_pages.is_empty() && cache.is_empty() && history.total_pages <= 1;
         // A busy address can change during every pass, so what this one read still counts.
         let is_unchanged = is_current
             || history.is_continued_from(&self.client.history_page(&entry.address, 1).await?);
@@ -427,21 +422,22 @@ impl Pass<'_> {
                 }
                 continue;
             };
-            let listed = records.get(&signed.txid);
-            let is_absent = listed.is_none() && !unverified.contains_key(&signed.txid);
+            let txid = signed.txid.value();
+            let listed = records.get(txid);
+            let is_absent = listed.is_none() && !unverified.contains_key(txid);
             let is_expired = is_complete && is_past_expiry && is_absent;
             // The engine recorded it under its first source. Any other source it was seen under has
             // a record of its own here.
             let should_report = send.is_sent()
                 && send.payment.sources[0].address_id == entry.address_id
                 && is_absent
-                && !dropped.contains_key(&signed.txid)
-                && !expired.contains_key(&signed.txid);
+                && !dropped.contains_key(txid)
+                && !expired.contains_key(txid);
             if should_report {
-                let record = Record::from_payment(&send.payment, &signed.txid);
+                let record = Record::from_payment(&send.payment, txid);
                 let reported = if is_expired {
-                    events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &signed.txid))).await;
-                    self.progress.reported.remove(&signed.txid);
+                    events.emit(WalletEvent::TxDropped(signed.txid.clone())).await;
+                    self.progress.reported.remove(txid);
                     record.failed(entry.address_id, tip_height)
                 } else {
                     record.tx_record(entry.address_id, tip_height, TxOutcome::Unknown)

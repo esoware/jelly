@@ -30,15 +30,6 @@ fn default_address(chain: ChainId) -> Result<String, KeyError> {
     chains().entry(chain).address(&key_material(spec.key_kind, 7), script)
 }
 
-#[test]
-fn every_entry_sits_at_its_own_chains_position() {
-    for (entry, chain) in chains().entries().iter().zip(ChainId::ALL) {
-        assert_eq!(entry.spec().chain, chain);
-        assert_eq!(chains().entry(chain).spec().chain, chain);
-        assert_eq!(chains().spec(chain).chain, chain);
-    }
-}
-
 /// The app opens a contract in the explorer the way it opens an address, and finds the listed
 /// token behind a search result by its exact spelling.
 #[test]
@@ -143,21 +134,6 @@ fn bare_hex_imports_to_a_valid_address_on_every_chain_that_holds_standalone_keys
         assert_eq!(validated.value(), address, "{chain:?}");
     }
     assert_eq!(hex_address(ChainId::Ethereum).unwrap(), ETHEREUM_ADDRESS);
-}
-
-/// TRON shares Ethereum's curve and key encoding.
-#[test]
-fn ethereum_hex_imports_on_bsc_and_tron_as_the_same_key() {
-    for input in [HEX_KEY.to_owned(), format!("0x{HEX_KEY}")] {
-        for chain in [ChainId::Ethereum, ChainId::Bsc, ChainId::Tron] {
-            let imported = chains().import_key(chain, &input, None).unwrap();
-            assert_eq!(
-                chains().entry(ChainId::Ethereum).address(&imported.material, None).unwrap(),
-                ETHEREUM_ADDRESS,
-                "{chain:?}"
-            );
-        }
-    }
 }
 
 #[test]

@@ -1,18 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/jelly_core",
-    "crates/jelly_keypair",
-    "crates/jelly_mnemonic",
-    "crates/jelly_vault",
-    "crates/jelly_store",
-    "crates/jelly_net",
-    "crates/jelly_electrum",
-    "crates/jelly_prices",
-    "crates/jelly_tokens",
-    "crates/jelly_engine",
-    "crates/jelly_chains",
-    "crates/jelly_win32",
+    "crates/jelly_*",
     "crates/frameworks/*",
     "crates/chains/*",
     "apps/wallet/src-tauri",
@@ -105,7 +94,7 @@ reqwest       = { version = "0.13.5", default-features = false, features = ["htt
 # reqwest's system proxy is this matcher, so sockets take the route a request would.
 hyper-util    = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 rustls        = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls  = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls  = { version = "0.26.6", default-features = false }
 webpki-roots  = "1.0.9"
 # No TLS or connector. jelly_net dials the socket, so websockets use its TLS stack and egress policy.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
@@ -123,7 +112,7 @@ alloy-primitives = { version = "1.7.3", default-features = false, features = ["s
 alloy-sol-types  = { version = "1.7.3", default-features = false, features = ["std"] }
 
 solana-pubkey                   = { version = "4.4.0", default-features = false, features = ["std", "curve25519", "sha2"] }
-solana-hash                     = { version = "4.7.0", default-features = false, features = ["std", "copy", "decode", "sanitize"] }
+solana-hash                     = { version = "4.7.0", default-features = false, features = ["std", "copy", "decode"] }
 solana-instruction              = { version = "4.0.0", default-features = false, features = ["std"] }
 solana-message                  = { version = "5.1.0", default-features = false, features = ["std", "wincode"] }
 solana-transaction              = { version = "5.1.0", default-features = false, features = ["std", "wincode"] }
@@ -134,7 +123,7 @@ wincode                         = { version = "0.6.2", default-features = false,
 borsh                           = { version = "1.8.1", default-features = false }
 tonlib-core                    = "=0.26.11"
 
-ed25519-dalek                   = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
+ed25519-dalek                   = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
 solana-keypair                  = "4.0.0"
 solana-signer                   = "4.0.0"
 
@@ -160,7 +149,7 @@ monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
 monero-daemon-rpc = "=0.2.0"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
-curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
 monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }
 # The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
 # curve25519-dalek 4 and rand_core 0.6.
@@ -302,22 +291,13 @@ verbose_file_reads                   = "warn"
 wildcard_enum_match_arm              = "warn"
 
 [profile.dev]
-opt-level = 0
-debug     = "line-tables-only"
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.release]
-opt-level      = 3
 lto            = "fat"
 codegen-units  = 1
 strip          = true
 overflow-checks = true
-panic          = "unwind"
-
-[profile.profiling]
-inherits = "release"
-debug    = "line-tables-only"
-strip    = "debuginfo"
-lto      = "thin"

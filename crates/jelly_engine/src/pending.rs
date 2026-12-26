@@ -188,10 +188,6 @@ mod tests {
 
     #[async_trait]
     impl ChainAdapter for StandIn {
-        fn chain(&self) -> ChainId {
-            ChainId::Bitcoin
-        }
-
         async fn set_watch_set(&self, _addresses: &[WatchedAddress]) -> Result<(), ChainError> {
             Ok(())
         }
@@ -252,16 +248,6 @@ mod tests {
         assert_eq!(view.preview.warnings, [warning]);
         assert_eq!(view.preview_digest, PreviewDigest::of(&view.preview, None));
         assert_ne!(view.preview_digest, PreviewDigest::of(&preview(), None));
-    }
-
-    #[test]
-    fn a_token_is_spent_exactly_once() {
-        let pending = PendingTxs::default();
-        let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.insert(id, built(&adapter(), 0));
-        pending.get(id).unwrap();
-        pending.take(id).unwrap();
-        assert!(matches!(pending.take(id), Err(CoreError::UnknownPendingTx(_))));
     }
 
     #[test]

@@ -199,15 +199,23 @@ mod tests {
     fn a_full_answer_is_read_from_the_chain() {
         let params = ChainParams::from(&reported(
             r#"{"chainParameter":[
-                {"key":"getTransactionFee","value":1000},
-                {"key":"getEnergyFee","value":210},
-                {"key":"getCreateAccountFee","value":100000},
-                {"key":"getCreateNewAccountFeeInSystemContract","value":1000000},
-                {"key":"getCreateNewAccountBandwidthRate","value":1},
-                {"key":"getMaxFeeLimit","value":15000000000}]}"#,
+                {"key":"getTransactionFee","value":11},
+                {"key":"getEnergyFee","value":12},
+                {"key":"getCreateAccountFee","value":13},
+                {"key":"getCreateNewAccountFeeInSystemContract","value":14},
+                {"key":"getCreateNewAccountBandwidthRate","value":15},
+                {"key":"getMaxFeeLimit","value":16}]}"#,
         ));
-        assert!(params.is_from_chain);
-        assert_eq!(params.energy_price_sun, 210, "a moved price is read, never assumed");
+        let moved = ChainParams {
+            bandwidth_price_sun: 11,
+            energy_price_sun: 12,
+            create_account_fee_sun: 13,
+            create_account_contract_fee_sun: 14,
+            create_account_bandwidth_rate: 15,
+            max_fee_limit_sun: 16,
+            is_from_chain: true,
+        };
+        assert_eq!(params, moved, "a moved figure is read, never assumed");
     }
 
     #[test]
@@ -236,20 +244,5 @@ mod tests {
         ));
         assert_eq!(params.bandwidth_price_sun, ChainParams::FALLBACK.bandwidth_price_sun);
         assert!(!params.is_from_chain, "a price the node could not state is the compiled one");
-    }
-
-    #[test]
-    fn the_compiled_figures_are_the_mainnet_values_this_build_was_cut_against() {
-        let compiled = ChainParams::FALLBACK;
-        assert_eq!(compiled.bandwidth_price_sun, 1_000);
-        assert_eq!(compiled.energy_price_sun, 100);
-        assert_eq!(compiled.create_account_fee_sun, 100_000);
-        assert_eq!(compiled.create_account_contract_fee_sun, 1_000_000);
-        assert_eq!(compiled.create_account_bandwidth_rate, 1);
-        assert_eq!(compiled.max_fee_limit_sun, 15_000_000_000);
-        assert!(
-            !compiled.is_from_chain,
-            "the compiled figures never claim to have come from a node"
-        );
     }
 }

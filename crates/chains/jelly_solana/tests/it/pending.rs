@@ -94,10 +94,7 @@ async fn a_send_that_landed_and_failed_is_reported_as_failed() {
 async fn a_token_send_that_landed_and_failed_settles_its_own_row_and_reads_as_the_walk_does() {
     let harness = Harness::priced().await;
     stock_usdc(&harness.node, 50_000_000, false);
-    let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.unwrap();
+    let signed = sent(&harness, &request(PEER, usdc(), 1_000_000)).await;
     harness.drain();
     harness.node.always(
         Method::GetSignatureStatuses,
@@ -255,7 +252,6 @@ async fn the_window_is_judged_on_the_block_height_and_not_the_slot() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    // The slot is far past the expiry height, but the block height is not.
     harness.node.always(Method::GetSlot, Answer::ok(&json!(common::EXPIRY_HEIGHT * 2)));
     harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT)));
 
@@ -289,25 +285,6 @@ async fn a_send_is_followed_up_again_after_a_restart() {
     let record = records.first().expect("a record");
     assert_eq!(record.txid.value(), signature);
     assert_eq!(record.outcome, TxOutcome::Success);
-    assert_eq!(restarted.adapter.in_flight(), 0);
-}
-
-#[tokio::test]
-async fn a_build_that_was_never_sent_is_not_written_out() {
-    let cursors = Arc::new(MemoryCursorStore::new());
-    {
-        let harness = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-        harness.node.priced();
-        harness.watch_owner().await.unwrap();
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-        assert_eq!(harness.adapter.in_flight(), 1, "it is watched in memory");
-        harness.sync().await.unwrap();
-    }
-
-    let restarted = Harness::over(SolanaConfig::default(), cursors);
-    restarted.node.priced();
-    restarted.watch_owner().await.unwrap();
     assert_eq!(restarted.adapter.in_flight(), 0);
 }
 

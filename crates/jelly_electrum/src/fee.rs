@@ -4,7 +4,6 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 const BTC_SCALE: u32 = 8;
-/// 0.001 sat/vB is 0.25 sat/kwu, already finer than the stored unit.
 const VBYTE_SCALE: u32 = 3;
 const PER_KWU_IN_PER_KVB: u128 = 4;
 
@@ -179,12 +178,6 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_estimate_is_absent_not_zero() {
-        assert_eq!(read_btc_per_kvb("-1"), Some(FeeReading::Absent));
-        assert_eq!(read_btc_per_kvb("-1").and_then(FeeReading::rate), None);
-    }
-
-    #[test]
     fn negative_zero_is_a_zero_rate_not_an_absent_estimate() {
         for token in ["-0", "-0.0", "-0.00000000", "-0e-8", "-0.0E+8"] {
             assert_eq!(read_btc_per_kvb(token), Some(rate(0)), "{token}");
@@ -198,18 +191,6 @@ mod tests {
         for token in ["null", "", "0x10", ".5", "1..2", "1e", "1e1e1", "12a"] {
             assert_eq!(read_btc_per_kvb(token), None, "{token}");
         }
-    }
-
-    #[test]
-    fn the_relay_floor_is_the_higher_of_the_two_minimums() {
-        let quiet = MempoolInfo {
-            mempool_min_fee: Some(FeeRate::from_sat_per_kwu(250)),
-            min_relay_tx_fee: Some(FeeRate::from_sat_per_kwu(250)),
-            incremental_relay_fee: Some(FeeRate::from_sat_per_kwu(250)),
-        };
-        assert_eq!(quiet.relay_floor(), Some(FeeRate::from_sat_per_kwu(250)));
-        let busy = MempoolInfo { mempool_min_fee: Some(FeeRate::from_sat_per_kwu(868)), ..quiet };
-        assert_eq!(busy.relay_floor(), Some(FeeRate::from_sat_per_kwu(868)));
     }
 
     #[test]

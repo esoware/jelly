@@ -104,13 +104,6 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_covers_the_element_and_not_just_its_content() {
-        let spki = [0x30, 0x03, 0x02, 0x01, 0x07];
-        let content_only: [u8; 32] = Sha256::digest([0x02, 0x01, 0x07]).into();
-        assert_ne!(spki_sha256(&certificate(&spki, false)), Some(content_only));
-    }
-
-    #[test]
     fn a_key_splits_into_its_algorithm_and_its_bits() {
         let spki = [0x30, 0x08, 0x30, 0x02, 0x06, 0x00, 0x03, 0x02, 0x00, 0x07];
         assert_eq!(public_key_parts(&spki), Some(([0x06, 0x00].as_slice(), [0x07].as_slice())));

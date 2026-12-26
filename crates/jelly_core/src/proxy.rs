@@ -9,14 +9,8 @@ use crate::endpoint::EndpointLabel;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProxySetting {
     System,
-    #[serde(rename_all = "camelCase")]
-    Socks5h {
-        url: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Http {
-        url: String,
-    },
+    Socks5h { url: String },
+    Http { url: String },
 }
 
 impl fmt::Debug for ProxySetting {

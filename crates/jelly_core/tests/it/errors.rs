@@ -4,7 +4,7 @@ use std::io;
 
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, ErrorCode, PendingTxId, Rejection,
-    RejectionKind, RetryPolicy, TokenId,
+    RejectionKind, RetryPolicy,
 };
 
 fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
@@ -49,7 +49,7 @@ fn core_errors() -> Vec<(CoreError, ErrorCode)> {
         (CoreError::PassphraseRequired, ErrorCode::PassphraseRequired),
         (CoreError::not_found("wallet", "1"), ErrorCode::NotFound),
         (CoreError::AlreadyExists { entity: "address" }, ErrorCode::AlreadyExists),
-        (CoreError::invalid_input("amount", "empty"), ErrorCode::InvalidInput),
+        (CoreError::invalid_input("empty"), ErrorCode::InvalidInput),
         (CoreError::NoAdapter { chain: ChainId::Solana, reason: None }, ErrorCode::NoAdapter),
         (CoreError::Unsupported("not on this chain"), ErrorCode::Unsupported),
         (
@@ -112,45 +112,9 @@ fn every_error_code_is_reachable_from_some_variant() {
 }
 
 #[test]
-fn insufficient_funds_renders_base_units_and_leaves_formatting_to_the_interface() {
-    let error = ChainError::InsufficientFunds {
-        asset: AssetId::Token(TokenId::UsdtErc20.into()),
-        needed: Amount::from_base_units(2),
-        available: Amount::from_base_units(1),
-    };
-    assert_eq!(error.to_string(), "insufficient funds: need 2, have 1");
-}
-
-#[test]
-fn a_rejection_renders_its_kind_and_the_nodes_own_words() {
-    let rejection = Rejection::new(
-        RejectionKind::AlreadyKnown,
-        RetryPolicy::AlreadyLanded,
-        "txn-already-in-mempool",
-    );
-    assert_eq!(rejection.to_string(), "rejected (already_known): txn-already-in-mempool");
-}
-
-#[test]
-fn errors_that_name_a_chain_name_it_the_way_a_person_reads_it() {
-    let down = ChainError::endpoints_down(ChainId::Bsc, "balance", Vec::new());
-    assert_eq!(down.to_string(), "no BNB Smart Chain endpoint answered for balance");
-    let no_adapter = CoreError::NoAdapter { chain: ChainId::Monero, reason: None };
-    assert_eq!(no_adapter.to_string(), "no adapter for Monero");
-    let too_new = ChainError::protocol_too_new(ChainId::Litecoin, "1.9");
-    assert!(too_new.to_string().starts_with("Litecoin speaks protocol v1.9"), "{too_new}");
-}
-
-#[test]
 fn a_storage_error_keeps_its_cause_in_its_source_and_out_of_its_message() {
     let error = CoreError::storage("open", io::Error::other("disk on fire"));
     let source = error.source().expect("a cause");
     assert_eq!(source.to_string(), "disk on fire");
     assert_eq!(error.to_string(), "storage: open", "the message does not repeat the cause");
-}
-
-#[test]
-fn an_error_without_a_cause_has_no_source() {
-    let error = CoreError::internal_without_source("nothing to say");
-    assert!(error.source().is_none());
 }

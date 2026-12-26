@@ -11,11 +11,11 @@ pub enum StoreError {
     #[error("there is no {entity} with id {id}")]
     NotFound { entity: &'static str, id: String },
 
-    #[error("this {entity} has the same {columns} as one already stored")]
-    AlreadyExists { entity: &'static str, columns: &'static str },
+    #[error("this {entity} is already stored")]
+    AlreadyExists { entity: &'static str },
 
-    /// A reference that shouldn't fail, such as one to a row read earlier in the
-    /// transaction. A missing parent the caller named is [`StoreError::NotFound`].
+    /// A cursor scope with no address row. A missing parent the caller named is
+    /// [`StoreError::NotFound`].
     #[error("this {entity} refers to a row that isn't there")]
     MissingReference { entity: &'static str },
 
@@ -86,7 +86,7 @@ impl From<StoreError> for CoreError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound { entity, id } => Self::NotFound { entity, id },
-            StoreError::AlreadyExists { entity, .. } => Self::AlreadyExists { entity },
+            StoreError::AlreadyExists { entity } => Self::AlreadyExists { entity },
             other @ (StoreError::MissingReference { .. }
             | StoreError::Rejected { .. }
             | StoreError::SchemaTooNew { .. }
@@ -104,25 +104,23 @@ impl From<StoreError> for CoreError {
 }
 
 pub(crate) trait Classify<T> {
-    /// `entity` and `columns` reach the message, so they're schema text, never caller input.
-    fn constrained(self, entity: &'static str, columns: &'static str) -> Result<T, StoreError>;
+    /// `entity` reaches the message, so it's schema text, never caller input.
+    fn constrained(self, entity: &'static str) -> Result<T, StoreError>;
 
-    /// Use where the caller named the parent, and before `constrained`, which would claim
-    /// the foreign-key failure.
+    /// Use where the caller named the parent.
     fn referring_to(self, entity: &'static str, id: i64) -> Result<T, StoreError>;
 }
 
 impl<T> Classify<T> for Result<T, StoreError> {
-    fn constrained(self, entity: &'static str, columns: &'static str) -> Self {
+    fn constrained(self, entity: &'static str) -> Self {
         self.map_err(|error| {
             let StoreError::Sqlite { source, .. } = &error else {
                 return error;
             };
             match source.sqlite_extended_error_code() {
                 Some(ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY) => {
-                    StoreError::AlreadyExists { entity, columns }
+                    StoreError::AlreadyExists { entity }
                 }
-                Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => StoreError::MissingReference { entity },
                 Some(ffi::SQLITE_CONSTRAINT_CHECK | ffi::SQLITE_CONSTRAINT_NOTNULL) => {
                     // SQLite ends the message with the constraint's text.
                     let tail = if let rusqlite::Error::SqliteFailure(_, Some(message)) = source {
@@ -176,32 +174,20 @@ mod tests {
     #[test]
     fn each_constraint_kind_is_told_apart() {
         let unique = constraint(ffi::SQLITE_CONSTRAINT_UNIQUE, "UNIQUE constraint failed: a.b")
-            .constrained("wallet", "name")
+            .constrained("wallet")
             .expect_err("unique");
-        assert!(
-            matches!(unique, StoreError::AlreadyExists { entity: "wallet", columns: "name" }),
-            "{unique:?}"
-        );
+        assert!(matches!(unique, StoreError::AlreadyExists { entity: "wallet" }), "{unique:?}");
 
         let primary = constraint(ffi::SQLITE_CONSTRAINT_PRIMARYKEY, "UNIQUE constraint failed")
-            .constrained("wallet", "name")
+            .constrained("wallet")
             .expect_err("primary key");
         assert!(matches!(primary, StoreError::AlreadyExists { .. }), "{primary:?}");
-
-        let foreign =
-            constraint(ffi::SQLITE_CONSTRAINT_FOREIGNKEY, "FOREIGN KEY constraint failed")
-                .constrained("address", "wallet_id")
-                .expect_err("foreign key");
-        assert!(
-            matches!(foreign, StoreError::MissingReference { entity: "address" }),
-            "{foreign:?}"
-        );
 
         let check = constraint(
             ffi::SQLITE_CONSTRAINT_CHECK,
             "CHECK constraint failed: kind IN ('seed','imported')",
         )
-        .constrained("wallet", "kind")
+        .constrained("wallet")
         .expect_err("check");
         let StoreError::Rejected { entity, constraint } = check else {
             panic!("expected a rejection, got {check:?}");
@@ -248,8 +234,7 @@ mod tests {
         let missing =
             CoreError::from(StoreError::NotFound { entity: "endpoint", id: "x".to_owned() });
         assert_eq!(missing.code(), CoreCode::NotFound);
-        let duplicate =
-            CoreError::from(StoreError::AlreadyExists { entity: "wallet", columns: "name" });
+        let duplicate = CoreError::from(StoreError::AlreadyExists { entity: "wallet" });
         assert_eq!(duplicate.code(), CoreCode::AlreadyExists);
 
         let failures = [

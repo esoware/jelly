@@ -550,10 +550,10 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
 }
 
 /// With four-byte counts, indices, and offsets.
-fn bag(cell_count: u32, root: u32, cells: &[u8]) -> String {
+fn bag(cell_count: u32, cells: &[u8]) -> String {
     let size = u32::try_from(cells.len()).expect("a test bag is small");
     let mut bytes = vec![0xb5, 0xee, 0x9c, 0x72, 4, 4];
-    for field in [cell_count, 1, 0, size, root] {
+    for field in [cell_count, 1, 0, size, 0] {
         bytes.extend_from_slice(&field.to_be_bytes());
     }
     bytes.extend_from_slice(cells);
@@ -562,14 +562,8 @@ fn bag(cell_count: u32, root: u32, cells: &[u8]) -> String {
 
 #[tokio::test]
 async fn bug_a_bag_that_claims_four_billion_cells_is_refused_without_reserving_them() {
-    let (facts, _) = facts_of(Some(&bag(u32::MAX, 0, &[0, 0])), None).await;
+    let (facts, _) = facts_of(Some(&bag(u32::MAX, &[0, 0])), None).await;
     facts.expect_err("a bag that holds one cell of the four billion it claims");
-}
-
-#[tokio::test]
-async fn bug_a_bag_whose_root_is_no_cell_of_it_is_refused_without_a_panic() {
-    let (facts, _) = facts_of(Some(&bag(1, 5, &[0, 0])), None).await;
-    facts.expect_err("a bag whose root lies past its only cell");
 }
 
 #[tokio::test]
@@ -582,7 +576,7 @@ async fn bug_a_bag_nested_deeper_than_any_cell_is_refused_without_a_stack_overfl
         cells.extend_from_slice(&index.to_be_bytes());
     }
     cells.extend_from_slice(&[0, 0]);
-    let (facts, _) = facts_of(Some(&bag(depth, 0, &cells)), None).await;
+    let (facts, _) = facts_of(Some(&bag(depth, &cells)), None).await;
     facts.expect_err("a bag no contract can hold");
 }
 

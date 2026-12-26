@@ -122,13 +122,7 @@ export function MenuRadioGroup<T extends string>({
     children,
 }: MenuRadioGroupProps<T>) {
     return (
-        <BaseMenu.RadioGroup
-            className="not-first:mt-2"
-            value={value}
-            onValueChange={(next: T) => {
-                onValueChange(next)
-            }}
-        >
+        <BaseMenu.RadioGroup className="not-first:mt-2" value={value} onValueChange={onValueChange}>
             {label === undefined ? null : (
                 <BaseMenu.GroupLabel className={GROUP_LABEL_CLASSES}>{label}</BaseMenu.GroupLabel>
             )}

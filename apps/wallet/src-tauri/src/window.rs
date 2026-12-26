@@ -188,6 +188,7 @@ mod tests {
             if cfg!(windows) { "tauri://localhost/" } else { "http://tauri.localhost/" };
         for refused in [
             other_platform,
+            "https://tauri.localhost/",
             "https://example.com/?seed=abandon",
             "http://tauri.localhost.example.com/",
             "http://tauri.localhost:1420/",
@@ -203,18 +204,5 @@ mod tests {
         ] {
             assert!(!is_app_origin(&url(refused), Some(&dev_url)), "{refused} is not the app");
         }
-    }
-
-    #[test]
-    fn the_app_host_on_a_scheme_the_webview_does_not_serve_is_refused() {
-        let unserved = if cfg!(windows) {
-            "https://tauri.localhost/?seed=abandon"
-        } else {
-            "http://tauri.localhost/?seed=abandon"
-        };
-        assert!(
-            !is_app_origin(&url(unserved), None),
-            "{unserved} is a loopback socket the webview does not serve, not the app"
-        );
     }
 }

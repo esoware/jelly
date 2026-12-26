@@ -100,9 +100,7 @@ impl From<VaultError> for CoreError {
                 Self::not_found("vault entry", id.to_string())
             }
             VaultError::NoEntryOfKind(kind) => Self::not_found("vault entry", kind.as_str()),
-            VaultError::InvalidEntryId => {
-                Self::invalid_input("vault entry", "Choose a valid saved key.")
-            }
+            VaultError::InvalidEntryId => Self::invalid_input("Choose a valid saved key."),
             VaultError::AlreadyExists(_) | VaultError::KeychainOccupied => {
                 Self::AlreadyExists { entity: "vault" }
             }

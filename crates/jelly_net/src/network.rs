@@ -9,8 +9,8 @@ use crate::dialer::Dialer;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::health::HealthTracker;
-use crate::http::{HttpClient, HttpConnector, HttpEndpoint};
-use crate::pool::{Pool, TimeoutPolicy};
+use crate::http::{CONNECT_TIMEOUT, HttpClient, HttpConnector, HttpEndpoint};
+use crate::pool::Pool;
 use crate::registry::{ChainEntries, EndpointRegistry};
 use crate::runtime::NetRuntime;
 use crate::ws::{WsClient, WsConnector};
@@ -111,20 +111,11 @@ impl Network {
     }
 
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(
-            self.proxy(),
-            TimeoutPolicy::for_transport(Transport::WsJsonrpc).connect,
-        )
+        Dialer::ca_validated(self.proxy(), CONNECT_TIMEOUT)
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(
-            Arc::clone(&self.pins),
-            Arc::clone(self.clock()),
-            chain,
-            self.proxy(),
-            TimeoutPolicy::for_transport(Transport::ElectrumSsl).connect,
-        )
+        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), CONNECT_TIMEOUT)
     }
 
     pub fn primary_pool<C, K>(
@@ -136,7 +127,7 @@ impl Network {
         C: Send + Sync + 'static,
         K: Connect<C> + 'static,
     {
-        let transport = spec.primary_transport;
+        let transport = spec.primary_transport();
         let endpoints = self.registry().enabled(spec.chain, transport)?;
         if endpoints.is_empty() {
             return Err(BuildError::NoEndpoints { chain: spec.chain, transport });

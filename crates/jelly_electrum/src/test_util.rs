@@ -8,7 +8,7 @@ use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::constants::genesis_block;
 use bitcoin::{BlockHash, Network, Script, block};
 use jelly_core::EndpointLabel;
-use jelly_net::{Connect, Endpoint, Identity, NetError, Socket};
+use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, WsSockets};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -16,7 +16,6 @@ use tokio::task::JoinSet;
 
 use crate::chain::ElectrumChain;
 use crate::client::ElectrumClient;
-use crate::connector::SocketSource;
 use crate::error::ElectrumError;
 use crate::frame::{LineReader, encode_line};
 use crate::method::Method;
@@ -192,7 +191,7 @@ impl FakeElectrum {
         FakeConnector { fake: self.clone(), chain }
     }
 
-    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn SocketSource> {
+    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn WsSockets> {
         Box::new(FakeSockets { fake: self.clone(), endpoint })
     }
 
@@ -299,7 +298,7 @@ struct FakeSockets {
 }
 
 #[async_trait]
-impl SocketSource for FakeSockets {
+impl WsSockets for FakeSockets {
     fn label(&self) -> &EndpointLabel {
         &self.endpoint
     }

@@ -81,15 +81,15 @@ function useSessionActivity(isUnlocked: boolean): void {
             attempt("Session touch", () => ipc.touchSession())
         }
 
-        const options = { passive: true } as const
+        const options = { capture: true, passive: true } as const
         window.addEventListener("keydown", handleActivity, options)
         window.addEventListener("pointerdown", handleActivity, options)
         window.addEventListener("wheel", handleActivity, options)
 
         return () => {
-            window.removeEventListener("keydown", handleActivity)
-            window.removeEventListener("pointerdown", handleActivity)
-            window.removeEventListener("wheel", handleActivity)
+            window.removeEventListener("keydown", handleActivity, options)
+            window.removeEventListener("pointerdown", handleActivity, options)
+            window.removeEventListener("wheel", handleActivity, options)
         }
     }, [isUnlocked])
 }
@@ -143,12 +143,6 @@ function CaptionButton({ glyph, onClick }: CaptionButtonProps) {
     )
 }
 
-const CLICKABLE_SELECTOR =
-    "a, button, input, select, textarea, label, summary, [tabindex]:not([tabindex='-1']), " +
-    "[contenteditable]:not([contenteditable='false']), [role='button'], [role='link'], " +
-    "[role='menuitem'], [role='tab'], [role='checkbox'], [role='radio'], [role='switch'], " +
-    "[role='option']"
-
 function isWithin(rect: DOMRect, event: MouseEvent): boolean {
     return (
         event.clientX >= rect.left &&
@@ -168,7 +162,7 @@ function isCoveredDragPress(bar: HTMLElement, event: MouseEvent): boolean {
     ) {
         return false
     }
-    return ![...bar.querySelectorAll(CLICKABLE_SELECTOR)].some((element) =>
+    return ![...bar.querySelectorAll("button")].some((element) =>
         isWithin(element.getBoundingClientRect(), event),
     )
 }
@@ -232,12 +226,12 @@ function Titlebar({ windowTitle, center, right }: TitlebarProps) {
             ref={barRef}
             data-tauri-drag-region="deep"
             data-fullscreen={isFullscreen}
-            className="relative flex h-8 shrink-0 items-center gap-1 pl-2 select-none app-region-drag in-data-[platform=macos]:data-[fullscreen=false]:pl-20 [&_button]:app-region-no-drag"
+            className="relative flex h-8 shrink-0 items-center gap-1 pl-2 select-none app-region-drag in-data-[window-controls=system]:data-[fullscreen=false]:pl-20 [&_button]:app-region-no-drag"
         >
             <img
                 src={logoUrl}
                 alt=""
-                className="pointer-events-none size-icon-lg in-data-[platform=macos]:in-data-[fullscreen=false]:hidden"
+                className="pointer-events-none size-icon-lg in-data-[window-controls=system]:in-data-[fullscreen=false]:hidden"
             />
 
             {center === null || center === undefined ? null : (

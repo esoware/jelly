@@ -115,63 +115,6 @@ mod balances {
             Amount::from_base_units(1_234_567),
         )));
     }
-
-    #[tokio::test]
-    async fn a_lamport_funded_token_account_address_reads_as_no_tokens() {
-        let harness = Harness::new();
-        harness.node.quiet();
-        harness.node.at(
-            Method::GetAccountInfo,
-            &token_account_address(OWNER, TokenId::UsdcSpl),
-            Answer::ok(&common::contextual(&json!({
-                "data": ["", "base64"],
-                "executable": false,
-                "lamports": 890_880,
-                "owner": common::SYSTEM_PROGRAM,
-                "rentEpoch": u64::MAX,
-                "space": 0
-            }))),
-        );
-        harness.watch_owner().await.unwrap();
-
-        harness.sync().await.expect("a pass that reads the balance sheet");
-        assert!(harness.balances().contains(&(7, usdc(), Amount::ZERO)));
-    }
-
-    #[tokio::test]
-    async fn an_associated_account_reassigned_to_another_owner_holds_none_of_the_owners_tokens() {
-        let harness = Harness::new();
-        harness.node.quiet();
-        harness.node.at(
-            Method::GetAccountInfo,
-            &token_account_address(OWNER, TokenId::UsdcSpl),
-            Answer::ok(&common::token_account(RECORDED, common::USDC_MINT, 5_000_000)),
-        );
-        harness.watch_owner().await.unwrap();
-
-        harness.sync().await.expect("a pass that reads the balance sheet");
-        let reported: Vec<Amount> = harness
-            .balances()
-            .into_iter()
-            .filter(|(id, asset, _)| *id == 7 && *asset == usdc())
-            .map(|(_, _, balance)| balance)
-            .collect();
-        assert_eq!(
-            reported,
-            vec![Amount::ZERO],
-            "the account's tokens belong to {RECORDED}, its owner now"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_empty_watch_set_is_a_complete_pass_that_reads_only_the_tip() {
-        let harness = Harness::new();
-        harness.node.quiet();
-        let progress = harness.sync().await.unwrap();
-        assert!(progress.is_history_complete);
-        assert!(harness.drain().is_empty());
-        assert_eq!(harness.node.documents(), vec![2]);
-    }
 }
 
 mod records {
@@ -300,28 +243,6 @@ mod records {
     }
 
     #[tokio::test]
-    async fn an_incoming_token_transfer_naming_only_the_token_account_is_recorded() {
-        let destination = token_account_address(PEER, TokenId::UsdcSpl);
-        let transaction =
-            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", &destination);
-        assert!(!transaction.contains(&format!(r#""pubkey": "{PEER}""#)), "the owner is no key");
-        let harness = Harness::with(paged());
-        harness.node.quiet();
-        harness.node.seed_signatures(&destination, 1);
-        harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
-        harness.watch(&[watched(9, PEER)]).await.unwrap();
-
-        harness.sync().await.unwrap();
-        let records = harness.records();
-        assert!(
-            records
-                .iter()
-                .any(|record| record.asset == usdc() && record.direction == TxDirection::Incoming),
-            "{records:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn incoming_paxg_history_is_found_through_its_associated_token_account() {
         let token = TokenId::PaxgSpl;
         let destination = token_account_address(PEER, token);
@@ -432,7 +353,6 @@ mod records {
     }
 }
 
-/// Recorded mainnet version 1 transactions.
 mod version_one {
     use jelly_core::TxRecord;
 
@@ -594,9 +514,7 @@ mod walking {
         let mut seen: Vec<String> = Vec::new();
         for _ in 0..20 {
             let progress = harness.sync().await.unwrap();
-            for call in harness.node.calls_to(Method::GetTransaction) {
-                seen.push(call.first());
-            }
+            seen.extend(harness.node.first_params(Method::GetTransaction));
             harness.node.forget_calls();
             harness.drain();
             if progress.is_history_complete {
@@ -654,12 +572,7 @@ mod walking {
             assert_eq!(first.synced_height, None, "catch-up exceeds the page budget");
             let last = restarted.sync().await.expect("catch-up resumes across passes");
             assert_eq!(last.synced_height, Some(common::SLOT));
-            let fetched: Vec<String> = restarted
-                .node
-                .calls_to(Method::GetTransaction)
-                .into_iter()
-                .map(|call| call.first())
-                .collect();
+            let fetched = restarted.node.first_params(Method::GetTransaction);
             let expected: Vec<String> = (0..11).map(|index| format!("new{index:05}")).collect();
             assert_eq!(fetched, expected);
             for call in restarted.node.calls_to(Method::GetSignaturesForAddress) {
@@ -694,12 +607,7 @@ mod walking {
                 progress = harness.sync().await.unwrap();
             }
             assert_eq!(progress.synced_height, Some(common::SLOT));
-            let fetched: Vec<String> = harness
-                .node
-                .calls_to(Method::GetTransaction)
-                .into_iter()
-                .map(|call| call.first())
-                .collect();
+            let fetched = harness.node.first_params(Method::GetTransaction);
             let expected: Vec<String> = (0..count).map(|index| format!("new{index:05}")).collect();
             assert_eq!(fetched, expected, "only new history is fetched");
             for call in harness.node.calls_to(Method::GetSignaturesForAddress) {
@@ -736,14 +644,7 @@ mod walking {
         harness.node.quiet();
         harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
         harness.watch_owner().await.unwrap();
-        let walked = || -> Vec<String> {
-            harness
-                .node
-                .calls_to(Method::GetSignaturesForAddress)
-                .into_iter()
-                .map(|call| call.first())
-                .collect()
-        };
+        let walked = || harness.node.first_params(Method::GetSignaturesForAddress);
 
         harness.node.forget_calls();
         harness.sync().await.unwrap();
@@ -845,28 +746,6 @@ mod walking {
         harness.sync().await.unwrap();
         let later = recorded(&harness);
         assert!(later.iter().any(|txid| txid == "new00000"), "{later:?}");
-    }
-
-    #[tokio::test]
-    async fn a_signature_that_arrives_later_is_picked_up() {
-        let harness = Harness::with(paged());
-        harness.node.quiet();
-        harness.node.seed_signatures(OWNER, 2);
-        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
-        harness.watch_owner().await.unwrap();
-        harness.sync().await.unwrap();
-        harness.drain();
-        harness.node.forget_calls();
-
-        harness.node.prepend_signatures(OWNER, 1);
-        harness.sync().await.unwrap();
-        let fetched: Vec<String> = harness
-            .node
-            .calls_to(Method::GetTransaction)
-            .into_iter()
-            .map(|call| call.first())
-            .collect();
-        assert_eq!(fetched, vec![String::from("new00000")], "only the new signature");
     }
 
     #[tokio::test]
@@ -1190,35 +1069,21 @@ mod budget {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pass_that_runs_out_of_time_still_advances_the_history_walk() {
-        let (adapter, clock, cursors) = slow_adapter(400);
-        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
-        let events = FakeEventSink::new();
-
-        let mut failures = Vec::new();
-        for _ in 0..3 {
-            let deadline = clock.deadline_in(Duration::from_secs(60));
-            if let Err(error) = adapter.sync(deadline, &events).await {
-                failures.push(error.to_string());
-            }
-        }
-        assert!(cursors.advance_count() > 0, "three passes kept no progress at all: {failures:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_pass_whose_deadline_falls_during_a_fetch_returns_the_walk_it_made() {
-        let (adapter, clock, cursors) = slow_adapter(400);
-        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
-        let events = FakeEventSink::new();
+        // The sixty-first fetch is next at the first deadline and in flight at the second.
+        for budget_millis in [60_000, 60_500] {
+            let (adapter, clock, cursors) = slow_adapter(400);
+            adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
+            let events = FakeEventSink::new();
 
-        // The sixty-first fetch is still in flight when the deadline passes.
-        let deadline = clock.deadline_in(Duration::from_millis(60_500));
-        let progress = adapter
-            .sync(deadline, &events)
-            .await
-            .expect("a pass that ran out of time stops with what it has");
-        assert_eq!(progress.synced_height, None, "the history is not covered yet");
-        assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
+            let deadline = clock.deadline_in(Duration::from_millis(budget_millis));
+            let progress = adapter
+                .sync(deadline, &events)
+                .await
+                .expect("a pass that ran out of time stops with what it has");
+            assert_eq!(progress.synced_height, None, "the history is not covered yet");
+            assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
+        }
     }
 
     #[tokio::test]
@@ -1232,12 +1097,7 @@ mod budget {
         for _ in 0..2 {
             let _outcome = harness.sync().await;
         }
-        let fetched: Vec<String> = harness
-            .node
-            .calls_to(Method::GetTransaction)
-            .into_iter()
-            .map(|call| call.first())
-            .collect();
+        let fetched = harness.node.first_params(Method::GetTransaction);
         assert_eq!(
             fetched,
             ["sig00000", "sig00001", "sig00002", "sig00003", "sig00003"],

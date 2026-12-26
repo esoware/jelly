@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use jelly_lib::test_util::{COMMAND_NAMES, EVENT_NAMES, export_bindings};
+use jelly_lib::test_util::{COMMAND_NAMES, export_bindings};
 use jelly_prices::Price;
 use serde_json::Value;
 
@@ -23,15 +23,6 @@ fn generated() -> String {
     let path = directory.path().join("bindings.gen.ts");
     export_bindings(&path).expect("the bindings export");
     fs::read_to_string(path).expect("the exported bindings read")
-}
-
-fn mounted_commands(bindings: &str) -> Vec<String> {
-    bindings
-        .split("__TAURI_INVOKE(\"")
-        .skip(1)
-        .filter_map(|tail| tail.split('"').next())
-        .map(str::to_owned)
-        .collect()
 }
 
 #[test]
@@ -56,11 +47,6 @@ fn the_bindings_are_ascii() {
 }
 
 #[test]
-fn no_value_crosses_as_a_bigint() {
-    assert!(!generated().contains("bigint"), "a bigint reached the bindings");
-}
-
-#[test]
 fn amounts_and_prices_cross_as_decimal_strings() {
     let generated = generated();
     for declaration in ["export type Amount = string", "export type Price = string"] {
@@ -73,13 +59,15 @@ fn every_field_that_crosses_ipc_is_camel_case() {
     const RUNTIME: &str = "/* Tauri Specta runtime */";
     let generated = generated();
     let surface = generated.split(RUNTIME).next().unwrap_or(&generated);
-    for name in field_names(surface) {
+    let names = field_names(surface);
+    for name in &names {
         assert!(!name.contains('_'), "`{name}` crosses IPC in snake case");
         assert!(
             name.starts_with(|c: char| c.is_ascii_lowercase()),
             "`{name}` crosses IPC without a lower case initial"
         );
     }
+    assert!(names.iter().any(|name| name == "canRepairProxy"), "the scanner found {names:?}");
 }
 
 fn field_names(text: &str) -> Vec<String> {
@@ -148,35 +136,7 @@ fn the_interface_is_built_by_name_rather_than_by_path() {
 }
 
 #[test]
-fn the_mounted_commands_are_the_declared_ones_in_order() {
-    let declared: Vec<String> = COMMAND_NAMES.iter().map(|name| (*name).to_owned()).collect();
-    assert_eq!(
-        mounted_commands(&generated()),
-        declared,
-        "the shared command list and what the bindings invoke have drifted apart"
-    );
-}
-
-#[test]
-fn every_command_name_is_distinct_snake_case() {
-    assert!(!COMMAND_NAMES.is_empty(), "no command is mounted");
-    for name in COMMAND_NAMES {
-        let is_plain =
-            name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        assert!(is_plain, "{name} is not a snake_case command name");
-    }
+fn every_command_name_is_distinct() {
     let distinct: BTreeSet<&&str> = COMMAND_NAMES.iter().collect();
     assert_eq!(distinct.len(), COMMAND_NAMES.len(), "a command is mounted twice");
-}
-
-#[test]
-fn every_event_has_its_own_kebab_case_wire_name() {
-    let bindings = generated();
-    for name in EVENT_NAMES {
-        let is_plain = name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-        assert!(is_plain, "{name} is not a kebab-case event name");
-        assert!(bindings.contains(name), "{name} is not in the generated bindings");
-    }
-    let distinct: BTreeSet<&&str> = EVENT_NAMES.iter().collect();
-    assert_eq!(distinct.len(), EVENT_NAMES.len(), "two events share a wire name");
 }

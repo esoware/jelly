@@ -1,37 +1,9 @@
 {
-    "@type": "ext.transaction",
-    "address": {
-        "@type": "accountAddress",
-        "account_address": "EQAhCJgR-CvP-neFwWtCKNp_R8uzKKIkHhSIUWxL0Qux-ZT_"
-    },
-    "account": "0:21089811F82BCFFA7785C16B4228DA7F47CBB328A2241E1488516C4BD10BB1F9",
     "utime": 1798126690,
     "data": "te6cckECCQEAAc8AA7VyEImBH4K8/6d4XBa0Io2n9Hy7MooiQeFIhRbEvRC7H5AABx8s3uvtxR1gVaqojigyJbYh/NhlqeRUP4N4lgL7EUutLAWSSR5AAAcfLN7r7Uay08YgABRgIEKIAQIDAQGgBACCcvC0fzy5FjLtIWtwaBTU6yeACEPswSS1N3GTg/AnGnBlFd6JpheYuH/53/YoSG8yg/p50NgxLLUdboWYsZgXNw0CFQwJAxn5KRhgIEKRBwgBsUgAk6p0XwOiP4uuVlU6d4jPwEuYGZEyn+eNiraaQwBSBkUACEImBH4K8/6d4XBa0Io2n9Hy7MooiQeFIhRbEvRC7H5QMZ+SkAYCNwgAAOPlm919ttZaeMTABQFkc2LQnAA8D+gPJRABQGJ/v7gBCB1B9NvZXPrSTWhCTyLce6MuHMq10yVIi9vyVT+nM5EGAAmdFCZDQACeQHvsPQkAAAAAAAAAAAAdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABbwAAAAAAAAAAAAAAAAS1FLaRJ5QuM990nhh8UYSKv4bVGu4tw/IIW8MYUE5+OBCDG0hs=",
     "transaction_id": {
         "@type": "internal.transactionId",
         "lt": "125287651000028",
         "hash": "YqOvqchYACGsH4ggE0B/2mYEpMRyV7bTTX/83ViHI3A="
-    },
-    "fee": "66068",
-    "storage_fee": "0",
-    "other_fee": "66068",
-    "in_msg": {
-        "@type": "ext.message",
-        "hash": "hevt6KnpyNMM4KZzhmhED8yO+I2DXgVUe9f7HB6NQcU=",
-        "source": "EQBJ1TovgdEfxdcrKp07xGfgJcwMyJlP88bFW00hgCkDIh1L",
-        "destination": "EQAhCJgR-CvP-neFwWtCKNp_R8uzKKIkHhSIUWxL0Qux-ZT_",
-        "value": "208135332",
-        "extra_currencies": [],
-        "fwd_fee": "72580",
-        "ihr_fee": "0",
-        "created_lt": "125287651000027",
-        "body_hash": "Q+dy2ALBTfIATmakEwkA7FJYuUQ9qPOqJnTTlJS9SqU=",
-        "msg_data": {
-            "@type": "msg.dataRaw",
-            "body": "te6cckEBAgEAPAABZHNi0JwAPA/oDyUQAUBif7+4AQgdQfTb2Vz60k1oQk8i3HujLhzKtdMlSIvb8lU/pzORAQAJnRQmQ0C0cHEw",
-            "init_state": ""
-        },
-        "message": "c2LQnAA8D+gPJRABQGJ/v7gBCB1B9NvZXPrSTWhCTyLce6MuHMq10yVIi9vyVT+nM5E=\n"
-    },
-    "out_msgs": []
+    }
 }

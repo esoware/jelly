@@ -4,10 +4,9 @@ use std::time::Duration;
 use bitcoin::Txid;
 use jelly_core::{ChainId, Rejection, RejectionKind, RetryPolicy, Transport, test_util::FakeClock};
 use jelly_electrum::{
-    ElectrumClient, ElectrumError, Method, ProtocolVersion, classify, classify_broadcast,
+    ElectrumClient, ElectrumError, Method, classify, classify_broadcast,
     test_util::{
-        Answer, ENDPOINT_URL, FakeElectrum, bitcoin_chain, bitcoin_genesis_header, endpoint_label,
-        foreign_genesis_header,
+        Answer, ENDPOINT_URL, FakeElectrum, bitcoin_chain, endpoint_label, foreign_genesis_header,
     },
 };
 use jelly_net::{Endpoint, HealthClass, NetError, NetRuntime, Outcome, PacerPolicy, Pool};
@@ -61,29 +60,6 @@ fn rejected(retry: RetryPolicy) -> ElectrumError {
 
 mod classification {
     use super::*;
-
-    #[test]
-    fn a_read_stops_the_walk_only_when_the_node_made_up_its_mind() {
-        for retry in
-            [RetryPolicy::DidNotLand, RetryPolicy::FinalEverywhere, RetryPolicy::AlreadyLanded]
-        {
-            let error = NetError::from(rejected(retry));
-            assert_eq!(classify(&error), Outcome::Fail, "{}", retry.as_str());
-        }
-        let error = NetError::from(rejected(RetryPolicy::TryAnotherEndpoint));
-        assert_eq!(classify(&error), Outcome::Rotate);
-    }
-
-    #[test]
-    fn a_method_the_negotiated_protocol_lacks_stops_the_walk() {
-        let error = NetError::from(ElectrumError::MethodUnavailable {
-            endpoint: endpoint_label(),
-            method: Method::MempoolInfo,
-            since: ProtocolVersion::V1_6,
-            negotiated: ProtocolVersion::V1_4,
-        });
-        assert_eq!(classify(&error), Outcome::Fail);
-    }
 
     #[test]
     fn a_transport_failure_rotates() {
@@ -145,16 +121,6 @@ mod walking {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_pool_answers_through_the_typed_api() {
-        let fake = FakeElectrum::new();
-        fake.serves_bitcoin();
-        fake.always(Method::FeeHistogram, Answer::Result(raw(FEE_HISTOGRAM, "/result")));
-        let pool = pool_over(&fake);
-        assert_eq!(bucket_count(&pool).await.expect("the endpoint answers"), histogram_buckets());
-        assert_eq!(pool.endpoints().len(), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_read_no_endpoint_answers_becomes_the_aggregate() {
         let fake = FakeElectrum::new();
         fake.serves_bitcoin();
@@ -185,7 +151,7 @@ mod walking {
 
         let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
         assert_eq!(health.health.failures, 0, "{health:?}");
-        assert_ne!(health.class, HealthClass::Quarantined, "{health:?}");
+        assert_eq!(health.class, HealthClass::Unknown, "{health:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -310,25 +276,5 @@ mod walking {
             !methods.contains(&Method::FeeHistogram),
             "the foreign chain was read before its proof: {methods:?}"
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_first_socket_is_proved_before_any_request_reaches_it() {
-        let fake = FakeElectrum::new();
-        fake.on(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
-        fake.always(Method::FeeHistogram, Answer::Result(raw(FEE_HISTOGRAM, "/result")));
-        let pool = pool_over(&fake);
-        bucket_count(&pool).await.expect("the endpoint answers");
-
-        let calls = fake.calls();
-        let header = calls
-            .iter()
-            .position(|call| call.method == Method::BlockHeader)
-            .expect("block zero was asked for");
-        let work = calls
-            .iter()
-            .position(|call| call.method == Method::FeeHistogram)
-            .expect("the histogram was asked for");
-        assert!(header < work, "{calls:?}");
     }
 }

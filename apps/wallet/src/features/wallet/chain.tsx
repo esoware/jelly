@@ -21,6 +21,7 @@ import { TokenMenu } from "@/features/wallet/token-menu.tsx"
 import type { AssetId } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
 import {
+    assetDecimals,
     assetName,
     assetSymbol,
     chainMeta,
@@ -63,7 +64,7 @@ function BalancePanel({
 }: BalancePanelProps) {
     const { chain } = holdings
     const position = positionOf(holdings, asset)
-    const text = formatAmount(position.amount, position.decimals)
+    const text = formatAmount(position.amount, assetDecimals(asset))
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
@@ -104,7 +105,7 @@ function BalancePanel({
                 <FiatAmount
                     amount={position.amount}
                     asset={asset}
-                    className="text-body text-fg-muted"
+                    className="text-body not-data-[stale=true]:text-fg-muted"
                 />
             </HeroPanelFigures>
 

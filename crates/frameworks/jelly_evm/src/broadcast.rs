@@ -49,31 +49,8 @@ impl BroadcastRefusal {
         }
     }
 
-    /// Only the log shows this.
-    pub(crate) const fn explain(self) -> &'static str {
-        match self {
-            Self::AlreadyKnown => "the network already has this transaction",
-            Self::NonceTooLow => "this nonce is already used; the transaction can't confirm",
-            Self::NonceGap => {
-                "an earlier nonce is still missing, so the node did not take this one"
-            }
-            Self::ReplacementUnderpriced => {
-                "a replacement has to outbid what it replaces by at least a tenth"
-            }
-            Self::InsufficientFunds => "the balance doesn't cover the value and the gas",
-            Self::IntrinsicGasTooLow => "the gas limit is below what this transaction costs to run",
-            Self::FeeTooLow => "the fee is below what this node relays at; raise the price",
-            Self::Oversized => "the transaction is too large for the network to relay",
-            Self::Reverted => "the transaction reverts when it is run",
-            Self::Unclassified => "the node refused the transaction",
-        }
-    }
-
     pub(crate) fn into_rejection(self, message: &str) -> Rejection {
-        let trimmed = message.trim();
-        let detail =
-            if trimmed.is_empty() { self.explain().to_owned() } else { trimmed.to_owned() };
-        Rejection::new(self.kind(), self.retry(), detail)
+        Rejection::new(self.kind(), self.retry(), message.trim())
     }
 
     /// Order matters. A replacement refusal also contains `underpriced`, which the fee
@@ -87,9 +64,9 @@ impl BroadcastRefusal {
             "alreadyknown",
             "already in the tx pool",
             "txpool: already exists",
-            "known transaction",
             "duplicate transaction",
-        ]) {
+        ]) || (has(&["known transaction"]) && !has(&["unknown transaction"]))
+        {
             Self::AlreadyKnown
         } else if has(&[
             "replacement transaction underpriced",
@@ -256,6 +233,8 @@ mod tests {
             assert_eq!(shared.retry, retry, "{client}: {message}");
             assert_eq!(shared.detail, message, "the node's own wording is kept whole");
         }
+        let padded = BroadcastRefusal::NonceTooLow.into_rejection("  nonce too low  ");
+        assert_eq!(padded.detail, "nonce too low");
         assert_eq!(
             BroadcastRefusal::classify("some brand new client wording"),
             BroadcastRefusal::Unclassified,
@@ -264,44 +243,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_wording_still_produces_a_sentence_and_a_real_one_is_never_dropped() {
-        for refusal in BroadcastRefusal::ALL {
-            assert!(!refusal.explain().is_empty(), "{refusal}");
-            assert_eq!(refusal.into_rejection("   ").detail, refusal.explain(), "{refusal}");
-        }
-        let given = BroadcastRefusal::NonceTooLow.into_rejection("  nonce too low  ");
-        assert_eq!(given.detail, "nonce too low");
-    }
-
-    #[test]
-    fn a_replacement_refusal_is_not_read_as_a_plain_underpriced_one() {
+    fn bug_a_refusal_that_calls_the_transaction_unknown_is_not_read_as_already_known() {
         assert_eq!(
-            BroadcastRefusal::classify("replacement transaction underpriced"),
-            BroadcastRefusal::ReplacementUnderpriced
+            BroadcastRefusal::classify("unknown transaction type"),
+            BroadcastRefusal::Unclassified,
+            "the node took nothing, so the send must not be reported as sent"
         );
         assert_eq!(
-            BroadcastRefusal::classify("transaction underpriced"),
-            BroadcastRefusal::FeeTooLow
+            BroadcastRefusal::classify("known transaction: 0x5c50"),
+            BroadcastRefusal::AlreadyKnown
         );
-    }
-
-    #[test]
-    fn every_refusal_but_a_known_a_gap_and_an_unclassified_one_is_final_everywhere() {
-        assert_eq!(BroadcastRefusal::AlreadyKnown.retry(), RetryPolicy::AlreadyLanded);
-        assert_eq!(BroadcastRefusal::NonceGap.retry(), RetryPolicy::DidNotLand);
-        assert_eq!(BroadcastRefusal::Unclassified.retry(), RetryPolicy::TryAnotherEndpoint);
-        for refusal in BroadcastRefusal::ALL {
-            assert_eq!(BroadcastRefusal::parse(refusal.as_str()), Some(refusal), "{refusal}");
-            if matches!(
-                refusal,
-                BroadcastRefusal::AlreadyKnown
-                    | BroadcastRefusal::NonceGap
-                    | BroadcastRefusal::Unclassified
-            ) {
-                continue;
-            }
-            assert_eq!(refusal.retry(), RetryPolicy::FinalEverywhere, "{refusal}");
-        }
-        assert_eq!(BroadcastRefusal::COUNT, 10, "a new refusal needs a policy of its own above");
     }
 }

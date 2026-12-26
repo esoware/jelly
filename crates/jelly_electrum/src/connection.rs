@@ -1,13 +1,12 @@
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
-use jelly_net::NetError;
+use jelly_net::{NetError, WsSockets};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::chain::ElectrumChain;
-use crate::connector::SocketSource;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
 use crate::header::{header_from_hex, is_linked};
@@ -37,7 +36,7 @@ struct Registration {
 impl Connection {
     /// The protocol requires `server.version` as the first call and allows it once.
     pub(crate) async fn open(
-        sockets: &dyn SocketSource,
+        sockets: &dyn WsSockets,
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
         let socket = RpcSocket::open(sockets.open().await?, sockets.label().clone());

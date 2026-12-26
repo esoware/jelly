@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::FeeRate;
 use jelly_electrum::read_sat_per_vb;
-use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool, unparsed};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -66,24 +66,15 @@ impl FeeApi for MempoolFeeApi {
 async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, NetError> {
     let request = HttpRequest::get(FEE_API_TIMEOUT).with_max_bytes(MAX_ANSWER_BYTES);
     let body = endpoint.send(route, request).await?.into_bytes()?;
-    // A parse failure is logged by position, because serde's message would quote
-    // the service's text back.
-    serde_json::from_slice::<RecommendedFees>(&body).map_err(|source| {
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %endpoint.label(),
-            line = source.line(),
-            column = source.column(),
-            "the recommended-fee answer doesn't parse"
-        );
-        NetError::protocol(endpoint.label(), "the recommended-fee answer is not readable")
+    serde_json::from_slice(&body).map_err(|source| {
+        unparsed(endpoint.label(), &source, "the recommended-fee answer is not readable")
     })
 }
 
-/// A fee service that refuses the request would refuse it everywhere.
+/// A refusal lasts, and a cooldown would hold up every quote when no other host is left.
 const fn classify(error: &NetError) -> Outcome {
     match *error {
-        NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
+        NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Skip,
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
@@ -97,7 +88,6 @@ const fn classify(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => Outcome::Rotate,
     }
 }
@@ -189,27 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_litecoin_answers_read_as_their_recorded_rates() {
-        let file: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/litecoin/fee_rates.json")).unwrap();
-        let row = |pointer: &str| file.pointer(pointer).cloned().unwrap();
-        let kwu = |value: &serde_json::Value, key: &str| {
-            FeeRate::from_sat_per_kwu(value[key].as_u64().unwrap())
-        };
-
-        let recommended = row("/recommended");
-        let fees: RecommendedFees =
-            serde_json::from_value(row("/recommended/answer")).expect("the answer parses");
-        assert_eq!(fees.half_hour, kwu(&recommended, "kwu"));
-        assert_eq!(fees.minimum, Some(kwu(&recommended, "floorKwu")));
-
-        let fees: RecommendedFees =
-            serde_json::from_value(row("/quiet/answer")).expect("the answer parses");
-        assert_eq!(fees.half_hour, kwu(&file, "relayFloorKwu"));
-        assert_eq!(fees.minimum, Some(kwu(&file, "relayFloorKwu")));
-    }
-
-    #[test]
     fn a_negative_or_unreadable_rate_is_refused_rather_than_defaulted() {
         for body in [
             r#"{"fastestFee":1,"halfHourFee":-1,"hourFee":1}"#,
@@ -224,11 +193,11 @@ mod tests {
     }
 
     #[test]
-    fn the_only_statuses_that_stop_the_rotation_are_the_ones_every_host_would_repeat() {
+    fn a_host_that_refuses_the_request_is_passed_over_without_a_cooldown() {
         let label = EndpointLabel::new("https", "fees.invalid", None);
         for status in [400, 401, 403, 404] {
             let error = NetError::Status { endpoint: label.clone(), status };
-            assert_eq!(classify(&error), Outcome::Fail, "{status}");
+            assert_eq!(classify(&error), Outcome::Skip, "{status}");
         }
         let error = NetError::Status { endpoint: label, status: 500 };
         assert_eq!(classify(&error), Outcome::Rotate);

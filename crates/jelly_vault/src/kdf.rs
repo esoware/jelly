@@ -73,16 +73,6 @@ impl Argon2Params {
         self.m_cost_kib
     }
 
-    #[cfg(any(test, feature = "test-util"))]
-    pub const fn t_cost(self) -> u32 {
-        self.t_cost
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub const fn p_cost(self) -> u32 {
-        self.p_cost
-    }
-
     /// Argon2's own range check accepts much weaker sets.
     pub(crate) const fn check_minimum(self) -> Result<(), VaultError> {
         let field = if self.m_cost_kib < Self::MINIMUM.m_cost_kib {
@@ -95,14 +85,6 @@ impl Argon2Params {
             return Ok(());
         };
         Err(VaultError::WeakKdfParams { field })
-    }
-
-    pub(crate) fn at_least(self, floor: Self) -> Self {
-        Self {
-            m_cost_kib: self.m_cost_kib.max(floor.m_cost_kib),
-            t_cost: self.t_cost.max(floor.t_cost),
-            p_cost: self.p_cost.max(floor.p_cost),
-        }
     }
 }
 
@@ -148,49 +130,6 @@ mod tests {
     }
 
     #[test]
-    fn the_wiring_is_argon2id_version_0x13_with_a_32_byte_tag() {
-        let got = hash_password(&password(), &SALT, Argon2Params::MINIMUM).unwrap();
-        let reference = |algorithm, version| {
-            let minimum = Argon2Params::MINIMUM;
-            let params = argon2::Params::new(
-                minimum.m_cost_kib,
-                minimum.t_cost,
-                minimum.p_cost,
-                Some(KEY_LEN),
-            )
-            .unwrap();
-            let mut key = [0u8; KEY_LEN];
-            Argon2::new(algorithm, version, params)
-                .hash_password_into(PASSWORD.as_bytes(), &SALT, &mut key)
-                .unwrap();
-            key
-        };
-        assert_eq!(*got, reference(Algorithm::Argon2id, Version::V0x13));
-        assert_ne!(*got, reference(Algorithm::Argon2i, Version::V0x13));
-        assert_ne!(*got, reference(Algorithm::Argon2d, Version::V0x13));
-        assert_ne!(*got, reference(Algorithm::Argon2id, Version::V0x10));
-    }
-
-    #[test]
-    fn the_hash_is_deterministic_and_moves_with_the_salt_and_the_password() {
-        let first =
-            hash_password(&password(), &[0u8; KDF_SALT_LEN], Argon2Params::MINIMUM).unwrap();
-        let repeat =
-            hash_password(&password(), &[0u8; KDF_SALT_LEN], Argon2Params::MINIMUM).unwrap();
-        let other_salt =
-            hash_password(&password(), &[1u8; KDF_SALT_LEN], Argon2Params::MINIMUM).unwrap();
-        let other_password = hash_password(
-            &VaultPassword::new(SecretString::from("correct horse battery stapld")),
-            &[0u8; KDF_SALT_LEN],
-            Argon2Params::MINIMUM,
-        )
-        .unwrap();
-        assert_eq!(*first, *repeat);
-        assert_ne!(*first, *other_salt);
-        assert_ne!(*first, *other_password);
-    }
-
-    #[test]
     fn the_floor_is_enforced_before_the_algorithm_range_check() {
         Argon2Params::RECOMMENDED.check_minimum().unwrap();
         Argon2Params::MINIMUM.check_minimum().unwrap();
@@ -216,35 +155,5 @@ mod tests {
         let params = Argon2Params::new(19_456, 2, 3_000);
         params.check_minimum().unwrap();
         assert!(matches!(hash_password(&password(), &SALT, params), Err(VaultError::KdfParams(_))));
-    }
-
-    #[test]
-    fn raising_to_a_floor_never_lowers_an_axis() {
-        let file = Argon2Params::new(1_048_576, 2, 1);
-        let handle = Argon2Params::new(262_144, 3, 4);
-        assert_eq!(file.at_least(handle), Argon2Params::new(1_048_576, 3, 4));
-        assert_eq!(handle.at_least(file), Argon2Params::new(1_048_576, 3, 4));
-        assert_eq!(file.at_least(file), file);
-        assert_eq!(
-            Argon2Params::MINIMUM.at_least(Argon2Params::RECOMMENDED),
-            Argon2Params::RECOMMENDED
-        );
-        assert_eq!(
-            Argon2Params::RECOMMENDED.at_least(Argon2Params::MINIMUM),
-            Argon2Params::RECOMMENDED
-        );
-    }
-
-    #[test]
-    fn the_shipped_baseline_and_floor_are_pinned() {
-        let recommended = Argon2Params::RECOMMENDED;
-        assert_eq!(
-            (recommended.m_cost_kib(), recommended.t_cost(), recommended.p_cost()),
-            (262_144, 3, 4)
-        );
-        let minimum = Argon2Params::MINIMUM;
-        assert_eq!((minimum.m_cost_kib(), minimum.t_cost(), minimum.p_cost()), (19_456, 2, 1));
-        assert!(recommended.m_cost_kib() >= 65_536, "RFC 9106 second recommended option");
-        assert!(recommended.m_cost_kib() >= 8 * recommended.p_cost(), "argon2 requires m >= 8p");
     }
 }

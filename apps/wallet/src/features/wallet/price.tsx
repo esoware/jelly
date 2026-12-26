@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { Fragment, useId, useLayoutEffect, useRef, useState } from "react"
-import type { PointerEvent, ReactNode } from "react"
+import type { ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 import {
@@ -18,7 +18,6 @@ import {
     chartPoints,
     formatChange,
     formatChartTime,
-    isRisingChange,
     readChart,
     seriesChange,
 } from "@/features/wallet/price-scale.ts"
@@ -275,11 +274,6 @@ const OHLC_ROWS = [
     { label: "Close", pick: (candle: Candle) => candle.close },
 ] as const
 
-function hoverOf(event: PointerEvent<SVGSVGElement>): Hover {
-    const { left, top } = event.currentTarget.getBoundingClientRect()
-    return { x: event.clientX - left, left, top }
-}
-
 interface ChartPlotProps {
     asset: AssetId
     series: ChartSeries
@@ -365,9 +359,9 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
             <svg
                 width={width}
                 height={height}
-                className="block"
                 onPointerMove={(event) => {
-                    setHover(hoverOf(event))
+                    const { left, top } = event.currentTarget.getBoundingClientRect()
+                    setHover({ x: event.clientX - left, left, top })
                 }}
                 onPointerLeave={() => {
                     setHover(null)
@@ -589,7 +583,7 @@ export function PricePanel({ asset, range, onRangeChange }: PricePanelProps) {
                 {isPending ? <Spinner size="sm" className="mr-2 ml-auto text-fg-faint" /> : null}
                 {isPending || rangeChange === null ? null : (
                     <span
-                        className={`ml-auto pr-2 text-caption font-medium tabular-nums ${isRisingChange(rangeChange) ? "text-ok" : "text-danger"}`}
+                        className={`ml-auto pr-2 text-caption font-medium tabular-nums ${rangeChange.to >= rangeChange.from ? "text-ok" : "text-danger"}`}
                     >
                         {formatChange(rangeChange)}
                     </span>

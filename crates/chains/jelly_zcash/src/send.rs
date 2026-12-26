@@ -20,13 +20,6 @@ const UNSUPPORTED_DESTINATION: &str =
     "Enter a Zcash transparent mainnet address. Shielded and unified addresses are not supported.";
 const CHOOSE_SOURCE: &str = "Choose a Zcash source address.";
 
-pub(crate) struct Inputs<'a> {
-    pub(crate) client: &'a ZcashClient,
-    pub(crate) states: &'a States,
-    pub(crate) clock: &'a dyn Clock,
-    pub(crate) watched: &'a [Watched],
-}
-
 #[derive(Debug)]
 struct Selection {
     inputs: Vec<Utxo>,
@@ -58,13 +51,15 @@ fn chosen_fee_zat(selection: &FeeSelection) -> Result<Option<u64>, ZcashError> {
 /// Quotes and builds share this, so the user approves the numbers the payment is built
 /// with.
 pub(crate) async fn resolve(
-    inputs: &Inputs<'_>,
+    client: &ZcashClient,
+    states: &States,
+    clock: &dyn Clock,
+    watched: &[Watched],
     request: &TxRequest,
 ) -> Result<Resolved, ZcashError> {
-    let Inputs { client, states, clock, watched } = *inputs;
     states.ensure_readable()?;
-    if request.asset != AssetId::Native(CHAIN) || request.destination_tag.is_some() {
-        return Err(ZcashError::Invalid("Choose Zcash without a destination tag."));
+    if request.asset != AssetId::Native(CHAIN) {
+        return Err(ZcashError::Invalid("Choose Zcash."));
     }
     let chosen_zat = chosen_fee_zat(&request.fee)?;
     let sources = sources(watched, &request.from_address_ids)?;
@@ -131,9 +126,7 @@ fn sources(watched: &[Watched], address_ids: &[i64]) -> Result<Vec<Source>, Zcas
             .iter()
             .find(|entry| entry.address_id == address_id)
             .ok_or(ZcashError::Invalid(CHOOSE_SOURCE))?;
-        if !sources.iter().any(|source| source.address_id == address_id) {
-            sources.push(Source { address_id, address: entry.address.clone() });
-        }
+        sources.push(Source { address_id, address: entry.address.clone() });
     }
     Ok(sources)
 }

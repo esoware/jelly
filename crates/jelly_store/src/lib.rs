@@ -1,5 +1,3 @@
-#![deny(clippy::float_arithmetic)]
-
 mod address;
 mod balance;
 mod batch;

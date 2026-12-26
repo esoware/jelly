@@ -10,7 +10,6 @@ publish      = false
 workspace = true
 
 [features]
-default = []
 ipc = ["dep:specta", "jelly_core/ipc"]
 # Test seams. Enable only from [dev-dependencies].
 test-util = ["jelly_core/test-util"]
@@ -33,7 +32,6 @@ serde       = { workspace = true }
 serde_json  = { workspace = true }
 sha2        = { workspace = true }
 specta      = { workspace = true, optional = true }
-tempfile    = { workspace = true }
 thiserror   = { workspace = true }
 tokio       = { workspace = true }
 tokio-util  = { workspace = true }
@@ -47,4 +45,5 @@ jelly_engine  = { workspace = true, features = ["test-util"] }
 jelly_net     = { workspace = true, features = ["test-util"] }
 jelly_vault   = { workspace = true, features = ["test-util"] }
 jelly_keypair = { workspace = true, features = ["test-util"] }
+tempfile      = { workspace = true }
 tokio         = { workspace = true, features = ["test-util"] }

@@ -13,6 +13,7 @@ import { Callout } from "@/ui/callout.tsx"
 import {
     Dialog,
     DialogBody,
+    DialogClose,
     DialogDescription,
     DialogFooter,
     DialogHeader,
@@ -145,21 +146,10 @@ interface DatabaseRebuiltDialogProps {
 }
 
 function DatabaseRebuiltDialog({ rebuilt }: DatabaseRebuiltDialogProps) {
-    const [isAcknowledged, setIsAcknowledged] = useState(false)
-
-    function acknowledge(): void {
-        setIsAcknowledged(true)
-    }
+    const [isOpen, setIsOpen] = useState(true)
 
     return (
-        <Dialog
-            open={!isAcknowledged}
-            onOpenChange={(next) => {
-                if (!next) {
-                    acknowledge()
-                }
-            }}
-        >
+        <Dialog open={isOpen} onOpenChange={setIsOpen}>
             <DialogPopup>
                 <DialogHeader>
                     <DialogTitle>Jelly reset the database</DialogTitle>
@@ -179,7 +169,7 @@ function DatabaseRebuiltDialog({ rebuilt }: DatabaseRebuiltDialogProps) {
                 </DialogBody>
 
                 <DialogFooter>
-                    <Button onClick={acknowledge}>Continue</Button>
+                    <DialogClose render={<Button />}>Continue</DialogClose>
                 </DialogFooter>
             </DialogPopup>
         </Dialog>

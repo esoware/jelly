@@ -1,7 +1,6 @@
 //! Remote nodes are untrusted. This crate scans raw blocks itself, locates reorgs by
 //! block id, and refuses a fee quote above a fixed ceiling.
 
-#![deny(clippy::float_arithmetic)]
 mod account;
 mod adapter;
 mod address;
@@ -37,7 +36,7 @@ mod watched;
 mod wiring;
 
 pub use crate::account::MoneroAccount;
-pub use crate::adapter::{MoneroAdapter, MoneroAdapterBuilder};
+pub use crate::adapter::MoneroAdapter;
 pub use crate::balance::MoneroBalance;
 pub use crate::broadcast::BroadcastReply;
 pub use crate::config::MoneroConfig;

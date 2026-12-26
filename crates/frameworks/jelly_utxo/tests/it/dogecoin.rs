@@ -2,8 +2,7 @@ use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeRate, FeeSelection, ScriptKind,
-    TxWarningKind,
+    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, TxWarningKind,
     test_util::{TxRequestBuilder, records},
 };
 use jelly_electrum::Method;
@@ -21,10 +20,6 @@ const DUST_KOINU: u64 = 1_000_000;
 const FEE_KOINU: u64 = 226_000;
 
 const KIND: ScriptKind = ScriptKind::P2pkh;
-
-fn rate(rate: FeeRate) -> String {
-    rate.format_sat_per_vb()
-}
 
 #[tokio::test]
 async fn a_wallet_syncs_through_merge_mined_headers() {
@@ -45,8 +40,6 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
     assert_eq!(record.timestamp, Some(1_702_188_235), "the time the merge-mined header carries");
 }
 
-/// Dogecoin servers' estimators swing by two orders of magnitude, so they're never
-/// asked.
 #[tokio::test]
 async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -85,7 +78,7 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
         .build_tx(&harness.request(
             wallet.theirs.address(),
             PAYMENT_KOINU,
-            &rate(DOGECOIN.min_relay_fee),
+            &DOGECOIN.min_relay_fee.format_sat_per_vb(),
         ))
         .await
         .unwrap();
@@ -104,7 +97,6 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
     assert!(error.to_string().contains("koinu/B"), "{error}");
 }
 
-/// Below 0.01 DOGE a node charges another 0.01 DOGE per output.
 #[tokio::test]
 async fn an_output_below_the_soft_dust_limit_is_never_written() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -149,7 +141,7 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
         .build_tx(&harness.request(
             wallet.theirs.address(),
             PAYMENT_KOINU,
-            &rate(DOGECOIN.min_relay_fee),
+            &DOGECOIN.min_relay_fee.format_sat_per_vb(),
         ))
         .await
         .unwrap();

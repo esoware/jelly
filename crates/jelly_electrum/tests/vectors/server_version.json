@@ -12,6 +12,12 @@
             "result": ["ElectrumX 1.16.0", "1.4"],
             "software": "ElectrumX 1.16.0",
             "protocol": "1.4"
+        },
+        {
+            "name": "electrumx patch version",
+            "result": ["ElectrumX 1.18.0", "1.4.3"],
+            "software": "ElectrumX 1.18.0",
+            "protocol": "1.4.3"
         }
     ]
 }

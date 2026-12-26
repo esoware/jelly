@@ -32,15 +32,11 @@ pub(crate) fn sign(payload: &EvmPayload, key: &KeyMaterial) -> Result<Envelope, 
     if key.kind() != KeyKind::Secp256k1 {
         return Err(EvmError::WrongKeyKind { got: key.kind() });
     }
-    let digest = payload.signature_hash();
+    let digest = payload.tx().signature_hash();
 
-    let signing = key.with_bytes(|bytes| {
-        let secret = <&[u8; 32]>::try_from(bytes)
-            .map_err(|_| EvmError::WrongKeyLength { got: bytes.len() })?;
-        Secp256k1Key::from_secret_bytes(secret).map_err(EvmError::Signing)
-    })?;
+    let signing = Secp256k1Key::try_from(key).map_err(EvmError::Signing)?;
     // The same derivation as the address the wallet shows.
-    if Address::from(signing.keccak_address()) != payload.from() {
+    if Address::from(signing.keccak_address()) != payload.intent().from {
         return Err(EvmError::KeyNotOwner);
     }
 

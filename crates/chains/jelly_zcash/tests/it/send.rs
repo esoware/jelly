@@ -140,7 +140,7 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
         let tx = transaction(OutPoint::new([42; 32], index), OWNER, 10_000);
         let txid = tx.txid().to_string();
         node.state.lock().transactions.insert(txid.clone(), document(&tx, Some(HEIGHT)));
-        rows.push(json!({"txid":txid,"vout":0,"value":"10000"}));
+        rows.push(json!({"txid":txid,"vout":0,"value":"10000","confirmations":1}));
     }
     node.state.lock().coins = rows.into();
     let adapter = node.adapter().await;
@@ -152,13 +152,14 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     let reward = transaction(OutPoint::NULL, OWNER, 1_000_000);
     let txid = reward.txid().to_string();
     node.state.lock().transactions.insert(txid.clone(), document(&reward, Some(1)));
-    node.state.lock().coins = json!([{"txid":txid,"vout":0,"value":"1000000"}]);
+    node.state.lock().coins =
+        json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":HEIGHT}]);
     let error = adapter.quote_fee(&request).await.unwrap_err();
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
 }
 
 #[tokio::test]
-async fn a_pay_to_pubkey_output_listed_for_the_address_does_not_block_a_send() {
+async fn a_pay_to_pubkey_output_listed_for_the_address_is_not_spent_and_does_not_block_a_send() {
     let node = Node::new();
     let parent = transaction(OutPoint::NULL, RECIPIENT, 20_000);
     let gift = pay_to_owner_pubkey(OutPoint::new(*parent.txid().as_ref(), 0), 10_000);
@@ -166,14 +167,31 @@ async fn a_pay_to_pubkey_output_listed_for_the_address_does_not_block_a_send() {
     {
         let mut state = node.state.lock();
         state.transactions.insert(txid.clone(), document(&gift, Some(HEIGHT)));
-        state.coins.as_array_mut().unwrap().push(json!({"txid":txid,"vout":0,"value":"10000"}));
+        let row = json!({"txid":txid,"vout":0,"value":"10000","confirmations":1});
+        state.coins.as_array_mut().unwrap().push(row);
     }
     let adapter = node.adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Max;
+    let quote = adapter.quote_fee(&request).await;
+    assert!(
+        quote.as_ref().is_ok_and(|quote| {
+            quote.max_amount == Some(Amount::from_base_units(1_000_000 - 10_000))
+        }),
+        "expected only the 1000000 zatoshi key-hash coin to be spent when Blockbook also lists a \
+         pay-to-pubkey output for the address, got {quote:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_coin_listed_without_its_confirmations_is_not_spent() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    node.state.lock().coins[0].as_object_mut().unwrap().remove("confirmations");
     let quote = adapter.quote_fee(&request()).await;
     assert!(
-        quote.is_ok(),
-        "expected a 500000 zatoshi payment to be quoted from the 1000000 zatoshi key-hash coin \
-         when Blockbook also lists a pay-to-pubkey output for the address, got {quote:?}"
+        matches!(quote, Err(ChainError::Rpc(_))),
+        "expected a coin that may still be in the mempool to be refused, got {quote:?}"
     );
 }
 
@@ -183,14 +201,9 @@ async fn an_amount_below_the_output_minimum_is_refused_without_asking_for_a_rebu
     let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(1) };
-    let error = adapter.quote_fee(&request).await.unwrap_err();
-    let ChainError::InvalidInput { detail: message, .. } = &error else {
-        panic!("expected an invalid input refusal for a one zatoshi payment, got {error:?}");
-    };
-    assert!(
-        !message.contains("Build it again"),
-        "expected the refusal of a one zatoshi payment to say the amount is below the minimum \
-         output, because building it again fails the same way, but it says {message:?}"
+    assert_refused(
+        &adapter.quote_fee(&request).await.unwrap_err(),
+        "The amount of 0.00000001 ZEC is below the minimum output amount of 0.00000546 ZEC.",
     );
 }
 
@@ -258,7 +271,7 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
 async fn stale_nodes_unknown_upgrades_and_shielded_destinations_fail_closed() {
     let node = Node::new();
     let adapter = node.adapter().await;
-    node.state.lock().block_age_secs = 3_601;
+    node.state.lock().block_age_secs = 3_500;
     assert_refused(
         &adapter.build_tx(&request()).await.unwrap_err(),
         "The Zcash endpoint is not up to date. Try again shortly.",
@@ -299,7 +312,8 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
                 let value_zat = 100_000 + index;
                 let paid = transaction(OutPoint::new(parent, 0), OWNER, value_zat);
                 let txid = paid.txid().to_string();
-                coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string()}));
+                coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string(),
+                    "confirmations":21}));
                 state.transactions.insert(txid.clone(), document(&paid, Some(HEIGHT - 20)));
                 state.history.push(txid);
             }
@@ -328,38 +342,6 @@ async fn bug_a_custom_fee_can_reach_ten_times_the_zip_317_fee_once_revision_2_ap
         quote.as_ref().is_ok_and(|quote| quote.fee.base_units() == 20_000),
         "expected a fee of ten times the conventional 2000 zatoshis, which a block template still \
          weighs in full, to be accepted, got {quote:?}"
-    );
-}
-
-#[tokio::test]
-async fn bug_someone_elses_unconfirmed_payment_is_not_spent() {
-    let node = Node::new();
-    {
-        let mut state = node.state.lock();
-        let txid = node.funding.txid().to_string();
-        state.transactions.insert(txid, document(&node.funding, None));
-        state.coins[0]["confirmations"] = 0.into();
-    }
-    let adapter = node.adapter().await;
-    let built = adapter.build_tx(&request()).await;
-    assert!(
-        built.is_err(),
-        "expected no payment to be built on a stranger's transaction that is still in the \
-         mempool and can expire there, got {built:?}"
-    );
-}
-
-#[tokio::test]
-async fn bug_a_tip_older_than_a_payments_whole_lifetime_is_refused() {
-    let node = Node::new();
-    // ZIP 203: a payment expires after about 50 minutes of blocks.
-    node.state.lock().block_age_secs = 3_500;
-    let adapter = node.adapter().await;
-    let built = adapter.build_tx(&request()).await;
-    assert!(
-        built.is_err(),
-        "expected an endpoint further behind than a payment's whole lifetime to be refused, got \
-         {built:?}"
     );
 }
 

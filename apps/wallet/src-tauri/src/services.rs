@@ -13,7 +13,7 @@ use jelly_engine::{
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
 };
-use jelly_prices::{PriceFeedConfig, Prices};
+use jelly_prices::Prices;
 use jelly_tokens::TokenIndex;
 use jelly_vault::MasterKeyStore;
 use parking_lot::Mutex;
@@ -29,7 +29,6 @@ const TARGET: &str = "jelly::app::services";
 #[derive(Debug, Default)]
 pub struct ShellConfig {
     pub engine: EngineConfig,
-    pub prices: PriceFeedConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +132,6 @@ impl Services {
         };
 
         let (prices, price_loops) = Prices::new(
-            &config.prices,
             settings.fiat_currency,
             settings.is_price_feed_enabled,
             engine.shown_tokens(),
@@ -172,7 +170,7 @@ impl Services {
         &self.network
     }
 
-    pub const fn prices(&self) -> &Prices {
+    pub(crate) const fn prices(&self) -> &Prices {
         &self.prices
     }
 
@@ -226,8 +224,7 @@ impl Services {
         let endpoint =
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
-        let display = endpoint.input().to_owned();
-        self.engine()?.add_endpoint(chain, canonical_url, display).await?;
+        self.engine()?.add_endpoint(chain, canonical_url).await?;
         self.endpoints_changed().await
     }
 
@@ -319,16 +316,11 @@ async fn load_endpoint_overrides(
     engine: &WalletEngine,
     registry: &EndpointRegistry,
 ) -> Result<(), CoreError> {
-    let mut overrides = Vec::new();
-    for (chain, endpoint) in engine.list_endpoints().await? {
-        let Err(validation) = registry.parse_stored(chain, &endpoint.url) else {
-            overrides.push((chain, endpoint));
-            continue;
-        };
-        let transport = jelly_chains::chains().spec(chain).transport_for(&endpoint.url);
+    for (chain, url, validation) in registry.load_overrides(engine.list_endpoints().await?) {
+        let transport = jelly_chains::chains().spec(chain).transport_for(&url);
         let deleted = async {
-            engine.delete_endpoint_health(chain, endpoint.url.clone()).await?;
-            engine.delete_endpoint(chain, endpoint.url).await
+            engine.delete_endpoint_health(chain, url.clone()).await?;
+            engine.delete_endpoint(chain, url).await
         };
         match deleted.await {
             Ok(()) => tracing::warn!(
@@ -348,7 +340,6 @@ async fn load_endpoint_overrides(
             ),
         }
     }
-    registry.load_overrides(overrides);
     Ok(())
 }
 
@@ -376,6 +367,7 @@ pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::time::Duration;
 
     use jelly_net::UrlRejection;
@@ -385,16 +377,15 @@ mod tests {
 
     #[test]
     fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
-        for reason in UrlRejection::ALL {
-            let refused = url_failure(NetError::InvalidUrl { reason });
-            assert_eq!(refused.code, ErrorCode::InvalidInput.into(), "{reason:?}");
-            assert_eq!(refused.message, reason.message(), "{reason:?}");
-        }
+        let reason = UrlRejection::Empty;
+        let refused = url_failure(NetError::InvalidUrl { reason });
+        assert_eq!(refused.code, ErrorCode::InvalidInput.into(), "{reason:?}");
+        assert_eq!(refused.message, reason.message(), "{reason:?}");
 
-        let broken = url_failure(NetError::Defaults {
-            chain: ChainId::Bitcoin,
-            detail: "expected an array at line 3",
-        });
+        let broken = url_failure(NetError::config(
+            "the endpoint list could not be read",
+            io::Error::other("expected an array at line 3"),
+        ));
         assert_eq!(broken.code, ErrorCode::Internal.into());
         assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
     }

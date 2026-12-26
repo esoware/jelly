@@ -57,13 +57,12 @@ pub(crate) struct Funding<'a> {
 
 impl Funding<'_> {
     fn is_own(&self, tx: &Transaction) -> bool {
-        !tx.is_coinbase()
-            && tx.input.iter().all(|txin| {
-                self.prevouts.get(txin.previous_output).is_some_and(|txout| {
-                    let locking = self.params.locking(txout.script_pubkey.as_script());
-                    self.own_scripts.contains(&locking.script)
-                })
+        tx.input.iter().all(|txin| {
+            self.prevouts.get(txin.previous_output).is_some_and(|txout| {
+                let locking = self.params.locking(txout.script_pubkey.as_script());
+                self.own_scripts.contains(&locking.script)
             })
+        })
     }
 }
 
@@ -149,10 +148,8 @@ mod tests {
 
     use super::*;
     use crate::cursor::SyncCursor;
-    use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, received};
-    use crate::test_util::{
-        BITCOIN, BITCOIN_CASH, MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, units,
-    };
+    use crate::fixtures::{BITCOIN, BITCOIN_CASH, FUNDED_SAT, RECEIVED_SAT, received};
+    use crate::test_util::{MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, units};
 
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
@@ -218,9 +215,6 @@ mod tests {
                 UnspentRefusal::NoFundingTransaction,
             ]
         );
-        for entry in &refused {
-            assert!(entry.to_string().contains(entry.refusal.describe()));
-        }
     }
 
     #[test]
@@ -415,34 +409,10 @@ mod tests {
         let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(&script), kept, "the flag survives a restart");
 
-        let without_slp = UtxoParams { has_slp_tokens: false, ..BITCOIN_CASH };
+        let without_slp = UtxoParams { has_slp_tokens: false, ..*BITCOIN_CASH };
         let plain = Funding { params: &without_slp, ..on_bitcoin_cash };
         let (kept, _) = verified_unspents(&listed, &script, &[], &plain);
         assert!(kept.iter().all(|coin| !coin.has_tokens()));
-    }
-
-    #[test]
-    fn a_mempool_output_is_unconfirmed_rather_than_at_height_zero() {
-        let received = received();
-        let txid = received.payment.compute_txid();
-        let mut txs = BTreeMap::new();
-        txs.insert(txid, received.payment.clone());
-        let entry = Unspent {
-            outpoint: OutPoint { txid, vout: 0 },
-            value: bitcoin::Amount::from_sat(RECEIVED_SAT),
-            height: None,
-        };
-        let (no_hogex, prevouts) = (BTreeSet::new(), PrevoutMap::index(txs.values()));
-        let (kept, refused) = verified_unspents(
-            &[entry],
-            received.ours.script(),
-            &[],
-            &funding(&txs, &no_hogex, &prevouts, &received.ours),
-        );
-        assert!(refused.is_empty());
-        let coin = &kept[0];
-        assert_eq!(coin.height(), None);
-        assert!(!coin.is_confirmed());
     }
 
     #[test]

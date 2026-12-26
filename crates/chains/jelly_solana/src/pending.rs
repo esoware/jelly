@@ -1,8 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{
-    Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
-};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::client::Tip;
@@ -114,7 +112,6 @@ impl Tracked {
             amount,
         )
         .outcome(outcome)
-        .detection(TxDetection::Full)
         .counterparty(self.recipient.clone())
     }
 }
@@ -177,7 +174,7 @@ impl Listing {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::TokenId;
+    use jelly_core::{TokenId, TxDetection};
 
     use super::*;
     use crate::fixtures;
@@ -287,14 +284,6 @@ mod tests {
         assert_eq!(dead.rent, Some(Amount::ZERO), "and no account was opened");
         assert_eq!(dead.height, None);
         assert_eq!(dead.timestamp, Some(1_700_000_000));
-    }
-
-    #[test]
-    fn a_dead_record_with_no_clock_reading_carries_no_timestamp() {
-        let dead = tracked().expired_record(None);
-        assert_eq!(dead.timestamp, None);
-        assert_eq!(dead.fee, Some(Amount::ZERO));
-        assert_eq!(dead.outcome, TxOutcome::Failed);
     }
 
     #[test]

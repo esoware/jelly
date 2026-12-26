@@ -69,10 +69,6 @@ function hasUrl(route: ProxyRoute): boolean {
     return route === "socks5h" || route === "http"
 }
 
-function isSameDraft(a: ProxyDraft, b: ProxyDraft): boolean {
-    return a.route === b.route && a.url.trim() === b.url.trim()
-}
-
 interface ProxyEditorProps {
     proxy: ProxySetting | null
     onSave: (proxy: ProxySetting | null) => void
@@ -83,15 +79,14 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
     const stored = draftOf(proxy)
     const [draft, setDraft] = useState(stored)
     const isMissing = hasUrl(draft.route) && draft.url.trim() === ""
+    const isUnchanged = draft.route === stored.route && draft.url.trim() === stored.url.trim()
 
     return (
         <form
             className="space-y-3"
             onSubmit={(e) => {
                 e.preventDefault()
-                if (!isMissing && !isPending) {
-                    onSave(settingOf(draft))
-                }
+                onSave(settingOf(draft))
             }}
         >
             <SectionHeader
@@ -109,10 +104,7 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
                     <Select
                         value={draft.route}
                         onValueChange={(route: ProxyRoute) => {
-                            setDraft({
-                                route,
-                                url: hasUrl(route) && hasUrl(draft.route) ? draft.url : "",
-                            })
+                            setDraft({ route, url: hasUrl(route) ? draft.url : "" })
                         }}
                     >
                         <SelectTrigger size="sm" className="w-52">
@@ -146,7 +138,7 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
                         variant="secondary"
                         size="sm"
                         isLoading={isPending}
-                        disabled={isPending || isMissing || isSameDraft(draft, stored)}
+                        disabled={isMissing || isUnchanged}
                     >
                         Save
                     </Button>

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use crate::address::{Address, DerivationPath, KeySource, WatchedAddress};
@@ -303,13 +304,12 @@ impl MemoryPinStore {
 }
 
 impl PinStore for MemoryPinStore {
-    fn get(&self, chain: ChainId, host: &str, port: u16) -> Result<Option<SpkiPin>, CoreError> {
-        Ok(self.pins.lock().get(&(chain, host.to_owned(), port)).copied())
+    fn get(&self, chain: ChainId, host: &str, port: u16) -> Option<SpkiPin> {
+        self.pins.lock().get(&(chain, host.to_owned(), port)).copied()
     }
 
-    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) -> Result<(), CoreError> {
+    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) {
         self.pins.lock().insert((chain, host.to_owned(), port), pin);
-        Ok(())
     }
 }
 
@@ -319,6 +319,12 @@ pub struct MemoryCursorStore {
     reservations: Mutex<HashMap<(CursorScope, ReservationSlot), CursorBytes>>,
     advance_count: AtomicU64,
     reserve_count: AtomicU64,
+    is_refusing_scans: AtomicBool,
+    is_refusing_reservations: AtomicBool,
+    is_pausing_scans: AtomicBool,
+    is_pausing_reservations: AtomicBool,
+    entered: Notify,
+    resume: Notify,
 }
 
 impl MemoryCursorStore {
@@ -341,6 +347,44 @@ impl MemoryCursorStore {
     pub fn reserve_count(&self) -> u64 {
         self.reserve_count.load(Ordering::SeqCst)
     }
+
+    pub const fn scan_refusal(&self) -> &AtomicBool {
+        &self.is_refusing_scans
+    }
+
+    pub const fn reservation_refusal(&self) -> &AtomicBool {
+        &self.is_refusing_reservations
+    }
+
+    pub const fn scan_pause(&self) -> &AtomicBool {
+        &self.is_pausing_scans
+    }
+
+    pub const fn reservation_pause(&self) -> &AtomicBool {
+        &self.is_pausing_reservations
+    }
+
+    pub const fn entered(&self) -> &Notify {
+        &self.entered
+    }
+
+    pub const fn resume(&self) -> &Notify {
+        &self.resume
+    }
+
+    async fn pause_if(&self, flag: &AtomicBool) {
+        if flag.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
+    fn refuse_if(flag: &AtomicBool) -> Result<(), CoreError> {
+        if flag.load(Ordering::SeqCst) {
+            return Err(CoreError::internal_without_source("the store refused the write"));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -350,15 +394,19 @@ impl CursorStore for MemoryCursorStore {
         scopes: &[CursorScope],
         streams: &[ScanStream],
     ) -> Result<Vec<ScanAdvance>, CoreError> {
-        let guard = self.scans.lock();
-        let mut scans = Vec::new();
-        for &scope in scopes {
-            for &stream in streams {
-                if let Some(cursor) = guard.get(&(scope, stream)) {
-                    scans.push(ScanAdvance { scope, stream, cursor: cursor.clone() });
+        let scans = {
+            let guard = self.scans.lock();
+            let mut scans = Vec::new();
+            for &scope in scopes {
+                for &stream in streams {
+                    if let Some(cursor) = guard.get(&(scope, stream)) {
+                        scans.push(ScanAdvance { scope, stream, cursor: cursor.clone() });
+                    }
                 }
             }
-        }
+            scans
+        };
+        self.pause_if(&self.is_pausing_scans).await;
         Ok(scans)
     }
 
@@ -385,6 +433,7 @@ impl CursorStore for MemoryCursorStore {
         stream: ScanStream,
         cursor: CursorBytes,
     ) -> Result<(), CoreError> {
+        Self::refuse_if(&self.is_refusing_scans)?;
         self.advance_count.fetch_add(1, Ordering::SeqCst);
         self.scans.lock().insert((scope, stream), cursor);
         Ok(())
@@ -396,86 +445,21 @@ impl CursorStore for MemoryCursorStore {
         slot: ReservationSlot,
         payload: CursorBytes,
     ) -> Result<(), CoreError> {
+        Self::refuse_if(&self.is_refusing_reservations)?;
+        self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         self.reservations.lock().insert((scope, slot), payload);
         Ok(())
     }
 
     async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        Self::refuse_if(&self.is_refusing_reservations)?;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         let mut held = self.reservations.lock();
         for HeldReservation { scope, slot, payload } in reservations {
             held.insert((scope, slot), payload);
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct RefusingCursorStore {
-    stored: MemoryCursorStore,
-    is_refusing_scans: AtomicBool,
-    is_refusing_reservations: AtomicBool,
-}
-
-impl RefusingCursorStore {
-    pub const fn scan_refusal(&self) -> &AtomicBool {
-        &self.is_refusing_scans
-    }
-
-    pub const fn reservation_refusal(&self) -> &AtomicBool {
-        &self.is_refusing_reservations
-    }
-
-    fn refuse_if(flag: &AtomicBool) -> Result<(), CoreError> {
-        if flag.load(Ordering::SeqCst) {
-            return Err(CoreError::internal_without_source("the store refused the write"));
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl CursorStore for RefusingCursorStore {
-    async fn load_scans(
-        &self,
-        scopes: &[CursorScope],
-        streams: &[ScanStream],
-    ) -> Result<Vec<ScanAdvance>, CoreError> {
-        self.stored.load_scans(scopes, streams).await
-    }
-
-    async fn load_reservations(
-        &self,
-        scopes: &[CursorScope],
-        slots: &[ReservationSlot],
-    ) -> Result<Vec<HeldReservation>, CoreError> {
-        self.stored.load_reservations(scopes, slots).await
-    }
-
-    async fn advance(
-        &self,
-        scope: CursorScope,
-        stream: ScanStream,
-        cursor: CursorBytes,
-    ) -> Result<(), CoreError> {
-        Self::refuse_if(&self.is_refusing_scans)?;
-        self.stored.advance(scope, stream, cursor).await
-    }
-
-    async fn reserve(
-        &self,
-        scope: CursorScope,
-        slot: ReservationSlot,
-        payload: CursorBytes,
-    ) -> Result<(), CoreError> {
-        Self::refuse_if(&self.is_refusing_reservations)?;
-        self.stored.reserve(scope, slot, payload).await
-    }
-
-    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
-        Self::refuse_if(&self.is_refusing_reservations)?;
-        self.stored.reserve_all(reservations).await
     }
 }
 
@@ -515,11 +499,6 @@ impl WatchedAddressBuilder {
                 pubkey: None,
             },
         }
-    }
-
-    pub fn derived(mut self, path: &str) -> Self {
-        self.watched.source = KeySource::Derived { path: DerivationPath::new(path) };
-        self
     }
 
     pub fn subaddress(mut self, major: u32, minor: u32) -> Self {

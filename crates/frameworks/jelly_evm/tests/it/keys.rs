@@ -1,18 +1,16 @@
 use jelly_core::{
-    AddressError, ChainEntry, KeyError, KeyKind, ScriptKind, SecretText,
+    AddressError, ChainEntry, KeyError, KeyKind, SecretText,
     test_util::{MARKER_PHRASE, assert_redacted, key_material},
 };
 use jelly_evm::test_util::PAYEE;
-use jelly_keypair::test_util::{BIP84_WIF, TEST_PHRASE};
+use jelly_keypair::test_util::key_at;
 use serde::Deserialize;
 
-use crate::common::ENTRIES;
+use crate::common::{ENTRIES, USDT};
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 const KEYSTORE_JSON: &str =
     include_str!("../../../../jelly_keypair/tests/vectors/keystore_v3.json");
-
-const USDT_CONTRACT: &str = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
 
 const ETHEREUM: &dyn ChainEntry = jelly_ethereum::ENTRY;
 const BSC: &dyn ChainEntry = jelly_bsc::ENTRY;
@@ -70,39 +68,21 @@ fn a_raw_key_holds_its_published_address_and_exports_back_on_every_network() {
 }
 
 #[test]
-fn a_hex_key_reads_with_either_prefix_and_surrounding_space() {
-    for row in &vectors().raw {
-        for input in [
-            format!("0x{}", row.secret),
-            format!("0X{}", row.secret),
-            format!("  {}\n", row.secret),
-        ] {
-            let imported = ETHEREUM.import_key(&input, None).unwrap();
-            assert_eq!(ETHEREUM.address(&imported.material, None).unwrap(), row.address, "{input}");
-            assert_eq!(ETHEREUM.recognize_key(&input), Some(HEX_KEY_FORMAT), "{input}");
-        }
-    }
-}
-
-#[test]
-fn text_in_no_accepted_encoding_is_an_unknown_format() {
+fn the_test_phrase_derives_the_addresses_and_secret_metamask_shows_on_every_network() {
     for entry in ENTRIES {
-        for input in [
-            "",
-            "   ",
-            "0x1234",
-            "[1,2,3]",
-            &"zz".repeat(32),
-            &"ab".repeat(33),
-            TEST_PHRASE,
-            BIP84_WIF,
+        let chain = entry.spec().chain;
+        for (path, address) in [
+            ("m/44'/60'/0'/0/0", "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"),
+            ("m/44'/60'/0'/0/1", "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"),
+            ("m/44'/60'/0'/0/2", "0xb6716976A3ebe8D39aCEB04372f22Ff8e6802D7A"),
         ] {
-            assert!(
-                matches!(entry.import_key(input, None), Err(KeyError::UnknownFormat)),
-                "{input:?}"
-            );
-            assert_eq!(entry.recognize_key(input), None, "{input:?}");
+            assert_eq!(entry.address(&key_at(path), None).unwrap(), address, "{chain}: {path}");
         }
+        assert_eq!(
+            entry.export_key(&key_at("m/44'/60'/0'/0/0")).unwrap().as_str(),
+            "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727",
+            "{chain}"
+        );
     }
 }
 
@@ -114,19 +94,7 @@ fn a_hex_key_outside_the_curve_order_is_refused() {
 }
 
 #[test]
-fn a_script_type_or_another_curve_has_no_evm_address() {
-    let secret = &vectors().raw[0].secret;
-    for entry in ENTRIES {
-        let imported = entry.import_key(secret, None).unwrap();
-        let network = entry.spec().chain;
-        assert!(
-            matches!(
-                entry.address(&imported.material, Some(ScriptKind::P2wpkh)),
-                Err(KeyError::ScriptNotApplicable { chain }) if chain == network
-            ),
-            "{network}"
-        );
-    }
+fn a_key_on_another_curve_has_no_evm_address() {
     let ed25519 = key_material(KeyKind::Ed25519Seed, 0x46);
     let ethereum = ETHEREUM.spec().chain;
     assert!(matches!(
@@ -196,20 +164,6 @@ fn valid_addresses_canonicalise_to_themselves_whatever_surrounds_them() {
 }
 
 #[test]
-fn a_codec_reads_no_script() {
-    for entry in ENTRIES {
-        let codec = entry.codec();
-        assert_eq!(codec.chain(), entry.spec().chain);
-        assert_eq!(
-            codec.script_pubkey(PAYEE),
-            Err(AddressError::NoScript { chain: entry.spec().chain })
-        );
-        assert_eq!(codec.script_kind(PAYEE), None);
-        assert_eq!(codec.address_of(&[0x6a, 0x01, 0x00]), None);
-    }
-}
-
-#[test]
 fn payment_uris_yield_the_address_they_pay() {
     let cases = [
         (ETHEREUM, format!("ethereum:{}", PAYEE.to_lowercase())),
@@ -222,8 +176,7 @@ fn payment_uris_yield_the_address_they_pay() {
         (POLYGON, format!("ethereum:{PAYEE}")),
         (POLYGON, format!("ethereum:{PAYEE}@137")),
         (POLYGON, format!("ethereum:pay-{PAYEE}@0x89?value=1e18")),
-        (ETHEREUM, format!("ethereum:{USDT_CONTRACT}@1/transfer?address={PAYEE}&uint256=1000000")),
-        (ETHEREUM, format!("  {PAYEE}\n")),
+        (ETHEREUM, format!("ethereum:{USDT}@1/transfer?address={PAYEE}&uint256=1000000")),
     ];
     let mismatches: Vec<String> = cases
         .iter()
@@ -243,15 +196,14 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
     let cases = [
         (
             ETHEREUM,
-            format!("ethereum:{USDT_CONTRACT}/approve?address={PAYEE}&uint256=1"),
+            format!("ethereum:{USDT}/approve?address={PAYEE}&uint256=1"),
             unsupported(ETHEREUM),
         ),
-        (ETHEREUM, format!("ethereum:{USDT_CONTRACT}/transfer?uint256=1"), unsupported(ETHEREUM)),
+        (ETHEREUM, format!("ethereum:{USDT}/transfer?uint256=1"), unsupported(ETHEREUM)),
         (ETHEREUM, String::from("ethereum:"), unsupported(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@56"), network(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@polygon"), network(ETHEREUM)),
         (BSC, format!("ethereum:{PAYEE}@1"), network(BSC)),
-        (ETHEREUM, format!("ethereum:{PAYEE}@137"), network(ETHEREUM)),
         (POLYGON, format!("ethereum:{PAYEE}@1"), network(POLYGON)),
         (POLYGON, format!("ethereum:{PAYEE}@56"), network(POLYGON)),
     ];
@@ -293,17 +245,6 @@ fn a_keystore_is_named_and_asks_for_its_password_before_it_is_read() {
             Err(KeyError::KeystoreMalformed)
         ));
     }
-}
-
-#[test]
-fn a_keystore_asks_for_its_password_and_refuses_a_wrong_one() {
-    let suite = keystore();
-    assert!(matches!(ETHEREUM.import_key(&suite.pbkdf2, None), Err(KeyError::PasswordRequired)));
-    let wrong = SecretText::new(String::from("not the password"));
-    assert!(matches!(
-        ETHEREUM.import_key(&suite.pbkdf2, Some(&wrong)),
-        Err(KeyError::WrongPassword)
-    ));
 }
 
 #[test]

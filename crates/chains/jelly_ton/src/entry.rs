@@ -34,7 +34,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://tonviewer.com/transaction/{txid}"),
     explorer_address_url: Some("https://tonviewer.com/{address}"),
     transports: &[Transport::HttpJsonrpc],
-    primary_transport: Transport::HttpJsonrpc,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,
@@ -73,7 +72,7 @@ impl ChainEntry for TonEntry {
     /// An exchange credits a deposit by its comment.
     fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
         let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some_and(|comment| !comment.is_empty()) {
+        if destination.comment.is_some() {
             return Err(AddressError::HasComment);
         }
         CODEC.validate(value)

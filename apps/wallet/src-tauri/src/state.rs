@@ -203,9 +203,6 @@ impl AppState {
                 Phase::Failed { error: IpcError::from(error), can_repair_proxy, rebuilt }
             }
         };
-        if self.phase.borrow().is_terminal() {
-            tracing::warn!(target: TARGET, "startup ran twice");
-        }
         self.phase.send_replace(phase);
     }
 }

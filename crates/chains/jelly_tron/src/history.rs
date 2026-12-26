@@ -34,7 +34,6 @@ pub(crate) struct Page<T> {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PageMeta {
-    #[serde(default)]
     fingerprint: Option<String>,
 }
 
@@ -79,7 +78,6 @@ pub(crate) struct NativeRow {
     raw_data: NativeRawData,
     #[serde(rename = "blockNumber", default)]
     block_number: Option<u64>,
-    #[serde(default)]
     block_timestamp: Option<i64>,
     #[serde(default)]
     ret: Vec<NativeRet>,
@@ -113,17 +111,11 @@ struct NativeParameter {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct NativeValue {
-    #[serde(default)]
     owner_address: Option<String>,
-    #[serde(default)]
     to_address: Option<String>,
-    #[serde(default)]
     amount: Option<u128>,
-    #[serde(default)]
     contract_address: Option<String>,
-    #[serde(default)]
     data: Option<String>,
-    #[serde(default)]
     call_value: Option<u128>,
 }
 
@@ -349,19 +341,15 @@ impl Moved {
 pub(crate) struct InternalRow {
     #[serde(default)]
     tx_id: String,
-    #[serde(default)]
     from_address: Option<String>,
-    #[serde(default)]
     to_address: Option<String>,
     #[serde(default)]
     data: InternalData,
-    #[serde(default)]
     block_timestamp: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct InternalData {
-    #[serde(default)]
     note: Option<String>,
     #[serde(default)]
     rejected: bool,
@@ -421,24 +409,17 @@ pub(crate) struct TokenRow {
     transaction_id: String,
     #[serde(default)]
     token_info: TokenInfo,
-    #[serde(default)]
     from: Option<String>,
-    #[serde(default)]
     to: Option<String>,
     #[serde(rename = "type", default)]
     event_type: Option<String>,
-    #[serde(default)]
     value: Option<String>,
-    #[serde(default)]
     block_timestamp: Option<i64>,
-    #[serde(default, alias = "blockNumber")]
-    block_number: Option<u64>,
 }
 
 /// The scale comes from the token table, never the row's `decimals`.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct TokenInfo {
-    #[serde(default)]
     address: Option<String>,
 }
 
@@ -527,7 +508,7 @@ impl TokenTx {
                 txs.push(Self {
                     txid: row.transaction_id.clone(),
                     timestamp_millis: row.block_timestamp,
-                    height: row.block_number,
+                    height: None,
                     rows: vec![row.clone()],
                 });
             }
@@ -760,13 +741,12 @@ mod tests {
         let row = token(&format!(
             r#"{{"transaction_id":"ee","token_info":{{"address":"{USDT}","decimals":2}},
                 "from":"{TRX_OWNER}","to":"{TRX_RECIPIENT}","type":"Transfer","value":"125000000",
-                "block_number":100,"block_timestamp":1786585806000}}"#
+                "block_timestamp":1786585806000}}"#
         ));
         let record = placed(&row, 4, TRX_OWNER, 100).expect("a record");
         assert_eq!(record.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
         assert_eq!(record.amount, Amount::from_base_units(125_000_000));
         assert_eq!(record.fee, None, "the TRX burned is on the native record");
-        assert_eq!(record.height, Some(100));
 
         let airdrop = token(&format!(
             r#"{{"transaction_id":"ff","token_info":{{"address":"{TRX_RECIPIENT}"}},
@@ -786,10 +766,7 @@ mod tests {
         ));
         assert!(placed(&approval, 4, TRX_OWNER, 1).is_none());
 
-        let exponent = token(&format!(
-            r#"{{"transaction_id":"hh","token_info":{{"address":"{USDT}"}},
-                "from":"{TRX_OWNER}","to":"{TRX_RECIPIENT}","type":"Transfer","value":"1.5e9"}}"#
-        ));
+        let exponent = token(&usdt_row("hh", TRX_OWNER, TRX_RECIPIENT, "1.5e9"));
         assert!(
             placed(&exponent, 4, TRX_OWNER, 1).is_none(),
             "a value that does not parse is never coerced to zero"
@@ -799,10 +776,7 @@ mod tests {
     #[test]
     fn a_token_transfer_of_nothing_is_never_recorded_from_either_stream() {
         for (from, to) in [(TRX_OWNER, TRX_RECIPIENT), (TRX_RECIPIENT, TRX_OWNER)] {
-            let row = token(&format!(
-                r#"{{"transaction_id":"mm","token_info":{{"address":"{USDT}"}},
-                    "from":"{from}","to":"{to}","type":"Transfer","value":"0"}}"#
-            ));
+            let row = token(&usdt_row("mm", from, to, "0"));
             assert!(row.records(4, TRX_OWNER, &TokenTable::new(&[])).is_empty(), "{from} to {to}");
         }
 
@@ -819,10 +793,7 @@ mod tests {
 
     #[test]
     fn a_transfer_to_the_watched_address_itself_is_a_self_transfer() {
-        let row = token(&format!(
-            r#"{{"transaction_id":"ii","token_info":{{"address":"{USDT}"}},
-                "from":"{TRX_OWNER}","to":"{TRX_OWNER}","type":"Transfer","value":"5"}}"#
-        ));
+        let row = token(&usdt_row("ii", TRX_OWNER, TRX_OWNER, "5"));
         let record = placed(&row, 4, TRX_OWNER, 1).expect("a record");
         assert_eq!(record.direction, TxDirection::SelfTransfer);
     }

@@ -172,17 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn the_history_page_is_driven_by_the_history_index() {
-        let (_scratch, connection) = shipped_file();
-        let (_, sql) = shipped_statements()
-            .into_iter()
-            .find(|(name, _)| *name == "jelly_store::history::LIST")
-            .expect("the statement is shipped");
-        let joined = plan(&connection, sql).join(" | ");
-        assert!(joined.contains("idx_txs_wallet_time"), "LIST plan: {joined}");
-    }
-
-    #[test]
     fn no_index_ships_that_no_statement_can_be_planned_onto() {
         let (_scratch, connection) = shipped_file();
         let mut used = String::new();

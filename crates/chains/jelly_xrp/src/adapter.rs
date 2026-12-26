@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount,
-    SignedTx, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
+    TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -16,7 +16,7 @@ use crate::error::XrpError;
 use crate::node::XrpNode;
 use crate::payload::{Payment, SendKind};
 use crate::preview;
-use crate::send::{self, Inputs, Resolved};
+use crate::send::{self, Resolved};
 use crate::sign;
 use crate::state::States;
 use crate::sync;
@@ -52,22 +52,12 @@ impl XrpAdapter {
 
     async fn resolve(&self, request: &TxRequest) -> Result<Resolved, XrpError> {
         let watched = self.watch_set();
-        let inputs = Inputs {
-            client: &self.client,
-            states: &self.states,
-            clock: self.clock.as_ref(),
-            watched: &watched,
-        };
-        send::resolve(&inputs, request).await
+        send::resolve(&self.client, &self.states, self.clock.as_ref(), &watched, request).await
     }
 }
 
 #[async_trait]
 impl ChainAdapter for XrpAdapter {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
         let resolved = watched::resolve(addresses)?;
@@ -132,8 +122,10 @@ impl ChainAdapter for XrpAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
-        let blob = self.states.mark_sent(tx).await?;
-        match self.client.submit(&blob).await.map_err(ChainError::unresolved)? {
+        self.states.mark_sent(tx).await.map_err(|error| {
+            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
+        })?;
+        match self.client.submit(&tx.raw).await.map_err(ChainError::unresolved)? {
             Submission::Accepted => Ok(tx.txid.clone()),
             Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(
                 "the server did not accept the XRP submission",

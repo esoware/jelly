@@ -19,33 +19,33 @@ pub(crate) fn root(bytes: &[u8]) -> Result<ArcCell, TonError> {
 
 struct Unread<'a>(&'a [u8]);
 
-impl Unread<'_> {
-    fn skip(&mut self, count: usize) -> Option<()> {
-        self.0 = self.0.get(count..)?;
-        Some(())
+impl<'a> Unread<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(count)?;
+        self.0 = rest;
+        Some(taken)
     }
 
     fn number(&mut self, width: usize) -> Option<usize> {
-        let (digits, rest) = self.0.split_at_checked(width)?;
-        self.0 = rest;
+        let digits = self.take(width)?;
         Some(digits.iter().fold(0, |number, digit| (number << 8) | usize::from(*digit)))
     }
 }
 
 fn check(bytes: &[u8]) -> Option<()> {
     let mut unread = Unread(bytes);
-    unread.skip(4)?;
+    unread.take(4)?;
     let flags = unread.number(1)?;
     let has_index = flags & 0x80 != 0;
     let width = flags & 7;
     let offset_width = unread.number(1)?;
     let cell_count = unread.number(width)?;
     let root_count = unread.number(width)?;
-    unread.skip(width)?;
-    unread.skip(offset_width)?;
+    unread.take(width)?;
+    unread.take(offset_width)?;
     let root = unread.number(width)?;
     if has_index {
-        unread.skip(cell_count.checked_mul(offset_width)?)?;
+        unread.take(cell_count.checked_mul(offset_width)?)?;
     }
     if root_count != 1 || root >= cell_count || cell_count > MAX_CELLS {
         return None;
@@ -54,8 +54,9 @@ fn check(bytes: &[u8]) -> Option<()> {
     let mut depths = vec![0u16; cell_count];
     for index in 0..cell_count {
         let descriptor = unread.number(1)?;
-        let data_bytes = unread.number(1)?.div_ceil(2);
+        let half_bytes = unread.number(1)?;
         let reference_count = descriptor & 7;
+        let is_exotic = descriptor & 8 != 0;
         let has_hashes = descriptor & 0x10 != 0;
         let level_mask = descriptor >> 5;
         if reference_count > 4 {
@@ -63,9 +64,12 @@ fn check(bytes: &[u8]) -> Option<()> {
         }
         if has_hashes {
             let hash_count = (0..3).filter(|level| (level_mask >> level) & 1 == 1).count() + 1;
-            unread.skip(hash_count * LEVEL_BYTES)?;
+            unread.take(hash_count * LEVEL_BYTES)?;
         }
-        unread.skip(data_bytes)?;
+        let data = unread.take(half_bytes.div_ceil(2))?;
+        if is_exotic && (half_bytes % 2 != 0 || has_excess_depth(data)) {
+            return None;
+        }
         let depth = depths[index] + 1;
         for _ in 0..reference_count {
             let child = unread.number(width)?;
@@ -77,6 +81,14 @@ fn check(bytes: &[u8]) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// An exotic cell is whole bytes that end in the depths it states, one for each hash. tonlib-core
+/// counts on from them unchecked.
+fn has_excess_depth(data: &[u8]) -> bool {
+    let (_, pairs) = data.as_rchunks();
+    let mut depths = pairs.iter().rev().take(data.len() / LEVEL_BYTES);
+    depths.any(|depth| u16::from_be_bytes(*depth) > MAX_DEPTH)
 }
 
 #[cfg(test)]
@@ -103,6 +115,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pruned_branch_that_states_a_depth_tvm_never_allows_is_refused() {
+        let under_a_cell = |data: &[u8], descriptor: usize| {
+            let mut bag = vec![0xb5, 0xee, 0x9c, 0x72, 1, 1, 2, 1, 0, 0, 0, 1, 0, 1, 8];
+            bag.push(u8::try_from(descriptor).unwrap());
+            bag.extend(data);
+            root(&bag)
+        };
+        let pruned = |head: &[u8], depths: &[u16]| {
+            let hashes = [0; 32].repeat(depths.len());
+            let depths: Vec<u8> = depths.iter().flat_map(|depth| depth.to_be_bytes()).collect();
+            let data = [head, &hashes, &depths].concat();
+            under_a_cell(&data, data.len() * 2)
+        };
+        // A config proof leaves the level mask out.
+        pruned(&[1], &[MAX_DEPTH]).unwrap();
+        pruned(&[1, 1], &[MAX_DEPTH]).unwrap();
+        pruned(&[1, 3], &[MAX_DEPTH, MAX_DEPTH]).unwrap();
+        for depth in [u16::MAX, MAX_DEPTH + 1] {
+            pruned(&[1], &[depth]).unwrap_err();
+            pruned(&[1, 1], &[depth]).unwrap_err();
+            pruned(&[1, 3], &[depth, 0]).unwrap_err();
+            pruned(&[1, 3], &[0, depth]).unwrap_err();
+        }
+        // The same 280 bits with a completion tag in a byte of its own.
+        let tagged = [&[1][..], &[0; 32], &[0xff, 0, 0x80]].concat();
+        under_a_cell(&tagged, 71).unwrap_err();
+    }
+
+    #[test]
     fn a_mainnet_bag_cut_or_changed_at_any_byte_is_refused_or_read_but_never_panics() {
         let rows: Value =
             serde_json::from_str(include_str!("../tests/fixtures/usdt_owner.json")).unwrap();
@@ -110,7 +151,7 @@ mod tests {
         root(&bytes).unwrap();
         for index in 0..bytes.len() {
             let _ = root(&bytes[..index]);
-            for flip in [0x01, 0x10, 0x80, 0xff] {
+            for flip in [0x01, 0x08, 0x10, 0x80, 0xff] {
                 let mut changed = bytes.clone();
                 changed[index] ^= flip;
                 let _ = root(&changed);

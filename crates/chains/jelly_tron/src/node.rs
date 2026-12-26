@@ -16,7 +16,6 @@ use serde::{
 use zeroize::Zeroizing;
 
 use crate::broadcast;
-use crate::config::CHAIN;
 use crate::error::TronError;
 use crate::route::{Request, Route, Wanted};
 use crate::rpc::NowBlock;
@@ -52,7 +51,7 @@ const fn classify(_error: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
-const fn classify_indexer(error: &NetError) -> Outcome {
+const fn classify_unbounded(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
@@ -158,7 +157,6 @@ impl Answered {
 struct Fault {
     #[serde(rename = "Error", default)]
     upper: Option<String>,
-    #[serde(default)]
     error: Option<String>,
 }
 
@@ -168,34 +166,15 @@ impl Fault {
     }
 }
 
+#[derive(Debug)]
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
 }
 
-impl fmt::Debug for PooledNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledNode")
-            .field("endpoints", &self.pool.endpoints().len())
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
-
 impl PooledNode {
-    pub fn new(
-        pool: Arc<Pool<HttpEndpoint>>,
-        api_key: Option<SecretText>,
-    ) -> Result<Self, TronError> {
-        let chain = pool.chain();
-        if chain != CHAIN {
-            return Err(TronError::ForeignChain { chain });
-        }
-        if pool.endpoints().is_empty() {
-            return Err(TronError::Net(NetError::NoEndpoints { chain }));
-        }
-        let api_key = api_key.filter(|key| key.with_str(|text| !text.trim().is_empty()));
-        Ok(Self { pool, api_key })
+    pub const fn new(pool: Arc<Pool<HttpEndpoint>>, api_key: Option<SecretText>) -> Self {
+        Self { pool, api_key }
     }
 
     async fn exchange(
@@ -231,14 +210,10 @@ impl PooledNode {
 #[async_trait]
 impl TronNode for PooledNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
-        type Classify = fn(&NetError) -> Outcome;
-        type Rank = fn(&Endpoint) -> Standing;
         let route = request.route();
-        let (classify, standing): (Classify, Rank) = if route.is_indexer() {
-            (classify_indexer, indexer_standing)
-        } else {
-            (classify, wallet_standing)
-        };
+        let standing = if route.is_indexer() { indexer_standing } else { wallet_standing };
+        let is_unbounded = route.is_indexer() || matches!(route, Route::TransactionInfoById);
+        let classify = if is_unbounded { classify_unbounded } else { classify };
         let best = BestAnswer::default();
         let called = self
             .pool
@@ -294,51 +269,11 @@ impl TronNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Clock, Transport, test_util::FakeClock};
-    use jelly_net::{
-        Connect, Identity, NetRuntime,
-        test_util::{LoopbackHttp, http_pool},
-    };
+    use jelly_core::{ChainId, Transport, test_util::FakeClock};
+    use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool};
 
     use super::*;
     use crate::fixtures::answered;
-
-    #[derive(Debug)]
-    struct NeverDials;
-
-    #[async_trait]
-    impl Connect<HttpEndpoint> for NeverDials {
-        async fn connect(&self, _endpoint: &Endpoint) -> Result<Arc<HttpEndpoint>, NetError> {
-            Err(NetError::NoEndpoints { chain: ChainId::Tron })
-        }
-
-        async fn identify(
-            &self,
-            _endpoint: &Endpoint,
-            _connection: &HttpEndpoint,
-        ) -> Result<Identity, NetError> {
-            Ok(Identity::Unchecked)
-        }
-    }
-
-    fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-        let runtime = NetRuntime::new(clock);
-        let endpoints = urls
-            .iter()
-            .map(|url| Endpoint::parse(chain, Transport::TronHttp, url).expect("a canonical url"))
-            .collect();
-        Arc::new(runtime.pool(chain, Transport::TronHttp, Arc::new(NeverDials), endpoints))
-    }
-
-    #[test]
-    fn a_pool_for_another_chain_or_with_no_endpoints_is_refused_at_construction() {
-        let wrong = PooledNode::new(pool(ChainId::Ethereum, &["https://node.invalid"]), None);
-        assert!(matches!(wrong, Err(TronError::ForeignChain { chain: ChainId::Ethereum })));
-
-        let empty = PooledNode::new(pool(ChainId::Tron, &[]), None);
-        assert!(matches!(empty, Err(TronError::Net(NetError::NoEndpoints { .. }))));
-    }
 
     #[tokio::test]
     async fn only_an_endpoint_that_read_a_broadcast_counts_as_offered_it() {
@@ -351,8 +286,8 @@ mod tests {
                 LoopbackHttp::start(|_| ("200 OK", r#"{"result":true}"#.to_owned())).await.unwrap();
             let clock = Arc::new(FakeClock::default());
             let urls = [first.url(), second.url()];
-            let pool = http_pool(CHAIN, Transport::TronHttp, clock, &urls);
-            let node = PooledNode::new(pool, None).unwrap();
+            let pool = http_pool(ChainId::Tron, Transport::TronHttp, clock, &urls);
+            let node = PooledNode::new(pool, None);
             let [preferred, fallback] =
                 [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
             let answer = node.broadcast(&preferred, &fallback).await.unwrap();
@@ -361,20 +296,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_blank_api_key_is_the_same_as_none_and_never_reaches_a_debug_line() {
-        let node = PooledNode::new(
-            pool(ChainId::Tron, &["https://node.invalid"]),
-            Some(SecretText::new(String::from("   "))),
-        )
-        .expect("it builds");
-        assert!(node.api_key.is_none());
+    #[tokio::test]
+    async fn an_endpoint_without_the_hex_route_is_sent_the_json_form() {
+        for status in ["404 Not Found", "405 Method Not Allowed"] {
+            let server = LoopbackHttp::start(move |request| match request.path() {
+                "/wallet/broadcasttransaction" => ("200 OK", r#"{"result":true}"#.to_owned()),
+                _ => (status, "{}".to_owned()),
+            })
+            .await
+            .unwrap();
+            let clock = Arc::new(FakeClock::default());
+            let pool = http_pool(ChainId::Tron, Transport::TronHttp, clock, &[server.url()]);
+            let node = PooledNode::new(pool, None);
+            let [preferred, fallback] =
+                [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
+            let answer = node.broadcast(&preferred, &fallback).await.unwrap();
+            assert_eq!(answer.body, r#"{"result":true}"#, "{status}");
+            assert!(!answer.is_reoffer(), "{status}");
+            let requests = server.requests();
+            let paths: Vec<&str> = requests.iter().map(ServedRequest::path).collect();
+            assert_eq!(paths, [preferred.path(), fallback.path()], "{status}");
+        }
+    }
 
+    #[test]
+    fn an_api_key_never_reaches_a_debug_line() {
+        let clock = Arc::new(FakeClock::default());
         let keyed = PooledNode::new(
-            pool(ChainId::Tron, &["https://node.invalid"]),
+            http_pool(ChainId::Tron, Transport::TronHttp, clock, &["https://node.invalid"]),
             Some(SecretText::new(String::from("SECRET-KEY"))),
-        )
-        .expect("it builds");
+        );
         let rendered = format!("{keyed:?}");
         assert!(!rendered.contains("SECRET-KEY"), "{rendered}");
         assert!(rendered.contains("redacted"), "{rendered}");
