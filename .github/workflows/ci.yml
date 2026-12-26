@@ -8,7 +8,7 @@ on:
 permissions:
     contents: read
 
-# Main runs save the cache, and a release needs CI on its exact commit, so only PR runs cancel.
+# Main runs save the caches, and a release needs CI on its exact commit, so only PR runs cancel.
 concurrency:
     group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -17,46 +17,90 @@ env:
     CARGO_TERM_COLOR: always
 
 jobs:
-    ready:
-        name: Ready on ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - os: Windows
-                      runner: windows-2025-vs2026
-                    - os: macOS
-                      runner: macos-26
-                    - os: Linux
-                      runner: ubuntu-24.04
-        runs-on: ${{ matrix.runner }}
-        timeout-minutes: 45
+    check:
+        name: Check
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
 
-            # Per step, since the macOS job's check is required and a failed job would fail it.
-            - uses: $/.github/actions/setup
-              continue-on-error: ${{ matrix.os == 'macOS' }}
+            # Also installs Node.js from .node-version and the pinned pnpm, then runs vp install.
+            - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+              with:
+                  cache: true
+                  cache-save: ${{ github.ref == 'refs/heads/main' }}
 
-            - name: Start a Secret Service
-              if: runner.os == 'Linux'
-              run: |
-                  address=$(dbus-daemon --session --fork --print-address)
-                  echo "DBUS_SESSION_BUS_ADDRESS=$address" >> "$GITHUB_ENV"
-                  echo -n ci | DBUS_SESSION_BUS_ADDRESS=$address gnome-keyring-daemon --unlock --components=secrets
+            - name: Install the Rust toolchain
+              run: rustup toolchain install
 
-            - name: Run just ready
-              continue-on-error: ${{ matrix.os == 'macOS' }}
-              run: just ready
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              with:
+                  tool: just@1.59.0,cargo-deny@0.20.2,cargo-shear@1.14.0,cargo-about@0.9.2,zizmor@1.31.1
 
-            - name: Fail if just ready changed or added a file
-              continue-on-error: ${{ matrix.os == 'macOS' }}
+            - name: Run just check
+              run: just check
+
+            - name: Fail if just check changed or added a file
               run: git add --all && git diff --cached --exit-code
 
-            # just test skips this because it writes to the developer's credential store.
-            - name: Run the keychain test
-              continue-on-error: ${{ matrix.os == 'macOS' }}
-              timeout-minutes: 5
-              run: just test --run-ignored only the_platform_store_round_trips_the_master_key
+    windows:
+        name: Windows
+        uses: $/.github/workflows/platform.yml
+        with:
+            runner: windows-2025-vs2026
+
+    linux:
+        name: Linux
+        uses: $/.github/workflows/platform.yml
+        with:
+            runner: ubuntu-24.04
+
+    macos:
+        name: macOS
+        uses: $/.github/workflows/platform.yml
+        with:
+            runner: macos-26
+            is-optional: true
+
+    # The main ruleset requires these two checks by name, and GitHub counts a skipped one as passed.
+    ready:
+        name: Ready on ${{ matrix.os }}
+        needs: [check, windows, linux]
+        if: always()
+        strategy:
+            matrix:
+                os: [Windows, Linux]
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        steps:
+            - name: Fail unless every job passed
+              if: needs.check.result != 'success' || needs.windows.result != 'success' || needs.linux.result != 'success'
+              run: exit 1
+
+    # GitHub evicts by last use once the caches pass 10 GB, which can take the ones on main.
+    caches:
+        name: Delete the outdated caches
+        needs: [check, windows, linux, macos]
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        continue-on-error: true
+        permissions:
+            actions: write # Deletes caches.
+            pull-requests: read # Lists the open PRs.
+        steps:
+            - name: Delete replaced caches and those of closed PRs
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+              run: |
+                  open=$(gh pr list --limit 1000 --json number --jq '[.[] | "refs/pull/\(.number)/merge"]')
+                  gh cache list --limit 1000 --json id,key,ref,createdAt |
+                    jq --argjson open "$open" '
+                      group_by([.ref, (.key | sub("-[^-]+$"; ""))])[]
+                      | sort_by(.createdAt)
+                      | if .[0].ref | IN("refs/heads/main", $open[]) then .[:-1] else . end
+                      | .[].id' |
+                    while read -r id; do gh cache delete "$id"; done

@@ -1,0 +1,104 @@
+name: Platform
+
+on:
+    workflow_call:
+        inputs:
+            runner:
+                required: true
+                type: string
+            is-optional:
+                description: Whether the run can pass when this platform fails.
+                default: false
+                type: boolean
+
+permissions:
+    contents: read
+
+env:
+    CARGO_INCREMENTAL: 0
+    CARGO_PROFILE_DEV_DEBUG: 0
+    CARGO_PROFILE_DEV_STRIP: symbols
+    CARGO_TERM_COLOR: always
+
+jobs:
+    lint:
+        name: Lint
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 45
+        continue-on-error: ${{ inputs.is-optional }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: $/.github/actions/setup
+              id: setup
+              with:
+                  cache: lint
+
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              with:
+                  tool: just@1.59.0
+
+            - name: Run clippy
+              run: just lint
+
+            - name: Check the docs
+              if: ${{ !cancelled() }}
+              run: just doc
+
+            # A bot's PR rarely gets a second push that would use its cache.
+            - uses: $/.github/actions/save-cargo-cache
+              if: steps.setup.outputs.cache-hit != 'true' && github.event.pull_request.user.type != 'Bot'
+              with:
+                  key: ${{ steps.setup.outputs.cache-key }}
+                  builds: |
+                      just lint --message-format json
+                      just doc --message-format json
+
+    test:
+        name: Test
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: 45
+        continue-on-error: ${{ inputs.is-optional }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: $/.github/actions/setup
+              id: setup
+              with:
+                  cache: test
+
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              with:
+                  tool: just@1.59.0,cargo-nextest@0.9.148
+
+            - name: Build the tests
+              id: build
+              run: just test --no-run
+
+            - name: Start a Secret Service
+              if: runner.os == 'Linux'
+              run: |
+                  address=$(dbus-daemon --session --fork --print-address)
+                  echo "DBUS_SESSION_BUS_ADDRESS=$address" >> "$GITHUB_ENV"
+                  echo -n ci | DBUS_SESSION_BUS_ADDRESS=$address gnome-keyring-daemon --unlock --components=secrets
+
+            - name: Run the tests
+              run: just test
+
+            # just test skips this because it writes to the developer's credential store.
+            - name: Run the keychain test
+              timeout-minutes: 5
+              run: just test --run-ignored only the_platform_store_round_trips_the_master_key
+
+            # Even after a failed test, so the push that fixes it starts warm.
+            - uses: $/.github/actions/save-cargo-cache
+              if: >-
+                  !cancelled() && steps.build.outcome == 'success' && steps.setup.outputs.cache-hit != 'true'
+                  && github.event.pull_request.user.type != 'Bot'
+              with:
+                  key: ${{ steps.setup.outputs.cache-key }}
+                  builds: just test --no-run --cargo-message-format json

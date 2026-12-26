@@ -42,20 +42,24 @@ build *args: notices
 
 # Regenerate and format everything, then run every check
 ready:
+    just check
+    just lint
+    just doc
+    just test
+    git status
+
+# Regenerate and format everything, then run the checks that don't compile Rust
+check:
     just icons
     just fmt
-    just lint
-    cargo doc --workspace --no-deps --document-private-items --keep-going --config "build.warnings='deny'"
     cargo shear
     vp run check
     vp run knip
     zizmor --offline --pedantic .github
     vp run jelly-wallet#build
     just web-build
-    just test
     just deny
     just notices
-    git status
 
 # Run the tests, passing args to nextest
 test *args:
@@ -69,6 +73,10 @@ fmt:
 # Run clippy and fail on any warning
 lint *args:
     cargo clippy --workspace --all-targets --all-features --keep-going --config "build.warnings='deny'" {{ args }} -- --cap-lints warn
+
+# Build the docs of every crate and fail on any warning
+doc *args:
+    cargo doc --workspace --no-deps --document-private-items --keep-going --config "build.warnings='deny'" {{ args }}
 
 # Apply oxlint's fixes and suggestions
 lint-fix:

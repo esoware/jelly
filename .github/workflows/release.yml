@@ -142,6 +142,13 @@ jobs:
 
             - uses: $/.github/actions/setup
 
+            # Also installs Node.js from .node-version and the pinned pnpm, then runs vp install.
+            - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              with:
+                  tool: just@1.59.0,cargo-about@0.9.2
+
             # Tauri downloads a missing AppImage tool without checking a hash, from a release tag upstream
             # overwrites. Verified copies in its cache stop the download.
             - name: Fetch the pinned AppImage tools

@@ -1,5 +1,18 @@
 name: Setup
-description: Install the Linux packages, Vite+, the frontend packages, the Rust toolchain, and the cargo tools.
+description: Install the Linux packages and the Rust toolchain, and restore the cargo cache.
+
+inputs:
+    cache:
+        description: The name of the cargo cache to restore. Restores none without it.
+        default: ""
+
+outputs:
+    cache-key:
+        description: The key to save the cargo cache under.
+        value: ${{ steps.cache.outputs.cache-primary-key }}
+    cache-hit:
+        description: Whether the restored cargo cache was saved under that exact key.
+        value: ${{ steps.cache.outputs.cache-hit }}
 
 runs:
     using: composite
@@ -37,28 +50,31 @@ runs:
               path: ~/apt-archives/*.deb
               key: apt-${{ runner.arch }}-${{ github.run_id }}
 
-        # Also installs Node.js from .node-version and the pinned pnpm, then runs vp install.
-        - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
-          with:
-              cache: true
-              cache-save: ${{ github.ref == 'refs/heads/main' }}
-
-        # rust-cache keys on every installed toolchain, and runner images ship different stable ones.
         - name: Install the Rust toolchain
           shell: bash
+          run: rustup toolchain install
+
+        # Unpacking the crates onto the system drive takes cargo half a minute.
+        - name: Move the cargo registry to the work drive
+          if: runner.os == 'Windows'
+          shell: pwsh
           run: |
-              rustup toolchain install
-              pinned=$(rustup show active-toolchain | cut -d ' ' -f 1)
-              for toolchain in $(rustup toolchain list --quiet); do
-                if [ "$toolchain" != "$pinned" ]; then
-                  rustup toolchain uninstall "$toolchain"
-                fi
-              done
+              $registry = Join-Path $env:RUNNER_TEMP registry
+              New-Item -ItemType Directory $registry
+              Remove-Item -Recurse -Force -ErrorAction Ignore ~/.cargo/registry
+              New-Item -ItemType Junction ~/.cargo/registry -Target $registry
 
-        - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # rust-cache drops every artifact older than a week whenever Cargo.lock or a manifest differs
+        # from the cached one.
+        - name: Restore the cargo cache
+          id: cache
+          if: inputs.cache != ''
+          uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
-              save-if: ${{ github.ref == 'refs/heads/main' }}
-
-        - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
-          with:
-              tool: just@1.59.0,cargo-nextest@0.9.148,cargo-deny@0.20.2,cargo-shear@1.14.0,cargo-about@0.9.2,zizmor@1.31.1
+              path: |
+                  ~/.cargo/registry/index
+                  ~/.cargo/registry/cache
+                  ~/.cargo/git/db
+                  target/debug/build
+              key: cargo-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'Cargo.toml', 'crates/**/Cargo.toml', 'apps/wallet/src-tauri/Cargo.toml') }}
+              restore-keys: cargo-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
