@@ -1,0 +1,35 @@
+name: Caches
+
+on:
+    schedule:
+        - cron: "53 4 * * *"
+    workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+    group: ${{ github.workflow }}
+
+jobs:
+    # GitHub evicts by last use once the caches pass 10 GB, which can take the ones on main.
+    delete:
+        name: Delete the outdated caches
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        permissions:
+            actions: write # Deletes caches.
+            pull-requests: read # Lists the open PRs.
+        steps:
+            - name: Delete replaced caches and those of closed PRs
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+              run: |
+                  open=$(gh pr list --limit 1000 --json number --jq '[.[] | "refs/pull/\(.number)/merge"]')
+                  gh cache list --limit 1000 --json id,key,ref,createdAt |
+                    jq --argjson open "$open" '
+                      group_by([.ref, (.key | sub("-[^-]+$"; ""))])[]
+                      | sort_by(.createdAt)
+                      | if .[0].ref | IN("refs/heads/main", $open[]) then .[:-1] else . end
+                      | .[].id' |
+                    while read -r id; do gh cache delete "$id"; done

@@ -1,11 +1,6 @@
 name: Setup
 description: Install the Linux packages and the Rust toolchain, and restore the cargo cache.
 
-inputs:
-    cache:
-        description: The name of the cargo cache to restore. Restores none without it.
-        default: ""
-
 outputs:
     cache-key:
         description: The key to save the cargo cache under.
@@ -54,21 +49,10 @@ runs:
           shell: bash
           run: rustup toolchain install
 
-        # Unpacking the crates onto the system drive takes cargo half a minute.
-        - name: Move the cargo registry to the work drive
-          if: runner.os == 'Windows'
-          shell: pwsh
-          run: |
-              $registry = Join-Path $env:RUNNER_TEMP registry
-              New-Item -ItemType Directory $registry
-              Remove-Item -Recurse -Force -ErrorAction Ignore ~/.cargo/registry
-              New-Item -ItemType Junction ~/.cargo/registry -Target $registry
-
         # rust-cache drops every artifact older than a week whenever Cargo.lock or a manifest differs
         # from the cached one.
         - name: Restore the cargo cache
           id: cache
-          if: inputs.cache != ''
           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
               path: |
@@ -76,5 +60,5 @@ runs:
                   ~/.cargo/registry/cache
                   ~/.cargo/git/db
                   target/debug/build
-              key: cargo-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'Cargo.toml', 'crates/**/Cargo.toml', 'apps/wallet/src-tauri/Cargo.toml') }}
-              restore-keys: cargo-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+              key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'Cargo.toml', 'crates/**/Cargo.toml', 'apps/wallet/src-tauri/Cargo.toml') }}
+              restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-

@@ -14,93 +14,119 @@ concurrency:
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+    CARGO_INCREMENTAL: 0
+    CARGO_PROFILE_DEV_DEBUG: 0
+    CARGO_PROFILE_DEV_STRIP: symbols
     CARGO_TERM_COLOR: always
 
 jobs:
-    check:
-        name: Check
-        runs-on: ubuntu-24.04
-        timeout-minutes: 20
+    # The main ruleset requires the Windows and Linux checks by name.
+    ready:
+        name: Ready on ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - os: Windows
+                      runner: windows-2025-vs2026
+                    - os: macOS
+                      runner: macos-26
+                    - os: Linux
+                      runner: ubuntu-24.04
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 45
+        continue-on-error: ${{ matrix.os == 'macOS' }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
 
+            - uses: $/.github/actions/setup
+              id: setup
+
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              with:
+                  tool: just@1.59.0,cargo-nextest@0.9.148
+
+            # just check gives the same result on every OS, so only the Linux job runs it.
+            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+              if: runner.os == 'Linux'
+              with:
+                  tool: cargo-deny@0.20.2,cargo-shear@1.14.0,cargo-about@0.9.2,zizmor@1.31.1
+
             # Also installs Node.js from .node-version and the pinned pnpm, then runs vp install.
             - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+              if: runner.os == 'Linux'
               with:
                   cache: true
                   cache-save: ${{ github.ref == 'refs/heads/main' }}
 
-            - name: Install the Rust toolchain
-              run: rustup toolchain install
-
-            - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
-              with:
-                  tool: just@1.59.0,cargo-deny@0.20.2,cargo-shear@1.14.0,cargo-about@0.9.2,zizmor@1.31.1
-
             - name: Run just check
+              if: runner.os == 'Linux'
               run: just check
 
             - name: Fail if just check changed or added a file
+              if: runner.os == 'Linux'
               run: git add --all && git diff --cached --exit-code
 
-    windows:
-        name: Windows
-        uses: $/.github/workflows/platform.yml
-        with:
-            runner: windows-2025-vs2026
+            - name: Run clippy
+              run: just lint
 
-    linux:
-        name: Linux
-        uses: $/.github/workflows/platform.yml
-        with:
-            runner: ubuntu-24.04
+            - name: Check the docs
+              run: just doc
 
-    macos:
-        name: macOS
-        uses: $/.github/workflows/platform.yml
-        with:
-            runner: macos-26
-            is-optional: true
+            - name: Build the tests
+              id: build
+              run: just test --no-run
 
-    # The main ruleset requires these two checks by name, and GitHub counts a skipped one as passed.
-    ready:
-        name: Ready on ${{ matrix.os }}
-        needs: [check, windows, linux]
-        if: always()
-        strategy:
-            matrix:
-                os: [Windows, Linux]
-        runs-on: ubuntu-24.04
-        timeout-minutes: 5
-        steps:
-            - name: Fail unless every job passed
-              if: needs.check.result != 'success' || needs.windows.result != 'success' || needs.linux.result != 'success'
-              run: exit 1
-
-    # GitHub evicts by last use once the caches pass 10 GB, which can take the ones on main.
-    caches:
-        name: Delete the outdated caches
-        needs: [check, windows, linux, macos]
-        if: ${{ !cancelled() && github.event_name == 'push' }}
-        runs-on: ubuntu-24.04
-        timeout-minutes: 5
-        continue-on-error: true
-        permissions:
-            actions: write # Deletes caches.
-            pull-requests: read # Lists the open PRs.
-        steps:
-            - name: Delete replaced caches and those of closed PRs
-              env:
-                  GH_TOKEN: ${{ github.token }}
-                  GH_REPO: ${{ github.repository }}
+            - name: Start a Secret Service
+              if: runner.os == 'Linux'
               run: |
-                  open=$(gh pr list --limit 1000 --json number --jq '[.[] | "refs/pull/\(.number)/merge"]')
-                  gh cache list --limit 1000 --json id,key,ref,createdAt |
-                    jq --argjson open "$open" '
-                      group_by([.ref, (.key | sub("-[^-]+$"; ""))])[]
-                      | sort_by(.createdAt)
-                      | if .[0].ref | IN("refs/heads/main", $open[]) then .[:-1] else . end
-                      | .[].id' |
-                    while read -r id; do gh cache delete "$id"; done
+                  address=$(dbus-daemon --session --fork --print-address)
+                  echo "DBUS_SESSION_BUS_ADDRESS=$address" >> "$GITHUB_ENV"
+                  echo -n ci | DBUS_SESSION_BUS_ADDRESS=$address gnome-keyring-daemon --unlock --components=secrets
+
+            # Windows keeps its temp folder on the slow system drive, where the stores tests write take half
+            # a second each to flush.
+            - name: Run the tests
+              env:
+                  TEMP: ${{ runner.temp }}
+                  TMP: ${{ runner.temp }}
+              run: just test
+
+            # just test skips this because it writes to the developer's credential store.
+            - name: Run the keychain test
+              timeout-minutes: 5
+              run: just test --run-ignored only the_platform_store_round_trips_the_master_key
+
+            # Runs even after a failed test, so the push that fixes it starts warm. A bot's PR rarely gets a
+            # second push. A checkout gives every workspace file a new mtime, so cargo would rebuild a
+            # cached workspace crate anyway. Without the purge, macOS can archive files whose contents
+            # haven't reached the disk.
+            - name: Prune the build to the dependencies this run used
+              id: prune
+              if: >-
+                  !cancelled() && steps.build.outcome == 'success' && steps.setup.outputs.cache-hit != 'true'
+                  && github.event.pull_request.user.type != 'Bot'
+              shell: bash
+              run: |
+                  { just lint --message-format json
+                    just doc --message-format json
+                    just test --no-run --cargo-message-format json
+                  } | grep -v '"package_id":"path+' |
+                    grep -oE '[^/\\]+[/\\]+[0-9a-f]{16}[/\\]+' | tr -s '/\\' / | sort -u > "$RUNNER_TEMP/used-builds"
+                  cd target/debug/build
+                  for build in */*/; do echo "$build"; done | sort |
+                    comm -23 - "$RUNNER_TEMP/used-builds" | tr '\n' '\0' | xargs -0 rm -rf
+                  if [ "$RUNNER_OS" = macOS ]; then sudo purge; fi
+
+            - name: Save the cargo cache
+              if: ${{ !cancelled() && steps.prune.outcome == 'success' }}
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ~/.cargo/registry/index
+                      ~/.cargo/registry/cache
+                      ~/.cargo/git/db
+                      target/debug/build
+                  key: ${{ steps.setup.outputs.cache-key }}
