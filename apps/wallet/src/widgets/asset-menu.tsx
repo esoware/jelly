@@ -2,7 +2,14 @@ import type { ReactElement, ReactNode } from "react"
 
 import type { Amount, AssetId } from "@/ipc/bindings.gen.ts"
 import { assetFromKey, assetKey, assetName, groupAssets } from "@/lib/chain.ts"
-import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@/ui/menu.tsx"
+import {
+    Menu,
+    MenuGroup,
+    MenuPopup,
+    MenuRadioGroup,
+    MenuRadioItem,
+    MenuTrigger,
+} from "@/ui/menu.tsx"
 import { CryptoAmount } from "@/widgets/amounts.tsx"
 import { AssetLogo } from "@/widgets/logos.tsx"
 
@@ -36,7 +43,6 @@ export function AssetMenu({
         <Menu onOpenChange={onOpenChange}>
             <MenuTrigger render={trigger} />
             <MenuPopup align="end" className="min-w-60">
-                {manage}
                 {groupAssets(assets).map((group) => (
                     <MenuRadioGroup
                         key={group.label ?? "native"}
@@ -62,6 +68,7 @@ export function AssetMenu({
                         ))}
                     </MenuRadioGroup>
                 ))}
+                {manage === undefined ? null : <MenuGroup>{manage}</MenuGroup>}
             </MenuPopup>
         </Menu>
     )
