@@ -5,7 +5,7 @@ use jelly_core::{
 };
 use jelly_engine::{PassphraseInput, test_util};
 
-use crate::common::{Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, PASSWORD, ProbeEnding, harness, secret};
 
 /// wallet-core's TWTheOpenNetwork.Address phrase, and the V4R2 wallet Trust Wallet shows
 /// for it at TON's default path.
@@ -193,4 +193,19 @@ async fn bug_a_new_address_of_a_chain_that_checks_only_imports_asks_no_server() 
     let path = DerivationPath::new("m/84'/0'/0'/0/7");
     harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await.unwrap();
     assert!(state.probes.lock().is_empty(), "it would show which addresses belong together");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_version_found_before_the_check_fails_or_hangs_is_still_added() {
+    for ending in [ProbeEnding::Failed, ProbeEnding::Hung] {
+        let harness = harness().await;
+        ton_wallet(&harness).await;
+        let state = harness.builder.state(ChainId::Ton);
+        state.used_addresses.lock().push(TRUST_V4R2.to_owned());
+        *state.probe_ending.lock() = ending;
+
+        harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
+        let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
+        assert!(rows.iter().any(|row| row.address == TRUST_V4R2), "{ending:?}: {rows:?}");
+    }
 }

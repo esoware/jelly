@@ -170,6 +170,8 @@ pub(crate) struct FakeState {
     pub(crate) probes: Mutex<Vec<Vec<String>>>,
     pub(crate) should_fail_probe: AtomicBool,
     pub(crate) should_probe_imports_only: AtomicBool,
+    /// How a probe ends once it has handed out what it found.
+    pub(crate) probe_ending: Mutex<ProbeEnding>,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
 }
 
@@ -529,9 +531,27 @@ impl TokenReader for FakeAdapter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum ProbeEnding {
+    #[default]
+    Finished,
+    Failed,
+    Hung,
+}
+
 #[async_trait]
 impl ScriptProbe for FakeAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
+        let found = Mutex::new(Vec::new());
+        self.find_used(addresses, &|address| found.lock().push(address)).await?;
+        Ok(found.into_inner())
+    }
+
+    async fn find_used(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
         self.state
             .probes
             .lock()
@@ -539,12 +559,18 @@ impl ScriptProbe for FakeAdapter {
         if self.state.should_fail_probe.load(Ordering::SeqCst) {
             return Err(ChainError::rpc("the fake probe was refused"));
         }
-        let used = self.state.used_addresses.lock();
-        Ok(addresses
+        let used = self.state.used_addresses.lock().clone();
+        addresses
             .iter()
             .filter(|address| used.iter().any(|known| known == address.value()))
             .cloned()
-            .collect())
+            .for_each(found);
+        let ending = *self.state.probe_ending.lock();
+        match ending {
+            ProbeEnding::Finished => Ok(()),
+            ProbeEnding::Failed => Err(ChainError::rpc("a later lookup was refused")),
+            ProbeEnding::Hung => pending().await,
+        }
     }
 
     fn should_check_derived_keys(&self) -> bool {

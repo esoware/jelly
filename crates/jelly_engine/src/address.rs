@@ -13,6 +13,7 @@ use jelly_keypair::{
 use jelly_mnemonic::Mnemonic;
 use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, BlobKind, EntryId, SecretBlob, VaultError};
+use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -446,19 +447,13 @@ impl WalletEngine {
     /// Adds the key's other script flavors that the chain shows in use, so funds another
     /// wallet put there show up.
     async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
-        let adopting = session.until_locked(self.try_adopt_used_scripts(session, added));
-        match timeout(SCRIPT_PROBE_TIMEOUT, adopting).await {
-            Ok(Ok(()) | Err(CoreError::Locked)) => {}
-            Ok(Err(error)) => tracing::warn!(
+        match session.until_locked(self.try_adopt_used_scripts(session, added)).await {
+            Ok(()) | Err(CoreError::Locked) => {}
+            Err(error) => tracing::warn!(
                 target: TARGET,
                 chain = added.chain.as_str(),
                 %error,
                 "could not check the other script flavors of a new key"
-            ),
-            Err(_) => tracing::warn!(
-                target: TARGET,
-                chain = added.chain.as_str(),
-                "the check of a new key's other script flavors ran out of time"
             ),
         }
     }
@@ -502,7 +497,11 @@ impl WalletEngine {
             return Ok(());
         }
         let (scripts, addresses): (Vec<ScriptKind>, Vec<Address>) = unheld.into_iter().unzip();
-        let used = probe.used(&addresses).await?;
+        // A check that fails or hangs partway has still found these.
+        let found = Mutex::new(Vec::new());
+        let note = |address| found.lock().push(address);
+        let looked = timeout(SCRIPT_PROBE_TIMEOUT, probe.find_used(&addresses, &note)).await;
+        let used = found.into_inner();
         for (script, address) in scripts.into_iter().zip(addresses) {
             if !used.contains(&address) {
                 continue;
@@ -521,7 +520,15 @@ impl WalletEngine {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        let Ok(outcome) = looked else {
+            tracing::warn!(
+                target: TARGET,
+                chain = chain.as_str(),
+                "the check of a new key's other script flavors ran out of time"
+            );
+            return Ok(());
+        };
+        Ok(outcome?)
     }
 
     pub(crate) async fn require_row(
