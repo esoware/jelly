@@ -38,7 +38,7 @@ const PLUGIN_PERMISSIONS: [&str; 2] =
 const MAIN_CAPABILITY: &str = "main.json";
 const SECRET_CAPABILITY: &str = "secret-exports.json";
 
-const CONNECT_SRC: &str = "connect-src ipc: http://ipc.localhost";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'; frame-ancestors 'none'";
 
 fn capability(file: &str) -> Value {
     let text = fs::read_to_string(manifest_dir().join("capabilities").join(file))
@@ -149,7 +149,7 @@ fn sensitive_browser_copies_keep_incognito_clipboard_protection() {
 }
 
 #[test]
-fn every_capability_is_scoped_to_the_wallet_window() {
+fn every_capability_is_scoped_to_the_wallet_window_and_no_remote_page() {
     for file in [MAIN_CAPABILITY, SECRET_CAPABILITY] {
         let capability = capability(file);
         assert_eq!(
@@ -157,30 +157,27 @@ fn every_capability_is_scoped_to_the_wallet_window() {
             Some(&json!(["main"])),
             "{file} is not scoped to one window"
         );
+        assert_eq!(capability.get("remote"), None, "{file} opens commands to a remote page");
     }
+}
+
+#[test]
+fn the_application_loads_only_the_two_capabilities_these_tests_read() {
+    let config = tauri_conf();
+    assert_eq!(
+        config.pointer("/app/security/capabilities"),
+        Some(&json!(["main", "secret-exports"]))
+    );
 }
 
 #[test]
 fn the_page_has_no_network_egress() {
     let config = tauri_conf();
-    let csp = config
-        .pointer("/app/security/csp")
-        .and_then(Value::as_str)
-        .expect("the content security policy is a string");
-    let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
-    let connect_directives: Vec<&str> = directives
-        .iter()
-        .copied()
-        .filter(|directive| directive.starts_with("connect-src"))
-        .collect();
     assert_eq!(
-        connect_directives,
-        [CONNECT_SRC],
-        "the content security policy must be exactly {CONNECT_SRC}"
+        config.pointer("/app/security/csp").and_then(Value::as_str),
+        Some(CONTENT_SECURITY_POLICY),
+        "every directive but the connections to Rust must stay inside the app"
     );
-    for directive in ["default-src 'self'", "object-src 'none'", "frame-src 'none'"] {
-        assert!(directives.contains(&directive), "the content security policy dropped {directive}");
-    }
     assert_ne!(
         config.pointer("/app/security/dangerousDisableAssetCspModification"),
         Some(&Value::Bool(true)),
