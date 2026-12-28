@@ -9,10 +9,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
-    KeyMaterial, SignedTx, Subaddresses, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
@@ -290,6 +291,7 @@ impl MoneroAdapter {
         let Signed {
             tx,
             txid,
+            tx_key,
             endpoint,
             key_images,
             build_height,
@@ -310,6 +312,7 @@ impl MoneroAdapter {
                 amount_piconero,
                 recipient,
                 subaddress,
+                tx_key: Some(tx_key),
                 endpoint,
                 offered_at_height: None,
             });
@@ -492,6 +495,15 @@ impl ChainAdapter for MoneroAdapter {
         Err(error.into())
     }
 
+    fn tx_key(&self, txid: &TxId) -> Option<Zeroizing<String>> {
+        check_chain(txid.chain()).ok()?;
+        let mut hash = [0; 32];
+        hex::decode_to_slice(txid.value(), &mut hash).ok()?;
+        let guard = self.state.lock();
+        let key = guard.sends().tx_key(&hash)?;
+        Some(key.with_bytes(|bytes| Zeroizing::new(hex::encode(bytes))))
+    }
+
     fn subaddresses(&self) -> Option<&dyn Subaddresses> {
         Some(self)
     }
@@ -514,7 +526,7 @@ impl Subaddresses for MoneroAdapter {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        RawTx, SystemClock, Transport, TxId,
+        RawTx, SystemClock, Transport,
         test_util::{FakeEventSink, MemoryCursorStore},
     };
     use jelly_net::{Endpoint, HttpClient, NetRuntime, PacerPolicy, test_util::LoopbackHttp};
@@ -614,6 +626,7 @@ mod tests {
             amount_piconero: 1_000,
             recipient: "4AAA".to_owned(),
             subaddress: Subaddress::PRIMARY,
+            tx_key: None,
             endpoint: busy.url().to_owned(),
             offered_at_height: None,
         });

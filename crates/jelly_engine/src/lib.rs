@@ -22,6 +22,7 @@ mod message;
 mod pending;
 mod pin;
 mod pump;
+mod resend;
 mod search;
 mod secret_cursor;
 mod seed;

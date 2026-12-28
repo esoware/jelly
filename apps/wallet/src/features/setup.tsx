@@ -2,7 +2,18 @@ import { useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
+import {
+    EMPTY_MONERO_FORM,
+    MONERO,
+    MoneroFields,
+    firstPaymentUnixSecs,
+    moneroAccount,
+    offsetPassphraseOf,
+    validateMonero,
+} from "@/features/setup-monero.tsx"
+import type { MoneroErrors, MoneroForm } from "@/features/setup-monero.tsx"
 import type {
+    AccountPreview,
     ChainId,
     CreatedWallet,
     PassphraseInput,
@@ -11,9 +22,9 @@ import type {
     WalletColor,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { chainName } from "@/lib/chain.ts"
+import { MONERO_SEED_NOTE, chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { parsePastDate, phraseWords } from "@/lib/format.ts"
+import { phraseWords } from "@/lib/format.ts"
 import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
@@ -37,7 +48,20 @@ import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-rev
 
 const ELECTRUM_PHRASE_LENGTH = 13
 
-const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, ELECTRUM_PHRASE_LENGTH, 15, 18, 21, 24])
+const POLYSEED_LENGTH = 16
+
+const MONERO_SEED_LENGTH = 25
+
+const PHRASE_LENGTHS: ReadonlySet<number> = new Set([
+    12,
+    ELECTRUM_PHRASE_LENGTH,
+    15,
+    POLYSEED_LENGTH,
+    18,
+    21,
+    24,
+    MONERO_SEED_LENGTH,
+])
 
 type SetupFlow = "create" | "restore"
 
@@ -75,20 +99,10 @@ interface WalletFormState {
     confirmPassphrase: string
     words: PhraseLength
     phrase: string
-    firstMoneroDate: string
 }
 
 type WalletFormErrors = Partial<
-    Record<
-        | "name"
-        | "password"
-        | "confirm"
-        | "passphrase"
-        | "confirmPassphrase"
-        | "phrase"
-        | "firstMoneroDate",
-        string
-    >
+    Record<"name" | "password" | "confirm" | "passphrase" | "confirmPassphrase" | "phrase", string>
 >
 
 const EMPTY_WALLET_FORM: WalletFormState = {
@@ -101,10 +115,11 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirmPassphrase: "",
     words: "twelve",
     phrase: "",
-    firstMoneroDate: "",
 }
 
 const NO_ERRORS: WalletFormErrors = {}
+
+const NO_MONERO_ERRORS: MoneroErrors = {}
 
 function toPassphraseInput(form: WalletFormState): PassphraseInput {
     return form.passphrasePolicy === "none"
@@ -138,10 +153,6 @@ function validateWalletForm(form: WalletFormState, flow: SetupFlow): WalletFormE
             errors.phrase = "Paste your seed phrase."
         } else if (!PHRASE_LENGTHS.has(count)) {
             errors.phrase = "Enter 12, 15, 18, 21 or 24 words."
-        }
-        const firstMoneroDate = parsePastDate(form.firstMoneroDate)
-        if (!firstMoneroDate.isOk) {
-            errors.firstMoneroDate = firstMoneroDate.error
         }
     }
 
@@ -242,30 +253,13 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             ) : null}
 
             {flow === "restore" ? (
-                <>
-                    <PhraseField
-                        phrase={form.phrase}
-                        error={errors.phrase}
-                        onPhraseChange={(phrase) => {
-                            onChange({ phrase })
-                        }}
-                    />
-                    <Field
-                        label="First Monero payment, if you know the date"
-                        error={errors.firstMoneroDate}
-                        hint="Jelly then scans Monero from about that day, which takes far less time. Leave blank if you are not sure, since a date that is too late hides older payments."
-                    >
-                        <Input
-                            isMono
-                            autoComplete="off"
-                            placeholder="2023-05-31"
-                            value={form.firstMoneroDate}
-                            onChange={(e) => {
-                                onChange({ firstMoneroDate: e.target.value })
-                            }}
-                        />
-                    </Field>
-                </>
+                <PhraseField
+                    phrase={form.phrase}
+                    error={errors.phrase}
+                    onPhraseChange={(phrase) => {
+                        onChange({ phrase })
+                    }}
+                />
             ) : null}
 
             <div className="grid grid-cols-2 items-start gap-3">
@@ -359,10 +353,14 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
 interface PhraseBackupProps {
     phrase: string
     walletName: string
+    hasOwnMoneroSeed: boolean
     onDone: () => void
 }
 
-function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
+const MONERO_BACKUP_NOTE =
+    "Most other wallets need the 25-word Monero seed from there to open your Monero."
+
+function PhraseBackup({ phrase, walletName, hasOwnMoneroSeed, onDone }: PhraseBackupProps) {
     const [isAcknowledged, setIsAcknowledged] = useState(false)
     const [isVisible, setIsVisible] = useState(false)
     const [isOnClipboard, setIsOnClipboard] = useState(false)
@@ -408,10 +406,7 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             />
 
             <Callout tone="danger" heading="Keep your seed phrase private">
-                These words can restore your wallet. Back up your passphrase too, if you use one.
-                You can view the phrase again in Security settings with your password. Most other
-                wallets need the 25-word Monero seed from there to open your Monero. Close any
-                screen sharing before you show the words.
+                {`These words can restore your wallet. Back up your passphrase too, if you use one. You can view the phrase again in Security settings with your password. ${hasOwnMoneroSeed ? MONERO_SEED_NOTE : MONERO_BACKUP_NOTE} Close any screen sharing before you show the words.`}
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">
@@ -452,21 +447,19 @@ function SecondReading({ chain, onDone }: SecondReadingProps) {
     )
 }
 
-const MONERO: ChainId = "monero"
-
 async function saveRestoreDate(firstUsedUnixSecs: number): Promise<void> {
     try {
         await ipc.setRestoreDate(MONERO, firstUsedUnixSecs)
     } catch (error) {
         notify.failure(
             "Could not use the Monero date",
-            `${describeFailure(error)} The wallet is restored. Set the date under Chains in Settings.`,
+            `${describeFailure(error)} The wallet is saved. Set the date under Chains in Settings.`,
         )
     }
 }
 
 interface SetupFormProps {
-    onCreated: (created: CreatedWallet) => void
+    onCreated: (created: CreatedWallet, hasOwnMoneroSeed: boolean) => void
     onSecondReading: (chain: ChainId) => void
 }
 
@@ -477,32 +470,55 @@ function SetupForm({ onCreated, onSecondReading }: SetupFormProps) {
 
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
+    const [moneroForm, setMoneroForm] = useState<MoneroForm>(EMPTY_MONERO_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
     const [isConnectionOpen, setIsConnectionOpen] = useState(false)
+
+    const preview = useIpcMutation<AccountPreview>({
+        mutationFn: () =>
+            ipc.previewAccount(MONERO, moneroForm.words, offsetPassphraseOf(moneroForm)),
+        errorTitle: null,
+    })
 
     const submit = useIpcMutation<ChainId | null, SetupFlow>({
         mutationFn: async (submittedFlow) => {
             const { color, password, words } = form
+            const account = moneroAccount(moneroForm, preview.data)
+            const firstPayment = firstPaymentUnixSecs(
+                moneroForm,
+                preview.data,
+                submittedFlow === "restore",
+            )
             const name = form.name.trim()
             const passphrase = toPassphraseInput(form)
             if (submittedFlow === "restore") {
                 const phrase = phraseWords(form.phrase).join(" ")
-                const firstMoneroDate = parsePastDate(form.firstMoneroDate)
                 const secondReading = await ipc.importSeedWallet(
                     name,
                     color,
                     password,
                     phrase,
                     passphrase,
+                    account,
                 )
-                if (firstMoneroDate.isOk && firstMoneroDate.value !== null) {
-                    await saveRestoreDate(firstMoneroDate.value)
+                if (firstPayment !== null) {
+                    await saveRestoreDate(firstPayment)
                 }
                 return secondReading
             }
-            const created = await ipc.createSeedWallet(name, color, password, words, passphrase)
+            const created = await ipc.createSeedWallet(
+                name,
+                color,
+                password,
+                words,
+                passphrase,
+                account,
+            )
             await setSecretScreen(true)
-            onCreated(created)
+            onCreated(created, account !== null)
+            if (firstPayment !== null) {
+                await saveRestoreDate(firstPayment)
+            }
             return null
         },
         errorTitle: null,
@@ -518,11 +534,17 @@ function SetupForm({ onCreated, onSecondReading }: SetupFormProps) {
     const hasWallets = (wallets.data?.length ?? 0) > 0
     const validationErrors = validateWalletForm(form, flow)
     const errors = hasAttempted ? validationErrors : NO_ERRORS
+    const isRestoring = flow === "restore"
+    const moneroValidationErrors = validateMonero(moneroForm, preview.data, isRestoring)
+    const moneroErrors = hasAttempted ? moneroValidationErrors : NO_MONERO_ERRORS
+    const isValid =
+        Object.keys(validationErrors).length === 0 &&
+        Object.keys(moneroValidationErrors).length === 0
     const isBusy = submit.isPending || submit.isSuccess
 
     function handleSubmit(): void {
         setHasAttempted(true)
-        if (!isBusy && Object.keys(validationErrors).length === 0) {
+        if (!isBusy && isValid) {
             submit.mutate(flow)
         }
     }
@@ -607,6 +629,15 @@ function SetupForm({ onCreated, onSecondReading }: SetupFormProps) {
                                     setForm((current) => ({ ...current, ...patch }))
                                 }}
                             />
+                            <MoneroFields
+                                form={moneroForm}
+                                errors={moneroErrors}
+                                preview={preview}
+                                isRestoring={isRestoring}
+                                onChange={(patch) => {
+                                    setMoneroForm((current) => ({ ...current, ...patch }))
+                                }}
+                            />
 
                             {submit.error === null ? null : (
                                 <Callout tone="danger" heading={FLOW_COPY[flow].failureTitle}>
@@ -630,6 +661,7 @@ function SetupForm({ onCreated, onSecondReading }: SetupFormProps) {
 export function SetupView() {
     const navigate = useNavigate()
     const [created, setCreated] = useState<CreatedWallet | null>(null)
+    const [hasOwnMoneroSeed, setHasOwnMoneroSeed] = useState(false)
     const [secondReading, setSecondReading] = useState<ChainId | null>(null)
 
     function openWallet(): void {
@@ -641,13 +673,22 @@ export function SetupView() {
     }
 
     if (created === null) {
-        return <SetupForm onCreated={setCreated} onSecondReading={setSecondReading} />
+        return (
+            <SetupForm
+                onCreated={(next, hasOwnSeed) => {
+                    setCreated(next)
+                    setHasOwnMoneroSeed(hasOwnSeed)
+                }}
+                onSecondReading={setSecondReading}
+            />
+        )
     }
 
     return (
         <PhraseBackup
             phrase={created.phrase}
             walletName={created.wallet.name}
+            hasOwnMoneroSeed={hasOwnMoneroSeed}
             onDone={() => {
                 setCreated(null)
                 openWallet()

@@ -121,8 +121,12 @@ pub(crate) async fn run(
             gate.observe(balances, inputs.clock);
         }
         let has_own_send = reported_sends.contains(&entry.address_id);
-        walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
+        let is_reachable =
+            walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
+        if !is_reachable {
+            break;
+        }
     }
     failure.map_or_else(|| Ok(progress(inputs, watched, tip)), Err)
 }

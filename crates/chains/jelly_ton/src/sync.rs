@@ -216,9 +216,7 @@ fn move_past(watched: &[Watched], index: usize, next: &AtomicI64) {
 fn is_answer(error: &TonError) -> bool {
     match error {
         TonError::Net(error) => error.has_answer(),
-        TonError::Protocol | TonError::MethodFailed | TonError::Cell(_) | TonError::Message(_) => {
-            true
-        }
+        TonError::Protocol | TonError::MethodFailed | TonError::Cell(_) => true,
         TonError::Invalid(_)
         | TonError::Expired
         | TonError::Busy

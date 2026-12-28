@@ -248,8 +248,9 @@ impl ScriptProbe for TonAdapter {
                 };
                 let Some(account) = account else { continue };
                 match self.client.is_used(&account).await {
-                    Ok(true) => found(address.clone()),
-                    Ok(false) => unused.push((address, owner)),
+                    Ok(Some(true)) => found(address.clone()),
+                    Ok(Some(false)) => unused.push((address, owner)),
+                    Ok(None) => {}
                     Err(error) => {
                         failure.get_or_insert(error);
                         unused.push((address, owner));

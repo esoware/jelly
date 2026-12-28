@@ -266,6 +266,7 @@ mod tests {
             name: name.map(str::to_owned),
             symbol: symbol.map(str::to_owned),
             resembles: None,
+            has_permanent_delegate: false,
         }
     }
 

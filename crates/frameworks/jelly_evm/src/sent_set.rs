@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::{Address, B256, Bytes, keccak256};
-use jelly_core::{Amount, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot};
+use jelly_core::{
+    Amount, AssetId, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -159,7 +161,11 @@ impl TryFrom<StoredSend> for Tracked {
             return Err(EvmError::UnreadableState);
         }
         let tx = envelope.tx().ok_or(EvmError::UnreadableState)?;
-        let payload = EvmPayload::new(tx, stored.intent);
+        let asset = match stored.intent.asset {
+            AssetId::Token(token) => AssetId::Token(token.or_listed()),
+            native @ AssetId::Native(_) => native,
+        };
+        let payload = EvmPayload::new(tx, Intent { asset, ..stored.intent });
         payload.fee()?;
         Ok(Self {
             payload,

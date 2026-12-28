@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::{Position, Stream};
+use crate::cursor::Stream;
 use crate::rpc::Head;
 
 wire_enum! {
@@ -32,9 +32,7 @@ impl Route {
 }
 
 /// The most rows a `/v1` history page holds.
-const MAX_PAGE_ROWS: u32 = 200;
-
-pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+pub(crate) const MAX_PAGE_ROWS: u32 = 200;
 
 /// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex. The logs of a
 /// receipt have no limit but the energy they cost.
@@ -252,18 +250,26 @@ impl Request {
         Self::wallet(Route::BroadcastTransaction, body)
     }
 
-    pub(crate) fn history(stream: Stream, address: &str, position: &Position) -> Self {
-        let &Position { ref fingerprint, reached_millis, timed_rows } = position;
-        let rows = timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
-        let mut query = format!("limit={rows}&order_by=block_timestamp,desc");
-        if timed_rows.is_some()
-            && let Some(until_millis) = reached_millis
-        {
-            // Inclusive, so no row that shares the time is passed over.
-            query.push_str("&max_timestamp=");
-            query.push_str(&until_millis.to_string());
+    /// Oldest first. The bound is inclusive, and a fingerprint goes on only under the query that
+    /// gave it out.
+    pub(crate) fn history(
+        stream: Stream,
+        address: &str,
+        from_millis: Option<i64>,
+        rows: u32,
+        fingerprint: Option<&str>,
+    ) -> Self {
+        let mut query = format!("limit={rows}&order_by=block_timestamp,asc");
+        if let Some(from_millis) = from_millis {
+            query.push_str("&min_timestamp=");
+            query.push_str(&from_millis.to_string());
         }
-        Self::indexer(stream, address, query, fingerprint.as_deref())
+        Self::indexer(stream, address, query, fingerprint)
+    }
+
+    pub(crate) fn newest_history(stream: Stream, address: &str) -> Self {
+        let query = format!("limit={}&order_by=block_timestamp,desc", stream.page_rows());
+        Self::indexer(stream, address, query, None)
     }
 
     /// Blocks are three seconds apart, so a millisecond either side holds only this block
@@ -387,26 +393,26 @@ mod tests {
 
     #[test]
     fn a_history_request_keeps_its_arguments_out_of_the_path() {
-        let first = Request::history(Stream::Native, "TQLC", &Position::default());
+        let first = Request::history(Stream::Native, "TQLC", None, 50, None);
         assert_eq!(first.body(), None, "a history page is a GET");
         assert_eq!(first.path(), "/v1/accounts/TQLC/transactions");
-        assert_eq!(first.query(), "limit=50&order_by=block_timestamp,desc");
-        assert!(!first.path().contains('?'), "{}", first.path());
+        assert_eq!(first.query(), "limit=50&order_by=block_timestamp,asc");
 
-        let position = Position::from("Fp1".to_owned());
-        let next = Request::history(Stream::Token, "TQLC", &position);
+        let next = Request::history(Stream::Token, "TQLC", Some(7), 200, Some("Fp1"));
         assert_eq!(next.path(), "/v1/accounts/TQLC/transactions/trc20");
-        assert_eq!(next.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
+        assert_eq!(
+            next.query(),
+            "limit=200&order_by=block_timestamp,asc&min_timestamp=7&fingerprint=Fp1"
+        );
     }
 
     #[test]
     fn internal_transfers_page_like_the_other_streams_and_a_parent_is_read_by_its_block() {
-        let position = Position::from("Fp1".to_owned());
-        let page = Request::history(Stream::Internal, "TQLC", &position);
+        let page = Request::newest_history(Stream::Internal, "TQLC");
         assert_eq!(page.route(), Route::InternalHistory);
         assert_eq!(page.body(), None);
         assert_eq!(page.path(), "/v1/accounts/TQLC/internal-transactions");
-        assert_eq!(page.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
+        assert_eq!(page.query(), "limit=200&order_by=block_timestamp,desc");
 
         let parent = Request::sent_at("TQLC", 1_786_585_806_000, None);
         assert_eq!(parent.route(), Route::NativeHistory);

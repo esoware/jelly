@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bitcoin::Txid;
-use jelly_core::confirmations;
+use jelly_core::{Clock, Deadline, confirmations};
 use jelly_electrum::HistoryEntry;
 
 use crate::adapter::watched::Watched;
@@ -27,6 +27,8 @@ pub(super) struct ChainState {
     addresses: BTreeMap<i64, AddressState>,
     unsettled: Unsettled,
     decoded: BTreeMap<Txid, Arc<Decoded>>,
+    /// When each payment that no server lists counts as unseen.
+    unseen_at: BTreeMap<Txid, Deadline>,
 }
 
 impl ChainState {
@@ -58,6 +60,18 @@ impl ChainState {
 
     pub(super) fn remember<'a>(&mut self, txs: impl IntoIterator<Item = &'a CursorPending>) {
         self.unsettled.extend(txs);
+    }
+
+    /// Call once `self` has all that a pass read, before it takes the place of `last`.
+    pub(super) fn go_on_from(&mut self, last: &Self, unseen_at: Deadline) {
+        let unlisted = self.unsettled.iter().filter(|tx| tx.unlisted.is_some());
+        self.unseen_at = unlisted
+            .map(|tx| (tx.txid, last.unseen_at.get(&tx.txid).copied().unwrap_or(unseen_at)))
+            .collect();
+    }
+
+    pub(super) fn is_unseen(&self, txid: &Txid, clock: &dyn Clock) -> bool {
+        self.unseen_at.get(txid).is_some_and(|at| at.is_expired(clock))
     }
 
     pub(super) const fn unsettled(&self) -> &Unsettled {

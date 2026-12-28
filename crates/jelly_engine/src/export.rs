@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
-use jelly_core::{ChainId, CoreError, KeySource, SecretText};
+use jelly_core::{ChainId, CoreError, KeySource, SecretText, TxId};
 use jelly_mnemonic::Mnemonic;
 use jelly_vault::{BlobKind, SecretBlob, VaultPassword};
 use serde::Serialize;
@@ -96,6 +96,25 @@ impl WalletEngine {
         session.verify_password(password).await?;
         let key = session.entry(chain).account_view_key(session.account_key(chain)?)?;
         tracing::warn!(target: TARGET, chain = chain.as_str(), "account view key exported");
+        Ok(key)
+    }
+
+    /// With the recipient's address, it proves what `txid` paid them.
+    pub async fn export_tx_key(
+        &self,
+        txid: &TxId,
+        password: SecretText,
+    ) -> Result<Zeroizing<String>, CoreError> {
+        let session = self.require_session().await?;
+        let adapter = self.adapter(txid.chain())?;
+        session.verify_password(password).await?;
+        let key = adapter.tx_key(txid).ok_or_else(|| {
+            CoreError::invalid_input(
+                "Jelly has no key for this payment. Another wallet sent it, or a version of Jelly \
+                 that did not keep keys.",
+            )
+        })?;
+        tracing::warn!(target: TARGET, chain = txid.chain().as_str(), "transaction key exported");
         Ok(key)
     }
 

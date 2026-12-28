@@ -209,7 +209,7 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
         <TypedConfirmDialog
             {...dialog}
             title={`Delete ${wallet.name}`}
-            description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds."
+            description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, any standalone keys, and a Monero seed you brought in first, or you may lose access to your funds."
             confirmationText={wallet.name}
             confirmLabel="Delete wallet"
             isBusy={destroy.isPending}

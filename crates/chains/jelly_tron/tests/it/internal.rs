@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, account, balances_only, canonical, fixture,
-    history_page, pass, quiet_history, transfer_row, txids, watched, watching_owner,
+    head_after, history_page, pass, quiet_history, set_clock_after, transfer_row, txids, watched,
+    watching_owner,
 };
 
 const PAYER_HEX: &str = "416804040d601e099c588b5e7392e92c56a54609c9";
@@ -288,17 +289,16 @@ async fn bug_a_payout_its_senders_history_never_lists_is_recorded_from_its_own_s
     }
 }
 
-/// The first page ends between two steps of one payout, and the next one starts with its block.
+/// The first page ends between two steps of one payout.
 #[tokio::test]
 async fn a_payout_a_page_cuts_in_two_is_recorded_from_all_its_steps() {
     let call = ContractCall::new(PAYOUT, OPERATOR_HEX);
     let first = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 1_000_000).listed(&call);
     let second = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 5_000_000).listed(&call);
-    let up_to = format!("max_timestamp={}", call.timestamp_millis);
     let fake = paid_by(&call, "")
         .on_matching(Route::NativeHistory, "only_from=true", history_page(&[], None))
         .always(Route::InternalHistory, history_page(&[&first], Some("Fp1")))
-        .on_matching(Route::InternalHistory, &up_to, history_page(&[&first, &second], None));
+        .on_matching(Route::InternalHistory, "fingerprint=Fp1", history_page(&[&second], None));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
@@ -506,7 +506,9 @@ fn payout(txid: &str, block: u64, timestamp_millis: i64) -> (ContractCall, Strin
 }
 
 #[tokio::test]
-async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_frontier() {
+async fn the_internal_stream_goes_on_where_its_budget_stopped_it() {
+    const DAY_SECS: i64 = 86_400;
+    const NEWEST: &str = "order_by=block_timestamp,desc";
     let (p0, row0) = payout(&"a0".repeat(32), 85_304_000, 1_786_583_000_000);
     let (p1, row1) = payout(&"a1".repeat(32), 85_304_100, 1_786_583_300_000);
     let (p2, row2) = payout(&"a2".repeat(32), 85_304_200, 1_786_583_600_000);
@@ -514,53 +516,50 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     let (p4, row4) = payout(&"a4".repeat(32), 85_304_400, 1_786_584_200_000);
     let (p5, row5) = payout(&"a5".repeat(32), 85_304_500, 1_786_584_500_000);
     let mut fake = quiet_history(&balances_only(TRX_OWNER))
-        .always(
-            Route::InternalHistory,
-            history_page(&[row2.as_str(), row1.as_str()], Some("FpBack")),
-        )
+        .always(Route::NowBlock, head_after(DAY_SECS))
+        .always(Route::InternalHistory, history_page(&[&row0, &row1], Some("Fp1")))
+        .on_matching(Route::InternalHistory, NEWEST, history_page(&[&row2, &row1], Some("Fp2")))
         .on_matching(
             Route::InternalHistory,
-            "max_timestamp=1786583300000",
-            history_page(&[row0.as_str()], None),
+            "min_timestamp=1786583300000",
+            history_page(&[&row1, &row2], None),
         );
     for call in [&p0, &p1, &p2, &p3, &p4, &p5] {
         fake = call.findable(&fake);
     }
-    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
-
-    let first = FakeEventSink::new();
-    let progress = pass(&harness, &first).await;
-    assert_eq!(txids(&records(&first.drain())), [&p2.txid, &p1.txid, &p0.txid]);
-    assert!(progress.is_history_complete, "every stream is walked back");
+    set_clock_after(&harness.clock, DAY_SECS);
+    let sink = FakeEventSink::new();
+    assert!(!pass(&harness, &sink).await.is_history_complete);
+    assert_eq!(txids(&records(&sink.drain())), [&p0.txid, &p2.txid]);
+    assert!(pass(&harness, &sink).await.is_history_complete);
+    assert_eq!(txids(&records(&sink.drain())), [&p1.txid]);
 
     fake.always(Route::Account, account(TRX_OWNER, 10_000_000))
-        .always(
+        .always(Route::InternalHistory, history_page(&[&row5, &row4], Some("Fp3")))
+        .on_matching(
             Route::InternalHistory,
-            history_page(&[row5.as_str(), row4.as_str()], Some("FpOlder")),
+            "min_timestamp=1786583600001",
+            history_page(&[&row3, &row4], Some("Fp4")),
         )
         .on_matching(
             Route::InternalHistory,
-            "max_timestamp=1786584200000",
-            history_page(&[row3.as_str(), row2.as_str(), row1.as_str()], None),
+            "min_timestamp=1786584200000",
+            history_page(&[&row4, &row5], None),
         );
-    let second = FakeEventSink::new();
-    pass(&harness, &second).await;
-    assert_eq!(txids(&records(&second.drain())), [&p5.txid, &p4.txid]);
+    pass(&harness, &sink).await;
+    assert_eq!(txids(&records(&sink.drain())), [&p3.txid, &p5.txid]);
+    pass(&harness, &sink).await;
+    assert_eq!(txids(&records(&sink.drain())), [&p4.txid]);
 
+    // The news of the balance is read for a minute.
     harness.clock.advance(Duration::from_secs(61));
+    pass(&harness, &sink).await;
     harness.fake.forget_calls();
-    let third = FakeEventSink::new();
-    pass(&harness, &third).await;
-    assert_eq!(txids(&records(&third.drain())), [&p3.txid], "the frontier stops the walk at p2");
-    assert!(
-        harness.fake.calls().iter().any(|call| call.query.contains("max_timestamp=1786584200000")),
-        "the walk resumed from where the budget stopped it"
-    );
-
-    harness.fake.forget_calls();
-    pass(&harness, &FakeEventSink::new()).await;
+    pass(&harness, &sink).await;
     assert_eq!(harness.fake.count(Route::InternalHistory), 0, "caught up and nothing new");
+    assert!(records(&sink.drain()).is_empty());
 }
 
 #[tokio::test]

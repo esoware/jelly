@@ -126,17 +126,23 @@ impl<P: BookedPayment> SendBook<P> {
             let sent = payload
                 .with_bytes(|bytes| P::decode(address_id, bytes))
                 .map_err(|detail| SendBookError::Unreadable(self.block(detail)))?;
-            loaded.extend(sent.into_iter().map(|(payment, signed)| (address_id, payment, signed)));
+            self.offered.lock().extend(sent.iter().map(|(_, signed)| signed.txid.clone()));
+            loaded.push((address_id, sent));
         }
-        self.offered.lock().extend(loaded.iter().map(|(_, _, signed)| signed.txid.clone()));
         let mut entries = self.entries.lock();
-        for (address_id, payment, signed) in loaded {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.is(&signed.txid)) {
-                if !entry.is_at(address_id) {
-                    entry.address_ids.push(address_id);
+        for (address_id, sent) in loaded {
+            // From the newest, so what no other address sent goes before what this one sent later.
+            let mut next = entries.len();
+            for (payment, signed) in sent.into_iter().rev() {
+                if let Some(place) = entries.iter().position(|entry| entry.is(&signed.txid)) {
+                    next = place;
+                    if !entries[place].is_at(address_id) {
+                        entries[place].address_ids.push(address_id);
+                    }
+                } else {
+                    let stage = SendStage::Sent(signed);
+                    entries.insert(next, Entry::new(vec![address_id], payment, stage));
                 }
-            } else {
-                entries.push(Entry::new(vec![address_id], payment, SendStage::Sent(signed)));
             }
         }
         Ok(())
@@ -156,6 +162,7 @@ impl<P: BookedPayment> SendBook<P> {
         entries.iter().filter(|entry| is_wanted(entry)).map(|entry| entry.held.clone()).collect()
     }
 
+    /// Oldest first, as far as two of them were sent from one address.
     pub fn all(&self) -> Vec<HeldSend<P>> {
         self.held(|_| true)
     }

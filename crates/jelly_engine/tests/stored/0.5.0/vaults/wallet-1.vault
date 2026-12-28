@@ -1,0 +1,24 @@
+{
+  "magic": "jelly-vault",
+  "format_version": 3,
+  "wallet_id": "1",
+  "kdf": {
+    "algorithm": "argon2id",
+    "version": 19,
+    "m_cost_kib": 19456,
+    "t_cost": 2,
+    "p_cost": 1,
+    "salt": "1c24aec5fbed8964c8efae5466495f49"
+  },
+  "hkdf": {
+    "hash": "sha256",
+    "salt": "7ec544505c2213df9f6c3d8768ba749e989e2d8198dd7e69f91280636d5e4576"
+  },
+  "aead": {
+    "algorithm": "xchacha20poly1305",
+    "nonce": "65c0775a0bade8b9b6dd3200ae2d1ba6eb8159c981a8ef90"
+  },
+  "commitment": "6f16ce3f4f2d519b74dde7623e22391ab81c6065547d623c0139e8994bc09eae",
+  "ciphertext": "4f7ed18cb706bbbba292a0fbe24c6ebb40ad927b4bf84c3a2294d61b8425a91e5b6ca950f8c250272a3cccd8a2446875a15ee53911ce1f160418634f26b1dee6cdbf0790ebcb141e576a094d3c70ce4412d4d35429179294ce858086591ee2627a43a02f023d4adf3bd8e16931e9d0d261eb6b37977107241d8a9f087575024656f4eaa27b5e4860d9597a2788a487f3d33208bdcc842883b77ca1426aab776476141f0b030ab88f5b00e17a307847362ae66b38d5a16fbddb51bae042362efb081e8cafbeb3edc37fd8817e0e7e4391bb891f68529a617e083a",
+  "header_tag": "dcaea81468adb0dd7f07619f9bedf9b18aa33c19326b8bb3cb2584dc7c424f74"
+}

@@ -38,8 +38,8 @@ mod wire;
 pub mod test_util;
 
 pub use crate::adapter::{
-    AddressSearch, ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel,
-    sole_key,
+    AddressSearch, ChainAdapter, FeeBump, PendingTracker, Resender, ScriptProbe, Subaddresses,
+    TxCancel, UnseenTx, sole_key,
 };
 pub use crate::address::{Address, AddressError, DerivationPath, KeySource, WatchedAddress};
 pub use crate::amount::{Amount, DecimalError, FeeRate};

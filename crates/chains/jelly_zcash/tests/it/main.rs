@@ -4,4 +4,5 @@ mod pending;
 mod search;
 mod send;
 mod sources;
+mod stored;
 mod sync;

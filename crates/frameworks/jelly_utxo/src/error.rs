@@ -138,8 +138,20 @@ pub enum UtxoError {
         "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
     )]
     SharedFunding { txid: Txid },
-    #[error("No server has transaction {txid} any more, so Jelly cannot speed it up.")]
+    #[error(
+        "No server has transaction {txid} any more, and Jelly has no copy of it, so it cannot be sped up or canceled."
+    )]
     LostOriginal { txid: Txid },
+    #[error("Jelly has no copy of transaction {txid} to send again.")]
+    NoCopy { txid: Txid },
+    #[error(
+        "Jelly sent transaction {later} in place of {txid}, so only that one can be sent again."
+    )]
+    Superseded { txid: Txid, later: Txid },
+    #[error(
+        "No server has shown transaction {parent} for a while. Resend it before anything that builds on it."
+    )]
+    UnseenParent { parent: Txid },
     /// Can also be a real one whose witness a server damaged.
     #[error(
         "The server's copy of transaction {txid} has no valid signature from this wallet, so Jelly cannot use it."
@@ -237,6 +249,9 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::LostOriginal { .. }
+            | Self::NoCopy { .. }
+            | Self::Superseded { .. }
+            | Self::UnseenParent { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
@@ -287,6 +302,9 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::LostOriginal { .. }
+            | Self::NoCopy { .. }
+            | Self::Superseded { .. }
+            | Self::UnseenParent { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
@@ -346,6 +364,9 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::LostOriginal { .. }
+            | Self::NoCopy { .. }
+            | Self::Superseded { .. }
+            | Self::UnseenParent { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }

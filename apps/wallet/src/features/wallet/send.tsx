@@ -1,6 +1,7 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
 
+import { CreateAddressButton } from "@/features/wallet/address-dialogs.tsx"
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
 import {
     FeeSection,
@@ -236,7 +237,8 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                             isCompact
                             errorTitle="Could not load your addresses"
                             emptyTitle="No address to send from"
-                            emptyDescription="Add an address in the addresses panel first."
+                            emptyDescription="Create an address and receive to it first."
+                            emptyAction={<CreateAddressButton chain={chain} />}
                             skeletonRowCount={3}
                             skeletonClassName="h-control-md"
                         >

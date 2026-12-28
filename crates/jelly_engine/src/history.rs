@@ -64,6 +64,12 @@ pub struct TxEntry {
     pub timestamp_unix_secs: Option<i64>,
     pub confirmations: u32,
     pub detection: TxDetection,
+    /// A payment of the wallet that no server has shown for a while, so it may never have gone out.
+    #[serde(skip)]
+    pub is_unseen: bool,
+    /// [`WalletEngine::resend_tx`] can offer an unseen one again.
+    #[serde(skip)]
+    pub can_resend: bool,
 }
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -144,6 +150,7 @@ impl WalletEngine {
                 entry.reference = None;
             }
         }
+        self.mark_unseen(&mut rows);
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }
 
@@ -212,6 +219,7 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         TxDirection::Outgoing | TxDirection::SelfTransfer => (vec![row.address_id], Vec::new()),
     };
     let confirmations = depth(row.chain, row.height, tips);
+    let height = named_block(&row);
     TxEntry {
         txid: row.txid,
         asset: row.asset,
@@ -227,11 +235,18 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         replaced_txid: row.replaced_txid,
         reference: row.reference,
         note: row.note,
-        height: row.height,
+        height,
         timestamp_unix_secs: row.timestamp_unix_secs,
         confirmations,
         detection: row.detection,
+        is_unseen: false,
+        can_resend: false,
     }
+}
+
+/// A stand-in is good enough to count confirmations by, but it isn't the block.
+fn named_block(row: &TxRow) -> Option<u64> {
+    row.height.filter(|_| !row.has_stand_in_height)
 }
 
 /// A spending row records what it sent away and a receiving row what arrived, so what
@@ -296,7 +311,8 @@ pub(crate) fn entry_of_group(
     } else {
         TxDetection::BalanceDelta
     };
-    let height = members.iter().filter_map(|member| member.row.height).max();
+    let block = members.iter().filter_map(|member| named_block(&member.row)).max();
+    let height = block.or_else(|| members.iter().filter_map(|member| member.row.height).max());
     let timestamp_unix_secs =
         members.iter().filter_map(|member| member.row.timestamp_unix_secs).min();
     let fee = members.iter().filter_map(|member| member.row.fee).max();
@@ -325,10 +341,12 @@ pub(crate) fn entry_of_group(
         replaced_txid,
         reference,
         note: lead.note.clone(),
-        height,
+        height: block,
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),
         detection,
+        is_unseen: false,
+        can_resend: false,
     })
 }
 
@@ -389,6 +407,31 @@ mod tests {
         };
         assert_eq!(rent_of_group([Some(0), None]), None);
         assert_eq!(rent_of_group([Some(3), Some(4)]), Some(Amount::from_base_units(7)));
+    }
+
+    #[test]
+    fn a_block_is_named_only_where_a_provider_named_it() {
+        let tips = BTreeMap::from([(ChainId::Solana, 109)]);
+        let at = |height: u64, has_stand_in_height: bool| TxRow {
+            height: Some(height),
+            has_stand_in_height,
+            ..row(1, None)
+        };
+        let of_row = |row: TxRow| {
+            let entry = entry_of_row(row, &tips);
+            (entry.height, entry.confirmations)
+        };
+        assert_eq!(of_row(at(100, false)), (Some(100), 10));
+        assert_eq!(of_row(at(100, true)), (None, 10));
+
+        let of_group = |rows: [TxRow; 2]| {
+            let members = rows.map(|row| TxMember { row, is_counterparty_own: false }).into();
+            let group = TxGroup { direction: TxDirection::Outgoing, members };
+            let entry = entry_of_group(group, &tips).unwrap();
+            (entry.height, entry.confirmations)
+        };
+        assert_eq!(of_group([at(100, false), at(101, true)]), (Some(100), 10));
+        assert_eq!(of_group([at(100, true), at(101, true)]), (None, 9));
     }
 
     #[test]

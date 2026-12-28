@@ -3947,6 +3947,7 @@ name = "jelly_chains"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "bitcoin",
  "bs58",
  "hex",
  "jelly_arbitrum",
@@ -3957,6 +3958,8 @@ dependencies = [
  "jelly_bsc",
  "jelly_core",
  "jelly_dogecoin",
+ "jelly_electrum",
+ "jelly_engine",
  "jelly_ethereum",
  "jelly_keypair",
  "jelly_litecoin",
@@ -3968,8 +3971,13 @@ dependencies = [
  "jelly_solana",
  "jelly_ton",
  "jelly_tron",
+ "jelly_utxo",
+ "jelly_vault",
  "jelly_xrp",
  "jelly_zcash",
+ "parking_lot",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

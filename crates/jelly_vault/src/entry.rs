@@ -59,8 +59,7 @@ wire_enum! {
 }
 
 impl BlobKind {
-    /// What a chain can find again without it. It changes with every block, so it has a file of
-    /// its own.
+    /// It changes with every block, so it has a file of its own. Losing that file loses no coin.
     pub(crate) const fn is_state(self) -> bool {
         match self {
             Self::MoneroScanState => true,

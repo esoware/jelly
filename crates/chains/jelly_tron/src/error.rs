@@ -106,6 +106,15 @@ impl TronError {
         Self::InvalidAddress { field, detail: detail.into() }
     }
 
+    /// Nothing came back at all. A refusal is an answer here, even one for asking too often.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        let Self::Net(error) = self else { return false };
+        if let NetError::AllFailed { attempts, .. } = error {
+            return attempts.iter().all(|attempt| attempt.kind.is_unreachable());
+        }
+        error.kind().is_unreachable()
+    }
+
     /// An endpoint answered, so it can still answer something else.
     pub(crate) fn has_answer(&self) -> bool {
         match self {

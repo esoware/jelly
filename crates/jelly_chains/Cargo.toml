@@ -36,10 +36,18 @@ tracing     = { workspace = true }
 
 [dev-dependencies]
 jelly_core     = { workspace = true, features = ["test-util"] }
+jelly_electrum = { workspace = true, features = ["test-util"] }
+jelly_engine   = { workspace = true, features = ["test-util"] }
 jelly_keypair  = { workspace = true, features = ["test-util"] }
 jelly_mnemonic = { workspace = true }
 jelly_net      = { workspace = true, features = ["test-util"] }
+jelly_utxo     = { workspace = true, features = ["test-util"] }
+jelly_vault    = { workspace = true, features = ["test-util"] }
 
-bs58  = { workspace = true }
-hex   = { workspace = true }
-tokio = { workspace = true }
+bitcoin     = { workspace = true }
+bs58        = { workspace = true }
+hex         = { workspace = true }
+parking_lot = { workspace = true }
+serde_json  = { workspace = true }
+tempfile    = { workspace = true }
+tokio       = { workspace = true }

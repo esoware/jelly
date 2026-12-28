@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use jelly_core::{ChainId, SpkiPin, Transport};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
@@ -6,6 +8,8 @@ pub struct DefaultEndpoint {
     pub url: String,
     pub transport: Transport,
     pub note: Option<String>,
+    /// For a host that takes requests from a caller without a key only this far apart.
+    pub min_interval_millis: Option<NonZeroU64>,
     /// As `openssl x509 -pubkey | openssl pkey -pubin -outform der | sha256sum` prints it.
     #[serde(default, deserialize_with = "spki_pin")]
     pub spki_sha256: Option<SpkiPin>,

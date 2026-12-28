@@ -20,8 +20,8 @@ use tonlib_core::wallet::versioned::v4::WalletExtMsgBodyV4;
 use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
 use super::common::{
-    Node, RECIPIENT, SECRET, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
-    v5_message, watched_as,
+    Node, RECIPIENT, SECRET, TELEGRAM_CODE, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key,
+    request, v5_message, watched_as,
 };
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
@@ -355,6 +355,8 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         (ScriptKind::TonV4r2, true),
         (ScriptKind::TonV3r2, false),
         (ScriptKind::TonV3r2, true),
+        (ScriptKind::TonV3r1, false),
+        (ScriptKind::TonV3r1, true),
     ] {
         let watched = watched_as(SECRET, script);
         let node = Node::new();
@@ -369,8 +371,9 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         let adapter = node.adapter_watching(watched.clone()).await;
         let tx = adapter.build_tx(&request()).await.unwrap();
         assert_eq!(tx.preview.from, [watched.address.value().to_owned()]);
-        assert!(tx.preview.details.iter().any(|detail| detail.label == "Wallet contract"
-            && detail.value == if script == ScriptKind::TonV4r2 { "V4R2" } else { "V3R2" }));
+        let name = script.as_str().trim_start_matches("ton_").to_uppercase();
+        let contract = tx.preview.details.iter().find(|detail| detail.label == "Wallet contract");
+        assert_eq!(contract.unwrap().value, name);
         let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
         let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
         assert_eq!(message.init.is_some(), is_deploy, "{script}");
@@ -387,6 +390,69 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         assert_eq!((seqno, modes), (if is_deploy { 0 } else { 4 }, vec![3]), "{script}");
         adapter.broadcast(&signed).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_telegram_wallet_sends_in_its_own_layout_and_its_first_send_deploys_it() {
+    for is_deploy in [false, true] {
+        let watched = watched_as(SECRET, ScriptKind::TonTelegram);
+        let node = Node::new();
+        {
+            let mut state = node.state.lock();
+            state.version = ScriptKind::TonTelegram;
+            state.seqno = 4;
+            if is_deploy {
+                state.account_status = String::from("uninitialized");
+            }
+        }
+        let adapter = node.adapter_watching(watched.clone()).await;
+        let tx = adapter.build_tx(&request()).await.unwrap();
+        assert_eq!(tx.preview.from, [watched.address.value().to_owned()]);
+        let contract = tx.preview.details.iter().find(|detail| detail.label == "Wallet contract");
+        assert_eq!(contract.unwrap().value, "Telegram");
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
+        assert_eq!(message.init.is_some(), is_deploy);
+        if let Some(init) = message.init {
+            let owner = TonAddress::from_base64_url(watched.address.value()).unwrap();
+            assert_eq!(init.value.cell_hash().unwrap(), owner.hash_part, "it deploys the address");
+        }
+
+        let mut body = message.body.value.parser();
+        body.load_bytes(64).unwrap();
+        // `SendOneMessageRequestE`, the wallet's id, the expiry, and the sequence number.
+        assert_eq!(body.load_u32(32).unwrap(), 0x6389_6e75);
+        assert_eq!(body.load_u32(32).unwrap(), 0x7fff_7f11);
+        let now_unix_secs = u32::try_from(node.clock.now_secs().unwrap()).unwrap();
+        assert_eq!(body.load_u32(32).unwrap(), now_unix_secs + 300);
+        assert_eq!(body.load_u32(32).unwrap(), if is_deploy { 0 } else { 4 });
+        // An external request without mode 2 is refused after it used up its number.
+        assert_eq!(body.load_u8(8).unwrap(), 3);
+        body.next_reference().unwrap();
+        body.ensure_empty().unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+
+        let state = node.state.lock();
+        let (_, estimate) =
+            state.calls.iter().find(|(method, _)| *method == Method::EstimateFee).unwrap();
+        assert_eq!(estimate["init_code"], if is_deploy { TELEGRAM_CODE } else { "" });
+    }
+}
+
+#[tokio::test]
+async fn a_telegram_wallet_whose_key_was_changed_is_refused_in_words_that_say_so() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.version = ScriptKind::TonTelegram;
+        state.telegram_key = Some([9; 32]);
+    }
+    let adapter = node.adapter_watching(watched_as(SECRET, ScriptKind::TonTelegram)).await;
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "This Telegram wallet has a new signing key, so Jelly cannot send from it with the key it \
+         holds. Send from Telegram instead.",
+    );
 }
 
 #[tokio::test]

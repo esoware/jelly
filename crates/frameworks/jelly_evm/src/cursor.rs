@@ -211,10 +211,11 @@ pub(crate) struct ScanCursor {
     /// Oldest first, and only those no transaction has named yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) placeholders: Vec<Placeholder>,
-    /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
-    /// the scale, and a token added again at another one is a new asset with no records.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) custom_tokens: Vec<String>,
+    /// Asset keys of the tokens the frontiers cover that the user added or that were listed after
+    /// 0.5.0. A key names the scale, and a token added again at another one is a new asset with no
+    /// records.
+    #[serde(rename = "customTokens", default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) later_tokens: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
@@ -282,18 +283,18 @@ impl ScanCursor {
         self.is_indexed = false;
     }
 
-    /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
+    /// Reads the whole history again when `later_tokens` holds one its earlier reads passed
     /// over.
     ///
     /// A removed token took the owner's calls to it out of the native rows, and only the history
     /// service lists those, so a log walk doesn't start over.
-    pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
-        if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
+    pub(crate) fn cover(&mut self, later_tokens: &[String]) {
+        if later_tokens.iter().any(|token| !self.later_tokens.contains(token)) {
             self.rewind();
-        } else if custom_tokens.len() < self.custom_tokens.len() {
+        } else if later_tokens.len() < self.later_tokens.len() {
             self.is_indexed = false;
         }
-        self.custom_tokens = custom_tokens.to_vec();
+        self.later_tokens = later_tokens.to_vec();
     }
 
     /// One wrong height can put a frontier where no read moves it until the chain gets that far.
@@ -472,7 +473,7 @@ mod tests {
             native_nonce: Some(2),
             settled_through: 18_000_000,
             native_since: Some(17_000_000),
-            custom_tokens: vec!["first".to_owned()],
+            later_tokens: vec!["first".to_owned()],
             counts_coin_once: true,
             ..ScanCursor::default()
         };
@@ -622,7 +623,7 @@ mod tests {
             is_indexed: true,
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
-            custom_tokens: vec![String::from("added")],
+            later_tokens: vec![String::from("added")],
             newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
             own_income: BTreeSet::from([B256::repeat_byte(3)]),

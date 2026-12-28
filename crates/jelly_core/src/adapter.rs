@@ -3,6 +3,7 @@ use std::future::pending;
 use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
+use zeroize::Zeroizing;
 
 use crate::address::{Address, WatchedAddress};
 use crate::clock::Deadline;
@@ -54,6 +55,12 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     /// means no node can have the transaction, from this attempt or an earlier one.
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError>;
 
+    /// The secret that proves what the wallet's own `txid` paid an address, on a chain that hides
+    /// it. `None` for a transaction whose secret the wallet doesn't have.
+    fn tx_key(&self, _txid: &TxId) -> Option<Zeroizing<String>> {
+        None
+    }
+
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
         None
     }
@@ -71,6 +78,10 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     }
 
     fn script_probe(&self) -> Option<&dyn ScriptProbe> {
+        None
+    }
+
+    fn resender(&self) -> Option<&dyn Resender> {
         None
     }
 
@@ -150,6 +161,28 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
     fn should_check_derived_keys(&self) -> bool {
         true
     }
+}
+
+/// For a chain whose passes never send a payment again by themselves, since the user may have paid
+/// another way meanwhile.
+#[async_trait]
+pub trait Resender: Send + Sync + fmt::Debug {
+    /// The wallet's own payments that no server has shown for about ten minutes. One that a server
+    /// took is listed within seconds.
+    fn unseen(&self) -> Vec<UnseenTx>;
+
+    /// Offers the stored payment to servers again.
+    ///
+    /// Whatever they answer, the wallet goes on following it, since an earlier attempt may have
+    /// reached one that still has it.
+    async fn resend(&self, txid: &TxId) -> Result<(), ChainError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnseenTx {
+    pub txid: TxId,
+    /// False without a copy of it, or once the wallet has sent another payment in its place.
+    pub can_resend: bool,
 }
 
 /// Tells which addresses of a phrase another wallet used, once the user asks for them.

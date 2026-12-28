@@ -5,6 +5,7 @@ mod holdings;
 mod market;
 mod quote;
 mod replacing;
+mod resend;
 mod search;
 mod send;
 mod state;
@@ -22,8 +23,8 @@ use bitcoin::{Transaction, Txid};
 use jelly_core::{
     Address, AddressSearch, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock,
     CursorStore, Deadline, EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker,
-    ScriptProbe, SendBook, SignedTx, TxCancel, TxDirection, TxPreview, TxRequest, Undelivered,
-    UnsignedTx, WatchedAddress,
+    Resender, ScriptProbe, SendBook, SignedTx, TxCancel, TxDirection, TxPreview, TxRequest,
+    Undelivered, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -31,7 +32,7 @@ use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
-use crate::adapter::client::UtxoClient;
+use crate::adapter::client::{Refused, UtxoClient};
 use crate::adapter::market::{FeeCache, FeeContext};
 use crate::adapter::send::Plan;
 use crate::adapter::state::ChainState;
@@ -271,9 +272,7 @@ impl UtxoAdapter {
     }
 
     async fn deliver(&self, tx: &Transaction) -> Result<(), Undelivered> {
-        send::deliver(&self.client, tx).await.map_err(|error| {
-            let can_be_kept = matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
-                || error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent());
+        self.client.broadcast(tx).await.map_err(|Refused { error, can_be_kept }| {
             // A rebuilt payment can have the same txid as one that a pass has seen.
             let is_seen = self.state.read().unsettled().contains(&tx.compute_txid());
             Undelivered {
@@ -374,6 +373,10 @@ impl ChainAdapter for UtxoAdapter {
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
+        Some(self)
+    }
+
+    fn resender(&self) -> Option<&dyn Resender> {
         Some(self)
     }
 

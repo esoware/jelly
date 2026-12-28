@@ -22,7 +22,7 @@ export default defineConfig({
                 options: { sortTailwindcss: { stylesheet: "apps/web/src/styles/index.css" } },
             },
         ],
-        ignorePatterns: ["**/*.gen.ts", "**/*.gen.tsx", "**/*.toml"],
+        ignorePatterns: ["**/*.gen.ts", "**/*.gen.tsx", "**/*.toml", "**/tests/stored"],
     },
     lint: {
         plugins: ["eslint", "typescript", "react", "import", "unicorn", "oxc", "promise"],

@@ -8,7 +8,7 @@ import type {
     FiatCurrency,
 } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain.ts"
+import { assetChain, assetDecimals, assetKey, isSameAsset, nativeAsset } from "@/lib/chain.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 
@@ -56,6 +56,16 @@ export function addressBalance(
     return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
 }
 
+export function balancesByAddress(
+    balances: readonly BalanceRecord[],
+    asset: AssetId,
+): ReadonlyMap<number, BalanceRecord> {
+    const key = assetKey(asset)
+    return new Map(
+        balances.filter((row) => assetKey(row.asset) === key).map((row) => [row.addressId, row]),
+    )
+}
+
 type LoadingChains = Partial<Record<ChainId, number | null>>
 
 export type BalanceCoverage = "pending" | "no_addresses" | "none" | "some" | "all"
@@ -68,10 +78,12 @@ export function balanceCoverage(
     if (rows.length === 0) {
         return "no_addresses"
     }
+    const readIds = new Set(
+        balances.filter((row) => row.asset.kind === "native").map((row) => row.addressId),
+    )
     const readRows = rows.filter(
         (row) =>
-            addressBalance(balances, row.id, nativeAsset(row.chain)) !== undefined &&
-            (row.chain !== "monero" || loadingChains.monero === undefined),
+            readIds.has(row.id) && (row.chain !== "monero" || loadingChains.monero === undefined),
     )
     if (readRows.length === rows.length) {
         return "all"

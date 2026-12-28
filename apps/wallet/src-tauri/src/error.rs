@@ -160,6 +160,7 @@ impl From<CoreError> for IpcError {
             | CoreError::Unsupported(_)
             | CoreError::UnknownPendingTx(_)
             | CoreError::RebuildRequired
+            | CoreError::Unresolved { .. }
             | CoreError::AddressMismatch { .. }
             | CoreError::Storage { .. }
             | CoreError::Keychain { .. }

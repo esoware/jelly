@@ -105,6 +105,10 @@ notices:
 bindings:
     cargo test -p jelly --test it regenerate_bindings -- --ignored
 
+# Record what this version stores, once its number is raised for a release
+stored:
+    cargo nextest run --workspace --run-ignored only regenerate_stored
+
 # Regenerate icons.gen.tsx from packages/icons/svg
 icons:
     vp run @jelly/icons#generate

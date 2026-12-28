@@ -35,6 +35,7 @@ use tonlib_core::wallet::versioned::v5::{WalletDataV5, WalletExtMsgBodyV5};
 use tonlib_core::wallet::wallet_version::WalletVersion;
 
 pub(crate) const SECRET: &str = "3570e35f54cfb843f2cfaf2b8cae7ceeb7b32225d7dbbd86f611056d74d9073e";
+pub(crate) const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 pub(crate) const RECIPIENT: &str = "EQBe6DtCpJZe8M4t-crMXe93JlEYgSl30S5OUuMSLOfeQfBu";
 pub(crate) const HISTORY_PUBKEY: [u8; 32] = [
     0x51, 0xea, 0x5f, 0xaa, 0x86, 0x26, 0x52, 0x17, 0x2a, 0x96, 0x92, 0x54, 0xf0, 0x3f, 0x45, 0x7e,
@@ -58,6 +59,8 @@ const USDT_WALLET_CODE: (&str, u16) =
     ("89468f02c78e570802e39979c8516fc38df07ea76a48357e0536f2ba7b3ee37b", 0);
 const OTHER_WALLET_CODE: (&str, u16) =
     ("fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5);
+
+pub(crate) const TELEGRAM_CODE: &str = "te6cckEBAQEAGgAAMP8AIJgh10mDCLnyQN+Ahfgz0O0eIO1T2WlCfjk=";
 
 #[derive(Debug)]
 pub(crate) struct FakeJetton {
@@ -85,6 +88,8 @@ pub(crate) struct State {
     pub(crate) account_status: String,
     pub(crate) recipient_status: String,
     pub(crate) is_signature_allowed: bool,
+    /// The key a Telegram wallet's owner changed to.
+    pub(crate) telegram_key: Option<[u8; 32]>,
     pub(crate) has_submission_error: bool,
     /// No endpoint can be offered a payment.
     pub(crate) is_unreachable: bool,
@@ -128,6 +133,7 @@ impl Default for State {
             account_status: String::from("active"),
             recipient_status: String::from("active"),
             is_signature_allowed: true,
+            telegram_key: None,
             has_submission_error: false,
             is_unreachable: false,
             gate: None,
@@ -206,8 +212,21 @@ impl State {
                 data.seqno = self.seqno;
                 (wallet, data.to_boc(true))
             }
-            ScriptKind::TonV3r2 => {
-                let wallet = wallet_of(WalletVersion::V3R2);
+            ScriptKind::TonTelegram => {
+                let mut data = CellBuilder::new();
+                data.store_u8(8, 0).expect("a revision fits");
+                data.store_u32(32, self.seqno).expect("a sequence number fits");
+                data.store_i32(32, 0x7fff_7f11).expect("a wallet id fits");
+                data.store_slice(self.telegram_key.as_ref().unwrap_or(&pubkey))
+                    .expect("a key fits");
+                return self.account(TELEGRAM_CODE, &encoded(&mut data), sync_utime);
+            }
+            ScriptKind::TonV3r2 | ScriptKind::TonV3r1 => {
+                let wallet = wallet_of(if self.version == ScriptKind::TonV3r2 {
+                    WalletVersion::V3R2
+                } else {
+                    WalletVersion::V3R1
+                });
                 let mut data = WalletDataV3::new(wallet.wallet_id, pubkey.into());
                 data.seqno = self.seqno;
                 (wallet, data.to_boc(true))
@@ -217,9 +236,14 @@ impl State {
             }
         };
         let code = VersionHelper::get_code(wallet.version).expect("every wallet version has code");
+        let code = STANDARD.encode(code.to_boc(true).expect("the code serializes"));
+        let data = STANDARD.encode(data.expect("the data serializes"));
+        self.account(&code, &data, sync_utime)
+    }
+
+    fn account(&self, code: &str, data: &str, sync_utime: i64) -> Value {
         json!({"balance":self.balance(self.balance_nanogram), "state":self.account_status,
-            "code":STANDARD.encode(code.to_boc(true).expect("the code serializes")),
-            "data":STANDARD.encode(data.expect("the data serializes")),"block_id":{"seqno":self.tip},
+            "code":code,"data":data,"block_id":{"seqno":self.tip},
             "sync_utime":sync_utime,"last_transaction_id":self.position})
     }
 }

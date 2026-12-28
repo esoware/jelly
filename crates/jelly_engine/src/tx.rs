@@ -160,7 +160,7 @@ impl WalletEngine {
         let unresolved = match adapter.broadcast(&signed).await {
             Ok(()) => None,
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
-            Err(error @ ChainError::Unresolved(_)) => Some(error),
+            Err(ChainError::Unresolved(source)) => Some(source),
             Err(error) => {
                 self.release(&spent).await;
                 return Err(if matches!(error, ChainError::Expired) {
@@ -189,14 +189,14 @@ impl WalletEngine {
             ),
         }
         self.wake_chain(spent.chain());
-        if let Some(error) = unresolved {
+        if let Some(source) = unresolved {
             tracing::warn!(
                 target: TARGET,
                 chain = spent.chain().as_str(),
-                %error,
+                error = %source,
                 "a transaction may have been broadcast"
             );
-            return Err(CoreError::Chain(error));
+            return Err(CoreError::Unresolved { txid, source });
         }
         tracing::info!(target: TARGET, chain = spent.chain().as_str(), "transaction broadcast");
         Ok(txid)
@@ -217,7 +217,9 @@ impl WalletEngine {
     }
 
     /// Refuses a session a lock canceled while this waited for the guard.
-    async fn begin_send(&self) -> Result<(Arc<Session>, OwnedMutexGuard<()>), CoreError> {
+    pub(crate) async fn begin_send(
+        &self,
+    ) -> Result<(Arc<Session>, OwnedMutexGuard<()>), CoreError> {
         let session = self.require_session().await?;
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
         if session.cancel.is_cancelled() {
@@ -412,7 +414,11 @@ impl WalletEngine {
 
     /// An incoming row isn't enough, since a send between the wallet's own addresses leaves
     /// one for an address whose key signed nothing.
-    async fn require_sent_tx(&self, wallet_id: i64, txid: &TxId) -> Result<(), CoreError> {
+    pub(crate) async fn require_sent_tx(
+        &self,
+        wallet_id: i64,
+        txid: &TxId,
+    ) -> Result<(), CoreError> {
         for direction in [TxDirection::Outgoing, TxDirection::SelfTransfer] {
             let filter = TxFilter {
                 chain: Some(txid.chain()),

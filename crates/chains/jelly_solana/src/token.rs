@@ -183,7 +183,10 @@ pub(crate) fn facts(
     check_transferable(mint)?;
     let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
     let (name, symbol) = labels.unzip();
-    Ok(Some(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())))
+    Ok(Some(TokenFacts {
+        has_permanent_delegate: has_permanent_delegate(mint),
+        ..TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())
+    }))
 }
 
 fn own_labels(mint: &RawAccount) -> Option<(String, String)> {
@@ -649,6 +652,14 @@ mod tests {
         ] {
             let mint = with_extension("cash", extension, bytes);
             assert!(facts(&mint, None).unwrap().is_some(), "{extension:?}");
+        }
+    }
+
+    #[test]
+    fn a_mint_its_issuer_can_take_back_says_so() {
+        for (name, is_expected) in [("pyusd", true), ("usdg", true), ("pump", false)] {
+            let read = facts(&recorded_mint(name), None).unwrap().unwrap();
+            assert_eq!(read.has_permanent_delegate, is_expected, "{name}");
         }
     }
 

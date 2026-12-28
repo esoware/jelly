@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use jelly_core::{
-    BookedPayment, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _, HeldSend,
-    RawTx, ReservationSlot, SendBook, SignedTx, TxId, Undelivered, test_util::MemoryCursorStore,
+    BookedPayment, ChainError, ChainId, CursorBytes, CursorScope, CursorStore, HeldSend, RawTx,
+    ReservationSlot, SendBook, SignedTx, TxId, Undelivered, test_util::MemoryCursorStore,
 };
 use tokio::{join, select};
 
@@ -370,4 +370,23 @@ async fn a_send_stays_followed_when_the_write_that_would_end_it_is_canceled() {
     assert_eq!(stored(&store, 7).await.as_deref(), Some("one"));
     assert!(book.settle(&one).await.unwrap());
     assert_eq!(stored(&store, 7).await.as_deref(), Some(""));
+}
+
+/// The address that comes first here sent only the later payment.
+#[tokio::test]
+async fn sends_load_oldest_first_whatever_addresses_they_came_from() {
+    let (store, book) = book();
+    for (address_ids, name) in [(&[7][..], "a"), (&[3, 7], "b"), (&[3], "c"), (&[7], "d")] {
+        sign(&book, address_ids, name);
+        book.submit(&signed(name), accepted).await.unwrap();
+    }
+    for order in [[3, 7], [7, 3]] {
+        let cursors: Arc<dyn CursorStore> = Arc::<MemoryCursorStore>::clone(&store);
+        let restarted = SendBook::<Payment>::new(cursors);
+        restarted.load(&order).await.unwrap();
+        let names = names(&restarted);
+        let place = |name: &str| names.iter().position(|loaded| loaded == name).unwrap();
+        assert!(place("a") < place("b"), "{names:?}");
+        assert!(place("b") < place("c") && place("b") < place("d"), "{names:?}");
+    }
 }

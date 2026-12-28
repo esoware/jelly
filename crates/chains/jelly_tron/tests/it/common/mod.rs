@@ -460,6 +460,13 @@ pub(crate) fn returned(hex: &str) -> Answer {
     Answer::body(&format!(r#"{{"result":{{"result":true}},"constant_result":["{hex}"]}}"#))
 }
 
+/// A recorded page as the last one of its list.
+pub(crate) fn last_page(recorded: &str) -> Answer {
+    let mut page: Value = serde_json::from_str(recorded).expect("a recorded page");
+    page["meta"].as_object_mut().expect("its meta").remove("fingerprint").expect("a fingerprint");
+    Answer::Body(page.to_string())
+}
+
 pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     let next =
         fingerprint.map_or_else(String::new, |cursor| format!(r#""fingerprint":"{cursor}""#));

@@ -1,3 +1,4 @@
+import { Channel } from "@tauri-apps/api/core"
 import { getCurrentWindow } from "@tauri-apps/api/window"
 import { writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager"
 
@@ -89,6 +90,8 @@ export const ipc = {
     createSeedWallet: unwrapped(commands.createSeedWallet),
     importSeedWallet: unwrapped(commands.importSeedWallet),
     finishBackup: unwrapped(commands.finishBackup),
+    previewAccount: unwrapped(commands.previewAccount),
+    listImportedAccounts: unwrapped(commands.listImportedAccounts),
     unlockWallet: unwrapped(commands.unlockWallet),
     lockWallet: unwrapped(commands.lockWallet),
     changePassword: unwrapped(commands.changePassword),
@@ -115,6 +118,8 @@ export const ipc = {
     getXpub: unwrapped(commands.getXpub),
     getXpubForAddress: unwrapped(commands.getXpubForAddress),
     signMessage: unwrapped(commands.signMessage),
+    findUsedAddresses: unwrapped(commands.findUsedAddresses),
+    stopAddressSearch: unwrapped(commands.stopAddressSearch),
     listContacts: unwrapped(commands.listContacts),
     addContact: unwrapped(commands.addContact),
     updateContact: unwrapped(commands.updateContact),
@@ -205,6 +210,10 @@ export async function attemptAndWait(action: string, call: () => Promise<unknown
 
 export function attempt(action: string, call: () => Promise<unknown>): void {
     void attemptAndWait(action, call)
+}
+
+export function progressChannel<T>(listener: (step: T) => void): Channel<T> {
+    return new Channel(listener)
 }
 
 interface EventChannel<T> {

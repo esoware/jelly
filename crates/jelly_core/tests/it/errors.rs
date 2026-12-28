@@ -4,7 +4,7 @@ use std::io;
 
 use jelly_core::{
     Amount, AssetId, BoxedSource, ChainError, ChainId, CoreError, ErrorCode, PendingTxId,
-    Rejection, RejectionKind, RetryPolicy,
+    Rejection, RejectionKind, RetryPolicy, TxId,
 };
 
 fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
@@ -63,6 +63,13 @@ fn core_errors() -> Vec<(CoreError, ErrorCode)> {
         (
             CoreError::UnknownPendingTx(PendingTxId::from_bytes([0; PendingTxId::LEN])),
             ErrorCode::UnknownPendingTx,
+        ),
+        (
+            CoreError::Unresolved {
+                txid: TxId::new(ChainId::Bitcoin, "ab"),
+                source: Box::new(ChainError::rpc("it never answered")),
+            },
+            ErrorCode::Unresolved,
         ),
         (CoreError::RebuildRequired, ErrorCode::RebuildRequired),
         (CoreError::AddressMismatch { address_id: 3 }, ErrorCode::AddressMismatch),

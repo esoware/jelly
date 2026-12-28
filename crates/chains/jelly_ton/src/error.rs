@@ -1,7 +1,6 @@
 use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError, SendBookError};
 use jelly_net::NetError;
 use tonlib_core::cell::TonCellError;
-use tonlib_core::message::TonMessageError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TonError {
@@ -30,8 +29,6 @@ pub enum TonError {
     Clock(#[from] ClockError),
     #[error("invalid TON cell encoding")]
     Cell(#[from] TonCellError),
-    #[error("invalid TON message encoding")]
-    Message(#[from] TonMessageError),
     #[error("internal: {0}")]
     Internal(&'static str),
 }
@@ -49,10 +46,9 @@ impl From<TonError> for ChainError {
             TonError::Net(source) => source.into(),
             TonError::Expired => Self::Expired,
             error @ (TonError::Invalid(_) | TonError::Busy) => Self::invalid_input(error),
-            error @ (TonError::Protocol
-            | TonError::MethodFailed
-            | TonError::Cell(_)
-            | TonError::Message(_)) => Self::rpc(error),
+            error @ (TonError::Protocol | TonError::MethodFailed | TonError::Cell(_)) => {
+                Self::rpc(error)
+            }
             TonError::Funds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }

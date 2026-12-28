@@ -4,7 +4,8 @@ use std::time::Duration;
 use jelly_core::{
     ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText, WalletColor,
 };
-use jelly_engine::{PassphraseInput, test_util};
+use jelly_engine::{PassphraseInput, SearchEnding, SearchOutcome, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{sleep, timeout};
 
 use crate::common::{Harness, PASSWORD, ProbeEnding, harness, secret};
@@ -20,7 +21,15 @@ const TRUST_V4R2: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
 const TON_SEED: &str = "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
 const TON_SEED_V4R2: &str = "UQCDM_QGggZ3qMa_f3lRPk4_qLDnLTqdi6OkMAV2NB9r5Wxy";
 
+/// The address `deriveWalletTg` in TON's documentation gives for the test phrase, where its wallet
+/// is deployed on mainnet.
+const TELEGRAM_WALLET: &str = "UQD4d2pzr-W4jzh1wOd52HrsH7rRagzkSUPC3_jCgMxmKz_L";
+
 async fn ton_wallet(harness: &Harness) {
+    ton_wallet_of(harness, TRUST_PHRASE).await;
+}
+
+async fn ton_wallet_of(harness: &Harness, phrase: &str) {
     harness.builder.install(&[ChainId::Ton]);
     harness
         .engine
@@ -28,7 +37,7 @@ async fn ton_wallet(harness: &Harness) {
             "ton",
             WalletColor::default(),
             secret(PASSWORD),
-            SecretText::new(TRUST_PHRASE.to_owned()),
+            SecretText::new(phrase.to_owned()),
             PassphraseInput::None,
             None,
         )
@@ -54,7 +63,8 @@ async fn a_ton_address_brings_in_the_wallet_versions_its_key_was_used_under() {
     {
         let probes = state.probes.lock();
         assert_eq!(probes.len(), 1, "the key is checked once");
-        assert_eq!(probes[0].len(), 2, "for the two versions the wallet does not hold yet");
+        assert_eq!(probes[0].len(), 4, "for the versions the wallet does not hold yet");
+        assert_eq!(probes[0][0], TRUST_V4R2, "the likeliest first");
         assert!(probes[0].iter().any(|address| address == TRUST_V4R2));
     }
 
@@ -62,6 +72,25 @@ async fn a_ton_address_brings_in_the_wallet_versions_its_key_was_used_under() {
     assert_eq!(next.derivation_index, Some(1), "each version counts its own indices");
     assert_eq!(state.probes.lock().len(), 2, "the next key is checked once as well");
     assert_eq!(harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn the_phrase_of_a_telegram_wallet_brings_it_in() {
+    let harness = harness().await;
+    ton_wallet_of(&harness, TEST_PHRASE).await;
+    let state = harness.builder.state(ChainId::Ton);
+    state.used_addresses.lock().push(TELEGRAM_WALLET.to_owned());
+
+    harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
+    let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
+    let found = rows.iter().find(|row| row.address == TELEGRAM_WALLET).unwrap();
+    assert_eq!(found.script_kind, Some(ScriptKind::TonTelegram));
+
+    harness.engine.delete_address(found.id).await.unwrap();
+    let searched = harness.engine.find_used_addresses(ChainId::Ton, |_| {}).await.unwrap();
+    assert_eq!(searched, SearchOutcome { added: 1, ending: SearchEnding::Finished });
+    let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
+    assert!(rows.iter().any(|row| row.address == TELEGRAM_WALLET), "{rows:?}");
 }
 
 #[tokio::test]
@@ -75,7 +104,7 @@ async fn a_version_added_by_hand_takes_its_own_first_index_and_a_present_one_is_
     assert_eq!((by_hand.address.as_str(), by_hand.derivation_index), (TRUST_V4R2, Some(0)));
     let probes = state.probes.lock();
     assert_eq!(probes.len(), 2);
-    assert_eq!(probes[1].len(), 1, "only the V3R2 wallet is still missing");
+    assert_eq!(probes[1].len(), 3, "the Telegram and V3 wallets are still missing");
 }
 
 #[tokio::test]

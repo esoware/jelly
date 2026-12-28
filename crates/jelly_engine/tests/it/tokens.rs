@@ -51,8 +51,15 @@ async fn a_contract_is_inspected_under_its_one_spelling() {
             name: Some(String::from("ApeCoin")),
             symbol: Some(String::from("APE")),
             resembles: None,
+            has_permanent_delegate: false,
         }
     );
+
+    let facts = TokenFacts::new(18, Some("ApeCoin"), Some("APE"));
+    let facts = TokenFacts { has_permanent_delegate: true, ..facts };
+    *harness.builder.state(CHAIN).token_facts.lock() = Some(facts);
+    let taken = harness.engine.inspect_token(CHAIN, APE, IndexLabels::default()).await.unwrap();
+    assert!(taken.has_permanent_delegate);
 }
 
 #[tokio::test]
