@@ -1,4 +1,5 @@
 use jelly_core::EndpointLabel;
+use monero_wallet::transaction::{Pruned, Transaction};
 use serde::Deserialize;
 
 use crate::broadcast::{BroadcastRefusal, BroadcastReply};
@@ -79,6 +80,37 @@ pub(crate) struct TransactionsAnswer {
 #[derive(Debug, Deserialize)]
 struct HeldTransaction {
     tx_hash: String,
+    in_pool: bool,
+    pruned_as_hex: String,
+    prunable_hash: String,
+}
+
+impl HeldTransaction {
+    /// `None` unless it's the transaction it's said to be.
+    fn read(&self) -> Option<([u8; 32], Transaction<Pruned>)> {
+        let hash = |text: &str| <[u8; 32]>::try_from(hex::decode(text).ok()?).ok();
+        let bytes = hex::decode(&self.pruned_as_hex).ok()?;
+        let mut left = bytes.as_slice();
+        let transaction = Transaction::<Pruned>::read(&mut left).ok()?;
+        let txid = transaction.hash_with_prunable_hash(hash(&self.prunable_hash)?)?;
+        (left.is_empty() && hash(&self.tx_hash) == Some(txid)).then_some((txid, transaction))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PoolHashesAnswer {
+    status: String,
+    #[serde(default)]
+    tx_hashes: Vec<String>,
+}
+
+impl PoolHashesAnswer {
+    pub(crate) fn txids(&self) -> Option<Vec<[u8; 32]>> {
+        if self.status != "OK" {
+            return None;
+        }
+        self.tx_hashes.iter().map(|text| hex::decode(text).ok()?.try_into().ok()).collect()
+    }
 }
 
 impl TransactionsAnswer {
@@ -90,6 +122,12 @@ impl TransactionsAnswer {
             return Some(true);
         }
         self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
+    }
+
+    pub(crate) fn pooled(&self) -> Option<Vec<([u8; 32], Transaction<Pruned>)>> {
+        let is_answered = self.status == "OK";
+        let pooled = self.txs.iter().filter(|held| held.in_pool);
+        is_answered.then(|| pooled.filter_map(HeldTransaction::read).collect())
     }
 }
 

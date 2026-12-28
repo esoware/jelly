@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use jelly_core::{CursorBytes, CursorScope, CursorStore};
@@ -10,6 +10,7 @@ use crate::error::MoneroError;
 use crate::frame::{ByteCount, Reader, write_text};
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
 use crate::pending::{InFlight, TerminalSend};
+use crate::pool::Unmined;
 use crate::state::{BlockRef, OwnedOutput, ScanState, Sends, Spend};
 use crate::subaddress::Subaddress;
 
@@ -18,7 +19,7 @@ const TARGET: &str = "jelly::monero::cursor";
 const SCAN_MAGIC: &[u8; 8] = b"JLYXMRSC";
 const SCAN_VERSION: u16 = 4;
 
-/// Without the rescan height and the subaddresses that had a row.
+/// Without the rescan height, the subaddresses that had a row, and the unmined transactions.
 const SCAN_VERSION_WITHOUT_ROWS: u16 = 3;
 
 /// Version 2 has no flag but `IS_SPENT`, and otherwise the layout of version 3.
@@ -50,7 +51,11 @@ const IS_REPORTED: u8 = 1 << 2;
 //   output count (4), then per output: length-prefixed (4) WalletOutput bytes,
 //     height (8), on-chain timestamp (8), key image (32), flags (1), then when
 //     spent the transaction id (32) and height (8), and when reported the address
-//     id (8).
+//     id (8),
+//   unmined transaction count (4), then per transaction: transaction id (32), height a
+//     pool last held it at (8), row count (4) and address ids (8) each, count (4) of the
+//     key images it spends and 32 bytes each, count (4) of the coins it pays, then per
+//     coin: key image (32), amount (8).
 //
 // Sends blob, after its own magic and version:
 //
@@ -72,6 +77,7 @@ const SCAN_HEADER_BYTES: usize = 91;
 const LISTED_BYTES: usize = 8;
 const BLOCK_REF_BYTES: usize = 40;
 const OUTPUT_BOOKKEEPING_BYTES: usize = 49;
+const UNMINED_FIXED_BYTES: usize = 52;
 const SENDS_HEADER_BYTES: usize = 46;
 const SEND_FIXED_BYTES: usize = 76;
 const TERMINAL_FIXED_BYTES: usize = 59;
@@ -92,6 +98,13 @@ pub(crate) fn encode_scan(state: &ScanState) -> Vec<u8> {
         let spend = owned.spend().map_or(0, |_| 40);
         let reported_to = owned.reported_to().map_or(0, |_| 8);
         size += 4 + counted.total() + OUTPUT_BOOKKEEPING_BYTES + spend + reported_to;
+    }
+    size += 4;
+    for unmined in state.unmined().values() {
+        size += UNMINED_FIXED_BYTES
+            + unmined.address_ids.len() * 8
+            + unmined.spends.len() * 32
+            + unmined.pays.len() * 40;
     }
 
     let mut encoded = Vec::with_capacity(size);
@@ -147,6 +160,25 @@ pub(crate) fn encode_scan(state: &ScanState) -> Vec<u8> {
         }
         if let Some(address_id) = owned.reported_to() {
             encoded.extend_from_slice(&address_id.to_le_bytes());
+        }
+    }
+
+    encoded.extend_from_slice(&persisted_count(state.unmined().len()).to_le_bytes());
+    for (txid, unmined) in state.unmined() {
+        encoded.extend_from_slice(txid);
+        encoded.extend_from_slice(&unmined.seen_at_height.to_le_bytes());
+        encoded.extend_from_slice(&persisted_count(unmined.address_ids.len()).to_le_bytes());
+        for address_id in &unmined.address_ids {
+            encoded.extend_from_slice(&address_id.to_le_bytes());
+        }
+        encoded.extend_from_slice(&persisted_count(unmined.spends.len()).to_le_bytes());
+        for image in &unmined.spends {
+            encoded.extend_from_slice(image);
+        }
+        encoded.extend_from_slice(&persisted_count(unmined.pays.len()).to_le_bytes());
+        for (image, amount_piconero) in &unmined.pays {
+            encoded.extend_from_slice(image);
+            encoded.extend_from_slice(&amount_piconero.to_le_bytes());
         }
     }
 
@@ -299,6 +331,26 @@ pub(crate) fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanSta
             OwnedOutput::new(output, height, timestamp_secs, key_image, spend)
                 .with_reported_to(reported_to),
         );
+    }
+
+    if version > SCAN_VERSION_WITHOUT_ROWS {
+        for _ in 0..reader.u32()? {
+            let txid = reader.array32()?;
+            let seen_at_height = reader.u64()?;
+            let mut address_ids = BTreeSet::new();
+            for _ in 0..reader.u32()? {
+                address_ids.insert(reader.u64()?.cast_signed());
+            }
+            let mut spends = BTreeSet::new();
+            for _ in 0..reader.u32()? {
+                spends.insert(reader.array32()?);
+            }
+            let mut pays = BTreeMap::new();
+            for _ in 0..reader.u32()? {
+                pays.insert(reader.array32()?, reader.u64()?);
+            }
+            state.note_unmined(txid, Unmined { seen_at_height, address_ids, spends, pays });
+        }
     }
 
     if !reader.is_empty() {
@@ -535,6 +587,15 @@ mod tests {
         state.rescan_from(2_400_100);
         state.note_listed(Subaddress::new(0, 4));
         state.note_listed(Subaddress::new(2, 1));
+        state.note_unmined(
+            [0xef; 32],
+            Unmined {
+                seen_at_height: 2_400_498,
+                address_ids: BTreeSet::from([4, 9]),
+                spends: BTreeSet::from([[5; 32]]),
+                pays: BTreeMap::from([([6; 32], 77), ([7; 32], 1)]),
+            },
+        );
         state.sends_mut().track(InFlight {
             txid: [0xde; 32],
             key_images: Vec::new(),
@@ -732,6 +793,8 @@ mod tests {
         assert_eq!(restored.rescan_height(), Some(2_400_100));
         assert_eq!(*restored.listed(), BTreeMap::from([(0, 4), (2, 1)]));
         assert_eq!(restored.recent_blocks().count(), 2);
+        assert!(restored.unmined() == state.unmined());
+        assert_eq!(restored.unmined().len(), 1);
         assert_eq!(encode_scan(&restored), blob);
 
         assert_eq!(restored.sends().in_flight_count(), 0);
@@ -797,6 +860,8 @@ mod tests {
         scan[8..10].copy_from_slice(&2u16.to_le_bytes());
         let rows_at = 82;
         scan.drain(rows_at..rows_at + 9 + 4 + state.listed().len() * LISTED_BYTES);
+        let unmined_bytes = 4 + UNMINED_FIXED_BYTES + 2 * 8 + 32 + 2 * 40;
+        scan.truncate(scan.len() - unmined_bytes);
         let restored = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), state.outputs().len());
 

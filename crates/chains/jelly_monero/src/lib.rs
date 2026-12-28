@@ -22,6 +22,7 @@ mod node;
 mod params;
 mod payload;
 mod pending;
+mod pool;
 mod preview;
 mod record;
 mod rpc;

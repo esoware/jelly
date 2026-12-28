@@ -376,7 +376,7 @@ mod tests {
     use jelly_core::test_util::MemoryCursorStore;
     use monero_interface::ScannableBlock;
     use monero_wallet::ed25519::CompressedPoint;
-    use monero_wallet::transaction::Transaction;
+    use monero_wallet::transaction::{Pruned, Transaction};
 
     use super::*;
     use crate::broadcast::BroadcastReply;
@@ -454,6 +454,18 @@ mod tests {
             _choice: NodeChoice<'_>,
             _txid: [u8; 32],
         ) -> Result<Answered<bool>, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn pool_txids(&self) -> Result<Answered<Vec<[u8; 32]>>, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn pool_transactions(
+            &self,
+            _endpoint: &str,
+            _txids: &[[u8; 32]],
+        ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, MoneroError> {
             unreachable!("a ring asks for members only")
         }
     }

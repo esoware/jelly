@@ -269,6 +269,9 @@ pub(crate) struct FakeNode {
     outputs_through: Mutex<(u64, OutputsThrough)>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
+    /// A mined transaction leaves the pool and comes back with a reorganization.
+    pool: Mutex<BTreeMap<[u8; 32], Transaction<Pruned>>>,
+    pool_requests: Mutex<Vec<Vec<[u8; 32]>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
     /// What the ring node says it holds, whatever the network does.
     withheld_txids: Mutex<HashSet<[u8; 32]>>,
@@ -327,6 +330,8 @@ impl FakeNode {
             )),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
+            pool: Mutex::new(BTreeMap::new()),
+            pool_requests: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
             withheld_txids: Mutex::new(HashSet::new()),
             refusal: Mutex::new(None),
@@ -429,6 +434,25 @@ impl FakeNode {
 
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
+        self.pool.lock().remove(txid);
+    }
+
+    pub(crate) fn relay(&self, txid: [u8; 32], transaction: Transaction<Pruned>) {
+        self.pool.lock().insert(txid, transaction);
+    }
+
+    /// The transactions of every request for some in the pool.
+    pub(crate) fn pool_requests(&self) -> Vec<Vec<[u8; 32]>> {
+        self.pool_requests.lock().clone()
+    }
+
+    fn pooled(&self) -> BTreeMap<[u8; 32], Transaction<Pruned>> {
+        let blocks = self.blocks.lock();
+        let mined: HashSet<&[u8; 32]> =
+            blocks.values().flat_map(|block| &block.block.transactions).collect();
+        let pool = self.pool.lock();
+        let is_waiting = |(txid, _): &(&[u8; 32], _)| !mined.contains(txid);
+        pool.iter().filter(is_waiting).map(|(&txid, held)| (txid, held.clone())).collect()
     }
 
     /// The ring node goes on claiming it, and no other node has it.
@@ -507,6 +531,7 @@ impl FakeNode {
     fn accept(&self, transaction: &Transaction) {
         self.published.lock().push(transaction.serialize());
         self.known_txids.lock().insert(transaction.hash());
+        self.relay(transaction.hash(), Transaction::<Pruned>::from(transaction.clone()));
     }
 
     pub(crate) fn fee_calls(&self) -> usize {
@@ -654,6 +679,21 @@ impl MoneroNode for FakeNode {
         let is_claimed = endpoint == ENDPOINT && self.withheld_txids.lock().contains(&txid);
         let value = is_claimed || self.known_txids.lock().contains(&txid);
         Ok(Answered { value, endpoint })
+    }
+
+    async fn pool_txids(&self) -> Result<Answered<Vec<[u8; 32]>>, MoneroError> {
+        let value = self.pooled().into_keys().collect();
+        Ok(Answered { value, endpoint: self.endpoint_for(NodeChoice::Any)? })
+    }
+
+    async fn pool_transactions(
+        &self,
+        _endpoint: &str,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, MoneroError> {
+        self.pool_requests.lock().push(txids.to_vec());
+        let pooled = self.pooled();
+        Ok(txids.iter().filter_map(|txid| Some((*txid, pooled.get(txid)?.clone()))).collect())
     }
 }
 

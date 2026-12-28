@@ -9,8 +9,9 @@ use monero_wallet::transaction::Timelock;
 
 use crate::balance::MoneroBalance;
 use crate::decoys::OutputPlace;
-use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS};
+use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS, UNMINED_GRACE_BLOCKS};
 use crate::pending::{InFlight, TerminalSend};
+use crate::pool::Unmined;
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
 use crate::window::{Lookahead, Window};
@@ -282,8 +283,8 @@ impl Sends {
             .or_else(|| self.senders.get(txid).copied())
     }
 
-    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
-        self.in_flight.values().flat_map(|send| send.key_images.iter().copied()).collect()
+    fn reserved_key_images(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.in_flight.values().flat_map(|send| &send.key_images)
     }
 }
 
@@ -315,6 +316,8 @@ pub(crate) struct ScanState {
     /// The scan blob carries this, so a committed scan acknowledges the terminal sends
     /// up to it.
     settled_through: u64,
+    /// By transaction id. None of these is one the wallet sent itself.
+    unmined: BTreeMap<[u8; 32], Unmined>,
     /// Never persisted. A pass compares it to tell that its batch predates a reset.
     generation: u64,
     /// Never persisted. The ring node that didn't find an output, by the output's key image.
@@ -331,6 +334,7 @@ impl fmt::Debug for ScanState {
             .field("rescan_height", &self.rescan_height)
             .field("outputs", &self.outputs.len())
             .field("recent_blocks", &self.recent_blocks.len())
+            .field("unmined", &self.unmined.len())
             .field("in_flight_sends", &self.sends.in_flight.values())
             .field("generation", &self.generation)
             .finish_non_exhaustive()
@@ -354,6 +358,7 @@ impl ScanState {
             recent_blocks: VecDeque::new(),
             sends: Sends::default(),
             settled_through: 0,
+            unmined: BTreeMap::new(),
             generation: 0,
             doubted: BTreeMap::new(),
         }
@@ -465,6 +470,112 @@ impl ScanState {
 
     pub(crate) fn restore_sends(&mut self, sends: Sends) {
         self.sends = sends;
+    }
+
+    pub(crate) const fn unmined(&self) -> &BTreeMap<[u8; 32], Unmined> {
+        &self.unmined
+    }
+
+    pub(crate) fn note_unmined(&mut self, txid: [u8; 32], unmined: Unmined) {
+        self.unmined.insert(txid, unmined);
+    }
+
+    /// The transactions a reorganization is about to take out of their blocks from `floor` up.
+    pub(crate) fn return_to_pool(&mut self, watched: &Watched, floor: u64) {
+        let mut rows: BTreeMap<[u8; 32], BTreeSet<i64>> = BTreeMap::new();
+        let mut funding: BTreeMap<[u8; 32], &OwnedOutput> = BTreeMap::new();
+        for output in &self.outputs {
+            if output.height >= floor {
+                rows.entry(output.output.transaction()).or_default().extend(output.reported_to);
+            }
+            if let Some(spend) = output.mined_spend().filter(|spend| spend.height >= floor) {
+                let largest = funding.entry(spend.txid).or_insert(output);
+                if output.amount() > largest.amount() {
+                    *largest = output;
+                }
+            }
+        }
+        for (txid, output) in funding {
+            rows.entry(txid).or_default().extend(watched.attribute(output.subaddress()));
+        }
+        let seen_at_height = self.tip_height();
+        for (txid, address_ids) in rows {
+            if self.sends.sent_from(&txid).is_none() {
+                let (spends, pays) = (BTreeSet::new(), BTreeMap::new());
+                self.note_unmined(txid, Unmined { seen_at_height, address_ids, spends, pays });
+            }
+        }
+    }
+
+    /// Lets go of what a block holds or no pool does. Returns the rows that are left without a
+    /// transaction.
+    pub(crate) fn settle_unmined(&mut self, pooled: &BTreeSet<[u8; 32]>) -> Vec<([u8; 32], i64)> {
+        let tip = self.tip_height();
+        let mut gone = Vec::new();
+        for (txid, mut unmined) in mem::take(&mut self.unmined) {
+            let is_displaced = unmined
+                .spends
+                .iter()
+                .any(|image| self.spend_of(image).is_some_and(|spend| spend.txid != txid));
+            if self.has_mined(&txid) {
+                let has_spent = self.has_mined_spend(&txid);
+                let kept: BTreeSet<i64> = self
+                    .counted_outputs()
+                    .filter(|output| output.output.transaction() == txid)
+                    .filter_map(OwnedOutput::reported_to)
+                    .collect();
+                unmined.address_ids.retain(|id| !has_spent && !kept.contains(id));
+            } else if !is_displaced && pooled.contains(&txid) {
+                unmined.seen_at_height = tip;
+                self.unmined.insert(txid, unmined);
+                continue;
+            } else if !is_displaced
+                && tip.saturating_sub(unmined.seen_at_height) < UNMINED_GRACE_BLOCKS
+            {
+                self.unmined.insert(txid, unmined);
+                continue;
+            }
+            gone.extend(unmined.address_ids.into_iter().map(|address_id| (txid, address_id)));
+        }
+        gone
+    }
+
+    fn has_mined_spend(&self, txid: &[u8; 32]) -> bool {
+        self.outputs
+            .iter()
+            .any(|output| output.mined_spend().is_some_and(|spend| spend.txid == *txid))
+    }
+
+    pub(crate) fn has_mined(&self, txid: &[u8; 32]) -> bool {
+        self.has_mined_spend(txid)
+            || self.outputs.iter().any(|output| output.output.transaction() == *txid)
+    }
+
+    /// What the wallet has or expects under a key, in piconero. Another output there adds only
+    /// what it holds beyond this.
+    pub(crate) fn counted_under(&self, key_image: &[u8; 32], other_than: &[u8; 32]) -> u64 {
+        let mined = self.by_key_image.get(key_image).map_or(0, |&position| {
+            let output = &self.outputs[position];
+            if output.spend.is_some() { u64::MAX } else { output.amount() }
+        });
+        let unmined = self
+            .unmined
+            .iter()
+            .filter(|&(txid, _)| txid != other_than)
+            .filter_map(|(_, unmined)| unmined.pays.get(key_image).copied());
+        unmined.fold(mined, u64::max)
+    }
+
+    /// A coin of the wallet's that no block has spent.
+    pub(crate) fn unspent(&self, key_image: &[u8; 32]) -> Option<&OwnedOutput> {
+        let output = &self.outputs[*self.by_key_image.get(key_image)?];
+        output.mined_spend().is_none().then_some(output)
+    }
+
+    /// Inputs of the wallet's sends and of what another copy of it sent.
+    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
+        let elsewhere = self.unmined.values().flat_map(|unmined| &unmined.spends);
+        self.sends.reserved_key_images().chain(elsewhere).copied().collect()
     }
 
     pub(crate) const fn settled_through(&self) -> u64 {
@@ -848,7 +959,7 @@ impl ScanState {
         for output in self.counted_outputs() {
             by_subaddress.entry(output.subaddress()).or_default().push(output);
         }
-        let reserved = self.sends.reserved_key_images();
+        let reserved = self.reserved_key_images();
         by_subaddress
             .into_iter()
             .map(|(subaddress, held)| (subaddress, balance_of(held, &reserved, tip, now_secs)))
@@ -857,7 +968,7 @@ impl ScanState {
 
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
         let held = self.counted_outputs().filter(|output| output.subaddress().major == major);
-        balance_of(held, &self.sends.reserved_key_images(), tip, now_secs)
+        balance_of(held, &self.reserved_key_images(), tip, now_secs)
     }
 
     fn counted_outputs(&self) -> impl Iterator<Item = &OwnedOutput> {
@@ -878,7 +989,7 @@ impl ScanState {
         tip: u64,
         now_secs: u64,
     ) -> Vec<&OwnedOutput> {
-        let reserved = self.sends.reserved_key_images();
+        let reserved = self.reserved_key_images();
         let mut chosen: Vec<&OwnedOutput> = self
             .counted_outputs()
             .filter(|output| output.subaddress().major == major)

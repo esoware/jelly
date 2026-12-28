@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use jelly_net::{BestAnswer, Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
-use monero_wallet::transaction::Transaction;
+use monero_wallet::transaction::{Pruned, Transaction};
 use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
@@ -82,13 +82,23 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError>;
 
-    /// In a block or in the node's pool. Scanning sees only blocks, so only this tells
-    /// a send still in a mempool from a forgotten one.
+    /// In a block or in the node's pool, also where a restricted node leaves it out of
+    /// [`MoneroNode::pool_txids`].
     async fn is_known(
         &self,
         choice: NodeChoice<'_>,
         txid: [u8; 32],
     ) -> Result<Answered<bool>, MoneroError>;
+
+    async fn pool_txids(&self) -> Result<Answered<Vec<[u8; 32]>>, MoneroError>;
+
+    /// Leaves out those the pool has lost since it was listed. A restricted node takes at most
+    /// 100 at once.
+    async fn pool_transactions(
+        &self,
+        endpoint: &str,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, MoneroError>;
 }
 
 pub(crate) struct PooledNode {
@@ -250,6 +260,23 @@ impl MoneroNode for PooledNode {
             Ok(Answered { value, endpoint: node.url().to_owned() })
         };
         Ok(self.ask(choice, "monero.is_known", read).await?)
+    }
+
+    async fn pool_txids(&self) -> Result<Answered<Vec<[u8; 32]>>, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| {
+            let value = node.pool_txids().await?;
+            Ok(Answered { value, endpoint: node.url().to_owned() })
+        };
+        Ok(self.ask(NodeChoice::Any, "monero.pool_txids", read).await?)
+    }
+
+    async fn pool_transactions(
+        &self,
+        endpoint: &str,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| node.pool_transactions(txids).await;
+        Ok(self.ask(NodeChoice::Only(endpoint), "monero.pool_transactions", read).await?)
     }
 }
 

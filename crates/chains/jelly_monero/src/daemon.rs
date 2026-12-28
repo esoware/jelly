@@ -13,7 +13,7 @@ use monero_interface::{
 };
 use monero_wallet::block::Block;
 use monero_wallet::ed25519::Point;
-use monero_wallet::transaction::Transaction;
+use monero_wallet::transaction::{Pruned, Transaction};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -24,8 +24,8 @@ use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::params::{LAST_HARDFORK_BLOCK, MAX_HARDFORK_VERSION};
 use crate::rpc::{
-    FeeEstimateAnswer, Header, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer,
-    TipAnswer, TransactionsAnswer,
+    FeeEstimateAnswer, Header, HeadersAnswer, InfoAnswer, PoolHashesAnswer, PoolStatsAnswer,
+    SendRawAnswer, TipAnswer, TransactionsAnswer,
 };
 use crate::{distribution, identity};
 
@@ -41,6 +41,9 @@ const HEADER_ANSWER_BYTES: usize = 1_638;
 
 /// Room for any transaction monerod relays, which weighs at most 149400.
 const TRANSACTION_ANSWER_BYTES: usize = 150_000;
+
+/// Room for the ids of a hundred thousand transactions.
+const POOL_HASHES_ANSWER_BYTES: usize = 3_200_000;
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -254,6 +257,29 @@ impl DaemonEndpoint {
         })
     }
 
+    /// A restricted node leaves out what it hasn't relayed to everyone yet.
+    pub(crate) async fn pool_txids(&self) -> Result<Vec<[u8; 32]>, NetError> {
+        let answer: PoolHashesAnswer =
+            self.rpc("get_transaction_pool_hashes", &json!({}), POOL_HASHES_ANSWER_BYTES).await?;
+        answer.txids().ok_or_else(|| {
+            MoneroError::answer(self.label(), "the node did not list its pool").into()
+        })
+    }
+
+    pub(crate) async fn pool_transactions(
+        &self,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, NetError> {
+        let hashes: Vec<String> = txids.iter().map(hex::encode).collect();
+        let params = json!({ "txs_hashes": hashes, "prune": true });
+        let limit = TRANSACTION_ANSWER_BYTES.saturating_mul(txids.len());
+        let answer: TransactionsAnswer = self.rpc("get_transactions", &params, limit).await?;
+        answer.pooled().ok_or_else(|| {
+            MoneroError::answer(self.label(), "the node did not send transactions of its pool")
+                .into()
+        })
+    }
+
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
         let params = json!({ "grace_blocks": FEE_GRACE_BLOCKS });
         let estimate: FeeEstimateAnswer =
@@ -418,14 +444,33 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use jelly_core::Transport;
     use jelly_net::test_util::LoopbackHttp;
-
     use monero_wallet::block::BlockHeader;
     use monero_wallet::transaction::{Input, Timelock, TransactionPrefix};
+    use serde::Deserialize;
 
     use super::*;
     use crate::params::CHAIN;
+
+    const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
+
+    async fn daemon_at(
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (LoopbackHttp, DaemonEndpoint) {
+        let server = LoopbackHttp::start(move |request| ("200 OK", answer(request.path())))
+            .await
+            .expect("a loopback server");
+        let endpoint =
+            Endpoint::parse(CHAIN, Transport::MoneroRpc, server.url()).expect("a loopback url");
+        let client = HttpClient::new(None).expect("an http client");
+        let daemon = DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
+            .await
+            .expect("the daemon answers");
+        (server, daemon)
+    }
 
     #[test]
     fn a_block_of_an_older_version_past_the_last_fork_is_from_a_chain_that_missed_it() {
@@ -451,23 +496,50 @@ mod tests {
         assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 17)), "the scan halts at that one");
     }
 
+    /// What a restricted mainnet node answered on 2026-12-28.
+    #[tokio::test]
+    async fn a_nodes_pool_is_read_without_the_transactions_it_lost() {
+        #[derive(Deserialize)]
+        struct Recorded {
+            hashes: Value,
+            transactions: Value,
+        }
+        let recorded: Recorded =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_pool.json"))
+                .expect("the fixture parses");
+        let mut other = recorded.transactions.clone();
+        other["txs"][0]["prunable_hash"] = json!("00".repeat(32));
+        let is_other = Arc::new(AtomicBool::new(false));
+        let answers_other = Arc::clone(&is_other);
+        let (_server, daemon) = daemon_at(move |route| match route {
+            "/get_transaction_pool_hashes" => recorded.hashes.to_string(),
+            "/get_transactions" if answers_other.load(Ordering::Relaxed) => other.to_string(),
+            "/get_transactions" => recorded.transactions.to_string(),
+            _ => NO_BATCHES.to_owned(),
+        })
+        .await;
+
+        let txids = daemon.pool_txids().await.unwrap();
+        let [txid] = txids[..] else { panic!("it held one transaction, not {txids:?}") };
+        let held = daemon.pool_transactions(&[txid, [1; 32]]).await.unwrap();
+        let [(read, transaction)] = &held[..] else { panic!("only one of the two was there") };
+        assert_eq!(*read, txid);
+        assert_eq!((transaction.prefix().inputs.len(), transaction.prefix().outputs.len()), (1, 3));
+
+        is_other.store(true, Ordering::Relaxed);
+        let held = daemon.pool_transactions(&[txid]).await.unwrap();
+        assert!(held.is_empty(), "its id is of a transaction with other proofs");
+    }
+
     #[tokio::test]
     async fn bug_a_transaction_the_daemon_does_not_hold_is_reported_as_unknown() {
-        const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
         // epee's `serialize_stl_container_t_obj` leaves out an empty container, here `txs`.
         const MISSED: &str = r#"{"credits":0,"missed_tx":["0101010101010101010101010101010101010101010101010101010101010101"],"status":"OK","top_hash":"","untrusted":false}"#;
-        let server = LoopbackHttp::start(|request| {
-            let body = if request.path() == "/json_rpc" { NO_BATCHES } else { MISSED };
-            ("200 OK", body.to_owned())
+        let (_server, daemon) = daemon_at(|route| {
+            let body = if route == "/json_rpc" { NO_BATCHES } else { MISSED };
+            body.to_owned()
         })
-        .await
-        .expect("a loopback server");
-        let endpoint =
-            Endpoint::parse(CHAIN, Transport::MoneroRpc, server.url()).expect("a loopback url");
-        let client = HttpClient::new(None).expect("an http client");
-        let daemon = DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
-            .await
-            .expect("the daemon answers");
+        .await;
 
         let answer = daemon.is_known([1; 32]).await;
         assert!(

@@ -44,6 +44,9 @@ pub(crate) const MEMPOOL_BLOCKS: u64 = 2_160;
 /// monerod's `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`, a week.
 pub(crate) const RETURNED_TX_BLOCKS: u64 = 5_040;
 
+/// Twenty minutes. No two nodes hold the same transactions, and passes ask different ones.
+pub(crate) const UNMINED_GRACE_BLOCKS: u64 = 10;
+
 pub(crate) const BLOCKS_A_DAY: u64 = 720;
 
 /// monerod's `COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT`. The library asks again for the rest.
