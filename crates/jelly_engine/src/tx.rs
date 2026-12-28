@@ -36,11 +36,16 @@ impl WalletEngine {
         let (request, sources) = self.resolve_request(&session, request).await?;
         let chain = request.asset.chain();
         let adapter = self.adapter(chain)?;
-        self.evict_stale().await;
+        self.release_abandoned().await;
         let _paused = self.pause_passes(chain);
         let unsigned = session.until_locked(adapter.build_tx(&request)).await?;
-        let signers = signers_of(&unsigned.preview, &sources)?;
-        self.hold(chain, signers, &adapter, unsigned)
+        let holding = async {
+            let signers = signers_of(&unsigned.preview, &sources)?;
+            let repeat = self.repeat_warning(session.wallet_id(), &unsigned.preview).await?;
+            self.hold(chain, signers, &adapter, &unsigned, repeat)
+        };
+        let held = holding.await;
+        self.discard_unless_held(chain, &adapter, &unsigned, held).await
     }
 
     /// A fee level is raised to the network's floor for the bump, so
@@ -60,10 +65,11 @@ impl WalletEngine {
         self.require_sent_tx(session.wallet_id(), txid).await?;
         let adapter = self.adapter(txid.chain())?;
         let bump = adapter.fee_bump().ok_or_else(no_replacement)?;
-        self.evict_stale().await;
+        self.release_abandoned().await;
         let _paused = self.pause_passes(txid.chain());
         let unsigned = session.until_locked(bump.build_bump(txid, fee)).await?;
-        self.hold_replacement(&session, txid.chain(), &adapter, unsigned).await
+        let held = self.hold_replacement(&session, txid.chain(), &adapter, &unsigned).await;
+        self.discard_unless_held(txid.chain(), &adapter, &unsigned, held).await
     }
 
     pub async fn quote_cancel(
@@ -87,10 +93,11 @@ impl WalletEngine {
         self.require_sent_tx(session.wallet_id(), txid).await?;
         let adapter = self.adapter(txid.chain())?;
         let cancel = adapter.tx_cancel().ok_or_else(no_cancel)?;
-        self.evict_stale().await;
+        self.release_abandoned().await;
         let _paused = self.pause_passes(txid.chain());
         let unsigned = session.until_locked(cancel.build_cancel(txid, fee)).await?;
-        self.hold_replacement(&session, txid.chain(), &adapter, unsigned).await
+        let held = self.hold_replacement(&session, txid.chain(), &adapter, &unsigned).await;
+        self.discard_unless_held(txid.chain(), &adapter, &unsigned, held).await
     }
 
     /// Keeps the authorization through the password check and signing, so those failures
@@ -193,7 +200,7 @@ impl WalletEngine {
     pub(crate) async fn list_pending_txs(&self) -> Result<Vec<PreparedTx>, CoreError> {
         let (_session, _sending) = self.begin_send().await?;
         self.evict_stale().await;
-        Ok(self.inner.pending.views())
+        Ok(self.inner.pending.view().into_iter().collect())
     }
 
     /// Refuses a session a lock canceled while this waited for the guard.
@@ -221,13 +228,13 @@ impl WalletEngine {
         session: &Arc<Session>,
         chain: ChainId,
         adapter: &Arc<dyn ChainAdapter>,
-        unsigned: UnsignedTx,
+        unsigned: &UnsignedTx,
     ) -> Result<PreparedTx, CoreError> {
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let signers = signers_of(&unsigned.preview, &rows)?;
         // These rows' keys sign the replacement, so verify them like a fresh send's.
         let signers = derive::verify_rows(session, signers).await?;
-        self.hold(chain, signers, adapter, unsigned)
+        self.hold(chain, signers, adapter, unsigned, None)
     }
 
     /// The preview's chain is what the digest covers and what picks the adapter that signs
@@ -237,7 +244,8 @@ impl WalletEngine {
         chain: ChainId,
         signers: Vec<AddressRow>,
         adapter: &Arc<dyn ChainAdapter>,
-        unsigned: UnsignedTx,
+        unsigned: &UnsignedTx,
+        repeat_warning: Option<TxWarning>,
     ) -> Result<PreparedTx, CoreError> {
         if unsigned.chain() != chain || signers.iter().any(|row| row.chain != chain) {
             return Err(CoreError::internal_without_source(
@@ -247,10 +255,43 @@ impl WalletEngine {
         let fee_warning = high_fee_warning(self.inner.table.spec(chain), unsigned.preview.fee);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
-        let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
+        let warnings = fee_warning.into_iter().chain(repeat_warning).collect();
+        let pending = PendingTx::new(signers, unsigned.clone(), warnings, adapter, now_millis);
         let view = pending.view(id);
-        self.inner.pending.insert(id, pending);
+        self.inner.pending.hold(id, pending);
         Ok(view)
+    }
+
+    /// A build nothing holds would keep its coins or nonce until the wallet locks.
+    async fn discard_unless_held(
+        &self,
+        chain: ChainId,
+        adapter: &Arc<dyn ChainAdapter>,
+        unsigned: &UnsignedTx,
+        held: Result<PreparedTx, CoreError>,
+    ) -> Result<PreparedTx, CoreError> {
+        if held.is_err() {
+            self.discard(chain, adapter, unsigned).await;
+        }
+        held
+    }
+
+    /// Compared as [`sent_record`] files a send. A destination tag isn't stored, and it can name
+    /// another payee at the same address.
+    async fn repeat_warning(
+        &self,
+        wallet_id: i64,
+        preview: &TxPreview,
+    ) -> Result<Option<TxWarning>, CoreError> {
+        let &TxPreview { asset, ref to, amount, destination_tag, .. } = preview;
+        let is_repeat = destination_tag.is_none()
+            && self.inner.store.has_pending_send(wallet_id, asset, to.clone(), amount).await?;
+        Ok(is_repeat.then(|| {
+            TxWarning::new(
+                TxWarningKind::RepeatedPayment,
+                "You already sent this amount to this address, and that payment is still pending.",
+            )
+        }))
     }
 
     /// A replacement adapter never saw the old reservations and could hand the same coins
@@ -259,7 +300,15 @@ impl WalletEngine {
     async fn evict_stale(&self) {
         let now_millis = self.inner.clock.elapsed_millis();
         let adapters = self.inner.chains.adapters();
-        for pending in self.inner.pending.stale(now_millis, &adapters) {
+        if let Some(pending) = self.inner.pending.stale(now_millis, &adapters) {
+            self.release(&pending).await;
+        }
+    }
+
+    /// The interface reviews one transaction at a time, so an earlier one is one it lost, as when
+    /// its page crashed.
+    async fn release_abandoned(&self) {
+        if let Some(pending) = self.inner.pending.supersede() {
             self.release(&pending).await;
         }
     }
@@ -272,14 +321,22 @@ impl WalletEngine {
     /// Only the adapter that built a transaction holds its reservations. Asking another
     /// one could free coins or a nonce it reserved for a different send.
     async fn release(&self, pending: &PendingTx) {
-        let Some(adapter) = pending.adapter.upgrade() else {
-            return;
-        };
+        if let Some(adapter) = pending.adapter.upgrade() {
+            self.discard(pending.chain(), &adapter, &pending.unsigned).await;
+        }
+    }
+
+    async fn discard(
+        &self,
+        chain: ChainId,
+        adapter: &Arc<dyn ChainAdapter>,
+        unsigned: &UnsignedTx,
+    ) {
         let Some(tracker) = adapter.pending_tracker() else {
             return;
         };
-        let _paused = self.pause_passes(pending.chain());
-        if let Err(error) = tracker.discard(&pending.unsigned).await {
+        let _paused = self.pause_passes(chain);
+        if let Err(error) = tracker.discard(unsigned).await {
             tracing::warn!(
                 target: TARGET,
                 %error,

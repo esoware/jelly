@@ -367,15 +367,17 @@ impl WalletEngine {
     /// The caller holds the transition lock. The retiring task keeps the send guard even
     /// if this future is dropped, so no later session can install before the old tasks
     /// drain.
+    ///
+    /// Announced before the wait for a broadcast, which can take minutes.
     pub(crate) async fn lock_inner(&self, reason: LockReason) {
         if let Some(session) = self.inner.session.current() {
             session.cancel.cancel();
+            self.inner.session.publish(LockState::Locked { reason });
         }
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
         let Some(session) = self.inner.session.current.write().take() else {
             return;
         };
-        self.inner.session.publish(LockState::Locked { reason });
         session.tasks.close();
         let inner = Arc::clone(&self.inner);
         let retiring = self.inner.tasks.spawn(async move {

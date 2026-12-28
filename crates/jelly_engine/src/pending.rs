@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ptr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -29,7 +28,7 @@ pub struct PreparedTx {
 /// covers it and the user approved it.
 ///
 /// `unsigned` stays exactly as the adapter built it, because a signer may rebuild the
-/// preview from the payload and refuse one that differs. The engine's fee warning joins
+/// preview from the payload and refuse one that differs. The engine's own warnings join
 /// only the preview the user sees and the digest.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingTx {
@@ -37,7 +36,7 @@ pub(crate) struct PendingTx {
     pub(crate) signers: Vec<AddressRow>,
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
-    fee_warning: Option<TxWarning>,
+    engine_warnings: Vec<TxWarning>,
     pub(crate) digest: PreviewDigest,
     /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
     /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
@@ -49,17 +48,17 @@ impl PendingTx {
     pub(crate) fn new(
         signers: Vec<AddressRow>,
         unsigned: UnsignedTx,
-        fee_warning: Option<TxWarning>,
+        engine_warnings: Vec<TxWarning>,
         adapter: &Arc<dyn ChainAdapter>,
         created_elapsed_millis: u64,
     ) -> Self {
         let record_address_id = signers.first().expect("a preview names at least one source").id;
-        let digest = PreviewDigest::of(&unsigned.preview, fee_warning.as_ref());
+        let digest = PreviewDigest::of(&unsigned.preview, &engine_warnings);
         Self {
             signers,
             record_address_id,
             unsigned,
-            fee_warning,
+            engine_warnings,
             digest,
             adapter: Arc::downgrade(adapter),
             created_elapsed_millis,
@@ -80,7 +79,7 @@ impl PendingTx {
 
     pub(crate) fn view(&self, id: PendingTxId) -> PreparedTx {
         let mut preview = self.unsigned.preview.clone();
-        preview.warnings.extend(self.fee_warning.clone());
+        preview.warnings.extend(self.engine_warnings.iter().cloned());
         PreparedTx { id, preview, preview_digest: self.digest }
     }
 
@@ -89,31 +88,45 @@ impl PendingTx {
     }
 }
 
-/// A token is removed at the point of no return and never put back, so the same preview
-/// can't reach the network twice.
+#[derive(Debug)]
+struct Held {
+    id: PendingTxId,
+    /// `None` proves expiry or a rebuild kept this ID from being sent.
+    tx: Option<PendingTx>,
+}
+
+/// The one transaction under review. Its token is removed at the point of no return and never put
+/// back, so the same preview can't reach the network twice.
+///
+/// A consumed, discarded, or superseded ID is absent and never authorizes an automatic retry.
 #[derive(Debug, Default)]
 pub(crate) struct PendingTxs {
-    /// `None` proves expiry or a rebuild kept this ID from being sent. A consumed or
-    /// discarded ID is absent and never authorizes an automatic retry.
-    entries: Mutex<HashMap<PendingTxId, Option<PendingTx>>>,
+    held: Mutex<Option<Held>>,
 }
 
 impl PendingTxs {
-    pub(crate) fn insert(&self, id: PendingTxId, tx: PendingTx) {
-        self.entries.lock().insert(id, Some(tx));
+    /// The caller releases what [`PendingTxs::supersede`] hands out first.
+    pub(crate) fn hold(&self, id: PendingTxId, tx: PendingTx) {
+        *self.held.lock() = Some(Held { id, tx: Some(tx) });
+    }
+
+    /// Hands out a review the interface abandoned, as when its page crashed, for release.
+    pub(crate) fn supersede(&self) -> Option<PendingTx> {
+        self.held.lock().take()?.tx
     }
 
     pub(crate) fn get(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        self.entries
-            .lock()
-            .get(&id)
-            .cloned()
-            .ok_or(CoreError::UnknownPendingTx(id))?
-            .ok_or(CoreError::RebuildRequired)
+        let held = self.held.lock();
+        let held = held.as_ref().filter(|held| held.id == id);
+        held.ok_or(CoreError::UnknownPendingTx(id))?.tx.clone().ok_or(CoreError::RebuildRequired)
     }
 
     pub(crate) fn take(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
-        self.entries.lock().remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
+        self.held
+            .lock()
+            .take_if(|held| held.id == id)
+            .and_then(|held| held.tx)
+            .ok_or(CoreError::UnknownPendingTx(id))
     }
 
     /// Checks expiry and the adapter under the same lock as the spend. A refused entry
@@ -124,48 +137,39 @@ impl PendingTxs {
         now_millis: u64,
         adapter: &Arc<dyn ChainAdapter>,
     ) -> Result<PendingTx, CoreError> {
-        let mut entries = self.entries.lock();
-        let tx = entries
-            .get(&id)
+        let mut held = self.held.lock();
+        let tx = held
+            .as_ref()
+            .filter(|held| held.id == id)
             .ok_or(CoreError::UnknownPendingTx(id))?
+            .tx
             .as_ref()
             .ok_or(CoreError::RebuildRequired)?;
         if tx.is_expired(now_millis) || !tx.is_held_by(adapter) {
             return Err(CoreError::RebuildRequired);
         }
-        Ok(entries.remove(&id).flatten().expect("read above under the same lock"))
+        Ok(held.take().and_then(|held| held.tx).expect("read above under the same lock"))
     }
 
-    pub(crate) fn stale(&self, now_millis: u64, adapters: &AdapterSet) -> Vec<PendingTx> {
-        self.entries
-            .lock()
-            .values_mut()
-            .filter_map(|entry| {
-                let tx = entry.as_ref()?;
-                if tx.is_expired(now_millis)
-                    || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
-                {
-                    entry.take()
-                } else {
-                    None
-                }
-            })
-            .collect()
+    pub(crate) fn stale(&self, now_millis: u64, adapters: &AdapterSet) -> Option<PendingTx> {
+        let mut held = self.held.lock();
+        held.as_mut()?.tx.take_if(|tx| {
+            tx.is_expired(now_millis)
+                || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
+        })
     }
 
     /// On lock the adapters holding the reservations drop with the session, so nothing
     /// needs releasing.
     pub(crate) fn clear(&self) {
-        self.entries.lock().clear();
+        *self.held.lock() = None;
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn views(&self) -> Vec<PreparedTx> {
-        self.entries
-            .lock()
-            .iter()
-            .filter_map(|(&id, tx)| tx.as_ref().map(|tx| tx.view(id)))
-            .collect()
+    pub(crate) fn view(&self) -> Option<PreparedTx> {
+        let held = self.held.lock();
+        let held = held.as_ref()?;
+        Some(held.tx.as_ref()?.view(held.id))
     }
 }
 
@@ -235,34 +239,53 @@ mod tests {
     }
 
     fn built(adapter: &Arc<dyn ChainAdapter>, created_elapsed_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), None, adapter, created_elapsed_millis)
+        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, created_elapsed_millis)
     }
 
     #[test]
-    fn the_engines_fee_warning_is_approved_but_never_handed_to_the_signer() {
+    fn the_engines_warnings_are_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
-        let held = PendingTx::new(vec![row()], unsigned(), Some(warning.clone()), &adapter(), 0);
+        let held = PendingTx::new(vec![row()], unsigned(), vec![warning.clone()], &adapter(), 0);
         assert_eq!(held.unsigned, unsigned());
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
         assert_eq!(view.preview.warnings, [warning]);
-        assert_eq!(view.preview_digest, PreviewDigest::of(&view.preview, None));
-        assert_ne!(view.preview_digest, PreviewDigest::of(&preview(), None));
+        assert_eq!(view.preview_digest, PreviewDigest::of(&view.preview, &[]));
+        assert_ne!(view.preview_digest, PreviewDigest::of(&preview(), &[]));
     }
 
     #[test]
-    fn expiry_removes_only_what_has_run_out() {
+    fn expiry_releases_only_what_has_run_out() {
         let pending = PendingTxs::default();
         let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
-        for (index, created) in (0u8..).zip([0, 5_000, ttl - 1]) {
-            pending.insert(
-                PendingTxId::from_bytes([index; PendingTxId::LEN]),
-                built(&adapter, created),
-            );
-        }
-        assert_eq!(pending.stale(ttl + 5_000, &published(&adapter)).len(), 2);
-        assert_eq!(pending.views().len(), 1);
+        let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
+        pending.hold(id, built(&adapter, 5_000));
+
+        assert!(pending.stale(ttl + 4_999, &published(&adapter)).is_none());
+        assert!(pending.view().is_some());
+        assert!(pending.stale(ttl + 5_000, &published(&adapter)).is_some());
+        assert!(pending.view().is_none());
+        assert!(matches!(pending.get(id), Err(CoreError::RebuildRequired)));
+    }
+
+    #[test]
+    fn a_superseded_token_is_released_once_and_never_known_again() {
+        let pending = PendingTxs::default();
+        let adapter = adapter();
+        let [first, second] =
+            [1u8, 2].map(|byte| PendingTxId::from_bytes([byte; PendingTxId::LEN]));
+        assert!(pending.supersede().is_none());
+        pending.hold(first, built(&adapter, 0));
+        assert!(pending.supersede().is_some());
+        pending.hold(second, built(&adapter, 0));
+
+        assert!(matches!(pending.get(first), Err(CoreError::UnknownPendingTx(_))));
+        assert!(matches!(pending.take(first), Err(CoreError::UnknownPendingTx(_))));
+        let spent = pending.take_spendable(first, 0, &adapter);
+        assert!(matches!(spent, Err(CoreError::UnknownPendingTx(_))));
+        pending.take_spendable(second, 0, &adapter).unwrap();
+        assert!(pending.supersede().is_none());
     }
 
     #[test]
@@ -271,19 +294,15 @@ mod tests {
         let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.insert(id, built(&adapter, 0));
+        pending.hold(id, built(&adapter, 0));
 
         assert!(matches!(
             pending.take_spendable(id, ttl, &adapter),
             Err(CoreError::RebuildRequired)
         ));
-        assert_eq!(
-            pending.stale(ttl, &published(&adapter)).len(),
-            1,
-            "it is still there to release"
-        );
+        assert!(pending.stale(ttl, &published(&adapter)).is_some(), "it is still there to release");
 
-        pending.insert(id, built(&adapter, 0));
+        pending.hold(id, built(&adapter, 0));
         let last_moment = ttl - 1;
         pending.take_spendable(id, last_moment, &adapter).unwrap();
         assert!(matches!(
@@ -297,12 +316,12 @@ mod tests {
         let pending = PendingTxs::default();
         let (retired, rebuilt) = (adapter(), adapter());
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
-        pending.insert(id, built(&retired, 0));
+        pending.hold(id, built(&retired, 0));
 
         assert!(matches!(pending.take_spendable(id, 0, &rebuilt), Err(CoreError::RebuildRequired)));
-        assert!(pending.stale(0, &published(&retired)).is_empty());
-        assert_eq!(pending.stale(0, &published(&rebuilt)).len(), 1);
-        assert!(pending.views().is_empty());
+        assert!(pending.stale(0, &published(&retired)).is_none());
+        assert!(pending.stale(0, &published(&rebuilt)).is_some());
+        assert!(pending.view().is_none());
     }
 
     fn row() -> AddressRow {

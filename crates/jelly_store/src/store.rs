@@ -85,6 +85,9 @@ forward! { read =>
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
 
+    fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount) -> bool =
+        |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount);
+
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);
 

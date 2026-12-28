@@ -377,11 +377,14 @@ async fn a_build_that_previews_another_chain_is_refused() {
     let sent = send(&harness, request(from)).await;
 
     harness.builder.state(CHAIN).preview_chain(ChainId::Solana);
+    let state = harness.builder.state(CHAIN);
     let refused = harness.engine.prepare_tx(request(from)).await;
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
+    assert_eq!(state.discards(), 1, "nothing else would free the coins of a refused build");
 
     let refused = harness.engine.bump_fee(&sent, &rate("20")).await;
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
+    assert_eq!(state.discards(), 2);
 
     assert!(
         test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
@@ -723,4 +726,84 @@ async fn no_pass_starts_while_a_send_is_out() {
     assert_eq!(state.sync_starts(), started);
     submitting.abort();
     state.sync_starts_reach(started + 1).await;
+}
+
+#[tokio::test]
+async fn bug_a_new_review_releases_the_one_a_crashed_page_abandoned() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    let abandoned = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    assert_eq!(state.discards(), 1, "the second build has to find the first one's nonce free");
+
+    let digest = abandoned.preview_digest;
+    let refused = harness.engine.submit_tx(abandoned.id, secret(PASSWORD), digest).await;
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+    let sent =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let sent = sent.unwrap();
+
+    harness.engine.prepare_tx(request(from)).await.unwrap();
+    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    let cancel = harness.engine.cancel_tx(&sent, &FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(state.discards(), 3);
+    let held = test_util::list_pending_txs(&harness.engine).await.unwrap();
+    assert_eq!(held.iter().map(|held| held.id).collect::<Vec<_>>(), [cancel.id]);
+    let refused = harness.engine.delete_pending_tx(bump.id).await;
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_payment_that_repeats_a_pending_one_is_warned_about() {
+    const ETHEREUM: ChainId = ChainId::Ethereum;
+    let (harness, from) = ready_on(ETHEREUM).await;
+    let is_warned = async |to: &str, amount: u128| {
+        let amount = SendAmount::Exact { value: Amount::from_base_units(amount) };
+        let request = TxRequest { amount, ..request_on(ETHEREUM, from, to) };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let mut warnings = prepared.preview.warnings.iter();
+        warnings.any(|warning| warning.kind == TxWarningKind::RepeatedPayment)
+    };
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await);
+    let sent = send(&harness, request_on(ETHEREUM, from, EVM_RECIPIENT)).await;
+
+    assert!(is_warned(EVM_RECIPIENT, 10_000).await);
+    assert!(!is_warned(EVM_RECIPIENT, 10_001).await);
+    assert!(!is_warned("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F", 10_000).await);
+    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    assert!(bump.preview.warnings.is_empty(), "a replacement repeats what it replaces");
+
+    let mined = TxRecord::builder(
+        AssetId::Native(ETHEREUM),
+        from,
+        sent,
+        TxDirection::Outgoing,
+        Amount::from_base_units(10_000),
+    )
+    .confirmed_at(100, Some(1_800_000_000), 100)
+    .build();
+    test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(mined)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await, "that payment has landed");
+}
+
+#[tokio::test]
+async fn bug_a_lock_shows_at_once_while_a_broadcast_hangs() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move {
+            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
+        })
+    };
+    state.read_started.notified().await;
+
+    pause();
+    let locking = harness.engine.lock_wallet();
+    timeout(Duration::from_secs(5), locking).await.expect_err("the broadcast has to end first");
+    assert!(!harness.engine.lock_state_now().is_unlocked(), "the wallet is still on screen");
+    submitting.abort();
 }

@@ -16,7 +16,7 @@ pub struct PreviewDigest(#[cfg_attr(feature = "ipc", specta(type = String))] [u8
 impl PreviewDigest {
     pub const LEN: usize = 32;
 
-    pub(crate) fn of(preview: &TxPreview, fee_warning: Option<&TxWarning>) -> Self {
+    pub(crate) fn of(preview: &TxPreview, engine_warnings: &[TxWarning]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(PREVIEW_DOMAIN);
         field(&mut hasher, preview.chain.as_str().as_bytes());
@@ -33,8 +33,8 @@ impl PreviewDigest {
             field(&mut hasher, detail.label.as_bytes());
             field(&mut hasher, detail.value.as_bytes());
         }
-        count(&mut hasher, preview.warnings.len() + usize::from(fee_warning.is_some()));
-        for warning in preview.warnings.iter().chain(fee_warning) {
+        count(&mut hasher, preview.warnings.len() + engine_warnings.len());
+        for warning in preview.warnings.iter().chain(engine_warnings) {
             field(&mut hasher, warning.kind.as_str().as_bytes());
             field(&mut hasher, warning.message.as_bytes());
         }
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn the_digest_is_frozen() {
-        let digest = PreviewDigest::of(&preview(), None);
+        let digest = PreviewDigest::of(&preview(), &[]);
         assert_eq!(
             digest.to_string(),
             "b90d2746b3961cd04fe803bb3f99282e7082a223f67366aff29c1f8446055440"
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn a_digest_round_trips_through_its_text() {
-        let digest = PreviewDigest::of(&preview(), None);
+        let digest = PreviewDigest::of(&preview(), &[]);
         assert_eq!(PreviewDigest::parse(&digest.to_string()), Some(digest));
         assert_eq!(PreviewDigest::parse("not-a-digest"), None);
         assert_eq!(PreviewDigest::parse(""), None);
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn only_the_lowercase_spelling_is_a_digest() {
-        let text = PreviewDigest::of(&preview(), None).to_string();
+        let text = PreviewDigest::of(&preview(), &[]).to_string();
         assert!(PreviewDigest::parse(&text).is_some());
         assert_eq!(PreviewDigest::parse(&text.to_uppercase()), None);
         let mixed = text.replacen('a', "A", 1);
@@ -138,53 +138,53 @@ mod tests {
 
     #[test]
     fn every_field_of_a_preview_changes_its_digest() {
-        let base = PreviewDigest::of(&preview(), None);
+        let base = PreviewDigest::of(&preview(), &[]);
 
         let mut amount = preview();
         amount.amount = Amount::from_base_units(10_001);
-        assert_ne!(PreviewDigest::of(&amount, None), base);
+        assert_ne!(PreviewDigest::of(&amount, &[]), base);
 
         let mut fee = preview();
         fee.fee = Amount::from_base_units(251);
-        assert_ne!(PreviewDigest::of(&fee, None), base);
+        assert_ne!(PreviewDigest::of(&fee, &[]), base);
 
         let mut to = preview();
         to.to = String::from("bc1qelse");
-        assert_ne!(PreviewDigest::of(&to, None), base);
+        assert_ne!(PreviewDigest::of(&to, &[]), base);
 
         let mut source = preview();
         source.from.push(String::from("bc1qsecond"));
-        assert_ne!(PreviewDigest::of(&source, None), base);
+        assert_ne!(PreviewDigest::of(&source, &[]), base);
 
         let mut order = source.clone();
         order.from.reverse();
-        assert_ne!(PreviewDigest::of(&order, None), PreviewDigest::of(&source, None));
+        assert_ne!(PreviewDigest::of(&order, &[]), PreviewDigest::of(&source, &[]));
 
         let mut detail = preview();
         detail.details.push(TxDetail::new("Fee rate", "1 sat/vB"));
-        assert_ne!(PreviewDigest::of(&detail, None), base);
+        assert_ne!(PreviewDigest::of(&detail, &[]), base);
 
         let mut warning = preview();
         warning.warnings.push(TxWarning::new(TxWarningKind::DustOutput, "dust"));
-        assert_ne!(PreviewDigest::of(&warning, None), base);
+        assert_ne!(PreviewDigest::of(&warning, &[]), base);
 
         let mut tagged = preview();
         tagged.destination_tag = Some(0);
-        assert_ne!(PreviewDigest::of(&tagged, None), base);
+        assert_ne!(PreviewDigest::of(&tagged, &[]), base);
         let mut retagged = preview();
         retagged.destination_tag = Some(1);
-        assert_ne!(PreviewDigest::of(&retagged, None), PreviewDigest::of(&tagged, None));
+        assert_ne!(PreviewDigest::of(&retagged, &[]), PreviewDigest::of(&tagged, &[]));
 
         let mut rented = preview();
         rented.rent = Some(Amount::ZERO);
-        assert_ne!(PreviewDigest::of(&rented, None), base);
+        assert_ne!(PreviewDigest::of(&rented, &[]), base);
         let mut rerented = preview();
         rerented.rent = Some(Amount::from_base_units(1));
-        assert_ne!(PreviewDigest::of(&rerented, None), PreviewDigest::of(&rented, None));
+        assert_ne!(PreviewDigest::of(&rerented, &[]), PreviewDigest::of(&rented, &[]));
         let mut both = tagged.clone();
         both.rent = Some(Amount::ZERO);
-        assert_ne!(PreviewDigest::of(&both, None), PreviewDigest::of(&tagged, None));
-        assert_ne!(PreviewDigest::of(&both, None), PreviewDigest::of(&rented, None));
+        assert_ne!(PreviewDigest::of(&both, &[]), PreviewDigest::of(&tagged, &[]));
+        assert_ne!(PreviewDigest::of(&both, &[]), PreviewDigest::of(&rented, &[]));
     }
 
     #[test]
@@ -195,12 +195,12 @@ mod tests {
         let mut second = preview();
         second.from = vec![String::from("aabb")];
         second.to = String::new();
-        assert_ne!(PreviewDigest::of(&first, None), PreviewDigest::of(&second, None));
+        assert_ne!(PreviewDigest::of(&first, &[]), PreviewDigest::of(&second, &[]));
 
         let mut split = preview();
         split.from = vec![String::from("aa"), String::from("bb")];
         let mut joined = preview();
         joined.from = vec![String::from("aabb")];
-        assert_ne!(PreviewDigest::of(&split, None), PreviewDigest::of(&joined, None));
+        assert_ne!(PreviewDigest::of(&split, &[]), PreviewDigest::of(&joined, &[]));
     }
 }
