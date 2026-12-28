@@ -29,6 +29,8 @@ wire_enum! {
         /// Nothing is open, or the user locked it.
         Requested => "requested",
         Idle => "idle",
+        /// Jelly can't store what it syncs until it restarts, so no wallet opens before.
+        Failed => "failed",
     }
 }
 
@@ -261,6 +263,14 @@ impl SessionSlot {
         }
     }
 
+    /// Holds the slot's read guard while `work` runs, so a lock clears whatever it changes.
+    pub(crate) fn while_open(&self, work: impl FnOnce()) {
+        let current = self.current.read();
+        if current.is_some() {
+            work();
+        }
+    }
+
     pub(crate) fn state(&self) -> LockState {
         self.state.borrow().clone()
     }
@@ -310,6 +320,13 @@ impl WalletEngine {
     pub async fn lock_wallet(&self) {
         let _transition = self.inner.session.transition.lock().await;
         self.lock_inner(LockReason::Requested).await;
+    }
+
+    /// Every chain would sync on with nothing stored.
+    pub(crate) async fn lock_for_good(&self) {
+        let _transition = self.inner.session.transition.lock().await;
+        self.lock_inner(LockReason::Failed).await;
+        self.inner.session.publish(LockState::Locked { reason: LockReason::Failed });
     }
 
     /// The idle watcher and every session-scoped operation go through this, so an expired

@@ -22,7 +22,7 @@ pub use crate::balance::BalanceRow;
 pub use crate::batch::SyncBatch;
 pub use crate::contact::{ContactEdit, ContactRow, NewContact};
 pub use crate::db::Recovered;
-pub use crate::error::StoreError;
+pub use crate::error::{Refusal, StoreError};
 pub use crate::history::{
     PageCursor, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxMember, TxPage,
     TxRow,

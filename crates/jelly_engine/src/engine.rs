@@ -143,7 +143,7 @@ impl WalletEngine {
         });
 
         let engine = Self { inner };
-        engine.inner.tasks.spawn(pump::run(
+        engine.inner.tasks.spawn(pump::supervise(
             Arc::downgrade(&engine.inner),
             inbound,
             engine.inner.config.clone(),

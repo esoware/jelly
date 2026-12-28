@@ -1,9 +1,51 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
+use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress};
+use jelly_core::{ChainId, ChainSyncProgress, ErrorCode, duration_millis};
 use parking_lot::Mutex;
+use serde::Serialize;
 use tokio::sync::watch;
+
+/// A chain that fails for a moment recovers by itself, so nobody is told.
+const STALE_AFTER: Duration = Duration::from_secs(30);
+const STALE_PASSES: u32 = 2;
+
+/// A chain whose balances and history may be out of date.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleChain {
+    pub chain: ChainId,
+    pub code: ErrorCode,
+    /// `None` when no pass has finished since the wallet was opened.
+    pub last_synced_unix_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Failing {
+    since_elapsed_millis: u64,
+    passes: u32,
+    code: ErrorCode,
+    is_stale: bool,
+}
+
+#[derive(Debug, Default)]
+struct Freshness {
+    last_synced_unix_secs: Option<i64>,
+    failing: Option<Failing>,
+    /// The database refused what a pass that finished had read.
+    has_lost_rows: bool,
+}
+
+impl Freshness {
+    fn stale_code(&self) -> Option<ErrorCode> {
+        if self.has_lost_rows {
+            return Some(ErrorCode::Storage);
+        }
+        self.failing.filter(|failing| failing.is_stale).map(|failing| failing.code)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChainHeights {
@@ -17,6 +59,8 @@ pub(crate) struct ChainHeights {
 pub(crate) struct StatusBoard {
     chains: Mutex<BTreeMap<ChainId, ChainHeights>>,
     loading: watch::Sender<BTreeSet<ChainId>>,
+    freshness: Mutex<BTreeMap<ChainId, Freshness>>,
+    stale: watch::Sender<Vec<StaleChain>>,
 }
 
 impl StatusBoard {
@@ -61,6 +105,46 @@ impl StatusBoard {
     pub(crate) fn clear(&self) {
         self.chains.lock().clear();
         self.loading.send_if_modified(|chains| !take(chains).is_empty());
+        self.update_freshness(BTreeMap::clear);
+    }
+
+    pub(crate) fn stale(&self) -> watch::Receiver<Vec<StaleChain>> {
+        self.stale.subscribe()
+    }
+
+    /// For a chain that has nothing to sync.
+    pub(crate) fn forget_failures(&self, chain: ChainId) {
+        self.update_freshness(|chains| {
+            chains.remove(&chain);
+        });
+    }
+
+    pub(crate) fn record_failure(
+        &self,
+        chain: ChainId,
+        code: ErrorCode,
+        began_elapsed_millis: u64,
+        now_elapsed_millis: u64,
+    ) {
+        self.update_freshness(|chains| {
+            let failing = chains.entry(chain).or_default().failing.get_or_insert(Failing {
+                since_elapsed_millis: began_elapsed_millis,
+                passes: 0,
+                code,
+                is_stale: false,
+            });
+            failing.passes = failing.passes.saturating_add(1);
+            failing.code = code;
+            let failing_for = now_elapsed_millis.saturating_sub(failing.since_elapsed_millis);
+            failing.is_stale |=
+                failing.passes >= STALE_PASSES && failing_for >= duration_millis(STALE_AFTER);
+        });
+    }
+
+    pub(crate) fn set_lost_rows(&self, chain: ChainId, has_lost_rows: bool) {
+        self.update_freshness(|chains| {
+            chains.entry(chain).or_default().has_lost_rows = has_lost_rows;
+        });
     }
 
     pub(crate) fn preload_height(&self, chain: ChainId, synced: u64) {
@@ -71,13 +155,23 @@ impl StatusBoard {
         });
     }
 
-    pub(crate) fn record_success(&self, chain: ChainId, progress: ChainSyncProgress) {
+    pub(crate) fn record_success(
+        &self,
+        chain: ChainId,
+        progress: ChainSyncProgress,
+        now_unix_secs: Option<i64>,
+    ) {
         self.update(chain, |heights| {
             heights.synced_height = progress.synced_height;
             heights.tip_height = progress.tip_height;
             heights.is_history_complete = progress.is_history_complete;
         });
         self.set_loading(chain, !progress.is_history_complete);
+        self.update_freshness(|chains| {
+            let freshness = chains.entry(chain).or_default();
+            freshness.failing = None;
+            freshness.last_synced_unix_secs = now_unix_secs;
+        });
     }
 
     /// A missing height means the adapter didn't observe one, not that it's cleared, so
@@ -95,6 +189,24 @@ impl StatusBoard {
 
     fn update(&self, chain: ChainId, change: impl FnOnce(&mut ChainHeights)) {
         change(self.chains.lock().entry(chain).or_default());
+    }
+
+    /// Publishes under the lock, so the newest change is published last.
+    fn update_freshness(&self, change: impl FnOnce(&mut BTreeMap<ChainId, Freshness>)) {
+        let mut chains = self.freshness.lock();
+        change(&mut chains);
+        let stale: Vec<StaleChain> = chains
+            .iter()
+            .filter_map(|(&chain, freshness)| {
+                let last_synced_unix_secs = freshness.last_synced_unix_secs;
+                Some(StaleChain { chain, code: freshness.stale_code()?, last_synced_unix_secs })
+            })
+            .collect();
+        self.stale.send_if_modified(|published| {
+            let has_changed = *published != stale;
+            *published = stale;
+            has_changed
+        });
     }
 }
 
@@ -114,7 +226,7 @@ mod tests {
             tip_height: Some(96),
             is_history_complete: true,
         };
-        board.record_success(ChainId::Bitcoin, progress);
+        board.record_success(ChainId::Bitcoin, progress, None);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(96));
     }
 
@@ -157,13 +269,13 @@ mod tests {
         assert_eq!(*loading.borrow_and_update(), BTreeSet::from([ChainId::Bitcoin]));
 
         let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, false);
-        board.record_success(ChainId::Bitcoin, partway);
+        board.record_success(ChainId::Bitcoin, partway, None);
         assert!(!loading.has_changed().unwrap(), "it was already loading");
 
         let finished = ChainSyncProgress { is_history_complete: true, ..partway };
         board.record_progress(finished);
         assert!(!loading.has_changed().unwrap(), "the pass is still running");
-        board.record_success(ChainId::Bitcoin, finished);
+        board.record_success(ChainId::Bitcoin, finished, None);
         assert!(loading.borrow_and_update().is_empty());
     }
 
@@ -175,5 +287,69 @@ mod tests {
         board.clear();
         assert!(board.tips().is_empty());
         assert!(board.loading().borrow().is_empty());
+    }
+    const HALF_MINUTE: u64 = 30_000;
+
+    fn finished() -> ChainSyncProgress {
+        ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, true)
+    }
+
+    fn stale_codes(board: &StatusBoard) -> Vec<(ChainId, ErrorCode)> {
+        board.stale().borrow().iter().map(|stale| (stale.chain, stale.code)).collect()
+    }
+
+    #[test]
+    fn a_chain_is_stale_after_half_a_minute_and_two_failed_passes() {
+        let board = StatusBoard::default();
+        let chain = ChainId::Bitcoin;
+        board.record_success(chain, finished(), Some(1_700_000_000));
+
+        board.record_failure(chain, ErrorCode::EndpointsDown, 0, HALF_MINUTE);
+        assert!(stale_codes(&board).is_empty(), "one slow pass");
+        let quick = StatusBoard::default();
+        quick.record_failure(chain, ErrorCode::EndpointsDown, 0, 1);
+        quick.record_failure(chain, ErrorCode::EndpointsDown, 2_000, 2_001);
+        assert!(stale_codes(&quick).is_empty(), "two quick ones");
+
+        let mut published = board.stale();
+        published.mark_unchanged();
+        board.record_failure(chain, ErrorCode::EndpointsDown, HALF_MINUTE, HALF_MINUTE + 1);
+        assert_eq!(
+            *published.borrow_and_update(),
+            [StaleChain {
+                chain,
+                code: ErrorCode::EndpointsDown,
+                last_synced_unix_secs: Some(1_700_000_000)
+            }]
+        );
+        board.record_failure(chain, ErrorCode::EndpointsDown, 2 * HALF_MINUTE, 2 * HALF_MINUTE);
+        assert!(!published.has_changed().unwrap(), "another failure is no news");
+
+        board.record_success(chain, finished(), None);
+        assert!(stale_codes(&board).is_empty());
+        board.record_failure(chain, ErrorCode::Rpc, 3 * HALF_MINUTE, 4 * HALF_MINUTE);
+        assert!(stale_codes(&board).is_empty(), "the count starts over");
+    }
+
+    #[test]
+    fn refused_rows_outlast_the_passes_that_read_them() {
+        let board = StatusBoard::default();
+        board.set_lost_rows(ChainId::Bitcoin, true);
+        board.record_success(ChainId::Bitcoin, finished(), None);
+        assert_eq!(stale_codes(&board), [(ChainId::Bitcoin, ErrorCode::Storage)]);
+        board.set_lost_rows(ChainId::Bitcoin, false);
+        assert!(stale_codes(&board).is_empty());
+    }
+
+    #[test]
+    fn clearing_and_forgetting_leave_no_chain_stale() {
+        let board = StatusBoard::default();
+        for chain in [ChainId::Bitcoin, ChainId::Solana] {
+            board.set_lost_rows(chain, true);
+        }
+        board.forget_failures(ChainId::Bitcoin);
+        assert_eq!(stale_codes(&board), [(ChainId::Solana, ErrorCode::Storage)]);
+        board.clear();
+        assert!(stale_codes(&board).is_empty());
     }
 }

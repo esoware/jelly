@@ -135,6 +135,7 @@ pub(crate) struct FakeState {
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) should_hang_sync: AtomicBool,
+    pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
@@ -319,6 +320,10 @@ impl ChainAdapter for FakeAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         self.state.has_unread_history.store(false, Ordering::SeqCst);
+        assert!(
+            !self.state.should_panic_next_sync.swap(false, Ordering::SeqCst),
+            "the fake pass panicked"
+        );
         if self.state.should_hang_sync.load(Ordering::SeqCst) {
             sleep(Duration::from_secs(3600)).await;
         }

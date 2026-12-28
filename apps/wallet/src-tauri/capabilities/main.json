@@ -70,6 +70,7 @@
         "allow-sync-now",
         "allow-list-enabled-chains",
         "allow-list-loading-chains",
+        "allow-list-stale-chains",
         "allow-set-chain-enabled",
         "allow-set-poll-interval",
         "allow-set-restore-height",

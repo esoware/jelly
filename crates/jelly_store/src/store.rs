@@ -194,6 +194,19 @@ impl Store {
         self.transact(move |writer| writer.put_endpoint_health(&records)).await
     }
 
+    /// `SQLite` answers as it does on a full disk once the file would grow.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn set_disk_full(&self, is_full: bool) {
+        // It rounds the limit up to the pages the file has.
+        let limit = if is_full { 1 } else { 4_294_967_294_i64 };
+        self.transact(move |writer| {
+            let sql = format!("PRAGMA max_page_count = {limit}");
+            Ok(writer.connection.query_row(&sql, [], |row| row.get::<_, i64>(0)).map(drop)?)
+        })
+        .await
+        .expect("the limit is set");
+    }
+
     /// Waits for the writer, so a replacement adapter sees reservations whose callers were
     /// canceled after dispatching them.
     pub async fn load_reservations(
@@ -233,7 +246,6 @@ mod tests {
         DerivationPath, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
         TxDirection, TxId, TxRecord, WalletColor, test_util::FakeClock,
     };
-    use rusqlite::ErrorCode;
     use tempfile::TempDir;
 
     use super::Store;
@@ -318,16 +330,6 @@ mod tests {
         assert!(store.list_wallets().await.unwrap().is_empty());
     }
 
-    async fn limit_pages(store: &Store, limit: &'static str) {
-        store
-            .transact(move |writer| {
-                let sql = format!("PRAGMA max_page_count = {limit}");
-                Ok(writer.connection.query_row(&sql, [], |row| row.get::<_, i64>(0)).map(drop)?)
-            })
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn a_full_disk_refuses_a_batch_whole_and_a_reservation_until_there_is_room() {
         let clock = Arc::new(FakeClock::default());
@@ -342,12 +344,12 @@ mod tests {
             TxRecord::builder(native, address.id, txid, TxDirection::Incoming, amount).build()
         };
         let batch = SyncBatch {
+            txs: (0..500).map(received).collect(),
             balances: vec![BalanceUpdate {
                 address_id: address.id,
                 asset: native,
                 balance: Amount::from_base_units(500),
             }],
-            txs: (0..500).map(received).collect(),
             scans: vec![ScanAdvance {
                 scope,
                 stream: ScanStream::BitcoinElectrumStatus,
@@ -355,24 +357,18 @@ mod tests {
             }],
         };
         let signed = || CursorBytes::new(vec![7; 1 << 16]);
-        let is_full = |outcome: Result<(), StoreError>| {
-            let error = outcome.expect_err("the file cannot grow");
-            let StoreError::Sqlite { source, .. } = &error else {
-                panic!("expected a full disk, got {error:?}");
-            };
-            assert_eq!(source.sqlite_error_code(), Some(ErrorCode::DiskFull), "{error:?}");
-        };
 
-        // SQLite rounds the limit up to the pages the file has.
-        limit_pages(&store, "1").await;
-        is_full(store.apply_sync_batch(batch.clone()).await.map(drop));
-        is_full(store.reserve(scope, ReservationSlot::EvmNonces, signed()).await);
+        store.set_disk_full(true).await;
+        let refused = store.apply_sync_batch(batch.clone()).await;
+        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
+        let refused = store.reserve(scope, ReservationSlot::EvmNonces, signed()).await;
+        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
         assert!(store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
         assert!(store.list_balances(wallet.id).await.unwrap().is_empty());
         let streams = vec![ScanStream::BitcoinElectrumStatus];
         assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
 
-        limit_pages(&store, "4294967294").await;
+        store.set_disk_full(false).await;
         assert_eq!(store.apply_sync_batch(batch).await.unwrap().len(), 500);
         store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }

@@ -124,7 +124,7 @@ impl WalletEngine {
         password: SecretString,
         passphrase: Option<SecretText>,
     ) -> Result<(), CoreError> {
-        let _transition = self.begin_transition().await?;
+        let _transition = self.begin_opening().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         let settings = self.inner.store.get_wallet_settings(wallet_id).await?;
         self.lock_inner(LockReason::Requested).await;
@@ -217,6 +217,16 @@ impl WalletEngine {
         Ok(transition)
     }
 
+    async fn begin_opening(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
+        let transition = self.begin_transition().await?;
+        if self.inner.events.is_stopped() {
+            return Err(CoreError::internal_without_source(
+                "sync results can't be stored until a restart",
+            ));
+        }
+        Ok(transition)
+    }
+
     fn vault_handle(&self, wallet_id: i64) -> Vault {
         Vault::new(
             vault_path(&self.inner.data_dir, wallet_id),
@@ -289,7 +299,7 @@ impl WalletEngine {
         password: VaultPassword,
         seed: NewSeed,
     ) -> Result<WalletRecord, CoreError> {
-        let _transition = self.begin_transition().await?;
+        let _transition = self.begin_opening().await?;
         self.lock_inner(LockReason::Requested).await;
         let row = self.allocate_wallet(new).await?;
         let wallet_id = row.id;

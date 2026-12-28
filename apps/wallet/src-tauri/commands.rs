@@ -75,6 +75,7 @@ jelly_commands! {
         sync_now,
         list_enabled_chains,
         list_loading_chains,
+        list_stale_chains,
         set_chain_enabled,
         set_poll_interval,
         set_restore_height,

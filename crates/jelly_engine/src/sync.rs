@@ -1,6 +1,8 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use jelly_core::{
     Address, ChainAdapter, ChainId, ChainSyncProgress, CoreError, KeyKind, TxId, WalletEvent,
     WatchedAddress, confirmations, full_jitter,
@@ -11,9 +13,9 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::chains::ChainSlot;
-use crate::derive;
 use crate::engine::Inner;
 use crate::session::Session;
+use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::sync";
 
@@ -31,20 +33,29 @@ pub(crate) struct ChainLoop {
 
 impl ChainLoop {
     pub(crate) async fn run(self, weak: Weak<Inner>) {
-        let mut failures: u32 = 0;
+        let supervision = self.supervision.clone();
+        supervision.run_until_cancelled(self.run_passes(weak)).await;
+    }
+
+    async fn run_passes(self, weak: Weak<Inner>) {
         let mut stored = None;
+        if let Some(hold_off) = self.slot.take_hold_off() {
+            self.rest(hold_off, false).await;
+        }
         while let Some(inner) = weak.upgrade() {
-            let pass = self.pass(&inner, &mut stored);
-            let Some(outcome) = self.supervision.run_until_cancelled(pass).await else {
-                break;
-            };
+            let began_elapsed_millis = inner.clock.elapsed_millis();
+            let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind().await;
+            let has_panicked = pass.is_err();
+            let outcome = pass.unwrap_or_else(|_| {
+                Err(CoreError::internal_without_source("a sync pass panicked"))
+            });
             let has_synced = matches!(outcome, Ok(true));
             let wait = match outcome {
                 Ok(_) => {
-                    failures = 0;
+                    self.slot.reset_failures();
                     self.poll
                 }
-                Err(CoreError::Locked) => break,
+                Err(CoreError::Locked) => return,
                 Err(ref error) => {
                     tracing::warn!(
                         target: TARGET,
@@ -52,11 +63,15 @@ impl ChainLoop {
                         %error,
                         "sync pass failed"
                     );
-                    failures = failures.saturating_add(1);
-                    backoff(self.poll, failures)
+                    inner.chains.status.record_failure(
+                        self.chain,
+                        error.code(),
+                        began_elapsed_millis,
+                        inner.clock.elapsed_millis(),
+                    );
+                    backoff(self.poll, self.slot.count_failure())
                 }
             };
-            drop(inner);
             #[cfg(any(test, feature = "test-util"))]
             self.slot.passes.finished(outcome.err().map(|error| {
                 if let CoreError::Internal { context, .. } = error {
@@ -65,15 +80,23 @@ impl ChainLoop {
                     error.to_string()
                 }
             }));
-
-            tokio::select! {
-                biased;
-                () = self.supervision.cancelled() => break,
-                () = self.slot.kicked() => {}
-                // An adapter with history left to read answers at once until its next sync.
-                () = self.adapter.wait_activity(), if has_synced => {}
-                () = sleep(wait) => {}
+            if has_panicked {
+                self.slot.hold_off(wait);
+                WalletEngine { inner }.replace_adapter(self.chain, &self.adapter);
+                return;
             }
+            drop(inner);
+            self.rest(wait, has_synced).await;
+        }
+    }
+
+    async fn rest(&self, wait: Duration, has_synced: bool) {
+        tokio::select! {
+            biased;
+            () = self.slot.kicked() => {}
+            // An adapter with history left to read answers at once until its next sync.
+            () = self.adapter.wait_activity(), if has_synced => {}
+            () = sleep(wait) => {}
         }
     }
 
@@ -89,6 +112,7 @@ impl ChainLoop {
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
             inner.chains.status.set_loading(chain, false);
+            inner.chains.status.forget_failures(chain);
             return Ok(false);
         }
         inner.chains.status.expect_first_pass(chain);
@@ -100,7 +124,8 @@ impl ChainLoop {
         let pass = timeout(watchdog, self.adapter.sync(deadline, &sink));
         match pass.await {
             Ok(Ok(progress)) => {
-                inner.chains.status.record_success(chain, progress);
+                let now_unix_secs = inner.clock.now_secs().ok();
+                inner.chains.status.record_success(chain, progress, now_unix_secs);
                 persist_progress(inner, session.wallet_id(), progress, stored).await;
                 if let Some(tip) = progress.tip_height {
                     let prior_tip = self.slot.announce_tip(tip);

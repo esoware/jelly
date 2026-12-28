@@ -65,6 +65,11 @@ impl Events {
         self.losses.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Whether nothing takes results to store anymore, after a shutdown or a failure.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     pub(crate) fn sink(&self, wallet_id: i64) -> EngineSink {
         EngineSink { wallet_id, sender: self.sender.clone() }
     }

@@ -4033,6 +4033,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
+ "futures-util",
  "hex",
  "hmac 0.13.0",
  "jelly_chains",
@@ -4282,6 +4283,7 @@ version = "0.5.0"
 dependencies = [
  "hex",
  "jelly_core",
+ "jelly_store",
  "parking_lot",
  "rusqlite",
  "serde_json",

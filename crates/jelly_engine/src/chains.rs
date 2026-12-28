@@ -3,7 +3,7 @@ use std::mem::take;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::status::StatusBoard;
+use crate::status::{StaleChain, StatusBoard};
 use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
@@ -38,6 +38,10 @@ pub(crate) struct ChainSlot {
     /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
     /// because in-flight progress moves it before the pass that found the block returns.
     announced_tip: Mutex<Option<u64>>,
+    /// Failed passes in a row, over every loop the chain has had.
+    failures: AtomicU32,
+    /// How long the next loop waits before its first pass.
+    hold_off: Mutex<Option<Duration>>,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) passes: PassLog,
 }
@@ -57,6 +61,22 @@ impl ChainSlot {
 
     pub(crate) async fn kicked(&self) {
         self.kick.notified().await;
+    }
+
+    pub(crate) fn count_failure(&self) -> u32 {
+        self.failures.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    pub(crate) fn reset_failures(&self) {
+        self.failures.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hold_off(&self, wait: Duration) {
+        *self.hold_off.lock() = Some(wait);
+    }
+
+    pub(crate) fn take_hold_off(&self) -> Option<Duration> {
+        self.hold_off.lock().take()
     }
 }
 
@@ -190,6 +210,12 @@ impl WalletEngine {
         self.inner.chains.status.loading()
     }
 
+    /// The chains that keep failing to sync, or whose results the database refuses. Empty while
+    /// locked.
+    pub fn stale_chains(&self) -> watch::Receiver<Vec<StaleChain>> {
+        self.inner.chains.status.stale()
+    }
+
     pub async fn set_chain_enabled(
         &self,
         chain: ChainId,
@@ -303,10 +329,46 @@ impl WalletEngine {
             set.adopt(&self.inner.chains.adapters(), &plan.kept);
             let set = Arc::new(set);
             self.inner.chains.adapters.store(Arc::clone(&set));
+            for chain in ChainId::ALL.into_iter().filter(|chain| set.adapter(*chain).is_none()) {
+                self.inner.chains.status.forget_failures(chain);
+            }
             self.preload_progress(&states);
             self.start_sync_tasks(&set, &plan.kept, &poll_overrides(&states), &session);
         })?;
         self.show_tokens(&session).await
+    }
+
+    /// A panic can leave an adapter's memory half changed, so nothing uses `broken` again. What
+    /// it stored is whole, and the new adapter starts from there.
+    pub(crate) fn replace_adapter(&self, chain: ChainId, broken: &Arc<dyn ChainAdapter>) {
+        let others = ChainId::ALL.into_iter().filter(|other| *other != chain).collect();
+        self.inner.chains.adapters.rcu(|published| {
+            if !published.adapter(chain).is_some_and(|current| Arc::ptr_eq(current, broken)) {
+                return Arc::clone(published);
+            }
+            let mut remaining = AdapterSet::default();
+            remaining.adopt(published, &others);
+            Arc::new(remaining)
+        });
+        let engine = self.clone();
+        let cancel = self.inner.cancel.clone();
+        self.inner.tasks.spawn(async move {
+            loop {
+                match engine.rebuild_chains(&[chain]).await {
+                    Ok(()) | Err(CoreError::Locked) => return,
+                    Err(error) => tracing::warn!(
+                        target: TARGET,
+                        chain = chain.as_str(),
+                        %error,
+                        "could not replace an adapter that panicked"
+                    ),
+                }
+                let delay = sleep(engine.inner.config.retry_delay);
+                if cancel.run_until_cancelled(delay).await.is_none() {
+                    return;
+                }
+            }
+        });
     }
 
     pub fn endpoints_changed(&self) {

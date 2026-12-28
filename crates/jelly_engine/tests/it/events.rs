@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, TxDirection, TxId,
-    TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, ErrorCode, TxDirection,
+    TxId, TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
@@ -305,4 +305,44 @@ async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
     let balances = harness.engine.list_balances().await.unwrap();
     assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn a_disk_that_fills_up_is_reported_until_rows_are_stored_again() {
+    let config = EngineConfig { retry_delay: Duration::from_millis(1), ..test_util::config() };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("full").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let sink = test_util::event_sink(&harness.engine);
+    let mut stale = harness.engine.stale_chains();
+    let receive = async || {
+        for n in 0..300 {
+            sink.emit(WalletEvent::TxDetected(record(added.id, &format!("{n:064}")))).await;
+        }
+        test_util::settled(&harness.engine).await;
+    };
+
+    test_util::set_disk_full(&harness.engine, true).await;
+    receive().await;
+    let codes: Vec<ErrorCode> = stale.borrow_and_update().iter().map(|chain| chain.code).collect();
+    assert_eq!(codes, [ErrorCode::Storage]);
+    assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+
+    test_util::set_disk_full(&harness.engine, false).await;
+    receive().await;
+    assert!(stale.borrow_and_update().is_empty());
+    assert!(!harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn rows_refused_for_what_they_hold_say_nothing_about_the_disk() {
+    let harness = harness().await;
+    harness.seed_wallet("poisoned").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut unstorable = record(added.id, "beyond any block");
+    unstorable.height = Some(u64::MAX);
+    let sink = test_util::event_sink(&harness.engine);
+    sink.emit(WalletEvent::TxDetected(unstorable)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(harness.engine.stale_chains().borrow().is_empty());
 }
