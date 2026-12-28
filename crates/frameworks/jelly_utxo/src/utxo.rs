@@ -58,6 +58,10 @@ impl Utxo {
         self.value
     }
 
+    pub(crate) const fn script(&self) -> &SpendableScript {
+        &self.script
+    }
+
     pub(crate) fn script_pubkey(&self) -> &Script {
         self.script.script_pubkey()
     }
@@ -72,6 +76,13 @@ impl Utxo {
 
     pub(crate) const fn is_confirmed(&self) -> bool {
         self.height.is_some()
+    }
+
+    /// For the wallet's change on top of a stranger's unconfirmed payment.
+    #[must_use]
+    pub(crate) const fn distrusted(mut self) -> Self {
+        self.origin = Origin::Ordinary;
+        self
     }
 
     /// A stranger can replace their own unconfirmed payment and take back a coin
@@ -89,18 +100,19 @@ impl Utxo {
     }
 
     pub(crate) fn is_selectable(&self, params: &UtxoParams, tip_height: u32) -> bool {
-        !self.has_tokens && self.is_mature(params, tip_height)
+        !self.has_tokens && self.blocks_to_maturity(params, tip_height) == 0
     }
 
     /// A node checks a mempool spend against the height after `tip_height`.
-    fn is_mature(&self, params: &UtxoParams, tip_height: u32) -> bool {
+    pub(crate) fn blocks_to_maturity(&self, params: &UtxoParams, tip_height: u32) -> u32 {
         let maturity = match self.origin {
-            Origin::Ordinary | Origin::Own => return true,
+            Origin::Ordinary | Origin::Own => return 0,
             Origin::Coinbase => params.coinbase_maturity,
             Origin::Pegout => params.pegout_maturity,
         };
-        self.height
-            .is_some_and(|height| tip_height.saturating_add(1).saturating_sub(height) >= maturity)
+        let depth =
+            self.height.map_or(0, |height| tip_height.saturating_add(1).saturating_sub(height));
+        maturity.saturating_sub(depth)
     }
 
     pub(crate) const fn input_weight(&self) -> Weight {
@@ -168,11 +180,13 @@ mod tests {
         };
         let coinbase = coin(0, Origin::Coinbase);
         let pegout = coin(1, Origin::Pegout);
-        assert!(!coinbase.is_mature(&LITECOIN, MINED_AT + 98));
-        assert!(coinbase.is_mature(&LITECOIN, MINED_AT + 99));
-        assert!(!pegout.is_mature(&LITECOIN, MINED_AT + 4));
-        assert!(pegout.is_mature(&LITECOIN, MINED_AT + 5));
-        assert!(pegout.is_mature(&BITCOIN, MINED_AT), "Bitcoin has no peg-out to wait for");
-        assert!(coin(2, Origin::Ordinary).is_mature(&LITECOIN, MINED_AT));
+        for (tip_height, blocks_left) in [(MINED_AT, 99), (MINED_AT + 98, 1), (MINED_AT + 99, 0)] {
+            assert_eq!(coinbase.blocks_to_maturity(&LITECOIN, tip_height), blocks_left);
+        }
+        for (tip_height, blocks_left) in [(MINED_AT, 5), (MINED_AT + 4, 1), (MINED_AT + 5, 0)] {
+            assert_eq!(pegout.blocks_to_maturity(&LITECOIN, tip_height), blocks_left);
+        }
+        assert_eq!(pegout.blocks_to_maturity(&BITCOIN, MINED_AT), 0, "Bitcoin has no peg-out");
+        assert_eq!(coin(2, Origin::Ordinary).blocks_to_maturity(&LITECOIN, MINED_AT), 0);
     }
 }

@@ -1,8 +1,8 @@
 use borsh::BorshDeserialize as _;
 use jelly_core::Amount;
 use solana_compute_budget_interface::{ComputeBudgetInstruction, ID as COMPUTE_BUDGET_PROGRAM};
+use solana_message::VersionedMessage;
 use solana_message::compiled_instruction::CompiledInstruction;
-use solana_message::v0;
 use solana_pubkey::Pubkey;
 use solana_system_interface::instruction::SystemInstruction;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
@@ -24,12 +24,12 @@ pub(crate) struct DecodedInstruction {
 }
 
 /// Decodes the compiled message rather than the intent, so the user reads what gets signed.
-pub(crate) fn decode_message(message: &v0::Message) -> Vec<DecodedInstruction> {
+pub(crate) fn decode_message(message: &VersionedMessage) -> Vec<DecodedInstruction> {
     message
-        .instructions
+        .instructions()
         .iter()
         .enumerate()
-        .map(|(index, instruction)| decode_one(index, instruction, &message.account_keys))
+        .map(|(index, instruction)| decode_one(index, instruction, message.static_account_keys()))
         .collect()
 }
 
@@ -159,6 +159,7 @@ fn decode_compute_budget(data: &[u8]) -> String {
 mod tests {
     use solana_hash::Hash;
     use solana_instruction::Instruction;
+    use solana_message::Message;
     use solana_system_interface::instruction as system_instruction;
     use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
     use spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent;
@@ -171,9 +172,11 @@ mod tests {
     const ONE_SOL: &str = "0200000000ca9a3b00000000";
 
     fn summaries(instructions: &[Instruction]) -> Vec<(&'static str, String)> {
-        let message = v0::Message::try_compile(&OWNER, instructions, &[], Hash::default())
-            .expect("it compiles");
-        decode_message(&message).into_iter().map(|row| (row.program, row.summary)).collect()
+        let message = Message::new_with_blockhash(instructions, Some(&OWNER), &Hash::default());
+        decode_message(&VersionedMessage::Legacy(message))
+            .into_iter()
+            .map(|row| (row.program, row.summary))
+            .collect()
     }
 
     #[test]

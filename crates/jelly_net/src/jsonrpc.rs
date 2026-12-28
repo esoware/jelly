@@ -7,7 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::error::NetError;
-use crate::pool::Outcome;
 
 const TARGET: &str = "jelly::net::jsonrpc";
 
@@ -156,13 +155,25 @@ pub(crate) fn decode_result<T: DeserializeOwned>(
     })
 }
 
+/// The error of a whole request. A body whose `error` is a bare string may not be JSON-RPC at all.
+pub(crate) fn json_rpc_refusal(label: &EndpointLabel, body: &[u8]) -> Option<NetError> {
+    let envelope: JsonRpcResponse<&RawValue> = serde_json::from_slice(body).ok()?;
+    match envelope.error? {
+        error @ JsonRpcError::Object { .. } => Some(error.into_error(label)),
+        JsonRpcError::Message(_) => None,
+    }
+}
+
 pub(crate) fn json_rpc_decode_batch<'a>(
     label: &EndpointLabel,
     body: &'a str,
     request_ids: &[u64],
 ) -> Result<Vec<Result<&'a RawValue, NetError>>, NetError> {
-    let envelopes: Vec<JsonRpcResponse<&'a RawValue>> = serde_json::from_str(body)
-        .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc batch"))?;
+    let envelopes: Vec<JsonRpcResponse<&'a RawValue>> =
+        serde_json::from_str(body).map_err(|source| {
+            json_rpc_refusal(label, body.as_bytes())
+                .unwrap_or_else(|| unparsed(label, &source, "the answer is not a json-rpc batch"))
+        })?;
     let mut answers: Vec<Option<Result<&'a RawValue, NetError>>> =
         request_ids.iter().map(|_| None).collect();
     let mut slots: HashMap<u64, &mut Option<Result<&'a RawValue, NetError>>> =
@@ -197,13 +208,6 @@ pub(crate) fn envelope_result<R>(
     envelope
         .result
         .ok_or_else(|| NetError::protocol(label, "response has neither result nor error"))
-}
-
-pub const fn json_rpc_outcome(code: i64) -> Outcome {
-    match code {
-        -32700 | -32600 | -32601 | -32602 => Outcome::Fail,
-        _ => Outcome::Rotate,
-    }
 }
 
 #[cfg(test)]
@@ -259,6 +263,25 @@ mod tests {
         let batch = r#"[{"jsonrpc":"2.0","id":1,"result":null}]"#;
         let answers = json_rpc_decode_batch(&label(), batch, &[1]).expect("one answer");
         assert_eq!(answers[0].as_ref().expect("a result").get(), "null");
+    }
+
+    /// JSON-RPC 2.0 has a server that can't take a batch answer it with one object.
+    #[test]
+    fn a_batch_refused_as_a_whole_keeps_the_code_and_message_of_its_error() {
+        let answer = |error: &str| {
+            let body = format!(r#"{{"jsonrpc":"2.0","id":null,"error":{error}}}"#);
+            json_rpc_decode_batch(&label(), &body, &[1, 2]).expect_err("a refusal")
+        };
+        let limited = answer(r#"{"code":429,"message":"Too many requests"}"#);
+        assert!(matches!(limited, NetError::RateLimited { .. }), "{limited}");
+        let wide = answer(r#"{"code":-32005,"message":"query returned more than 10000 results"}"#);
+        assert!(
+            matches!(wide, NetError::Rpc { code: -32005, ref message, .. }
+                if message == "query returned more than 10000 results"),
+            "{wide}"
+        );
+        let unreadable = answer(r#""no batches""#);
+        assert!(matches!(unreadable, NetError::Protocol { .. }), "{unreadable}");
     }
 
     #[test]

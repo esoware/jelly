@@ -4,6 +4,7 @@ wire_enum! {
     pub enum Method {
         ChainId => "eth_chainId",
         BlockNumber => "eth_blockNumber",
+        GetBlockByNumber => "eth_getBlockByNumber",
         GetBalance => "eth_getBalance",
         GetTransactionCount => "eth_getTransactionCount",
         Call => "eth_call",

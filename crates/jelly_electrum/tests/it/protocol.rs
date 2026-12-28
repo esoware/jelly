@@ -74,13 +74,13 @@ mod scripts {
             entries.len(),
             usize::try_from(number_at(&want, "/expect/entries")).expect("an entry count")
         );
-        let confirmed = entries.iter().filter(|entry| entry.confirmation.is_confirmed()).count();
+        let confirmed = entries.iter().filter(|entry| entry.height.is_some()).count();
         assert_eq!(
             confirmed,
             usize::try_from(number_at(&want, "/expect/confirmed")).expect("a confirmed count")
         );
         assert_eq!(
-            entries.first().and_then(|entry| entry.confirmation.height()),
+            entries.first().and_then(|entry| entry.height),
             Some(
                 u32::try_from(number_at(&want, "/expect/first_confirmed_height"))
                     .expect("a block height")

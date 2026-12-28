@@ -2,14 +2,14 @@ use jelly_core::{
     AddressError, ChainId, KeyError, KeyKind, KeyMaterial, SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_tron::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
-/// No published vector. An independent implementation gives the same address.
+/// The first address of the test seed at the default path.
 const ADDRESS: &str = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH";
 
 /// The test seed's `MetaMask` default key and its published Ethereum address.
@@ -18,10 +18,19 @@ const ETHEREUM_ADDRESS: &str = "9858effd232b4033e47d90003d41ec34ecaeda94";
 
 #[derive(Deserialize)]
 struct Vectors {
+    published: Vec<Published>,
     raw: Vec<Raw>,
     valid: Vec<String>,
     invalid: Vec<Invalid>,
     keystore: Keystore,
+}
+
+#[derive(Deserialize)]
+struct Published {
+    phrase: String,
+    seed: String,
+    path: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +77,17 @@ fn tron_of_evm(evm_hex: &str) -> String {
     let mut body = vec![0x41];
     body.extend(hex::decode(evm_hex).expect("a hex address"));
     bs58::encode(body).with_check().into_string()
+}
+
+#[test]
+fn each_published_phrase_gives_its_address_at_its_path() {
+    for row in &vectors().published {
+        let bytes = hex::decode(&row.seed).expect("the vector seed is hex");
+        let seed = Seed::from_boxed(Box::new(bytes.try_into().expect("a 64-byte seed")));
+        let path = parse_path(&row.path).expect("the vector path parses");
+        let material = seed.key_material_at(SPEC.key_kind, &path).expect("a derived key");
+        assert_eq!(address_of(&material), row.address, "{} at {}", row.phrase, row.path);
+    }
 }
 
 #[test]

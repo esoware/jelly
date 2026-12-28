@@ -13,20 +13,25 @@ use jelly_utxo::{
 /// Abbreviates the litoshi as litecoinspace.org does.
 const FEE_RATE_UNIT: &str = "lit/vB";
 
-/// Pays to taproot but doesn't derive it, since no other Litecoin wallet does.
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Litecoin,
     slip44: 2,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/84'/2'/0'/0/{index}",
-    script_kinds: &[ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh],
+    script_kinds: &[
+        ScriptKind::P2wpkh,
+        ScriptKind::P2tr,
+        ScriptKind::P2shP2wpkh,
+        ScriptKind::P2pkh,
+    ],
+    // Of the other Litecoin wallets, only MyTonWallet derives taproot.
     default_script: Some(ScriptKind::P2wpkh),
     settled_confirmations: 6,
     poll_secs: 30,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
-    // About $2. The 0.02 LTC fee ceiling refuses any fee before it gets here.
+    // About $2.
     high_fee: Amount::from_base_units(3_500_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -49,6 +54,20 @@ pub const SPEC: ChainSpec = ChainSpec {
 /// address is valid on both chains.
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[
+        AddressRefusal {
+            prefix: "ltcmweb",
+            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1g",
+            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1f",
+            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
+        },
+    ],
     segwit_hrp: Some("ltc"),
     base58: Base58Versions { p2pkh: 0x30, p2sh: 0x32, superseded_p2sh: Some(0x05) },
 };
@@ -80,6 +99,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(7_500)),
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
+    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(84_000_000 * 100_000_000),
     // Litecoin Core's `DEFAULT_TRANSACTION_MINFEE` of 10000 lit/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(2_500),
@@ -108,21 +128,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // An MWEB address isn't an output script, and Electrum's scripthash index can't see
     // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
     // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`.
-    address_refusals: &[
-        AddressRefusal {
-            prefix: "ltcmweb",
-            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1g",
-            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1f",
-            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
-        },
-    ],
-    fee_ceiling: Amount::from_base_units(2_000_000),
+    // Litecoin Core's `-maxtxfee` default.
+    fee_ceiling: Amount::from_base_units(10_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection
     // doesn't overprice change.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
@@ -131,7 +138,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    wif: WifFormat { version: 0xb0, has_script_offsets: true, name: "Litecoin WIF key" },
+    wif: WifFormat { version: 0xb0, has_script_versions: true, name: "Litecoin WIF key" },
+    xpub_version: [0x04, 0x88, 0xb2, 0x1e],
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };

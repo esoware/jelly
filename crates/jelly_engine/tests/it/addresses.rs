@@ -89,11 +89,12 @@ async fn a_flavor_the_chain_does_not_have_is_refused() {
     let harness = harness().await;
     harness.seed_wallet("flavored").await;
 
-    let refused = harness.engine.add_address(ChainId::Litecoin, Some(ScriptKind::P2tr), None).await;
+    let refused =
+        harness.engine.add_address(ChainId::Dogecoin, Some(ScriptKind::P2wpkh), None).await;
     assert!(
         matches!(refused, Err(CoreError::InvalidInput { ref detail })
-            if detail == "Litecoin does not support this address type."),
-        "litecoin has no taproot family: {refused:?}"
+            if detail == "Dogecoin does not support this address type."),
+        "dogecoin has no segwit family: {refused:?}"
     );
     let refused =
         harness.engine.add_address(ChainId::Ethereum, Some(ScriptKind::P2wpkh), None).await;

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,11 +19,12 @@ use jelly_tron::{
         USDT,
     },
 };
+use parking_lot::Mutex;
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
-    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
-    sender, transfer_row, txids, watched, watching_owner, word,
+    clock_at_head, fixture, head_after, history_page, key_material, pass, quiet_history, ready,
+    request, returned, sender, transfer_row, txids, watched, watching_owner, word,
 };
 
 fn reads(harness: &Harness) -> [usize; 3] {
@@ -142,14 +143,10 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
         .on(Route::NativeHistory, history_page(&[r3.as_str(), r2.as_str()], Some("FpOlder")))
         .on_matching(
             Route::NativeHistory,
-            "fingerprint=FpOlder",
+            &up_to(2),
             history_page(&[r1.as_str()], Some("FpOldest")),
         )
-        .on_matching(
-            Route::NativeHistory,
-            "fingerprint=FpOldest",
-            Answer::body(fixture!("page_empty")),
-        );
+        .on_matching(Route::NativeHistory, &up_to(1), Answer::body(fixture!("page_empty")));
     let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
     let sink = FakeEventSink::new();
@@ -165,7 +162,7 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
     fake.always(Route::NativeHistory, history_page(&[r6.as_str(), r5.as_str()], Some("FpNewer")))
         .on_matching(
             Route::NativeHistory,
-            "fingerprint=FpNewer",
+            &up_to(5),
             history_page(&[r4.as_str(), r3.as_str()], None),
         )
         .always(Route::Account, account(TRX_OWNER, 7_000_015));
@@ -187,12 +184,8 @@ async fn a_backfill_page_that_fails_keeps_what_the_forward_walk_reported() {
     let fake = balances_only(TRX_OWNER)
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
         .on(Route::NativeHistory, history_page(&[r2.as_str()], Some("FpOlder")))
-        .on_matching(Route::NativeHistory, "fingerprint=FpOlder", Answer::Status(503))
-        .on_matching(
-            Route::NativeHistory,
-            "fingerprint=FpOlder",
-            history_page(&[r1.as_str()], None),
-        );
+        .on_matching(Route::NativeHistory, &up_to(102), Answer::Status(503))
+        .on_matching(Route::NativeHistory, &up_to(102), history_page(&[r1.as_str()], None));
     let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
     let sink = FakeEventSink::new();
@@ -402,7 +395,7 @@ async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
         .on(Route::NativeHistory, history_page(&[row.as_str()], None))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let cursors = Arc::new(ControlledCursorStore::default());
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(&fake),
         Arc::<ControlledCursorStore>::clone(&cursors),
@@ -429,8 +422,17 @@ fn txid_of(n: i64) -> String {
     format!("{n:02x}").repeat(32)
 }
 
+const fn received_millis(n: i64) -> i64 {
+    1_786_575_000_000 + n * 100_000
+}
+
 fn received(n: i64) -> String {
-    transfer_row(&txid_of(n), 1_786_575_000_000 + n * 100_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+    transfer_row(&txid_of(n), received_millis(n), TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+}
+
+/// The query for the page below one that ends with `received(n)`.
+fn up_to(n: i64) -> String {
+    format!("max_timestamp={}", received_millis(n))
 }
 
 async fn reported_by_four_sweeps(harness: &Harness) -> Vec<String> {
@@ -454,11 +456,7 @@ async fn bug_a_history_that_was_empty_at_first_is_read_past_the_forward_budget_l
         Route::NativeHistory,
         history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")),
     )
-    .on_matching(
-        Route::NativeHistory,
-        "fingerprint=FpOlder",
-        history_page(&[older.as_str()], None),
-    );
+    .on_matching(Route::NativeHistory, &up_to(2), history_page(&[older.as_str()], None));
     let reported = reported_by_four_sweeps(&harness).await;
     assert!(
         reported.contains(&txid_of(1)),
@@ -488,7 +486,7 @@ async fn bug_a_walk_finished_hours_later_still_rereads_the_lag_it_began_under() 
     )
     .on_matching(
         Route::NativeHistory,
-        "fingerprint=FpOlder",
+        &up_to(102),
         history_page(&[older.as_str(), oldest.as_str()], None),
     )
     .always(Route::NowBlock, head_after(7_200));
@@ -510,14 +508,10 @@ async fn bug_an_empty_page_above_a_known_frontier_does_not_end_an_unfinished_bac
         .on(Route::NativeHistory, newest_page)
         .on_matching(
             Route::NativeHistory,
-            "fingerprint=FpOlder",
+            &up_to(3),
             history_page(&[older.as_str()], Some("FpOldest")),
         )
-        .on_matching(
-            Route::NativeHistory,
-            "fingerprint=FpOldest",
-            history_page(&[oldest.as_str()], None),
-        );
+        .on_matching(Route::NativeHistory, &up_to(2), history_page(&[oldest.as_str()], None));
     let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
     let reported = reported_by_four_sweeps(&harness).await;
@@ -526,6 +520,35 @@ async fn bug_an_empty_page_above_a_known_frontier_does_not_end_an_unfinished_bac
         "one empty answer for an address with recorded history does not write off its older rows: \
          {reported:?}"
     );
+}
+
+#[tokio::test]
+async fn bug_an_answer_without_rows_does_not_end_the_history() {
+    const NO_DATA: &str = r#"{"success":true}"#;
+    let [oldest, older, newer, newest] = [1, 2, 3, 4].map(received);
+    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[newest.as_str()], Some("Fp1")))
+        .on_matching(Route::NativeHistory, &up_to(4), Answer::body(NO_DATA))
+        .on_matching(Route::NativeHistory, &up_to(4), history_page(&[older.as_str()], None));
+    let harness = watching_owner(&fake, config.clone()).await;
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(reported.contains(&txid_of(2)), "below the first page: {reported:?}");
+
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
+    let harness = watching_owner(&fake, config).await;
+    pass(&harness, &FakeEventSink::new()).await;
+    fake.always(Route::NativeHistory, history_page(&[newest.as_str()], Some("Fp1")))
+        .on_matching(Route::NativeHistory, &up_to(4), Answer::body(NO_DATA))
+        .on_matching(
+            Route::NativeHistory,
+            &up_to(4),
+            history_page(&[newer.as_str(), older.as_str(), oldest.as_str()], None),
+        );
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(reported.contains(&txid_of(2)), "between two walks: {reported:?}");
 }
 
 /// On 2026-12-24, keyless `TronGrid` answered most history pages asked for right after another
@@ -564,7 +587,7 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
         .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
     let node =
         RefusesBackToBack { inner: Arc::clone(&fake), has_just_answered: AtomicBool::new(false) };
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let cursors = Arc::new(MemoryCursorStore::new());
     let adapter = TronAdapter::new(
         Arc::new(node),
@@ -581,7 +604,7 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
         .always(Route::NativeHistory, history_page(&[newer.as_str()], Some("FpOlder")))
         .on_matching(
             Route::NativeHistory,
-            "fingerprint=FpOlder",
+            &up_to(3),
             history_page(&[older.as_str(), oldest.as_str()], None),
         );
     let reported = reported_by_four_sweeps(&harness).await;
@@ -597,8 +620,10 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
 #[derive(Debug)]
 struct Indexer {
     inner: Arc<FakeNode>,
-    /// Newest first.
-    rows: Vec<(i64, usize)>,
+    /// The time and size of each, newest first.
+    rows: Mutex<Vec<(i64, usize)>>,
+    /// A fingerprint an earlier edition gave out gets HTTP 400 too.
+    edition: AtomicUsize,
 }
 
 impl Indexer {
@@ -609,7 +634,10 @@ impl Indexer {
             query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
         };
         let number = |text: &str| text.parse::<usize>().expect("a number");
+        let edition = self.edition.load(Ordering::SeqCst);
         let bounds = hex::encode(query.split("&fingerprint").next().unwrap_or_default());
+        let bounds = format!("{edition}{bounds}");
+        let rows = self.rows.lock();
         let start = if let Some(fingerprint) = asked("fingerprint") {
             let (given_for, start) = fingerprint.split_once('_').expect("a fingerprint");
             if given_for != bounds {
@@ -619,10 +647,11 @@ impl Indexer {
         } else {
             let until: i64 =
                 asked("max_timestamp").map_or(i64::MAX, |text| text.parse().expect("a time"));
-            self.rows.iter().take_while(|(time, _)| *time > until).count()
+            rows.iter().take_while(|(time, _)| *time > until).count()
         };
-        let end = self.rows.len().min(start + number(asked("limit").expect("a limit")));
-        let listed = &self.rows[start..end];
+        let row_count = rows.len();
+        let end = row_count.min(start + number(asked("limit").expect("a limit")));
+        let listed = &rows[start..end];
         if listed.iter().map(|(_, bytes)| bytes).sum::<usize>() > Self::MAX_BYTES {
             let max_bytes = Self::MAX_BYTES;
             return Err(NetError::TooLarge { endpoint: endpoint(), max_bytes });
@@ -630,10 +659,11 @@ impl Indexer {
         let rows: Vec<String> = (start..end)
             .zip(listed)
             .map(|(index, (time, _))| {
-                transfer_row(&format!("{index:064x}"), *time, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+                let txid = format!("{:064x}", row_count - index);
+                transfer_row(&txid, *time, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
             })
             .collect();
-        let next = if end < self.rows.len() {
+        let next = if end < row_count {
             format!(r#""fingerprint":"{bounds}_{end}""#)
         } else {
             String::new()
@@ -661,6 +691,62 @@ impl TronNode for Indexer {
     }
 }
 
+async fn over_indexer(
+    rows: Vec<(i64, usize)>,
+    config: TronConfig,
+) -> (Arc<Indexer>, Arc<FakeClock>, TronAdapter) {
+    let indexer = Arc::new(Indexer {
+        inner: quiet_history(&balances_only(TRX_OWNER)),
+        rows: Mutex::new(rows),
+        edition: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::<Indexer>::clone(&indexer),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    )
+    .config(config);
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.expect("the owner is watched");
+    (indexer, clock, adapter)
+}
+
+#[tokio::test]
+async fn bug_a_walk_whose_stored_fingerprint_is_refused_still_reports_every_payment() {
+    const PAID_TOGETHER: usize = 120;
+    let first = vec![(1_786_570_000_000, 1)];
+    // One block fills more than two pages, and only a fingerprint gets past the first.
+    let block = vec![(1_786_580_000_000, 1); PAID_TOGETHER];
+    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    for (has_older_frontier, refused_from) in [(false, 1), (true, 3)] {
+        let whole = [block.clone(), first.clone()].concat();
+        let rows = if has_older_frontier { first.clone() } else { whole.clone() };
+        let (indexer, clock, adapter) = over_indexer(rows, config.clone()).await;
+        let sink = FakeEventSink::new();
+        let mut reported = BTreeSet::new();
+        for sweep in 0..12u8 {
+            if sweep == 1 {
+                indexer.rows.lock().clone_from(&whole);
+            }
+            if sweep == refused_from {
+                indexer.edition.fetch_add(1, Ordering::SeqCst);
+                indexer.rows.lock().insert(0, (1_786_585_000_000, 1));
+            }
+            let deadline = clock.deadline_in(Duration::from_secs(30));
+            adapter.sync(deadline, &sink).await.unwrap();
+            reported.extend(records(&sink.drain()).into_iter().map(|record| record.txid));
+            clock.advance(HISTORY_SWEEP);
+        }
+        assert_eq!(
+            reported.len(),
+            1 + PAID_TOGETHER + 1,
+            "the rows below the cut and the payment that came later, with a frontier below: \
+             {has_older_frontier}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them() {
     let rows: Vec<(i64, usize)> = (0..230i64)
@@ -676,15 +762,7 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
         })
         .collect();
     let row_count = rows.len();
-    let fake = quiet_history(&balances_only(TRX_OWNER));
-    let clock = Arc::new(FakeClock::default());
-    let adapter = TronAdapter::new(
-        Arc::new(Indexer { inner: fake, rows }),
-        Arc::new(MemoryCursorStore::new()),
-        Arc::<FakeClock>::clone(&clock),
-        &[],
-    );
-    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+    let (_, clock, adapter) = over_indexer(rows, TronConfig::default()).await;
 
     let sink = FakeEventSink::new();
     let mut reported = BTreeSet::new();

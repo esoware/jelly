@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bitcoin::{Transaction, Txid};
+use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{FeeRate, is_too_young_to_lag};
 use jelly_electrum::{
     ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
@@ -36,8 +36,6 @@ impl UtxoClient {
         self.call("tip", async |client| Ok(client.tip_height().await?)).await
     }
 
-    /// Needs protocol 1.6. On an older server the call fails unsent and penalizes no
-    /// server.
     pub(super) async fn mempool_info(&self) -> Result<MempoolInfo, UtxoError> {
         self.call("mempool info", async |client| Ok(client.mempool_info().await?)).await
     }
@@ -73,6 +71,18 @@ impl UtxoClient {
                 .collect();
             Original::new(tx, &funding)
                 .map_err(|error| UtxoError::from_server(client.label(), error))
+        })
+        .await
+    }
+
+    /// Whether each script has a history. A server refuses only one that is too long for it.
+    pub(super) async fn used(&self, scripts: &[ScriptBuf]) -> Result<Vec<bool>, UtxoError> {
+        self.call("address history", async |client| {
+            let histories = client.histories(scripts).await?;
+            Ok(histories
+                .into_iter()
+                .map(|history| history.map_or(true, |entries| !entries.is_empty()))
+                .collect())
         })
         .await
     }

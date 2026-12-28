@@ -137,6 +137,7 @@ impl ElectrumClient {
         self.read(async |connection| connection.fee_histogram().await).await
     }
 
+    /// A server below protocol 1.6 states only the least it relays.
     pub async fn mempool_info(&self) -> Result<MempoolInfo, ElectrumError> {
         self.read(async |connection| connection.mempool_info().await).await
     }

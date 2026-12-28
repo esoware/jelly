@@ -28,13 +28,6 @@ pub enum ElectrumError {
     VersionTooOld { endpoint: EndpointLabel, found: ProtocolVersion, minimum: ProtocolVersion },
     #[error("{endpoint}: the server offered protocol {found}, newer than the {maximum} supported")]
     VersionTooNew { endpoint: EndpointLabel, found: ProtocolVersion, maximum: ProtocolVersion },
-    #[error("{endpoint}: {method} needs protocol {since} and the server negotiated {negotiated}")]
-    MethodUnavailable {
-        endpoint: EndpointLabel,
-        method: Method,
-        since: ProtocolVersion,
-        negotiated: ProtocolVersion,
-    },
     /// Boxed hashes keep the error under `clippy::result_large_err`.
     #[error("{endpoint}: serves block {height} as {found}, not {expected}")]
     WrongChain {
@@ -75,7 +68,6 @@ impl ElectrumError {
             | Self::UnreadableVersion { endpoint, .. }
             | Self::VersionTooOld { endpoint, .. }
             | Self::VersionTooNew { endpoint, .. }
-            | Self::MethodUnavailable { endpoint, .. }
             | Self::WrongChain { endpoint, .. }
             | Self::Rejected { endpoint, .. } => Some(endpoint),
         }
@@ -92,17 +84,14 @@ impl ElectrumError {
             | Self::UnreadableVersion { .. }
             | Self::VersionTooOld { .. }
             | Self::VersionTooNew { .. }
-            | Self::MethodUnavailable { .. }
             | Self::WrongChain { .. }
             | Self::Rejected { .. } => FailureKind::Protocol,
         }
     }
 
-    /// [`Self::MethodUnavailable`] fails instead of rotating. Most public servers negotiate
-    /// below the protocol that added the method, so rotating would penalize the whole pool.
     pub const fn outcome(&self) -> Outcome {
         match *self {
-            Self::Rejected { .. } | Self::MethodUnavailable { .. } => Outcome::Fail,
+            Self::Rejected { .. } => Outcome::Fail,
             Self::Net(_)
             | Self::Closed { .. }
             | Self::Timeout { .. }
@@ -132,7 +121,6 @@ impl ElectrumError {
             | Self::UnreadableVersion { .. }
             | Self::VersionTooOld { .. }
             | Self::VersionTooNew { .. }
-            | Self::MethodUnavailable { .. }
             | Self::WrongChain { .. }) => ChainError::rpc(other),
         }
     }

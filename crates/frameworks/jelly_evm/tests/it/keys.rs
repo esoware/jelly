@@ -1,3 +1,4 @@
+use alloy::hex;
 use jelly_core::{
     AddressError, ChainEntry, KeyError, KeyKind, SecretText,
     test_util::{MARKER_PHRASE, assert_redacted, key_material},
@@ -5,10 +6,12 @@ use jelly_core::{
 use jelly_evm::test_util::PAYEE;
 use jelly_keypair::test_util::key_at;
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::common::{ENTRIES, USDT};
+use crate::common::{ENTRIES, NETWORKS, USDT};
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
+const KEYSTORES_JSON: &str = include_str!("../vectors/keystores.json");
 const KEYSTORE_JSON: &str =
     include_str!("../../../../jelly_keypair/tests/vectors/keystore_v3.json");
 
@@ -152,6 +155,21 @@ fn the_invalid_address_vectors_are_refused_on_every_network() {
     }
 }
 
+/// Explorers name the zero address as the sender of every minted token, so it gets copied.
+#[test]
+fn bug_the_zero_address_is_no_recipient_and_the_burn_address_is_one() {
+    let zero = format!("0x{}", "0".repeat(40));
+    let burn = "0x000000000000000000000000000000000000dEaD";
+    for entry in ENTRIES {
+        let chain = entry.spec().chain;
+        for recipient in [zero.clone(), "0".repeat(40), format!("ethereum:{zero}")] {
+            let refused = Err(AddressError::Invalid { chain });
+            assert_eq!(entry.validate_address(&recipient), refused, "{chain}: {recipient}");
+        }
+        assert_eq!(entry.validate_address(burn).unwrap().value(), burn, "{chain}");
+    }
+}
+
 #[test]
 fn valid_addresses_canonicalise_to_themselves_whatever_surrounds_them() {
     for entry in ENTRIES {
@@ -186,6 +204,31 @@ fn payment_uris_yield_the_address_they_pay() {
         })
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn a_payment_request_pays_its_address_only_on_the_network_it_names() {
+    for (entry, params) in ENTRIES.into_iter().zip(NETWORKS) {
+        let (chain, id) = (params.chain, params.chain_id);
+        assert_eq!(entry.spec().chain, chain);
+        for uri in [
+            format!("ethereum:{}", PAYEE.to_lowercase()),
+            format!("ethereum:pay-{PAYEE}@{id}?value=1e18"),
+            format!("ethereum:{PAYEE}@{id:#x}"),
+        ] {
+            let address = entry.validate_address(&uri).unwrap();
+            assert_eq!(address.value(), PAYEE, "{uri}");
+            assert_eq!(address.chain(), chain, "{uri}");
+        }
+        for other in NETWORKS.into_iter().filter(|other| other.chain != chain) {
+            assert_eq!(
+                entry.validate_address(&format!("ethereum:{PAYEE}@{}", other.chain_id)),
+                Err(AddressError::WrongNetwork { chain }),
+                "{:?}",
+                other.chain
+            );
+        }
+    }
 }
 
 #[test]
@@ -230,6 +273,44 @@ fn a_keystore_imports_the_documented_key_and_address() {
             assert_eq!(entry.address(&imported.material, None).unwrap(), want.value());
         }
         assert_eq!(BSC.export_key(&imported.material).unwrap().as_str(), suite.secret);
+    }
+}
+
+/// The web3j password would read differently if it were normalized or cut at its zero byte.
+#[test]
+fn keystores_other_wallets_wrote_import_with_the_exact_bytes_of_their_password() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct File {
+        name: String,
+        password_hex: String,
+        secret: String,
+        document: Value,
+    }
+    #[derive(Deserialize)]
+    struct Files {
+        files: Vec<File>,
+    }
+    let Files { files } = serde_json::from_str(KEYSTORES_JSON).expect("the keystores are json");
+    assert_eq!(files.len(), 2);
+    for file in files {
+        let password = hex::decode(&file.password_hex).expect("hex");
+        let password = SecretText::new(String::from_utf8(password).expect("a utf-8 password"));
+        let document = file.document.to_string();
+        let imported = ETHEREUM.import_key(&document, Some(&password)).expect(&file.name);
+        assert_eq!(
+            ETHEREUM.export_key(&imported.material).unwrap().as_str(),
+            file.secret,
+            "{}",
+            file.name
+        );
+        let owner = file.document["address"].as_str().expect("a named owner");
+        assert_eq!(
+            ETHEREUM.address(&imported.material, None).unwrap().to_lowercase(),
+            format!("0x{owner}"),
+            "{}",
+            file.name
+        );
     }
 }
 

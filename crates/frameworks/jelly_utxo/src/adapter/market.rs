@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use jelly_core::{Clock, FeeLevel, FeeRate, FeeSelection};
-use jelly_electrum::EstimationMode;
+use jelly_core::{Clock, Deadline, FeeLevel, FeeRate, FeeSelection};
+use jelly_electrum::{EstimationMode, MempoolInfo};
 use tokio::sync::Mutex;
 
 use crate::adapter::client::UtxoClient;
@@ -12,7 +13,16 @@ use crate::params::{Auction, BumpMethod, FeeMarket, UtxoParams};
 
 const TARGET: &str = "jelly::utxo::fee";
 
-const FEE_CACHE_TTL_MILLIS: u64 = 30_000;
+const FEE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Shorter, so a send built once the network is back isn't priced without it.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// A block's time on Bitcoin, which is about as long as a rate stays useful.
+const OUTAGE_LIMIT: Duration = Duration::from_secs(600);
+
+/// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
+const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FeeContext {
@@ -24,6 +34,8 @@ pub(super) struct FeeContext {
     /// Includes any higher incremental relay fee the node reported, since a replacement
     /// has to clear what the node charges.
     pub(super) incremental_relay_fee: FeeRate,
+    /// False when no fee source answered. The levels are then only the floor.
+    pub(super) is_market_read: bool,
 }
 
 impl FeeContext {
@@ -37,7 +49,13 @@ impl FeeContext {
         let slow = slow_market.max(params.min_tx_fee);
         let normal = normal_market.max(slow);
         let fast = fast_market.max(normal);
-        Self { levels: [slow, normal, fast], slow_market, relay_floor, incremental_relay_fee }
+        Self {
+            levels: [slow, normal, fast],
+            slow_market,
+            relay_floor,
+            incremental_relay_fee,
+            is_market_read: true,
+        }
     }
 
     pub(super) const fn level(&self, level: FeeLevel) -> FeeRate {
@@ -75,14 +93,29 @@ impl FeeContext {
     }
 }
 
+async fn stated_floors(params: &UtxoParams, client: &UtxoClient) -> Option<MempoolInfo> {
+    let chain = params.chain.as_str();
+    client
+        .mempool_info()
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(target: TARGET, chain, %error, "no relay floor from the server");
+        })
+        .ok()
+}
+
 /// The table's rate is the market too, so a custom rate is judged slow against what
 /// the reference wallet pays.
-fn flat(params: &UtxoParams) -> FeeContext {
+async fn flat(params: &UtxoParams, client: &UtxoClient) -> FeeContext {
+    let stated = stated_floors(params, client).await;
+    let limit = params.max_stated_floor;
+    // Dogecoin's increment is a tenth of its relay fee, so the relay fee never stands in for it.
+    let increment = stated.and_then(|info| info.incremental_relay_fee);
     FeeContext::settle(
         params,
         [params.min_tx_fee; 3],
-        params.min_relay_fee,
-        params.incremental_relay_fee,
+        params.relay_floor(stated.and_then(MempoolInfo::relay_floor), limit),
+        params.incremental_relay_floor(increment, limit),
     )
 }
 
@@ -93,33 +126,33 @@ async fn bid(
     fee_api: Option<&dyn FeeApi>,
 ) -> FeeContext {
     let chain = params.chain.as_str();
-    let observed = match client.mempool_info().await {
-        Ok(info) => Some(info),
-        Err(error) => {
-            tracing::debug!(target: TARGET, chain, %error, "no relay floor from the server");
-            None
-        }
-    };
-    let recommended = match fee_api {
-        None => None,
-        Some(api) => match api.recommended().await {
-            Ok(fees) => Some(fees),
-            Err(error) => {
+    let recommendation = async {
+        fee_api?
+            .recommended()
+            .await
+            .inspect_err(|error| {
                 tracing::debug!(target: TARGET, chain, %error, "the fee service didn't answer");
-                None
-            }
-        },
+            })
+            .ok()
     };
+    let (observed, recommended) = tokio::join!(stated_floors(params, client), recommendation);
 
-    // A send goes to this server, so when it answers without a floor, the compiled
-    // minimum beats the fee service's view of another node.
-    let floor = observed
-        .map(|info| info.relay_floor().unwrap_or(FeeRate::ZERO))
-        .or_else(|| recommended?.minimum);
-    let relay_floor = params.relay_floor(floor);
-    let incremental_relay_fee =
-        params.incremental_relay_floor(observed.and_then(|info| info.incremental_relay_fee));
+    // No real floor is above what the market pays.
+    let limit = recommended.map_or(params.max_stated_floor, |fees| {
+        let highest = fees.minimum.map_or(fees.fastest, |minimum| minimum.max(fees.fastest));
+        highest.min(MAX_MARKET_RATE).max(params.min_tx_fee)
+    });
+    let mut floor = observed.and_then(MempoolInfo::relay_floor);
+    // An old server doesn't say what a full mempool charges, so the fee service's node does.
+    if observed.is_none_or(|info| info.mempool_min_fee.is_none()) {
+        floor = floor.max(recommended.and_then(|fees| fees.minimum));
+    }
+    let relay_floor = params.relay_floor(floor, limit);
+    // Core has always used one default for both, and an old server states only the first.
+    let increment = observed.and_then(|info| info.incremental_relay_fee.or(info.min_relay_tx_fee));
+    let incremental_relay_fee = params.incremental_relay_floor(increment, limit);
     let settle = |market: [FeeRate; 3]| {
+        let market = market.map(|rate| rate.min(MAX_MARKET_RATE));
         FeeContext::settle(params, market, relay_floor, incremental_relay_fee)
     };
 
@@ -129,7 +162,7 @@ async fn bid(
 
     // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
     // wallet picks the mode the same way.
-    let mode = if params.bump_method == Some(BumpMethod::Replace) {
+    let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
         EstimationMode::Economical
     } else {
         EstimationMode::Conservative
@@ -153,6 +186,7 @@ async fn bid(
     }
 
     match client.fee_histogram().await {
+        Ok(buckets) if buckets.is_empty() => return settle([relay_floor; 3]),
         Ok(buckets) => {
             let read = auction
                 .target_blocks
@@ -160,14 +194,14 @@ async fn bid(
             if let [Some(slow), Some(normal), Some(fast)] = read {
                 return settle([slow, normal, fast]);
             }
-            tracing::debug!(target: TARGET, chain, "the mempool histogram is empty");
+            tracing::debug!(target: TARGET, chain, "the mempool histogram is out of order");
         }
         Err(error) => {
             tracing::debug!(target: TARGET, chain, %error, "no histogram from the server");
         }
     }
 
-    settle([relay_floor; 3])
+    FeeContext { is_market_read: false, ..settle([relay_floor; 3]) }
 }
 
 #[derive(Debug)]
@@ -178,7 +212,8 @@ pub(super) struct FeeCache {
 
 #[derive(Debug, Clone, Copy)]
 struct Reading {
-    at_elapsed_millis: u64,
+    expires: Deadline,
+    kept_until: Deadline,
     context: FeeContext,
 }
 
@@ -194,10 +229,9 @@ impl FeeCache {
         client: &UtxoClient,
         clock: &dyn Clock,
     ) -> FeeContext {
-        let now_millis = clock.elapsed_millis();
         let mut held = self.held.lock().await;
         if let Some(reading) = *held
-            && now_millis.saturating_sub(reading.at_elapsed_millis) < FEE_CACHE_TTL_MILLIS
+            && !reading.expires.is_expired(clock)
         {
             return reading.context;
         }
@@ -205,9 +239,23 @@ impl FeeCache {
             FeeMarket::Auction(auction) => {
                 bid(params, &auction, client, self.fee_api.as_deref()).await
             }
-            FeeMarket::Flat => flat(params),
+            FeeMarket::Flat => flat(params, client).await,
         };
-        *held = Some(Reading { at_elapsed_millis: now_millis, context: fresh });
-        fresh
+        let reading = match *held {
+            _ if fresh.is_market_read => Reading {
+                expires: clock.deadline_in(FEE_CACHE_TTL),
+                kept_until: clock.deadline_in(OUTAGE_LIMIT),
+                context: fresh,
+            },
+            Some(last) if last.context.is_market_read && !last.kept_until.is_expired(clock) => {
+                Reading { expires: clock.deadline_in(RETRY_AFTER), ..last }
+            }
+            _ => {
+                let retry = clock.deadline_in(RETRY_AFTER);
+                Reading { expires: retry, kept_until: retry, context: fresh }
+            }
+        };
+        *held = Some(reading);
+        reading.context
     }
 }

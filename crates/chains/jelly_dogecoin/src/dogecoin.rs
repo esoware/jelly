@@ -44,6 +44,7 @@ pub const SPEC: ChainSpec = ChainSpec {
 
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[],
     segwit_hrp: None,
     base58: Base58Versions { p2pkh: 0x1e, p2sh: 0x16, superseded_p2sh: None },
 };
@@ -70,6 +71,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     dust: DustRule::Fixed(Amount::from_base_units(1_000_000)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25_000),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
+    max_stated_floor: FeeRate::from_sat_per_kwu(1_250_000),
     // `MAX_MONEY` bounds one transaction's outputs. Dogecoin has no supply cap.
     max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250_000),
@@ -78,7 +80,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     fee_market: FeeMarket::Flat,
     // Dogecoin Core 1.14 relays BIP-125 replacements by default.
     should_signal_replacement: true,
-    bump_method: Some(BumpMethod::Replace),
+    // Dogecoin Core's `WALLET_INCREMENTAL_RELAY_FEE`, ten times what its node asks for.
+    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(25_000) }),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,
@@ -88,7 +91,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 240,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
     // Dogecoin Core's `-maxtxfee` default of 100 DOGE.
     fee_ceiling: Amount::from_base_units(10_000_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250_000),
@@ -98,7 +100,9 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
     // Without segwit, Electrum never wrote a script type into this byte.
-    wif: WifFormat { version: 0x9e, has_script_offsets: false, name: "Dogecoin WIF key" },
+    wif: WifFormat { version: 0x9e, has_script_versions: false, name: "Dogecoin WIF key" },
+    // `dgub`.
+    xpub_version: [0x02, 0xfa, 0xca, 0xfd],
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };

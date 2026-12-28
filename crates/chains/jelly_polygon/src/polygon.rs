@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Polygon,
     // Milestones finalize a block within about five seconds.
     settled_confirmations: 5,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(22_000_000_000_000_000_000),
@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 137,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK and WETH
     // are the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
     tokens: &[
@@ -41,12 +42,15 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 40,
     // Bor refuses a tip under 25 gwei on mainnet.
     min_priority_fee_wei: 25_000_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 1_000_000_000_000,
+    new_slot_gas: 20_000,
     // Bor doubles the cap of EIP-7825.
     max_tx_gas: Some(33_554_432),
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,
+    reads_balances_at_tip: false,
+    max_rescan_blocks: None,
     // Every shipped endpoint that serves logs accepts this width.
     log_window_blocks: 10_000,
     // Bor logs native transfers from genesis.

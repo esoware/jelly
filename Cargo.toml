@@ -138,10 +138,7 @@ zcash_protocol    = { version = "=0.12.0", default-features = false, features = 
 zcash_transparent = { version = "=0.13.0", default-features = false, features = ["std"] }
 zcash_script      = { version = "=0.7.0", default-features = false }
 
-prost       = "0.14.4"
-prost-types = "0.14.4"
-prost-build = "0.14.4"
-protox      = "0.9.1"
+prost = "0.14.4"
 
 # monero-simple-request-rpc stays out because its HTTPS client trusts the platform root store.
 monero-wallet     = "=0.2.0"

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
     WalletEvent,
 };
 
@@ -11,7 +11,7 @@ use crate::config::{CHAIN, TRX, TronConfig};
 use crate::error::TronError;
 use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
-use crate::rpc::{BlockRef, Head};
+use crate::rpc::{BlockRef, ContractResult, Head};
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::walk;
@@ -35,7 +35,8 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TronError> {
-    let head = inputs.client.now_block().await?;
+    let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+    let head = inputs.client.newest_head(now_millis).await?;
     let tip = head.block;
     gates.retain(|address_id, _| watched.iter().any(|entry| entry.address_id == *address_id));
     if watched.is_empty() {
@@ -54,7 +55,7 @@ pub(crate) async fn run(
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        let balances = balances(inputs, entry, deadline, events).await;
+        let balances = balances(inputs, entry, &head, deadline, events).await;
         if deadline.is_expired(inputs.clock) {
             break;
         }
@@ -75,10 +76,11 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> Chai
 async fn balances(
     inputs: &PassInputs<'_>,
     entry: &Watched,
+    head: &Head,
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Vec<(AssetId, Amount)> {
-    let trx_balance = match inputs.client.account(&entry.address).await {
+    let trx_balance = match inputs.client.account(&entry.address, head).await {
         Ok(account) => Amount::from(account.balance_sun()),
         Err(error) => {
             tracing::warn!(
@@ -96,7 +98,7 @@ async fn balances(
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        match inputs.client.token_balance(&entry.body, token).await {
+        match inputs.client.token_balance(&entry.body, token, head).await {
             Ok(balance) => {
                 emit_balance(events, entry.address_id, AssetId::Token(token), balance);
                 balances.push((AssetId::Token(token), balance));
@@ -166,15 +168,33 @@ async fn follow_up_send(
     }
     let mined_millis = entry.expiration_millis;
     let has_expired = pending::has_expired(&tip, mined_millis);
+    // The head comes from one endpoint, which can make up its time.
+    let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+    let is_past_clock = now_millis.is_some_and(|now| now >= mined_millis);
     // Bytes that can't be read can't be told dead either.
     let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
     // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
     // fork can put it there.
-    let is_over = has_expired && tip.has_settled(last_height);
+    let is_over = has_expired && is_past_clock && tip.has_settled(last_height);
     let receipt = if is_over {
         inputs.client.receipt_everywhere(&entry.txid, mined_millis, head).await?
     } else {
         inputs.client.receipt(&entry.txid, Some(mined_millis), head).await?
+    };
+    let is_call = entry.is_call();
+    let has_failed =
+        receipt.row.height().is_some() && receipt.row.outcome(is_call) == TxOutcome::Failed;
+    let receipt = if has_failed {
+        // A user told that a payment failed pays again, so it takes a second endpoint to say so.
+        let first = &receipt.endpoint;
+        let second =
+            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await?;
+        if second.row.height().is_none() {
+            return Ok(FollowedUp::Waiting);
+        }
+        second
+    } else {
+        receipt
     };
     let is_missing = receipt.row.height().is_none() && receipt.is_conclusive;
     let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
@@ -184,14 +204,14 @@ async fn follow_up_send(
     let is_held = !is_missing
         || !is_over
         || inputs.client.holds_transaction(&entry.txid, mined_millis, head).await?;
-    match pending::verdict(&receipt.row, is_held, &tip) {
+    match pending::verdict(&receipt.row, is_call, is_held, &tip) {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
-            if !landed.result.is_success() {
+            if landed.outcome == TxOutcome::Failed {
                 tracing::info!(
                     target: TARGET,
                     txid = %entry.txid,
-                    reason = landed.result.as_str(),
+                    reason = receipt.row.result().map(ContractResult::as_str),
                     "a transaction this wallet sent landed and failed"
                 );
             }
@@ -246,7 +266,7 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
             txid = %entry.txid,
             "resent a transaction that has not landed yet"
         ),
-        Ok(BroadcastReply::Refused(rejection)) => tracing::debug!(
+        Ok(BroadcastReply::Refused { rejection, .. }) => tracing::debug!(
             target: TARGET,
             txid = %entry.txid,
             kind = rejection.kind.as_str(),

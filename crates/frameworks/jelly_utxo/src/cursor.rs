@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, Txid};
 use jelly_core::{Amount, TxDirection};
-use jelly_electrum::{Confirmation, HistoryDigest, HistoryEntry};
+use jelly_electrum::{HistoryDigest, HistoryEntry};
 
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64};
@@ -111,7 +111,7 @@ impl SyncCursor {
                     has_tokens: coin.has_tokens(),
                 })
                 .collect(),
-            seen: history.iter().map(|item| (item.txid, item.confirmation.height())).collect(),
+            seen: history.iter().map(|item| (item.txid, item.height)).collect(),
             pending,
             shared: BTreeSet::new(),
         }
@@ -183,14 +183,9 @@ impl SyncCursor {
     }
 
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {
-        let confirmation = |height: Option<u32>| {
-            height.map_or(Confirmation::Mempool { has_unconfirmed_parents: false }, |height| {
-                Confirmation::Confirmed { height }
-            })
-        };
         self.seen
             .iter()
-            .map(|(txid, height)| HistoryEntry { txid: *txid, confirmation: confirmation(*height) })
+            .map(|(txid, height)| HistoryEntry { txid: *txid, height: *height })
             .collect()
     }
 
@@ -423,8 +418,8 @@ mod tests {
     use crate::fixtures::{BITCOIN, LITECOIN, confirmed, incoming, unconfirmed};
     use crate::test_util::{TIP, fixture_txid, test_key, units};
 
-    fn entry(seed: usize, confirmation: Confirmation) -> HistoryEntry {
-        HistoryEntry { txid: fixture_txid(seed), confirmation }
+    fn entry(seed: usize, height: Option<u32>) -> HistoryEntry {
+        HistoryEntry { txid: fixture_txid(seed), height }
     }
 
     #[test]
@@ -435,10 +430,7 @@ mod tests {
             unconfirmed(&ours, 4, 7_890),
             incoming(&ours, 5, 1_000),
         ];
-        let history = [
-            entry(3, Confirmation::Confirmed { height: TIP - 5 }),
-            entry(4, Confirmation::Mempool { has_unconfirmed_parents: true }),
-        ];
+        let history = [entry(3, Some(TIP - 5)), entry(4, None)];
         let digest = HistoryDigest::from_bytes([9u8; 32]);
         let pending = vec![CursorPending {
             txid: fixture_txid(4),
@@ -522,10 +514,7 @@ mod tests {
             Some(TIP - 5),
             Origin::Own,
         );
-        let history = [
-            entry(3, Confirmation::Confirmed { height: TIP - 5 }),
-            entry(4, Confirmation::Mempool { has_unconfirmed_parents: false }),
-        ];
+        let history = [entry(3, Some(TIP - 5)), entry(4, None)];
         let pending = CursorPending {
             txid: fixture_txid(4),
             direction: TxDirection::Outgoing,
@@ -544,7 +533,7 @@ mod tests {
     #[test]
     fn only_a_listed_transaction_whose_other_addresses_changed_is_read_again() {
         let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
-        let mined = |seed| entry(seed, Confirmation::Confirmed { height: TIP });
+        let mined = |seed| entry(seed, Some(TIP));
         let history = [3, 4, 5].map(mined);
         let coins = [confirmed(&ours, 3, 1_000), confirmed(&ours, 4, 2_000)];
         let pending = [4, 6].map(|seed| CursorPending {

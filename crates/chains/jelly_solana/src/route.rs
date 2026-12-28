@@ -2,7 +2,7 @@ use jelly_core::AssetId;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_instruction::Instruction;
-use solana_message::{VersionedMessage, v0};
+use solana_message::{Message, VersionedMessage};
 use solana_pubkey::Pubkey;
 use solana_system_interface::instruction as system_instruction;
 use spl_associated_token_account_interface::instruction::create_associated_token_account_idempotent;
@@ -151,9 +151,8 @@ impl Route {
         blockhash: Hash,
     ) -> VersionedMessage {
         let instructions = self.instructions(amount, units, micro_lamports_per_unit);
-        let message = v0::Message::try_compile(&self.payer, &instructions, &[], blockhash)
-            .expect("a transfer names a handful of accounts and no lookup tables");
-        VersionedMessage::V0(message)
+        let message = Message::new_with_blockhash(&instructions, Some(&self.payer), &blockhash);
+        VersionedMessage::Legacy(message)
     }
 }
 
@@ -249,7 +248,6 @@ mod tests {
             assert_eq!(transfer.accounts[2].pubkey, token.account_of(&PEER));
             assert_eq!(instructions.len(), if has_destination { 3 } else { 4 });
             let message = route.compile(2_500_000, units(80_000), 0, Hash::default());
-            let VersionedMessage::V0(message) = message else { panic!("a v0 message") };
             let decoded = program::decode_message(&message);
             let last = decoded.last().unwrap();
             assert_eq!(last.program, "Token-2022");

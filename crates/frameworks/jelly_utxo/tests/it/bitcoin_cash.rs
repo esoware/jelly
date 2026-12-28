@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bitcoin::{ScriptBuf, Transaction};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeRate, FeeSelection, ScriptKind,
-    TxDirection, TxWarningKind, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeRate, FeeSelection,
+    ScriptKind, TxDirection, TxWarningKind, WalletEvent,
     test_util::{MemoryCursorStore, TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
@@ -87,12 +87,24 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     assert_eq!(decoded.tx.input.len(), 1);
     assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
     assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(units(FUNDING_SAT)));
+    assert_eq!(unsigned.preview.warnings, [], "nearly every holder has a little on token coins");
+    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
 
     let error = harness
         .adapter
         .build_tx(&harness.request(theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} of the balance is on coins that also hold tokens. Jelly never spends them, since \
+             that would destroy the tokens.",
+            ChainId::BitcoinCash.format_amount(units(TOKEN_DUST_SAT))
+        )
+    );
+    let more = harness.request(theirs.address(), FUNDING_SAT * 2, "1");
+    let error = harness.adapter.build_tx(&more).await.expect_err("not even both cover it");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
@@ -196,7 +208,7 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
         .build_tx(&holding.harness.request(holding.theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+    assert!(error.to_string().contains("coins that also hold tokens"), "{error}");
 }
 
 #[tokio::test]
@@ -235,6 +247,12 @@ async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
             is_warned,
             "{recipient}: {:?}",
             unsigned.preview.warnings
+        );
+        assert!(
+            unsigned.preview.details.iter().any(|detail| detail.label == "Output 0"
+                && detail.value == format!("0.001 BCH to {recipient}")),
+            "one recipient spelled two ways: {:?}",
+            unsigned.preview.details
         );
         let expected = BITCOIN_CASH.script_pubkey(recipient).unwrap();
         let payload = payload(&unsigned);
@@ -285,7 +303,7 @@ async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
 }
 
 #[tokio::test]
-async fn the_normal_level_pays_the_floor_without_asking_anyone() {
+async fn the_normal_level_pays_the_floor_without_asking_for_a_price() {
     let api =
         Arc::new(FakeFeeApi::answering(every_level_at(FeeRate::from_sat_per_kwu(25_000), None)));
     let (harness, wallet) = synced(
@@ -313,7 +331,7 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
     assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: "1".to_owned() }));
     let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
     assert_eq!(levels, [FeeLevel::Normal], "a flat market offers only the normal level");
-    for method in [Method::MempoolInfo, Method::EstimateFee, Method::FeeHistogram] {
+    for method in [Method::EstimateFee, Method::FeeHistogram] {
         assert_eq!(harness.calls(method), 0, "{method}");
     }
     assert_eq!(api.calls(), 0);

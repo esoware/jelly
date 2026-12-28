@@ -19,8 +19,8 @@ use tokio::time::sleep;
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
-    balances_only, base, body_of, fixture, funded, history_page, key_material, pass, quiet_history,
-    ready, request, sender, transfer_row, watched, watching_owner,
+    balances_only, base, body_of, clock_at_head, fixture, funded, history_page, key_material, pass,
+    quiet_history, ready, request, sender, transfer_row, watched, watching_owner,
 };
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     let row = transfer_row(&unread, 1_786_500_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
     fake.on_matching(
         Route::NativeHistory,
-        "fingerprint=2NativePageOne",
+        "max_timestamp=1786514976000",
         history_page(&[row.as_str()], None),
     );
     let third = FakeEventSink::new();
@@ -403,7 +403,7 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
         .on(Route::NativeHistory, Answer::body(fixture!("native_page2")))
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let cursors = Arc::new(MemoryCursorStore::new());
     let slow = Arc::new(SlowNode {
         inner: fake,
@@ -443,7 +443,7 @@ async fn token_balances_stop_at_the_deadline_and_the_next_pass_starts_one_addres
         TRX_OWNER,
         account(TRX_OWNER, 5),
     );
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let slow = Arc::new(SlowNode {
         inner: Arc::clone(&fake),
         clock: Arc::clone(&clock),
@@ -533,7 +533,7 @@ async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
     assert!(pass(&harness, &sink).await.is_history_complete);
 
     let reported = records(&sink.drain());
-    assert_eq!(reported.len(), 2, "one from each page: {reported:?}");
+    assert_eq!(reported.len(), 3, "the first page is read again by its time: {reported:?}");
     for record in reported {
         assert_eq!((record.direction, record.amount.base_units()), (TxDirection::Outgoing, 100));
         assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
@@ -630,7 +630,7 @@ async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, history_page(&page, None))
         .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85200000}"#));
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let slow = Arc::new(SlowNode {
         inner: fake,
         clock: Arc::clone(&clock),
