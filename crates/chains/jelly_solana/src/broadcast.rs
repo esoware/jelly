@@ -1,7 +1,7 @@
 use jelly_core::{EndpointLabel, Rejection, RejectionKind, RetryPolicy, wire_enum};
 
 use crate::client::SolanaClient;
-use crate::error::{PREFLIGHT_FAILED, SIGNATURE_VERIFY_FAILED, SolanaError};
+use crate::error::{INVALID_PARAMS, PREFLIGHT_FAILED, SIGNATURE_VERIFY_FAILED, SolanaError};
 use crate::method::Method;
 use crate::rpc::{Envelope, Preflight, TransactionFailure};
 
@@ -135,14 +135,17 @@ pub enum BroadcastReply {
 
 impl BroadcastReply {
     /// Public for a scripted [`crate::SolanaNode`]. Some gateways strip `data`, so the
-    /// preflight codes also mark a refusal.
+    /// preflight codes also mark a refusal. Agave forwards nothing it answers with one of these.
     pub fn read(endpoint: &EndpointLabel, body: &str) -> Result<Self, SolanaError> {
         const METHOD: Method = Method::SendTransaction;
         let envelope: Envelope<'_> = serde_json::from_str(body)
             .map_err(|source| SolanaError::unreadable(endpoint, METHOD, &source))?;
         if let Some(failure) = envelope.error {
             let is_refused = failure.data.as_ref().is_some_and(|data| data.err.is_some())
-                || matches!(failure.code, PREFLIGHT_FAILED | SIGNATURE_VERIFY_FAILED);
+                || matches!(
+                    failure.code,
+                    PREFLIGHT_FAILED | SIGNATURE_VERIFY_FAILED | INVALID_PARAMS
+                );
             if is_refused {
                 return Ok(Self::Refused(classify_preflight(
                     &failure.message,

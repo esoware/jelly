@@ -96,17 +96,22 @@ fn token_details(plan: &Plan) -> Vec<TxDetail> {
 }
 
 fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
-    let mut details = Vec::new();
-    if let VersionedMessage::V0(message) = payload.message() {
-        details.push(TxDetail::new("Message version", "v0"));
-        details.push(TxDetail::new("Account keys", message.account_keys.len().to_string()));
-        details.extend(program::decode_message(message).into_iter().map(|decoded| {
-            TxDetail::new(
-                format!("Instruction {}", decoded.index),
-                format!("{}: {}", decoded.program, decoded.summary),
-            )
-        }));
-    }
+    let message = payload.message();
+    let version = match message {
+        VersionedMessage::Legacy(_) => "legacy",
+        VersionedMessage::V0(_) => "v0",
+        VersionedMessage::V1(_) => "v1",
+    };
+    let mut details = vec![
+        TxDetail::new("Message version", version),
+        TxDetail::new("Account keys", message.static_account_keys().len().to_string()),
+    ];
+    details.extend(program::decode_message(message).into_iter().map(|decoded| {
+        TxDetail::new(
+            format!("Instruction {}", decoded.index),
+            format!("{}: {}", decoded.program, decoded.summary),
+        )
+    }));
     details.push(TxDetail::new(
         "Serialized size",
         format!("{} bytes", sign::signed_size(payload.message_bytes().len())),

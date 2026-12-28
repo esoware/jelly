@@ -25,7 +25,6 @@ use jelly_solana::{
 use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 
@@ -849,31 +848,25 @@ pub(crate) fn wire(signed: &SignedTx) -> VersionedTransaction {
 }
 
 pub(crate) fn instructions(transaction: &VersionedTransaction) -> Vec<(String, String)> {
-    let message = v0_of(transaction);
-    message
-        .instructions
+    let keys = transaction.message.static_account_keys();
+    transaction
+        .message
+        .instructions()
         .iter()
         .map(|instruction| {
-            let program = message.account_keys[usize::from(instruction.program_id_index)];
+            let program = keys[usize::from(instruction.program_id_index)];
             (program.to_string(), hex::encode(&instruction.data))
         })
         .collect()
 }
 
 pub(crate) fn accounts_of(transaction: &VersionedTransaction, index: usize) -> Vec<String> {
-    let message = v0_of(transaction);
-    message.instructions[index]
+    let keys = transaction.message.static_account_keys();
+    transaction.message.instructions()[index]
         .accounts
         .iter()
-        .map(|at| message.account_keys[usize::from(*at)].to_string())
+        .map(|at| keys[usize::from(*at)].to_string())
         .collect()
-}
-
-pub(crate) fn v0_of(transaction: &VersionedTransaction) -> &v0::Message {
-    let VersionedMessage::V0(message) = &transaction.message else {
-        panic!("the adapter builds v0 messages");
-    };
-    message
 }
 
 pub(crate) fn vector(path: &[&str]) -> String {

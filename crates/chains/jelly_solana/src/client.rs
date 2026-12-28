@@ -560,7 +560,7 @@ fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {
 mod tests {
     use solana_compute_budget_interface::ComputeBudgetInstruction;
     use solana_hash::Hash;
-    use solana_message::v0;
+    use solana_message::Message;
 
     use super::*;
     use crate::fixtures::OWNER;
@@ -568,9 +568,8 @@ mod tests {
     #[test]
     fn a_simulation_payload_carries_one_placeholder_signature() {
         let instruction = ComputeBudgetInstruction::set_compute_unit_limit(1_000);
-        let compiled = v0::Message::try_compile(&OWNER, &[instruction], &[], Hash::default())
-            .expect("it compiles");
-        let message = VersionedMessage::V0(compiled);
+        let compiled = Message::new_with_blockhash(&[instruction], Some(&OWNER), &Hash::default());
+        let message = VersionedMessage::Legacy(compiled);
         let bytes = unsigned_wire(&message);
         // One signature in a shortvec, then the message.
         assert_eq!(bytes[0], 1);

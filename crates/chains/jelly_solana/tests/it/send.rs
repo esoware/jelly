@@ -34,8 +34,7 @@ mod native_transfers {
         );
 
         let transaction = signed(&harness, &request(PEER, native(), 1_000_000)).await;
-        let message = common::v0_of(&transaction);
-        assert_eq!(message.account_keys[0].to_string(), OWNER);
+        assert_eq!(transaction.message.static_account_keys()[0].to_string(), OWNER);
         assert_eq!(transaction.signatures.len(), 1);
     }
 

@@ -135,6 +135,18 @@ async fn a_preflight_refusal_keeps_its_log_line_and_is_not_followed() {
     }
 }
 
+/// As Agave refuses a message version it no longer takes, before it forwards anything.
+#[tokio::test]
+async fn bug_a_send_refused_as_invalid_params_is_refused_and_not_followed() {
+    let harness = Harness::priced().await;
+    let message = "invalid transaction: Transaction version is unsupported";
+    harness.node.always(Method::SendTransaction, Answer::refused(-32602, message));
+    let error = deliver(&harness).await.expect_err("a refusal");
+    let expected = (RejectionKind::Unclassified, RetryPolicy::DidNotLand);
+    assert_eq!(rejection(&error), Some(expected), "{error}");
+    assert_eq!(harness.adapter.in_flight(), 0, "nothing was forwarded");
+}
+
 #[tokio::test]
 async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
     let harness = Harness::priced().await;
