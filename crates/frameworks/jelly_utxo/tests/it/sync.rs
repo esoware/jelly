@@ -1783,3 +1783,123 @@ async fn bug_a_coin_one_server_left_out_counts_again_after_a_restart() {
     assert_eq!(restarted.calls(Method::ListUnspent), 0, "once a session is enough");
     assert_eq!(restarted.calls(Method::GetTransaction), 0);
 }
+
+/// What a server that lost part of its index, or lies, says about a payment a hundred blocks deep.
+fn taken_back(wallet: &Wallet) -> [Ledger; 2] {
+    let funded = || Ledger::new().known(&wallet.funding);
+    [funded(), funded().mempool(&wallet.payment).unconfirmed(&wallet.payment, 0, FUNDING_SAT)]
+}
+
+#[tokio::test]
+async fn bug_one_server_never_takes_back_a_payment_that_was_long_settled() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    for lie in taken_back(&wallet) {
+        let harness = Harness::new(Setup { other_servers: 1, ..Setup::on(&BITCOIN) });
+        for chain in harness.servers() {
+            wallet.ledger().serve_on(chain);
+        }
+        harness.watch(&[wallet.address()]).await.unwrap();
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        lie.serve_on(&harness.chain);
+        for asked_first in [0, 1] {
+            forget_calls_everywhere(&harness);
+            assert!(harness.sync().await.unwrap().is_history_complete);
+            assert_eq!(servers_asked(&harness, Method::GetHistory).first(), Some(&asked_first));
+            let emitted = harness.drain();
+            assert_eq!(sightings(&emitted, &wallet.payment), (Vec::new(), 0));
+            let balance = balances(&emitted).last().map(|(_, _, balance)| *balance);
+            assert_eq!(balance, Some(units(FUNDING_SAT)));
+        }
+        let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+        wallet.ledger().serve(&restarted);
+        restarted.watch(&[wallet.address()]).await.unwrap();
+        restarted.sync().await.unwrap();
+        assert!(restarted.records().is_empty(), "the stored height is still the right one");
+    }
+}
+
+#[tokio::test]
+async fn a_deep_reorg_counts_once_every_server_asked_agrees_on_it() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    for lie in taken_back(&wallet) {
+        // The last is a pool whose other server never answers.
+        for (other_servers, is_reachable) in [(0, true), (1, true), (5, true), (1, false)] {
+            let harness = Harness::new(Setup { other_servers, ..Setup::on(&BITCOIN) });
+            for chain in harness.servers() {
+                wallet.ledger().serve_on(chain);
+            }
+            harness.watch(&[wallet.address()]).await.unwrap();
+            harness.sync().await.unwrap();
+            harness.drain();
+
+            for chain in harness.servers() {
+                lie.serve_on(chain);
+            }
+            if !is_reachable {
+                harness.others[0].server.always(Method::ServerVersion, Answer::HangUp);
+            }
+            let progress = harness.sync().await.unwrap();
+            assert_eq!(progress.is_history_complete, is_reachable, "{other_servers}");
+            assert!(servers_asked(&harness, Method::GetHistory).len() <= 3);
+            let emitted = harness.drain();
+            let (seen, dropped) = sightings(&emitted, &wallet.payment);
+            let is_pending = seen.iter().any(|record| record.is_whole && record.height.is_none());
+            assert_eq!(dropped == 1 || is_pending, is_reachable, "{other_servers}: {seen:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reorg_of_the_last_blocks_needs_no_second_server() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    for lie in taken_back(&wallet) {
+        let harness = Harness::new(Setup { other_servers: 1, ..Setup::on(&BITCOIN) });
+        let mined = TIP - 4;
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, mined)
+            .unspent(&wallet.payment, 0, FUNDING_SAT, mined)
+            .serve(&harness);
+        harness.watch(&[wallet.address()]).await.unwrap();
+        harness.sync().await.unwrap();
+        lie.serve(&harness);
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        assert_eq!(servers_asked(&harness, Method::GetHistory), [0]);
+    }
+}
+
+/// Address 7's history is too long for the first server, and the second lost address 8's.
+#[tokio::test]
+async fn an_address_only_one_server_takes_back_waits_beside_one_another_refuses() {
+    let harness = Harness::new(Setup { other_servers: 1, ..Setup::on(&BITCOIN) });
+    let [busy, ours, theirs] = [3, 1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 10_000); 2]);
+    let [first, second] = [(0, &busy, 9_000), (1, &ours, 8_000)]
+        .map(|(vout, key, sat)| tx_spending(&funding, vout, &[(key.script_pubkey(), sat)]));
+    let short = ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&first, MINED_AT, &[&busy])
+        .unspent(&first, 0, MINED_AT);
+    let whole = short.clone().confirmed(&second, MINED_AT, &[&ours]).unspent(&second, 0, MINED_AT);
+    let keys = [&busy, &ours];
+    for chain in harness.servers() {
+        whole.serve_on(chain, &keys);
+    }
+    let addresses = [watched(&BITCOIN, 7, busy.address()), watched(&BITCOIN, 8, ours.address())];
+    harness.watch(&addresses).await.unwrap();
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    let listed = format!(r#"[{{"tx_hash":"{}","height":{MINED_AT}}}]"#, second.compute_txid());
+    let answers = [(&busy, REFUSED_HISTORY), (&ours, listed.as_str())]
+        .map(|(key, json)| (script_hash(&key.script_pubkey()), json.to_owned()));
+    harness.chain.server.always(Method::GetHistory, Answer::Keyed(answers.into()));
+    short.serve_on(&harness.others[0], &keys);
+    assert!(!harness.sync().await.unwrap().is_history_complete, "no server serves both");
+    let emitted = harness.drain();
+    let bitcoin = AssetId::Native(BITCOIN.chain);
+    assert_eq!(balances(&emitted), [(7, bitcoin, units(9_000)), (8, bitcoin, units(8_000))]);
+    assert!(records(&emitted).is_empty());
+}

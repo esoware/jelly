@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, Txid};
-use jelly_core::{Amount, TxDirection};
+use jelly_core::{Amount, TxDirection, confirmations};
 use jelly_electrum::{HistoryDigest, HistoryEntry};
 
+use crate::pass::CONFIRMATION_WATCH_DEPTH;
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64};
 
@@ -180,6 +181,20 @@ impl SyncCursor {
 
     pub(crate) fn mined(&self) -> impl Iterator<Item = (Txid, u32)> {
         self.seen.iter().filter_map(|(txid, height)| Some((*txid, (*height)?)))
+    }
+
+    /// The settled transactions that `history` doesn't call mined.
+    pub(crate) fn unsettled_by(&self, history: &[HistoryEntry], tip_height: u32) -> BTreeSet<Txid> {
+        let mined: HashSet<Txid> =
+            history.iter().filter(|item| item.height.is_some()).map(|item| item.txid).collect();
+        self.mined()
+            .filter(|(txid, height)| {
+                confirmations(Some(u64::from(*height)), u64::from(tip_height))
+                    >= CONFIRMATION_WATCH_DEPTH
+                    && !mined.contains(txid)
+            })
+            .map(|(txid, _)| txid)
+            .collect()
     }
 
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {

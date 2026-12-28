@@ -164,7 +164,8 @@ impl UtxoClient {
     ///
     /// Servers limit an address's history differently, so another may serve one this one refuses.
     /// An old tip can also mean that the clock is wrong or the chain has stalled, so the newest of
-    /// those counts when no server does better.
+    /// those counts when no server does better. Without one that serves everything, each address is
+    /// left as its cursor has it where [`Snapshot::agree`] says so.
     pub(super) async fn snapshot(
         &self,
         watched: &[WatchedScript<'_>],
@@ -185,6 +186,8 @@ impl UtxoClient {
                     "its newest block is hours old"
                 } else if !snapshot.refused.is_empty() {
                     "it won't serve the history of every address"
+                } else if snapshot.takes_back_settled() {
+                    "it no longer has a transaction that was settled"
                 } else {
                     return Ok(Some(snapshot));
                 };
@@ -196,15 +199,21 @@ impl UtxoClient {
                 Ok(None)
             })
             .await;
-        let mut set_aside = set_aside.into_inner();
-        let used = match whole {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => best(&mut set_aside, horizon).expect("one was just added"),
-            Err(error) => best(&mut set_aside, horizon).ok_or(error)?,
+        let mut snapshots = set_aside.into_inner();
+        let failure = match whole {
+            Ok(whole) => {
+                snapshots.extend(whole);
+                None
+            }
+            Err(error) => Some(error),
         };
-        for other in set_aside {
+        Snapshot::agree(&mut snapshots, watched, self.pool.endpoints().len() == 1);
+        let used = best(&mut snapshots, horizon)
+            .ok_or_else(|| failure.expect("a walk without a snapshot failed"))?;
+        for other in snapshots {
             let newer_seconds = used.tip.unix_seconds.saturating_sub(other.tip.unix_seconds);
-            if horizon.is_stale(other.tip) && newer_seconds > TIPS_APART_SECONDS {
+            let is_left_behind = horizon.is_stale(other.tip) && newer_seconds > TIPS_APART_SECONDS;
+            if is_left_behind || other.is_overruled() {
                 self.demote(&other.server);
             }
         }

@@ -154,6 +154,9 @@ pub(crate) struct Snapshot {
     unspents: BTreeMap<usize, Vec<Unspent>>,
     /// Their `histories` come from their cursors, not from the server.
     pub(crate) refused: BTreeSet<usize>,
+    /// What the server no longer calls mined, though it lay deeper than reorganizations reach. One
+    /// server that lost part of its index says that too.
+    taken_back: BTreeMap<usize, BTreeSet<Txid>>,
     /// For each address, its transactions and the wallet's other addresses in them.
     shared: Vec<BTreeSet<(Txid, i64)>>,
     /// What this pass read that spends the wallet's coins without its signature, by the height its
@@ -228,12 +231,23 @@ impl Snapshot {
         {
             return Err(error.into());
         }
+        let taken_back = watched
+            .iter()
+            .zip(&histories)
+            .enumerate()
+            .filter_map(|(index, (entry, history))| {
+                let missing = entry.cursor.as_ref()?.unsettled_by(history, tip.height);
+                (!missing.is_empty()).then_some((index, missing))
+            })
+            .collect();
+
         Ok(Self {
             server: client.label().clone(),
             tip,
             histories,
             unspents,
             refused,
+            taken_back,
             shared,
             unsigned: BTreeMap::new(),
             remembered: BTreeMap::new(),
@@ -246,20 +260,69 @@ impl Snapshot {
         txids: &BTreeSet<Txid>,
         watched: &mut [WatchedScript<'_>],
     ) {
-        let Self { histories, unspents, refused, remembered, .. } = self;
-        unspents.retain(|&index, listed| {
-            let history = histories[index].iter().map(|item| item.txid);
-            let coins = listed.iter().map(|unspent| unspent.outpoint.txid);
-            if !history.chain(coins).any(|txid| txids.contains(&txid)) {
-                return true;
-            }
-            if let Some(cursor) = remembered.remove(&index) {
+        let listing: Vec<usize> = self
+            .unspents
+            .iter()
+            .filter(|(index, listed)| {
+                let history = self.histories[**index].iter().map(|item| item.txid);
+                let coins = listed.iter().map(|unspent| unspent.outpoint.txid);
+                history.chain(coins).any(|txid| txids.contains(&txid))
+            })
+            .map(|(index, _)| *index)
+            .collect();
+        for index in listing {
+            if let Some(cursor) = self.remembered.remove(&index) {
                 watched[index].cursor = Some(cursor);
             }
-            histories[index] = watched[index].known_history();
-            refused.insert(index);
-            false
-        });
+            self.refuse(index, watched);
+        }
+    }
+
+    fn refuse(&mut self, index: usize, watched: &[WatchedScript<'_>]) {
+        self.unspents.remove(&index);
+        self.histories[index] = watched[index].known_history();
+        self.refused.insert(index);
+    }
+
+    pub(crate) fn takes_back_settled(&self) -> bool {
+        !self.taken_back.is_empty()
+    }
+
+    /// Whether [`Self::agree`] kept something this server takes back.
+    pub(crate) fn is_overruled(&self) -> bool {
+        self.taken_back.keys().any(|index| self.refused.contains(index))
+    }
+
+    /// Lets a settled transaction go only when every server that serves its address takes it back,
+    /// since a reorganization that deep is real then. One server alone is believed only when there
+    /// is no other to ask.
+    pub(crate) fn agree(
+        snapshots: &mut [Self],
+        watched: &[WatchedScript<'_>],
+        is_only_server: bool,
+    ) {
+        let is_agreed = |index: usize, taken_back: &BTreeSet<Txid>| {
+            let mut serving = snapshots.iter().filter(|other| !other.refused.contains(&index));
+            let is_heard = is_only_server || serving.clone().nth(1).is_some();
+            is_heard
+                && serving.all(|other| {
+                    let theirs = other.taken_back.get(&index);
+                    theirs.is_some_and(|theirs| taken_back.is_subset(theirs))
+                })
+        };
+        let disputed: Vec<Vec<usize>> = snapshots
+            .iter()
+            .map(|snapshot| {
+                let doubts = snapshot.taken_back.iter();
+                let disputed = doubts.filter(|(index, txids)| !is_agreed(**index, txids));
+                disputed.map(|(index, _)| *index).collect()
+            })
+            .collect();
+        for (snapshot, indexes) in snapshots.iter_mut().zip(disputed) {
+            for index in indexes {
+                snapshot.refuse(index, watched);
+            }
+        }
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
