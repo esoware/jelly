@@ -39,8 +39,6 @@ use serde_json::Value;
 pub(crate) const RECIPIENT_VOUT: u32 = 0;
 pub(crate) const CHANGE_VOUT: u32 = 1;
 
-/// Not adjacent to [`MINED_AT`], because the fake answers every height with the same
-/// header and the client refuses two adjacent headers that don't chain.
 pub(crate) const MINED_LATER: u32 = 799_950;
 
 /// The fake writes this in place of a result, so it ends that field and adds the error.

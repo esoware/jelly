@@ -323,8 +323,7 @@ impl FakeChain {
         );
     }
 
-    /// Every height gets the same header, so a test must not ask for adjacent heights
-    /// or the client's linkage check trips.
+    /// At every height.
     pub fn header(&self, unix_seconds: u32) {
         self.server.always(
             Method::BlockHeader,
