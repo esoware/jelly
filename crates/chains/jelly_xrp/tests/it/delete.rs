@@ -7,7 +7,7 @@ use jelly_xrp::Method;
 use serde_json::{Value, json};
 
 use super::common::{
-    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, deletion, key, transaction,
+    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, RECIPIENT, deletion, key, transaction,
 };
 
 const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -114,6 +114,33 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
     );
     node.state.lock().recipient.is_authorized = true;
     adapter.build_tx(&deletion()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_sponsored_account_is_deleted_only_to_its_sponsor_and_a_sponsor_not_at_all() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    for (owners, accounts) in [(Some(1), None), (None, Some(1))] {
+        {
+            let sender = &mut node.state.lock().sender;
+            (sender.sponsoring_owner_count, sender.sponsoring_account_count) = (owners, accounts);
+        }
+        assert_refused(
+            &adapter.quote_fee(&deletion()).await.unwrap_err(),
+            "This XRP account sponsors the reserves of others. All of those sponsorships must end before it can be deleted.",
+        );
+    }
+    {
+        let sender = &mut node.state.lock().sender;
+        (sender.sponsoring_owner_count, sender.sponsoring_account_count) = (Some(0), None);
+        sender.sponsor = Some(String::from("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+    }
+    assert_refused(
+        &adapter.quote_fee(&deletion()).await.unwrap_err(),
+        "Another account sponsors the reserve of this XRP account, so it can be deleted only to that sponsor.",
+    );
+    node.state.lock().sender.sponsor = Some(String::from(RECIPIENT));
+    adapter.quote_fee(&deletion()).await.unwrap();
 }
 
 #[tokio::test]

@@ -71,6 +71,12 @@ pub(crate) struct AccountRoot {
     minted_nftokens: Option<u32>,
     #[serde(rename = "BurnedNFTokens")]
     burned_nftokens: Option<u32>,
+    /// Pays this account's own reserve.
+    sponsor: Option<String>,
+    #[serde(default)]
+    sponsored_owner_count: u32,
+    sponsoring_owner_count: Option<u32>,
+    sponsoring_account_count: Option<u32>,
     /// rippled sets at most one of the three, on an account no key controls.
     #[serde(rename = "AMMID", alias = "VaultID", alias = "LoanBrokerID")]
     pseudo_account_id: Option<String>,
@@ -112,11 +118,27 @@ impl AccountRoot {
         parse_drops(&self.balance)
     }
 
+    pub(crate) fn sponsor(&self) -> Option<&str> {
+        self.sponsor.as_deref()
+    }
+
+    pub(crate) fn has_sponsored_others(&self) -> bool {
+        self.sponsoring_owner_count.unwrap_or(0) > 0
+            || self.sponsoring_account_count.unwrap_or(0) > 0
+    }
+
+    /// <https://xls.xrpl.org/xls/XLS-0068-sponsored-fees-and-reserves.html>, section 3.4.5. The
+    /// amendment is open for voting, and no account has its fields before it passes.
     pub(crate) fn reserve_drops(&self, ledger: &Ledger) -> Result<u64, XrpError> {
-        ledger
-            .reserve_inc
-            .checked_mul(u64::from(self.owner_count))
-            .and_then(|increment| ledger.reserve_base.checked_add(increment))
+        let accounts = u64::from(self.sponsor.is_none())
+            + u64::from(self.sponsoring_account_count.unwrap_or(0));
+        let objects = (u64::from(self.owner_count)
+            + u64::from(self.sponsoring_owner_count.unwrap_or(0)))
+        .checked_sub(u64::from(self.sponsored_owner_count));
+        objects
+            .and_then(|objects| ledger.reserve_inc.checked_mul(objects))
+            .zip(ledger.reserve_base.checked_mul(accounts))
+            .and_then(|(for_objects, for_accounts)| for_objects.checked_add(for_accounts))
             .ok_or(XrpError::Protocol)
     }
 }
@@ -433,6 +455,20 @@ mod tests {
         assert!(account(&minter).is_too_new_to_delete(&ledger()));
         let older = json!({"FirstNFTokenSequence": 89_999_000, "MintedNFTokens": 743});
         assert!(!account(&older).is_too_new_to_delete(&ledger()));
+    }
+
+    #[test]
+    fn sponsorships_move_reserves_between_accounts() {
+        // The account of XLS-68's section 3.4.2, whose reserve is four objects and one account.
+        let sponsored = account(&json!({"Balance": "100000000", "OwnerCount": 5,
+            "Sponsor": "rpovzf6QeFY2WWHZqQJJcTNGC7Wtv3ev95", "SponsoredOwnerCount": 2,
+            "SponsoringOwnerCount": 1, "SponsoringAccountCount": 1}));
+        assert_eq!(sponsored.reserve_drops(&ledger()).unwrap(), 1_800_000);
+        let ordinary = account(&json!({"OwnerCount": 5}));
+        assert_eq!(ordinary.reserve_drops(&ledger()).unwrap(), 2_000_000);
+        // No ledger counts more sponsored objects than objects.
+        let impossible = account(&json!({"OwnerCount": 1, "SponsoredOwnerCount": 2}));
+        impossible.reserve_drops(&ledger()).unwrap_err();
     }
 
     #[test]

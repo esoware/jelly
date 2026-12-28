@@ -42,6 +42,9 @@ pub(crate) struct Sender {
     pub(crate) minted_nftokens: Option<u32>,
     /// The last ledger that changed the account.
     pub(crate) previous_ledger: Option<u32>,
+    pub(crate) sponsor: Option<String>,
+    pub(crate) sponsoring_owner_count: Option<u32>,
+    pub(crate) sponsoring_account_count: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -81,6 +84,9 @@ impl Default for State {
                 is_funded: true,
                 minted_nftokens: None,
                 previous_ledger: None,
+                sponsor: None,
+                sponsoring_owner_count: None,
+                sponsoring_account_count: None,
             },
             object_pages: VecDeque::new(),
             recipient: Recipient {
@@ -180,6 +186,11 @@ impl XrpNode for Node {
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
                         "PreviousTxnLgrSeq":if is_sender {state.sender.previous_ledger} else {None},
+                        "Sponsor":if is_sender {state.sender.sponsor.as_deref()} else {None},
+                        "SponsoringOwnerCount":
+                            if is_sender {state.sender.sponsoring_owner_count} else {None},
+                        "SponsoringAccountCount":
+                            if is_sender {state.sender.sponsoring_account_count} else {None},
                         "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
                         "AMMID":if is_sender {None} else {state.recipient.amm_id.as_deref()},
                     }}),

@@ -106,7 +106,8 @@ pub(crate) async fn resolve(
             (fee_drops, normal_drops, sender.reserve_drops(&ledger)?)
         }
         SendKind::AccountDelete => {
-            check_deletable(client, &from, &sender, recipient.is_some(), &ledger).await?;
+            let recipient = recipient.is_some().then_some(to.as_str());
+            check_deletable(client, &from, &sender, recipient, &ledger).await?;
             (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
         }
     };
@@ -200,12 +201,22 @@ async fn check_deletable(
     client: &XrpClient,
     from: &str,
     sender: &AccountRoot,
-    has_recipient: bool,
+    recipient: Option<&str>,
     ledger: &Ledger,
 ) -> Result<(), XrpError> {
-    if !has_recipient {
+    if recipient.is_none() {
         return Err(XrpError::Invalid(
             "An account deletion can only pay an XRP account that already exists.",
+        ));
+    }
+    if sender.has_sponsored_others() {
+        return Err(XrpError::Invalid(
+            "This XRP account sponsors the reserves of others. All of those sponsorships must end before it can be deleted.",
+        ));
+    }
+    if sender.sponsor().is_some_and(|sponsor| recipient != Some(sponsor)) {
+        return Err(XrpError::Invalid(
+            "Another account sponsors the reserve of this XRP account, so it can be deleted only to that sponsor.",
         ));
     }
     if sender.has_unburned_nfts() {

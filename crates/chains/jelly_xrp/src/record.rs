@@ -6,6 +6,9 @@ use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS, XRP};
 use crate::error::XrpError;
 use crate::watched::Watched;
 
+/// XLS-68's `spfSponsorFee`.
+const SPONSORED_FEE: u64 = 1;
+
 enum Change {
     Created,
     Modified,
@@ -74,7 +77,10 @@ pub(crate) fn of_transaction(
     let hash = transaction_hash(row)?;
     let sender = tx["Account"].as_str().ok_or(XrpError::Protocol)?;
     let is_sent_by_owner = sender == owner;
-    let is_fee_paid_by_owner = tx["Delegate"].as_str().unwrap_or(sender) == owner;
+    let has_fee_sponsor = tx["Sponsor"].is_string()
+        && tx["SponsorFlags"].as_u64().is_some_and(|flags| flags & SPONSORED_FEE != 0);
+    let is_fee_paid_by_owner =
+        !has_fee_sponsor && tx["Delegate"].as_str().unwrap_or(sender) == owner;
     let destination = tx["Destination"].as_str();
     let fee_drops = parse_drops(tx["Fee"].as_str().ok_or(XrpError::Protocol)?)?;
     let outcome =
@@ -276,6 +282,35 @@ mod tests {
         let record = of_transaction(&row, &owner(), 50_000).unwrap().unwrap();
         assert_eq!((record.direction, record.amount), (TxDirection::Outgoing, Amount::ZERO));
         assert_eq!(record.fee, Some(Amount::from(12u64)));
+    }
+
+    #[test]
+    fn a_fee_a_sponsor_paid_is_no_income_of_the_sender() {
+        // XLS-68's fields on a payment of 2 XRP. No ledger has such a row before the amendment.
+        let sponsor = "rpovzf6QeFY2WWHZqQJJcTNGC7Wtv3ev95";
+        let row = |flags: u32, before_drops: &str| {
+            json!({"validated":true,"hash":"4D".repeat(32),"ledger_index":50_000,"Account":OWNER,
+            "Destination":"rf3Xo1DxCCMCwtLcqd887qBvRagQoacgUe","TransactionType":"Payment",
+            "Amount":"2000000","Fee":"12","Sponsor":sponsor,"SponsorFlags":flags,
+            "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+                {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                    "PreviousFields":{"Balance":"40000012"},
+                    "FinalFields":{"Account":sponsor,"Balance":"40000000"}}},
+                {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                    "PreviousFields":{"Balance":before_drops},
+                    "FinalFields":{"Account":OWNER,"Balance":"8000000"}}},
+            ]}})
+        };
+        let read = |row: &Value| {
+            let record = of_transaction(row, &owner(), 50_000).unwrap().unwrap();
+            (record.direction, record.amount.base_units(), record.fee.map(Amount::base_units))
+        };
+        // Flag 1 sponsors the fee, and flag 2 only the reserve.
+        assert_eq!(read(&row(1, "10000000")), (TxDirection::Outgoing, 2_000_000, None));
+        assert_eq!(read(&row(3, "10000000")), (TxDirection::Outgoing, 2_000_000, None));
+        assert_eq!(read(&row(2, "10000012")), (TxDirection::Outgoing, 2_000_000, Some(12)));
+        let paid = of_transaction(&row(1, "10000000"), &watched(sponsor), 50_000).unwrap().unwrap();
+        assert_eq!((paid.direction, paid.amount), (TxDirection::Outgoing, Amount::from(12u64)));
     }
 
     /// Mainnet row.
