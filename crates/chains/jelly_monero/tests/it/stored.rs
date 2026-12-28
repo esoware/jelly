@@ -2,7 +2,7 @@ use jelly_core::{
     Amount, RawTx, SignedTx, TxOutcome,
     test_util::{detected, record_stored, records, stored_cases},
 };
-use jelly_monero::test_util::{account_balance, in_flight};
+use jelly_monero::test_util::{account_balance, coins_in_use, in_flight};
 
 use crate::common::{Harness, base_chain, config, reopen};
 
@@ -47,8 +47,8 @@ async fn what_every_release_stored_is_read_and_followed_to_its_end() {
         case.restore(&*harness.cursors).await;
         harness.adapter = reopen(&harness, harness.account.clone(), harness.height, config()).await;
         let held = || {
-            let balance = account_balance(&harness.adapter, 0);
-            (balance.spendable(), balance.reserved())
+            let spendable = account_balance(&harness.adapter, 0).spendable();
+            (spendable, coins_in_use(&harness.adapter))
         };
         let coin = Amount::from(harness.recorded.output_amount);
         if case.name == "displaced" {
@@ -76,6 +76,6 @@ async fn what_every_release_stored_is_read_and_followed_to_its_end() {
         let records = records(&events);
         let ended = records.iter().find(|record| record.txid == signed.txid).expect("its end");
         assert_eq!(ended.outcome, TxOutcome::Success, "{case:?}");
-        assert_eq!(account_balance(&harness.adapter, 0).reserved(), Amount::ZERO, "{case:?}");
+        assert_eq!(coins_in_use(&harness.adapter), Amount::ZERO, "{case:?}");
     }
 }

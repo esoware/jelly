@@ -394,6 +394,7 @@ mod tests {
             gas_price: Some(0),
             is_failed: false,
             nonce: None,
+            call: None,
         };
         let reaching = HistoryPage::complete(vec![row.clone()]);
         assert_eq!(covered_to(&reaching, 10, 90), 90, "a later row may still join it below");

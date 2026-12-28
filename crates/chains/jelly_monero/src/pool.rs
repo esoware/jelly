@@ -56,21 +56,13 @@ pub(crate) async fn read_pool(
     }
     read.retain(|txid| pooled.contains(txid));
     let unread: Vec<[u8; 32]> = pooled.into_iter().filter(|txid| !read.contains(txid)).collect();
-    let height = height_index(tip.saturating_add(1))?;
     for txids in unread.chunks(MAX_ASKED_TRANSACTIONS).take(MAX_REQUESTS) {
         if pass.deadline.is_expired(pass.clock.as_ref()) {
             return Ok(());
         }
         let held = pass.node.pool_transactions(&endpoint, txids).await?;
         read.extend(held.iter().map(|&(txid, _)| txid));
-        let window = pass.state.lock().window(pass.config.lookahead());
-        let scanner = carried.take_scanner(pass.account, window).await?;
-        let account = Arc::clone(pass.account);
-        let (scanner, scanned) =
-            spawn_blocking(move || scan_unmined(scanner, &account, held, height))
-                .await
-                .map_err(|_| MoneroError::ScanTask)?;
-        carried.scanner = Some(scanner);
+        let scanned = scan_unmined(pass, carried, held, tip).await?;
         let mut records = Vec::new();
         {
             let mut state = pass.state.lock();
@@ -85,7 +77,25 @@ pub(crate) async fn read_pool(
     Ok(())
 }
 
-fn scan_unmined(
+/// Leaves out what doesn't scan.
+pub(crate) async fn scan_unmined(
+    pass: &Pass<'_>,
+    carried: &mut Carried,
+    held: Vec<([u8; 32], Transaction<Pruned>)>,
+    tip: u64,
+) -> Result<Vec<([u8; 32], Scanned)>, MoneroError> {
+    let height = height_index(tip.saturating_add(1))?;
+    let window = pass.state.lock().window(pass.config.lookahead());
+    let scanner = carried.take_scanner(pass.account, window).await?;
+    let account = Arc::clone(pass.account);
+    let (scanner, scanned) = spawn_blocking(move || scan_each(scanner, &account, held, height))
+        .await
+        .map_err(|_| MoneroError::ScanTask)?;
+    carried.scanner = Some(scanner);
+    Ok(scanned)
+}
+
+fn scan_each(
     mut scanner: WindowScanner,
     account: &MoneroAccount,
     held: Vec<([u8; 32], Transaction<Pruned>)>,
@@ -98,7 +108,7 @@ fn scan_unmined(
             Err(error) => tracing::debug!(
                 target: TARGET,
                 %error,
-                "a monero transaction in the pool does not scan"
+                "a monero transaction outside of a block does not scan"
             ),
         }
     }

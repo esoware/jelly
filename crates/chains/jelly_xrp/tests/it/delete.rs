@@ -7,7 +7,8 @@ use jelly_xrp::Method;
 use serde_json::{Value, json};
 
 use super::common::{
-    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, RECIPIENT, deletion, key, transaction,
+    LSF_DEPOSIT_AUTH, LSF_DISALLOW_XRP, LSF_REQUIRE_DEST_TAG, Node, OWNER, RECIPIENT, deletion,
+    key, transaction,
 };
 
 const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -56,6 +57,18 @@ async fn a_deletion_pays_out_everything_but_the_owner_reserve_it_burns_as_its_fe
     assert!(blob.starts_with("12001522800000002400000007201B"), "an AccountDelete: {blob}");
     assert_eq!(&blob[38..56], "684000000000030D40", "no Amount, and the owner reserve as Fee");
     adapter.broadcast(&signed).await.unwrap();
+}
+
+#[tokio::test]
+async fn bug_a_deletion_to_a_recipient_that_asks_not_to_be_sent_xrp_is_warned_about() {
+    let node = Node::new();
+    node.state.lock().recipient.flags = LSF_DISALLOW_XRP;
+    let tx = node.adapter().await.build_tx(&deletion()).await.unwrap();
+    let kinds: Vec<TxWarningKind> =
+        tx.preview.warnings.iter().map(|warning| warning.kind).collect();
+    let expected =
+        [TxWarningKind::AccountDeletion, TxWarningKind::LostFunds, TxWarningKind::MissingMemo];
+    assert_eq!(kinds, expected);
 }
 
 #[tokio::test]

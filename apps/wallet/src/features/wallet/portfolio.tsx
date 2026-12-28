@@ -24,7 +24,10 @@ import type { Allocation, AssetValue, BalanceCoverage } from "@/lib/portfolio.ts
 import { chainQueries } from "@/query/chain.ts"
 import { useBalanceCoverage, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
+import { useActiveWallet } from "@/query/wallet.ts"
 import { usePrices } from "@/store.ts"
+import { Button } from "@/ui/button.tsx"
+import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Icon } from "@/ui/icon.tsx"
@@ -237,6 +240,31 @@ function emptyHoldings(coverage: BalanceCoverage): EmptyHoldings {
     }
 }
 
+function BackupNotice() {
+    const navigate = useNavigate()
+    const { wallet } = useActiveWallet()
+    if (wallet === null || wallet.isBackedUp) {
+        return null
+    }
+    return (
+        <div className="mb-2 flex flex-col gap-2">
+            <Callout tone="warn" heading="Back up your seed phrase">
+                It is the only way back to this wallet if this computer is lost or reset. Export it
+                in Security settings and write it on paper.
+            </Callout>
+            <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                    void navigate({ to: "/settings/security" })
+                }}
+            >
+                Open Security settings
+            </Button>
+        </div>
+    )
+}
+
 interface HoldingsPanelProps {
     allocation: Allocation
     staleChains: readonly StaleChain[]
@@ -261,6 +289,7 @@ function HoldingsPanel({
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
             <PanelBody>
+                <BackupNotice />
                 <RecoveryNotice />
                 <AddressSearchNotice
                     chains={enabledChains}

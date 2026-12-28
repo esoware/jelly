@@ -4,9 +4,11 @@ import type { ComponentProps, ReactNode } from "react"
 
 import { preparedOf } from "@/features/wallet/send-state.ts"
 import type { SendController } from "@/features/wallet/send-state.ts"
-import type { PendingTxId, TxPreview, TxWarningKind } from "@/ipc/bindings.gen.ts"
+import type { PendingTxId, TxId, TxPreview, TxWarning, TxWarningKind } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
-import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { chainMeta, chainName, explorerTxUrl, nativeAsset } from "@/lib/chain.ts"
+import { UNRESOLVED_MESSAGE, UNRESOLVED_TITLE } from "@/lib/failure.ts"
 import { addressQueries } from "@/query/address.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -26,7 +28,8 @@ import {
 } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-import { AddressList, AddressOption } from "@/widgets/address.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
+import { AddressList, AddressOption, ExplorerActions } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatAmount, FiatValue } from "@/widgets/amounts.tsx"
 import { CopyButton, DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
@@ -167,7 +170,7 @@ const WARNING_CALLOUTS = {
     note: { tone: "info", heading: "Good to know" },
     caution: { tone: "warn", heading: "Review before sending" },
     lost_funds: { tone: "danger", heading: "Funds could be lost" },
-    missing_memo: { tone: "warn", heading: "Check if a memo is needed" },
+    missing_memo: { tone: "warn", heading: "Check if a tag or comment is needed" },
     dust_output: { tone: "danger", heading: "Payment below the network minimum" },
     high_fee: { tone: "warn", heading: "Check the transaction fee" },
     dropped_change: { tone: "warn", heading: "No change returned" },
@@ -180,6 +183,36 @@ const WARNING_CALLOUTS = {
     estimated: { tone: "warn", heading: "Estimated values" },
     repeated_payment: { tone: "warn", heading: "Same payment still pending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
+
+interface UnresolvedTxProps {
+    txid: TxId
+}
+
+function UnresolvedTx({ txid }: UnresolvedTxProps) {
+    const explorer = explorerTxUrl(txid.chain, txid.value)
+    return (
+        <>
+            <Field label="Transaction ID">
+                <MonoWithCopy value={txid.value} />
+            </Field>
+            {explorer === null ? null : (
+                <div className="flex flex-wrap gap-2">
+                    <ExplorerActions url={explorer} onOpen={() => ipc.openTxExplorer(txid)} />
+                </div>
+            )}
+        </>
+    )
+}
+
+const SLOW_SEND_MS = 10_000
+
+const TONE_ORDER = ["danger", "warn", "info"] as const
+
+function byTone(warnings: readonly TxWarning[]): TxWarning[] {
+    return TONE_ORDER.flatMap((tone) =>
+        warnings.filter((warning) => WARNING_CALLOUTS[warning.kind].tone === tone),
+    )
+}
 
 interface ReviewStepProps {
     flow: Pick<SendController<unknown>, "state" | "reset" | "confirm">
@@ -203,17 +236,19 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
     const passwordError = state.status === "preview" ? state.passwordError : null
     const isSending = state.status !== "preview"
     const canConfirm = password !== "" && !isSending
+    const isSlow = useSettled(isSending, SLOW_SEND_MS) && isSending
 
     if (state.status === "unresolved") {
         return (
             <>
                 <DialogHeader>
-                    <DialogTitle>Transaction status unknown</DialogTitle>
+                    <DialogTitle>{UNRESOLVED_TITLE}</DialogTitle>
                 </DialogHeader>
                 <DialogBody>
                     <Callout tone="warn" heading="No clear answer from the network">
-                        {state.message}
+                        {UNRESOLVED_MESSAGE}
                     </Callout>
+                    {state.txid === null ? null : <UnresolvedTx txid={state.txid} />}
                 </DialogBody>
                 <DialogFooter>
                     <DialogClose render={<Button variant="secondary" />}>Close</DialogClose>
@@ -240,7 +275,7 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
             </DialogHeader>
 
             <DialogBody>
-                {preview.warnings.map((warning, i) => (
+                {byTone(preview.warnings).map((warning, i) => (
                     <Callout
                         key={`${String(i)}:${warning.kind}`}
                         {...WARNING_CALLOUTS[warning.kind]}
@@ -284,6 +319,14 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
                             </span>
                         </ReviewRow>
                     ) : null}
+                    {preview.comment === null ? null : (
+                        <div className="flex min-w-0 items-baseline gap-2">
+                            <span className="shrink-0 text-caption text-fg-faint">Comment</span>
+                            <bdi className="min-w-0 wrap-anywhere whitespace-pre-wrap select-text">
+                                {preview.comment}
+                            </bdi>
+                        </div>
+                    )}
                     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                         <ReviewCost label="Fee">
                             <CryptoAmount amount={preview.fee} asset={nativeAsset(preview.chain)} />
@@ -327,6 +370,11 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
                         }}
                     />
                 </Field>
+                {isSlow ? (
+                    <p className="text-caption text-fg-muted">
+                        Still waiting for servers to answer. This can take over a minute.
+                    </p>
+                ) : null}
             </DialogBody>
 
             <DialogFooter>

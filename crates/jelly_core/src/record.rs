@@ -48,6 +48,17 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// A contract call that moves nothing itself, which history names by what it allows.
+    #[cfg_attr(feature = "ipc", derive(specta::Type))]
+    pub enum TxCall {
+        /// Lets another address move tokens, now or later.
+        Approval => "approval",
+        /// Takes that permission back.
+        Revocation => "revocation",
+    }
+}
+
 /// How much of a transaction a record was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxSource {
@@ -111,6 +122,8 @@ pub struct TxRecord {
     /// The comment or destination tag it carries, empty when it was read and carries none. A
     /// stranger can write anything here.
     pub reference: Option<String>,
+    /// `None` too when nobody read the call.
+    pub call: Option<TxCall>,
     /// Unix seconds of the block, of the first sighting while unmined, or of the pass that saw an
     /// unexplained change of a balance.
     pub timestamp: Option<i64>,
@@ -145,6 +158,7 @@ impl TxRecord {
                 height: TxHeight::Unknown,
                 replaced: None,
                 reference: None,
+                call: None,
                 timestamp: None,
                 confirmations: 0,
                 detection: TxDetection::Full,
@@ -217,6 +231,11 @@ impl TxRecordBuilder {
     /// An empty `text` says that it carries none.
     pub fn reference(mut self, text: &str) -> Self {
         self.record.reference = Some(clean_reference(text));
+        self
+    }
+
+    pub const fn call(mut self, call: Option<TxCall>) -> Self {
+        self.record.call = call;
         self
     }
 

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, ChainTable, CoreError, TxDetection, TxDirection, TxId, TxOutcome,
-    confirmations,
+    Amount, AssetId, ChainId, ChainTable, CoreError, TxCall, TxDetection, TxDirection, TxId,
+    TxOutcome, confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
@@ -66,16 +66,16 @@ pub struct TxEntry {
     pub reference: Option<String>,
     /// What the user wrote about it.
     pub note: Option<String>,
+    /// Set for a call that lets another address move tokens, or no longer does.
+    pub call: Option<TxCall>,
     pub height: Option<u64>,
     /// The block's time, or the first sighting's while unmined.
     pub timestamp_unix_secs: Option<i64>,
     pub confirmations: u32,
     pub detection: TxDetection,
     /// A payment of the wallet that no server has shown for a while, so it may never have gone out.
-    #[serde(skip)]
     pub is_unseen: bool,
     /// [`WalletEngine::resend_tx`] can offer an unseen one again.
-    #[serde(skip)]
     pub can_resend: bool,
 }
 
@@ -266,6 +266,7 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         replaced_txid: row.replaced_txid,
         reference: row.reference,
         note: row.note,
+        call: row.call,
         height,
         timestamp_unix_secs: row.timestamp_unix_secs,
         confirmations,
@@ -374,6 +375,7 @@ pub(crate) fn entry_of_group(
         replaced_txid,
         reference,
         note: lead.note.clone(),
+        call: members.iter().find_map(|member| member.row.call),
         height: block,
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),
@@ -410,6 +412,7 @@ mod tests {
             pays_for: None,
             replaced_txid: None,
             reference: None,
+            call: None,
             height: None,
             has_stand_in_height: false,
             timestamp_unix_secs: None,

@@ -142,6 +142,8 @@ export const commands = {
 	/**  Shows every payment to the account and spends nothing. */
 	exportAccountViewKey: (chain: ChainId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_account_view_key", { chain, password })),
 	exportPrivateKey: (addressId: number, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_private_key", { addressId, password })),
+	/**  Proves what the payment sent to the address it paid, and spends nothing. */
+	exportTxKey: (txid: TxId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_tx_key", { txid, password })),
 	/**  The component that shows the secret turns protection off on cleanup. */
 	setSecretScreen: (isProtected: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_secret_screen", { isProtected })),
 	/**  Builds nothing and reserves no funds. */
@@ -161,6 +163,11 @@ export const commands = {
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
 	listTxs: (query: TxQuery) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query })),
+	/**
+	 *  Sends a payment again that no server has shown for a while. It stays pending whatever this
+	 *  answers.
+	 */
+	resendTx: (txid: TxId) => typedError<null, IpcError>(__TAURI_INVOKE("resend_tx", { txid })),
 	/**  An empty note takes the stored one away. */
 	setTxNote: (txid: TxId, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_tx_note", { txid, note })),
 	/**
@@ -604,8 +611,10 @@ export type IpcErrorCode = ErrorCode | ShellErrorCode;
 
 /**  `NoAdapter` has no reason when the chain is off or the adapters aren't built yet. */
 export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | 
-/**  Nothing was sent. */
-{ kind: "rejected"; rejection: RejectionKind } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
+/**  This attempt sent nothing. An earlier one can still go through. */
+{ kind: "rejected"; rejection: RejectionKind } | 
+/**  The payment can have gone out. */
+{ kind: "unresolved"; txid: TxId } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 
@@ -857,6 +866,13 @@ export type Transport = "electrum_ssl" | "http_jsonrpc" | "ws_jsonrpc" | "monero
 /**  Etherscan-style REST API. */
 "history_api";
 
+/**  A contract call that moves nothing itself, which history names by what it allows. */
+export type TxCall = 
+/**  Lets another address move tokens, now or later. */
+"approval" | 
+/**  Takes that permission back. */
+"revocation";
+
 export type TxConfirmed = null;
 
 export type TxDetail = {
@@ -919,11 +935,17 @@ export type TxEntry = {
 	reference: string | null,
 	/**  What the user wrote about it. */
 	note: string | null,
+	/**  Set for a call that lets another address move tokens, or no longer does. */
+	call: TxCall | null,
 	height: number | null,
 	/**  The block's time, or the first sighting's while unmined. */
 	timestampUnixSecs: number | null,
 	confirmations: number,
 	detection: TxDetection,
+	/**  A payment of the wallet that no server has shown for a while, so it may never have gone out. */
+	isUnseen: boolean,
+	/**  [`WalletEngine::resend_tx`] can offer an unseen one again. */
+	canResend: boolean,
 };
 
 /**  Unvalidated when it comes from IPC. */

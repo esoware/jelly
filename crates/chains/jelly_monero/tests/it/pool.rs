@@ -2,15 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, SignedTx, TxDirection, TxRecord, TxRetraction,
-    UnsignedTx, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainId, Clock as _, HeldReason, SignedTx,
+    TxDirection, TxRecord, TxRetraction, UnsignedTx, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
-use jelly_monero::{MoneroAccount, MoneroAdapter, test_util::account_balance};
+use jelly_monero::{
+    MoneroAccount, MoneroAdapter,
+    test_util::{account_balance, coins_in_use},
+};
 use monero_wallet::transaction::{NotPruned, Pruned, Transaction};
 
 use crate::common::{
-    ChainBuilder, FakeNode, Harness, PRIMARY_ID, base_chain, config, payment, stranger, watched,
+    ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_updates, base_chain, config, payment,
+    stranger, watched,
 };
 
 async fn sync(harness: &Harness, adapter: &MoneroAdapter) -> Vec<WalletEvent> {
@@ -101,6 +105,10 @@ async fn bug_a_send_from_another_device_holds_its_coins_before_a_block_has_it() 
         );
         let balance = account_balance(adapter, 0);
         assert_eq!(balance.total(), held, "{case}: nothing has moved yet");
+        let native = AssetId::Native(ChainId::Monero);
+        let told = BalanceUpdate::new(PRIMARY_ID, native, held)
+            .holding(HeldReason::Sending, coins_in_use(adapter));
+        assert_eq!(balance_updates(&events), [told], "{case}");
         assert!(balance.spendable() < held, "{case}: the node would refuse these coins");
         assert!(records(&sync(&harness, adapter).await).is_empty(), "{case}: it shows once");
     }
@@ -124,8 +132,10 @@ async fn bug_a_payment_shows_before_a_block_has_it() {
     sync(&harness, &payee).await;
     let (_, signed) = paid_to_stranger(&harness, 600).await;
 
-    let [record] = <[TxRecord; 1]>::try_from(unmined(&sync(&harness, &payee).await)).unwrap();
+    let events = sync(&harness, &payee).await;
+    let [record] = <[TxRecord; 1]>::try_from(unmined(&events)).unwrap();
     assert_eq!((&record.txid, record.address_id), (&signed.txid, PRIMARY_ID));
+    assert_eq!(balance_updates(&events), [], "nothing checked that it can ever be mined");
     assert_eq!((record.direction, record.amount), (TxDirection::Incoming, Amount::from(600)));
     assert_eq!(account_balance(&payee, 0).total(), Amount::ZERO, "it can't be spent yet");
 
@@ -198,7 +208,7 @@ async fn bug_a_send_of_another_device_keeps_its_row_for_as_long_as_it_holds_its_
     for (blocks, is_held) in [(20, true), (WEEK, true), (WEEK + 1, false)] {
         serve(&harness, base().run(mined, blocks, 2));
         let gone = retracted(&sync(&harness, &copy).await);
-        let reserved = account_balance(&copy, 0).reserved();
+        let reserved = coins_in_use(&copy);
         assert_eq!(reserved > Amount::ZERO, is_held, "after {blocks} blocks");
         assert_eq!(gone.is_empty(), is_held, "after {blocks} blocks, the row says why");
     }

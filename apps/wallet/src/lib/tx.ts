@@ -1,4 +1,4 @@
-import type { Amount, ChainId, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
+import type { Amount, ChainId, TxCall, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -22,6 +22,19 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
     self: "Self transfer",
 }
 
+const CALL_TITLES: Record<TxCall, string> = {
+    approval: "Token approval",
+    revocation: "Approval revoked",
+}
+
+function isCancellation(row: TxEntry): boolean {
+    return (
+        row.replacedTxid !== null &&
+        row.direction === "self" &&
+        (chainMeta(assetChain(row.asset)).canPoolSources || isZeroAmount(row.amount))
+    )
+}
+
 function isContractCall(row: TxEntry): boolean {
     return (
         canAssetCarryData(row.asset) &&
@@ -34,6 +47,12 @@ function isContractCall(row: TxEntry): boolean {
 }
 
 export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
+    if (row.call !== null) {
+        return CALL_TITLES[row.call]
+    }
+    if (isCancellation(row)) {
+        return "Cancellation"
+    }
     if (isContractCall(row)) {
         return "Contract call"
     }
@@ -124,7 +143,8 @@ export function hasNotRun(row: TxEntry): boolean {
 export function isAmountUnknown(row: TxEntry): boolean {
     return (
         (row.detection === "balance_delta" && row.outcome === "unknown") ||
-        (row.paysFor === null &&
+        (row.direction === "incoming" &&
+            row.paysFor === null &&
             row.confirmations <= 0 &&
             !hasNotRun(row) &&
             isZeroAmount(row.amount))
@@ -139,7 +159,9 @@ export function shownDirection(row: TxEntry): TxDirection {
     return row.paysFor === null ? row.direction : "outgoing"
 }
 
-function isPendingSend(row: TxEntry): boolean {
+export const UNSEEN_LABEL = "Not seen on the network"
+
+export function isPendingSend(row: TxEntry): boolean {
     return (
         row.confirmations <= 0 &&
         !hasNotRun(row) &&

@@ -27,7 +27,7 @@ import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords } from "@/lib/format.ts"
 import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
+import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
@@ -664,6 +664,15 @@ export function SetupView() {
     const [hasOwnMoneroSeed, setHasOwnMoneroSeed] = useState(false)
     const [secondReading, setSecondReading] = useState<ChainId | null>(null)
 
+    const finishBackup = useIpcMutation<null, number>({
+        mutationFn: ipc.finishBackup,
+        errorTitle: "Could not save that you backed up the wallet",
+        invalidates: [walletKeys.root],
+        optimistic: (client, walletId) => {
+            patchWallet(client, walletId, (wallet) => ({ ...wallet, isBackedUp: true }))
+        },
+    })
+
     function openWallet(): void {
         void navigate({ to: "/wallet", replace: true })
     }
@@ -690,6 +699,7 @@ export function SetupView() {
             walletName={created.wallet.name}
             hasOwnMoneroSeed={hasOwnMoneroSeed}
             onDone={() => {
+                finishBackup.mutate(created.wallet.id)
                 setCreated(null)
                 openWallet()
             }}

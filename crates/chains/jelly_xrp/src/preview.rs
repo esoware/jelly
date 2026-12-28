@@ -42,6 +42,12 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             ));
         }
     }
+    if payment.is_unwanted {
+        warnings.push(TxWarning::new(
+            TxWarningKind::LostFunds,
+            "This recipient asks not to be sent XRP, as token issuers and unused accounts do. XRP sent here may be unrecoverable. Confirm the address with its owner.",
+        ));
+    }
     match payment.destination_tag {
         Some(tag) => details.push(TxDetail::new("Destination tag", tag.to_string())),
         None => warnings.push(TxWarning::new(

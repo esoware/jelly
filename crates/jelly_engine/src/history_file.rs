@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, CustomToken, Token, TxDetection, TxDirection, TxOutcome,
+    Amount, AssetId, ChainId, CoreError, CustomToken, Token, TxCall, TxDetection, TxDirection,
+    TxOutcome,
 };
 use jelly_store::{StoreError, TxGroup};
 
@@ -83,6 +84,8 @@ fn cells(
     let is_speed_up = entry.pays_for.is_some();
     let kind = match entry.direction {
         _ if is_speed_up => "Speed-up",
+        _ if entry.call == Some(TxCall::Approval) => "Token approval",
+        _ if entry.call == Some(TxCall::Revocation) => "Approval revoked",
         TxDirection::Incoming => "Received",
         TxDirection::Outgoing => "Sent",
         TxDirection::SelfTransfer => "Self transfer",

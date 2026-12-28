@@ -1,6 +1,6 @@
 use jelly_core::{
-    Amount, AssetId, ChainId, TxDetection, TxDirection, TxHeight, TxId, TxOutcome, TxRecord,
-    TxRetraction,
+    Amount, AssetId, ChainId, TxCall, TxDetection, TxDirection, TxHeight, TxId, TxOutcome,
+    TxRecord, TxRetraction,
 };
 use rusqlite::types::Value;
 use rusqlite::{Row, params, params_from_iter};
@@ -18,7 +18,7 @@ pub(crate) const TX: &str = "transaction";
 macro_rules! facts {
     () => {
         "direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
-         has_stand_in_height, timestamp, replaced_txid, reference"
+         has_stand_in_height, timestamp, replaced_txid, reference, call"
     };
 }
 
@@ -36,14 +36,14 @@ statements! {
             facts!(),
             ", wallet_id, chain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-               ?17, ?18, ?19)",
+               ?17, ?18, ?19, ?20)",
         );
 
     UPDATE =
         concat!(
             "UPDATE txs SET (",
             facts!(),
-            ") = (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+            ") = (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
              WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
         );
 
@@ -113,6 +113,7 @@ pub(crate) const AMOUNT: Column = Column::new(TX, "amount");
 pub(crate) const FEE: Column = Column::new(TX, "fee");
 pub(crate) const RENT: Column = Column::new(TX, "rent");
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
+pub(crate) const CALL: Column = Column::new(TX, "call");
 const NOTE_CHAIN: Column = Column::new("transaction note", "chain");
 
 /// What the user wrote about a transaction. It outlives the address the transaction was filed
@@ -143,6 +144,7 @@ fn facts(row: &Row<'_>) -> Result<Facts, StoreError> {
         timestamp_unix_secs: row.get("timestamp")?,
         replaced_txid: row.get("replaced_txid")?,
         reference: row.get("reference")?,
+        call: codec::optional_wire(row, CALL, TxCall::parse)?,
     })
 }
 
@@ -272,6 +274,7 @@ impl Writer<'_> {
             Value::from(facts.timestamp_unix_secs),
             Value::from(facts.replaced_txid.clone()),
             Value::from(facts.reference.clone()),
+            Value::from(facts.call.map(|call| call.as_str().to_owned())),
         ];
         let values = key.into_iter().chain(facts).chain(rest);
         sql::run(self.connection, sql, params_from_iter(values))?;

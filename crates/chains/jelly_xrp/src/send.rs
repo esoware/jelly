@@ -151,6 +151,7 @@ pub(crate) async fn resolve(
         reserve_drops,
         base_reserve_drops: ledger.reserve_base,
         is_activation: recipient.is_none(),
+        is_unwanted: recipient.as_ref().is_some_and(AccountRoot::is_xrp_unwanted),
     };
     payment.validate()?;
     if let Some(recipient) = &recipient {

@@ -1,5 +1,6 @@
 mod common;
 
+mod balance;
 mod broadcast;
 mod entry;
 mod fee;

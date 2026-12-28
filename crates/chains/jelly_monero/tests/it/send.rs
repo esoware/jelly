@@ -8,7 +8,7 @@ use jelly_core::{
 };
 use jelly_monero::{
     MoneroConfig,
-    test_util::{account_balance, estimated_fee, refusal},
+    test_util::{account_balance, coins_in_use, estimated_fee, refusal},
 };
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_interface::{FeeRate, ScannableBlock};
@@ -176,7 +176,7 @@ async fn a_build_with_every_coin_in_flight_reports_insufficient_funds() {
         .expect_err("everything is committed to the transaction in flight");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
     assert_eq!(account_balance(&harness.adapter, 0).spendable(), Amount::ZERO);
-    assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
+    assert!(coins_in_use(&harness.adapter) > Amount::ZERO);
 }
 
 #[tokio::test]
@@ -275,10 +275,10 @@ async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_a
     );
 }
 
-const SUBADDRESS_ID: i64 = 8;
+pub(crate) const SUBADDRESS_ID: i64 = 8;
 
 /// The primary address holds coins of 10,000 and about 3,500, and (0, 1) one of 5,000.
-async fn two_funded_addresses() -> Harness {
+pub(crate) async fn two_funded_addresses() -> Harness {
     let harness = Harness::new().await;
     let subaddress = harness.account.address(0, 1);
     let rows =

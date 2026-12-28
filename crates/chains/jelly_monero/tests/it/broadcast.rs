@@ -6,7 +6,7 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, ErrorCode, FailureKind, RawTx, RejectionKind,
     RetryPolicy, SignedTx,
 };
-use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
+use jelly_monero::test_util::{account_balance, coins_in_use, in_flight, key_images, refusal};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -22,9 +22,10 @@ async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() 
     assert_eq!(in_flight(&harness.adapter), 1);
     let balance = account_balance(&harness.adapter, 0);
     assert_eq!(balance.total(), held, "an unspent coin is still held, not spent");
-    assert!(balance.reserved() > Amount::ZERO, "and it is committed to the transaction");
+    let reserved = coins_in_use(&harness.adapter);
+    assert!(reserved > Amount::ZERO, "and it is committed to the transaction");
     assert_eq!(
-        balance.spendable().checked_add(balance.reserved()).unwrap(),
+        balance.spendable().checked_add(reserved).unwrap(),
         held,
         "the coins it did not touch are still spendable"
     );
@@ -56,11 +57,11 @@ async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() 
 async fn the_same_signed_bytes_may_be_offered_twice() {
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
-    let reserved = account_balance(&harness.adapter, 0).reserved();
+    let reserved = coins_in_use(&harness.adapter);
 
     harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(in_flight(&harness.adapter), 1, "one transaction, one reservation");
-    assert_eq!(account_balance(&harness.adapter, 0).reserved(), reserved);
+    assert_eq!(coins_in_use(&harness.adapter), reserved);
     assert_eq!(
         harness.node.broadcast_endpoints(),
         vec![Some(ENDPOINT.to_owned()), Some(ENDPOINT.to_owned())],

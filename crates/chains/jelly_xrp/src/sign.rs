@@ -142,6 +142,7 @@ mod tests {
             },
             base_reserve_drops: 1_000_000,
             is_activation: false,
+            is_unwanted: false,
         }
     }
 
@@ -182,6 +183,7 @@ mod tests {
             reserve_drops: 0,
             base_reserve_drops: 1,
             is_activation: true,
+            is_unwanted: false,
         };
         let pubkey = hex::decode(text("SigningPubKey")).unwrap().try_into().unwrap();
         let signature = hex::decode(text("TxnSignature")).unwrap();

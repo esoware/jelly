@@ -1,3 +1,5 @@
+use std::ops::Not;
+
 use jelly_core::UnsignedTx;
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +33,9 @@ pub(crate) struct Payment {
     pub(crate) reserve_drops: u64,
     pub(crate) base_reserve_drops: u64,
     pub(crate) is_activation: bool,
+    /// Whether the recipient asks not to be sent XRP.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub(crate) is_unwanted: bool,
 }
 
 impl Payment {

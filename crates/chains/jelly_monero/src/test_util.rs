@@ -51,6 +51,18 @@ pub fn account_balance(adapter: &MoneroAdapter, major: u32) -> MoneroBalance {
     guard.account_balance(major, guard.tip_height(), timelock_now_secs(adapter.clock()))
 }
 
+/// The coins that no block has spent and that a transaction on its way takes, in the first
+/// account.
+pub fn coins_in_use(adapter: &MoneroAdapter) -> Amount {
+    let guard = adapter.state().lock();
+    let in_use = guard.reserved_key_images();
+    let coins = guard.outputs().iter().filter(|coin| {
+        let is_held = coin.spend().is_some() || in_use.contains(&coin.key_image());
+        is_held && coin.subaddress().major == 0 && guard.unspent(&coin.key_image()).is_some()
+    });
+    Amount::from_base_units(coins.map(|coin| u128::from(coin.amount())).sum())
+}
+
 pub fn in_flight(adapter: &MoneroAdapter) -> usize {
     adapter.state().lock().sends().in_flight_count()
 }

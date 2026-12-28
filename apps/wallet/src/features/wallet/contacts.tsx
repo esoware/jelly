@@ -5,9 +5,9 @@ import type { RefObject } from "react"
 
 import type { ChainId, ContactRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
-import { allChains, chainName } from "@/lib/chain.ts"
+import { allChains, chainMeta, chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { firstGrapheme, trimmedOrNull } from "@/lib/format.ts"
+import { MAX_U32, firstGrapheme, parseOptionalWhole, trimmedOrNull } from "@/lib/format.ts"
 import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactKeys, contactQueries } from "@/query/contact.ts"
@@ -26,7 +26,9 @@ import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row, RowActions } from "@/ui/row.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
-import { CopyButton } from "@/widgets/copyable.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
+import { CopyButton, DetailList } from "@/widgets/copyable.tsx"
+import type { DetailRow } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
 import { SearchInput } from "@/widgets/search-input.tsx"
@@ -59,14 +61,43 @@ function ContactAvatar({ name, chain, size = "md" }: ContactAvatarProps) {
     )
 }
 
+interface ContactPayeeProps {
+    contact: ContactRecord
+    hasTooltip?: boolean | undefined
+}
+
+function ContactPayee({ contact, hasTooltip = true }: ContactPayeeProps) {
+    const { chain, address, reference } = contact
+    const label = chainMeta(chain).hasDestinationTags ? "Tag" : "Comment"
+
+    return (
+        <span className="flex min-w-0 items-baseline gap-2 text-caption">
+            <MiddleTruncate
+                value={address}
+                hasTooltip={hasTooltip}
+                className="font-mono text-fg-muted"
+            />
+            {reference === null ? null : (
+                <TooltipText
+                    content={hasTooltip ? reference : null}
+                    render={<span className="max-w-1/2 shrink-0 truncate text-fg-faint" />}
+                >
+                    {`${label} ${reference}`}
+                </TooltipText>
+            )}
+        </span>
+    )
+}
+
 interface ContactPickerProps {
     chain: ChainId
     value: string
+    reference: string
     anchor: RefObject<HTMLElement | null>
     onPick: (contact: ContactRecord) => void
 }
 
-export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerProps) {
+export function ContactPicker({ chain, value, reference, anchor, onPick }: ContactPickerProps) {
     const navigate = useNavigate()
     const contacts = useQuery({
         ...contactQueries.all(),
@@ -74,7 +105,9 @@ export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerPro
     })
     const rows = contacts.data ?? []
     const typed = value.trim()
-    const picked = rows.find((row) => row.address === typed) ?? null
+    const typedReference = trimmedOrNull(reference)
+    const picked =
+        rows.find((row) => row.address === typed && row.reference === typedReference) ?? null
 
     return (
         <Menu>
@@ -119,11 +152,7 @@ export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerPro
                                             </span>
                                         )}
                                     </span>
-                                    <MiddleTruncate
-                                        value={row.address}
-                                        hasTooltip={false}
-                                        className="font-mono text-caption text-fg-muted"
-                                    />
+                                    <ContactPayee contact={row} hasTooltip={false} />
                                 </span>
                                 {row.id === picked?.id ? <Icon name="check" /> : null}
                             </MenuItem>
@@ -174,17 +203,14 @@ function ContactTile({ contact, onEdit, onRemove }: ContactTileProps) {
                                     </MenuItem>
                                     <MenuItem tone="danger" onClick={onRemove}>
                                         <Icon name="remove" />
-                                        Remove
+                                        Remove...
                                     </MenuItem>
                                 </MenuGroup>
                             </MenuPopup>
                         </Menu>
                     </RowActions>
                 </span>
-                <MiddleTruncate
-                    value={contact.address}
-                    className="font-mono text-caption text-fg-muted"
-                />
+                <ContactPayee contact={contact} />
             </span>
         </Row>
     )
@@ -193,6 +219,13 @@ function ContactTile({ contact, onEdit, onRemove }: ContactTileProps) {
 const NEW_DESCRIPTION = "Save an address you send to, then pick it from the recipient field."
 
 const DUPLICATE_ERROR = "This address is already in your address book."
+
+const LINK_DELAY_MS = 400
+
+interface EnteredReference {
+    address: string
+    text: string
+}
 
 interface ContactDialogProps extends DialogStateProps {
     contact: ContactRecord | null
@@ -205,8 +238,13 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
     const [chain, setChain] = useState<ChainId>(contact?.chain ?? defaultChain)
     const [name, setName] = useState(contact?.name ?? "")
     const [address, setAddress] = useState(contact?.address ?? "")
+    const [entered, setEntered] = useState<EnteredReference>({
+        address: contact?.address ?? "",
+        text: contact?.reference ?? "",
+    })
     const [note, setNote] = useState(contact?.note ?? "")
 
+    const { hasDestinationTags, hasComments } = chainMeta(chain)
     const trimmedName = name.trim()
     const trimmedAddress = address.trim()
     const trimmedNote = trimmedOrNull(note)
@@ -215,8 +253,27 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
     const validation = useQuery(addressQueries.validate(chain, deferredAddress))
     const request = deferredAddress === trimmedAddress ? (validation.data ?? null) : null
     const canonical = request?.address ?? null
-    const reference =
-        request?.destinationTag?.toString() ?? request?.comment ?? contact?.reference ?? null
+    const linkedReference = request?.destinationTag?.toString() ?? request?.comment ?? null
+    const isAddressSettled = useSettled(trimmedAddress, LINK_DELAY_MS) === trimmedAddress
+    if (
+        canonical !== null &&
+        canonical !== trimmedAddress &&
+        linkedReference !== null &&
+        isAddressSettled
+    ) {
+        setAddress(canonical)
+        setEntered({ address: canonical, text: linkedReference })
+    }
+
+    const isForThisAddress = entered.address === "" || entered.address === trimmedAddress
+    const referenceText = isForThisAddress ? entered.text : ""
+    const parsedTag = parseOptionalWhole(
+        hasDestinationTags ? referenceText : "",
+        MAX_U32,
+        "Enter a whole number.",
+    )
+    const tag = parsedTag.isOk ? parsedTag.value : null
+    const reference = hasDestinationTags ? (tag?.toString() ?? null) : trimmedOrNull(referenceText)
     const isDuplicate =
         canonical !== null &&
         (contacts.data ?? []).some(
@@ -239,7 +296,13 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
         reference === contact.reference &&
         trimmedName === contact.name &&
         trimmedNote === contact.note
-    const canSave = trimmedName !== "" && canonical !== null && !isDuplicate && !isUnchanged
+    const canSave =
+        trimmedName !== "" &&
+        canonical !== null &&
+        linkedReference === null &&
+        parsedTag.isOk &&
+        !isDuplicate &&
+        !isUnchanged
 
     const save = useIpcMutation<null>({
         mutationFn: () =>
@@ -303,7 +366,13 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
                 </Field>
                 {contact === null ? (
                     <Field label="Chain" className="w-36 shrink-0">
-                        <Select<ChainId> value={chain} onValueChange={setChain}>
+                        <Select<ChainId>
+                            value={chain}
+                            onValueChange={(next) => {
+                                setChain(next)
+                                setEntered({ address: "", text: "" })
+                            }}
+                        >
                             <SelectTrigger className="w-full">
                                 <ChainLogo chain={chain} />
                                 {chainName(chain)}
@@ -338,6 +407,23 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
                 />
             </Field>
 
+            {hasDestinationTags || hasComments ? (
+                <Field
+                    label={hasDestinationTags ? "Optional destination tag" : "Optional comment"}
+                    error={parsedTag.isOk ? null : parsedTag.error}
+                    hint="Jelly fills it in when you pick this contact."
+                >
+                    <Input
+                        inputMode={hasDestinationTags ? "numeric" : "text"}
+                        autoComplete="off"
+                        value={referenceText}
+                        onChange={(e) => {
+                            setEntered({ address: trimmedAddress, text: e.target.value })
+                        }}
+                    />
+                </Field>
+            ) : null}
+
             <Field label="Optional note">
                 <Input
                     autoComplete="off"
@@ -351,6 +437,59 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
     )
 }
 
+interface RemoveContactDialogProps extends DialogStateProps {
+    contact: ContactRecord
+}
+
+function RemoveContactDialog({ contact, ...dialog }: RemoveContactDialogProps) {
+    const { chain, address, reference } = contact
+    const items: DetailRow[] = [{ label: "Address", value: address, copy: address }]
+    if (reference !== null) {
+        items.push({
+            label: chainMeta(chain).hasDestinationTags ? "Destination tag" : "Comment",
+            value: reference,
+            copy: reference,
+        })
+    }
+
+    const remove = useIpcMutation<null>({
+        mutationFn: () => ipc.deleteContact(contact.id),
+        errorTitle: null,
+        invalidates: [contactKeys.root],
+        successToast: `Removed ${contact.name}`,
+        onDone: () => {
+            dialog.onOpenChange(false)
+        },
+    })
+
+    return (
+        <FormDialog
+            {...dialog}
+            size="sm"
+            title={`Remove ${contact.name}`}
+            submitLabel="Remove"
+            isDestructive
+            isBusy={remove.isPending}
+            failure={
+                remove.error === null
+                    ? null
+                    : {
+                          title: "Could not remove the contact",
+                          message: describeFailure(remove.error),
+                      }
+            }
+            onSubmit={() => {
+                remove.mutate()
+            }}
+        >
+            <DetailList items={items} />
+            <p className="text-body text-fg-muted">
+                This cannot be undone. Copy what you still need first.
+            </p>
+        </FormDialog>
+    )
+}
+
 const SKELETON_ROWS = 4
 
 interface ContactDialogPayload {
@@ -358,8 +497,9 @@ interface ContactDialogPayload {
 }
 
 function matchesSearch(contact: ContactRecord, query: string): boolean {
-    return [contact.name, contact.note ?? "", contact.address, chainName(contact.chain)].some(
-        (text) => text.toLowerCase().includes(query),
+    const { name, note, address, reference, chain } = contact
+    return [name, note ?? "", address, reference ?? "", chainName(chain)].some((text) =>
+        text.toLowerCase().includes(query),
     )
 }
 
@@ -368,13 +508,7 @@ export function ContactsView() {
     const contacts = useQuery(contactQueries.all())
     const [search, setSearch] = useState("")
     const dialog = useDialogPayload<ContactDialogPayload>()
-
-    const remove = useIpcMutation<null, ContactRecord>({
-        mutationFn: (contact) => ipc.deleteContact(contact.id),
-        errorTitle: "Could not remove the contact",
-        invalidates: [contactKeys.root],
-        successToast: (_outcome, contact) => `Removed ${contact.name}`,
-    })
+    const removeDialog = useDialogPayload<ContactRecord>()
 
     const rows = contacts.data ?? []
     const query = search.trim().toLowerCase()
@@ -451,7 +585,7 @@ export function ContactsView() {
                                                 dialog.show({ contact })
                                             }}
                                             onRemove={() => {
-                                                remove.mutate(contact)
+                                                removeDialog.show(contact)
                                             }}
                                         />
                                     ))}
@@ -469,6 +603,13 @@ export function ContactsView() {
                     contact={dialog.payload.contact}
                     chains={chains}
                     defaultChain={defaultChain}
+                />
+            )}
+            {removeDialog.payload === null ? null : (
+                <RemoveContactDialog
+                    key={removeDialog.key}
+                    {...removeDialog.props}
+                    contact={removeDialog.payload}
                 />
             )}
         </Panel>

@@ -1,12 +1,12 @@
 use hex::FromHex as _;
-use jelly_core::{Amount, AssetId, ChainId, TxDetection, TxDirection, TxOutcome};
+use jelly_core::{Amount, AssetId, ChainId, TxCall, TxDetection, TxDirection, TxOutcome};
 use rusqlite::{Row, ToSql, params, params_from_iter};
 
 use crate::codec::{self, Column};
 use crate::error::StoreError;
 use crate::sql::{self, statements};
 use crate::store::Reader;
-use crate::tx::{AMOUNT, DETECTION, DIRECTION, FEE, HEIGHT, OUTCOME, RENT, TX};
+use crate::tx::{AMOUNT, CALL, DETECTION, DIRECTION, FEE, HEIGHT, OUTCOME, RENT, TX};
 
 /// An unmined row reports `sort_time` as its timestamp, so it shows a first-seen time even
 /// when no sighting had one or a reorg cleared its block time.
@@ -16,6 +16,7 @@ macro_rules! columns {
          t.direction AS direction, t.outcome AS outcome, t.detection AS detection, \
          t.amount AS amount, t.fee AS fee, t.rent AS rent, t.counterparty AS counterparty, \
          t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.reference AS reference, \
+         t.call AS call, \
          t.height AS height, t.has_stand_in_height AS has_stand_in_height, \
          CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp, \
          (SELECT n.note FROM tx_notes n \
@@ -253,6 +254,7 @@ pub struct TxRow {
     pub replaced_txid: Option<String>,
     /// The comment or destination tag it carries. Empty for none, `None` when nobody looked.
     pub reference: Option<String>,
+    pub call: Option<TxCall>,
     pub height: Option<u64>,
     /// The height only stands in for a block the provider didn't name.
     pub has_stand_in_height: bool,
@@ -413,6 +415,7 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
         pays_for: row.get("pays_for")?,
         replaced_txid: row.get("replaced_txid")?,
         reference: row.get("reference")?,
+        call: codec::optional_wire(row, CALL, TxCall::parse)?,
         height: codec::optional_int(row, HEIGHT)?,
         has_stand_in_height: row.get("has_stand_in_height")?,
         timestamp_unix_secs: row.get("timestamp")?,

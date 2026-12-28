@@ -5,7 +5,8 @@ use jelly_core::{
 use jelly_xrp::{ENTRY, XrpAdapter};
 
 use super::common::{
-    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_REQUIRE_DEST_TAG, Node, RECIPIENT, request,
+    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_DISALLOW_XRP, LSF_REQUIRE_DEST_TAG, Node,
+    RECIPIENT, key, request,
 };
 
 #[tokio::test]
@@ -296,4 +297,23 @@ async fn an_ordinary_payment_only_asks_about_a_missing_tag() {
     assert_eq!(kinds, [TxWarningKind::MissingMemo], "{plain:?}");
     let tagged = TxRequest { destination_tag: Some(42), ..request() };
     assert_eq!(warnings_of(&adapter, &tagged).await, []);
+}
+
+/// Bitstamp's issuer has this flag on mainnet, and the ledger still delivers XRP to it.
+#[tokio::test]
+async fn bug_a_recipient_that_asks_not_to_be_sent_xrp_is_warned_about_and_can_still_be_paid() {
+    let node = Node::new();
+    node.state.lock().recipient.flags = LSF_DISALLOW_XRP;
+    let adapter = node.adapter().await;
+    let tagged = TxRequest { destination_tag: Some(42), ..request() };
+    adapter.quote_fee(&tagged).await.unwrap();
+    let tx = adapter.build_tx(&tagged).await.unwrap();
+    let [warning] = tx.preview.warnings.as_slice() else {
+        panic!("expected one warning: {:?}", tx.preview.warnings)
+    };
+    assert_eq!(warning.kind, TxWarningKind::LostFunds);
+    assert!(warning.message.contains("asks not to be sent XRP"), "{}", warning.message);
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    assert_eq!(node.state.lock().submissions.len(), 1);
 }

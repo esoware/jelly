@@ -45,7 +45,7 @@ interface SourceOptionsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
     canChooseAll: boolean
-    balanceFor: (addressId: number, asset: AssetId) => Amount | null
+    balanceFor: (addressId: number, asset: AssetId) => bigint | null
 }
 
 function SourceOptions({ chain, addresses, canChooseAll, balanceFor }: SourceOptionsProps) {
@@ -101,7 +101,7 @@ interface SourceFieldsProps {
     onSourcesChange: (addressIds: number[]) => void
     asset: AssetId
     onAssetChange: (asset: AssetId) => void
-    balanceFor: (addressId: number, asset: AssetId) => Amount | null
+    balanceFor: (addressId: number, asset: AssetId) => bigint | null
     totalFor: (asset: AssetId) => bigint | null
 }
 
@@ -207,6 +207,7 @@ export function SourceFields({
 interface RecipientFieldProps {
     chain: ChainId
     value: string
+    reference: string
     onValueChange: (value: string) => void
     onContactPick: (contact: ContactRecord) => void
     isChecked: boolean
@@ -216,6 +217,7 @@ interface RecipientFieldProps {
 export function RecipientField({
     chain,
     value,
+    reference,
     onValueChange,
     onContactPick,
     isChecked,
@@ -237,6 +239,7 @@ export function RecipientField({
                             <ContactPicker
                                 chain={chain}
                                 value={value}
+                                reference={reference}
                                 anchor={anchorRef}
                                 onPick={onContactPick}
                             />
@@ -271,7 +274,7 @@ export function DestinationTagField({
         <Field
             label="Destination tag"
             error={error}
-            hint="Use the tag supplied by the recipient. Leave blank if none is required or the X-address already includes it."
+            hint="Use the tag supplied by the recipient. Leave blank if none is required."
         >
             <Input
                 inputMode="numeric"
@@ -325,7 +328,7 @@ export function CommentField({ chain, value, onValueChange }: CommentFieldProps)
     return (
         <Field
             label="Comment"
-            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it. Comments are public."
+            hint="Use the comment supplied by the recipient. Leave blank if none is required. Comments are public."
         >
             <Input
                 autoComplete="off"
@@ -355,7 +358,9 @@ interface AmountFieldProps {
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    isPartHeld: boolean
     isFeeUncovered: boolean
+    linkAmount: Amount | null
     error: string | undefined
 }
 
@@ -371,7 +376,9 @@ export function AmountField({
     onSendMax,
     isLocked,
     balance,
+    isPartHeld,
     isFeeUncovered,
+    linkAmount,
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
@@ -397,7 +404,9 @@ export function AmountField({
     const typedUnits = amountToBigInt(typedAmount)
     let balanceNote: string | null = null
     if (typedUnits !== null && balance !== null && typedUnits > balance) {
-        balanceNote = "This is more than your balance."
+        balanceNote = isPartHeld
+            ? "This is more than you can spend now."
+            : "This is more than your balance."
     } else if (isFeeUncovered && typedAmount !== null && !isZeroAmount(typedAmount)) {
         balanceNote = "Use Max to send what is left after the fee."
     }
@@ -421,7 +430,7 @@ export function AmountField({
                     <span className="flex items-baseline justify-between gap-2">
                         <span>{converted}</span>
                         <span className="inline-flex items-baseline gap-1">
-                            Balance
+                            {isPartHeld ? "Can be spent" : "Balance"}
                             {balance === null ? (
                                 NONE
                             ) : (
@@ -439,6 +448,12 @@ export function AmountField({
                     </span>
                     {balanceNote === null ? null : (
                         <span className="block text-warn">{balanceNote}</span>
+                    )}
+                    {linkAmount === null || linkAmount === typedAmount ? null : (
+                        <span className="block text-warn">
+                            {"The payment link asks for "}
+                            <CryptoAmount amount={linkAmount} asset={asset} />.
+                        </span>
                     )}
                     {entry === "fiat" && isPriceStale ? (
                         <span className="block text-warn">
