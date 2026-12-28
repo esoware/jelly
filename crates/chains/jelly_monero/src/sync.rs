@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRecord,
+    BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, TxId, TxRecord,
     WalletEvent, duration_millis,
 };
 use jelly_net::NetError;
@@ -21,7 +21,7 @@ use crate::cursor::Blobs;
 use crate::error::MoneroError;
 use crate::node::{Answered, MoneroNode, NodeChoice};
 use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, MAX_ANSWER_TRANSACTIONS, TRUSTED_REORG_BLOCKS};
-use crate::pending::follow_up;
+use crate::pending::{follow_up, read_returns};
 use crate::pool::read_pool;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
 use crate::state::{BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, timelock_now_secs};
@@ -50,7 +50,7 @@ pub(crate) struct Pass<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Carried {
-    announced: BTreeMap<i64, Amount>,
+    announced: BTreeMap<i64, BalanceUpdate>,
     /// Kept until the window changes, since building one takes about a quarter of a second.
     pub scanner: Option<WindowScanner>,
     request_blocks: u64,
@@ -208,6 +208,8 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         pooled.clear();
     }
 
+    read_returns(pass, carried, tip).await?;
+
     let (synced, balances) = {
         let guard = pass.state.lock();
         let now_secs = timelock_now_secs(pass.clock.as_ref());
@@ -217,7 +219,7 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         (synced, guard.balances(guard.tip_height(), now_secs))
     };
     for update in balance_changes(pass.watched, &carried.announced, &balances) {
-        carried.announced.insert(update.address_id, update.balance);
+        carried.announced.insert(update.address_id, update.clone());
         pass.events.emit(WalletEvent::BalanceChanged(update)).await;
     }
     pass.blobs.write_scan(pass.state).await?;
@@ -608,16 +610,19 @@ fn apply(
 
 fn balance_changes(
     watched: &Watched,
-    announced: &BTreeMap<i64, Amount>,
+    announced: &BTreeMap<i64, BalanceUpdate>,
     balances: &BTreeMap<Subaddress, MoneroBalance>,
 ) -> Vec<BalanceUpdate> {
     let mut updates = Vec::new();
     for (subaddress, address_id) in watched.iter() {
-        let balance = balances.get(&subaddress).map_or(Amount::ZERO, |balance| balance.spendable());
-        if announced.get(&address_id) == Some(&balance) {
-            continue;
+        let balance = balances.get(&subaddress).copied().unwrap_or_default();
+        let update = BalanceUpdate::new(address_id, ASSET, balance.total())
+            .holding(HeldReason::Confirming, balance.confirming)
+            .holding(HeldReason::Maturing, balance.maturing)
+            .holding(HeldReason::Sending, balance.reserved);
+        if announced.get(&address_id) != Some(&update) {
+            updates.push(update);
         }
-        updates.push(BalanceUpdate::new(address_id, ASSET, balance));
     }
     updates
 }

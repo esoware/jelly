@@ -9,8 +9,8 @@ use monero_interface::ScannableBlock;
 use monero_wallet::WalletOutput;
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, ENDPOINT, Harness, OTHER_ENDPOINT, PRIMARY_ID, balances_announced,
-    base_chain, config, owned_in, recorded, recorded_block, reopen, rings_in, synced_height,
+    CHAIN_BLOCKS, ChainBuilder, ENDPOINT, Harness, OTHER_ENDPOINT, PRIMARY_ID, base_chain, config,
+    free_balances, owned_in, recorded, recorded_block, reopen, rings_in, synced_height,
 };
 
 /// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
@@ -105,7 +105,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
     events.extend(rescan_events);
     assert_eq!(
-        balances_announced(&events, PRIMARY_ID).last(),
+        free_balances(&events, PRIMARY_ID).last(),
         Some(&Amount::ZERO),
         "the interface was last told the address held the vanished payment"
     );
@@ -288,7 +288,7 @@ async fn bug_a_node_far_behind_does_not_lock_coins_the_wallet_saw_unlock() {
 
     harness.node.set_tip(harness.height + 4);
     let (_, events) = harness.sync().await;
-    let announced = balances_announced(&events, PRIMARY_ID);
+    let announced = free_balances(&events, PRIMARY_ID);
     assert!(
         announced.iter().all(|balance| *balance == held),
         "expected the balance to stay at {held:?}, since the wallet has scanned {CHAIN_BLOCKS} \

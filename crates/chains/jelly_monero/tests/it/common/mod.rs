@@ -11,13 +11,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar, edwards::CompressedEdwardsY};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock, CoreError, CursorBytes,
-    CursorScope, CursorStore, FailureKind, FeeSelection, KeyKind, KeyMaterial, Rejection,
-    ReservationSlot, ScanStream, SignedTx, TxDetail, TxRequest, UnsignedTx, WalletEvent,
-    WatchedAddress,
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainId, ChainSyncProgress, Clock,
+    CoreError, CursorBytes, CursorScope, CursorStore, FailureKind, FeeSelection, KeyKind,
+    KeyMaterial, Rejection, ReservationSlot, ScanStream, SignedTx, TxDetail, TxRequest, UnsignedTx,
+    WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        balances,
     },
 };
 use jelly_keypair::{PathTemplate, test_util::test_seed};
@@ -889,12 +888,30 @@ pub(crate) fn row<'a>(details: &'a [TxDetail], label: &str) -> Option<&'a str> {
     details.iter().find(|detail| detail.label == label).map(|detail| detail.value.as_str())
 }
 
-pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
-    balances(events)
-        .into_iter()
-        .filter(|(id, _, _)| *id == address_id)
-        .map(|(_, _, balance)| balance)
+pub(crate) fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
+    let of_event = |event: &WalletEvent| match event {
+        WalletEvent::BalanceChanged(update) => Some(update.clone()),
+        WalletEvent::TxDetected(_)
+        | WalletEvent::TxUpdated(_)
+        | WalletEvent::TxConfirmed(_)
+        | WalletEvent::TxDropped(_)
+        | WalletEvent::TxRetracted(_)
+        | WalletEvent::SyncProgress(_) => None,
+    };
+    events.iter().filter_map(of_event).collect()
+}
+
+/// What each announcement said is free.
+pub(crate) fn free_balances(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
+    let updates = balance_updates(events).into_iter();
+    updates
+        .filter(|update| update.address_id == address_id)
+        .map(|update| free_of(&update))
         .collect()
+}
+
+pub(crate) fn free_of(update: &BalanceUpdate) -> Amount {
+    update.held.values().fold(update.balance, |left, held| left.saturating_sub(*held))
 }
 
 pub(crate) async fn fixture_adapter(

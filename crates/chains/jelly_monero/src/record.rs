@@ -55,8 +55,8 @@ pub(crate) fn record_block(
     records
 }
 
-/// What a pool shows of one transaction. Its outputs can't be spent yet, so they join no balance,
-/// and the coins it spends stay reserved until a block or the pool lets go of it.
+/// What a pool shows of one transaction. A node can make one up, so what it pays joins no balance.
+/// The coins it spends stay reserved until a block or the pool lets go of it.
 pub(crate) fn record_unmined(
     watched: &Watched,
     state: &mut ScanState,
