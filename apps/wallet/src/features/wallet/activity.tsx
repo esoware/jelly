@@ -311,7 +311,12 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 ) : null}
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
-                <span className="text-body">{txTitle(row, symbol, shouldShowChain)}</span>
+                <span className="flex min-w-0 items-baseline gap-2 text-body">
+                    <span className="shrink-0">{txTitle(row, symbol, shouldShowChain)}</span>
+                    {row.note === null ? null : (
+                        <span className="truncate text-fg-muted">{row.note}</span>
+                    )}
+                </span>
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}

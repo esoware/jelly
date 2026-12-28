@@ -1,3 +1,4 @@
+import { useState } from "react"
 import type { ReactNode } from "react"
 
 import { ConfirmationMark, pastDayOf, useTxFiat } from "@/features/wallet/tx-parts.tsx"
@@ -14,7 +15,7 @@ import {
 } from "@/lib/chain.ts"
 import { describeResendFailure } from "@/lib/failure.ts"
 import { HISTORICAL_PRICE_NOTICE, fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
-import { formatClock, formatDay } from "@/lib/format.ts"
+import { formatClock, formatDay, trimmedOrNull } from "@/lib/format.ts"
 import {
     TX_PROGRESS_LABELS,
     UNSEEN_LABEL,
@@ -31,6 +32,7 @@ import { Button } from "@/ui/button.tsx"
 import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Icon } from "@/ui/icon.tsx"
+import { Input } from "@/ui/input.tsx"
 import { ExplorerActions } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
@@ -103,6 +105,85 @@ function TxCost({ row, amount }: TxCostProps) {
                 <span className="text-fg-faint">at today&apos;s price</span>
             ) : null}
         </span>
+    )
+}
+
+interface TxTextFactProps {
+    label: string
+    text: string
+}
+
+function TxTextFact({ label, text }: TxTextFactProps) {
+    return (
+        <TxFact label={label}>
+            <bdi className="min-w-0 wrap-anywhere whitespace-pre-wrap select-text">{text}</bdi>
+        </TxFact>
+    )
+}
+
+interface TxNoteProps {
+    txid: TxId
+    note: string | null
+}
+
+function TxNote({ txid, note }: TxNoteProps) {
+    const [draft, setDraft] = useState<string | null>(null)
+    const save = useIpcMutation<null, string | null>({
+        mutationFn: (next) => ipc.setTxNote(txid, next),
+        errorTitle: "Could not save the note",
+        invalidates: [txKeys.root],
+    })
+    const shownNote = save.isPending ? save.variables : note
+
+    function commit(text: string): void {
+        setDraft(null)
+        const next = trimmedOrNull(text)
+        if (next !== note) {
+            save.mutate(next)
+        }
+    }
+
+    if (draft !== null) {
+        return (
+            <TxFact label="Note">
+                <Input
+                    autoFocus
+                    size="sm"
+                    autoComplete="off"
+                    value={draft}
+                    onChange={(e) => {
+                        setDraft(e.target.value)
+                    }}
+                    onBlur={() => {
+                        commit(draft)
+                    }}
+                    onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                            e.currentTarget.blur()
+                        }
+                    }}
+                />
+            </TxFact>
+        )
+    }
+    return (
+        <TxFact label="Note">
+            {shownNote === null ? null : (
+                <span className="min-w-0 wrap-anywhere whitespace-pre-wrap select-text">
+                    {shownNote}
+                </span>
+            )}
+            <Button
+                variant="ghost"
+                size={shownNote === null ? "xs" : "icon-xs"}
+                onClick={() => {
+                    setDraft(shownNote ?? "")
+                }}
+            >
+                <Icon name="rename" />
+                {shownNote === null ? "Add a note" : null}
+            </Button>
+        </TxFact>
     )
 }
 
@@ -185,6 +266,7 @@ export function TxFacts({
     const resendDialog = useDialogPayload<TxId>()
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
+    const { hasDestinationTags, hasComments } = chainMeta(chain)
     const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
     const canResend = row.canResend && !isSuperseded
     const fiat = useTxFiat(row)
@@ -220,6 +302,12 @@ export function TxFacts({
             )}
             <TxCopyFact label="From" values={fromAddresses} />
             <TxCopyFact label="To" values={toAddresses} />
+            {row.reference !== null && (hasDestinationTags || hasComments) ? (
+                <TxTextFact
+                    label={hasDestinationTags ? "Destination tag" : "Comment"}
+                    text={row.reference === "" ? "None" : row.reference}
+                />
+            ) : null}
             <TxFact label="Time">{time}</TxFact>
             <TxFact label="Status">
                 <span className="flex items-baseline gap-1.5">
@@ -285,6 +373,8 @@ export function TxFacts({
                     The sender replaced this payment, or it expired before it was confirmed.
                 </TxFact>
             ) : null}
+
+            {isPlaceholder ? null : <TxNote key={row.txid} txid={txid} note={row.note} />}
 
             <div className="flex flex-wrap gap-2 pt-1 empty:hidden">
                 {explorer === null ? null : (
