@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, SignedTx, TxId, TxOutcome, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink,
+    HeldReason, HeldSend, SendStage, SignedTx, TxId, TxOutcome, WalletEvent,
 };
 
+use crate::address;
 use crate::broadcast::{self, BroadcastReply};
 use crate::client::TronClient;
 use crate::config::{CHAIN, TRX, TronConfig};
 use crate::error::TronError;
 use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
-use crate::rpc::{BlockRef, ContractResult, Head};
+use crate::rpc::{Account, BlockRef, ContractResult, Head};
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::walk;
@@ -64,11 +65,19 @@ pub(crate) async fn run(
             break;
         }
         let mut balances = Vec::new();
-        match inputs.client.account(&entry.address, &head).await {
-            Ok(account) => {
-                let balance = Amount::from(account.balance_sun());
-                emit_balance(events, entry.address_id, TRX, balance);
+        match inputs.client.account_and_endpoint(&entry.address, &head).await {
+            Ok((account, endpoint)) => {
+                let staked = Amount::from_base_units(account.staked_sun());
+                // A stake that starts or ends moves nothing in or out, so it is no news either.
+                let balance = Amount::from_base_units(
+                    u128::from(account.balance_sun()) + staked.base_units(),
+                );
+                let update = BalanceUpdate::new(entry.address_id, TRX, balance);
+                events.try_emit(WalletEvent::BalanceChanged(
+                    update.holding(HeldReason::Staked, staked),
+                ));
                 balances.push((TRX, balance));
+                observe_control(inputs, watched, entry, &account, &endpoint, events).await;
             }
             Err(error) if error.has_answer() => {
                 tracing::warn!(
@@ -129,6 +138,36 @@ pub(crate) async fn run(
         }
     }
     failure.map_or_else(|| Ok(progress(inputs, watched, tip)), Err)
+}
+
+async fn observe_control(
+    inputs: &PassInputs<'_>,
+    watched: &[Watched],
+    entry: &Watched,
+    account: &Account,
+    first: &EndpointLabel,
+    events: &dyn EventSink,
+) {
+    let PassInputs { client, states, clock, .. } = *inputs;
+    let is_own = |key: &address::Body| watched.iter().any(|own| own.body == *key);
+    let second = async {
+        let account = client
+            .account_from_another(&entry.address, first)
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(
+                    target: TARGET,
+                    address_id = entry.address_id,
+                    %error,
+                    "no second endpoint said whose keys an account has"
+                );
+            })
+            .ok()??;
+        // A node that never synced that far has no such account either.
+        account.is_activated().then(|| account.control(&entry.body, is_own))
+    };
+    let seen = account.control(&entry.body, is_own);
+    states.control.observe(entry.address_id, seen, second, clock, events).await;
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> ChainSyncProgress {
