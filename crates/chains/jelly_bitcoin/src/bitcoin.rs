@@ -6,8 +6,8 @@ use jelly_core::{
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoCodec, UtxoEntry,
-    UtxoParams, WifFormat,
+    AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock,
+    UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -48,8 +48,19 @@ pub const SPEC: ChainSpec = ChainSpec {
     needs_account_key: false,
 };
 
+const LIGHTNING: &str =
+    "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.";
+
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[
+        AddressRefusal { prefix: "lightning:", message: LIGHTNING },
+        AddressRefusal { prefix: "lnbc", message: LIGHTNING },
+        AddressRefusal {
+            prefix: "sp1",
+            message: "This is a silent payment address, which Jelly cannot pay. Ask for a regular Bitcoin address.",
+        },
+    ],
     segwit_hrp: Some("bc"),
     base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
 };
@@ -84,6 +95,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(25),
+    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
     // Core's `DEFAULT_TRANSACTION_MINFEE` of 1000 sat/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
@@ -98,7 +110,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Core 28 replaces a payment whether or not it signals. Signaling lets older nodes
     // take the user's own bump.
     should_signal_replacement: true,
-    bump_method: Some(BumpMethod::Replace),
+    // What nodes from before Core 29.1 want a replacement to add.
+    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(250) }),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,
@@ -107,8 +120,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(2_000_000),
+    // Core's `-maxtxfee` default.
+    fee_ceiling: Amount::from_base_units(10_000_000),
     // Core's `consolidatefeerate` of 10 sat/vB.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(2_500),
 };
@@ -116,7 +129,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
+    wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
+    xpub_version: [0x04, 0x88, 0xb2, 0x1e],
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };

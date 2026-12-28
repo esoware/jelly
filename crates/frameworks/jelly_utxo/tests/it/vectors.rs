@@ -8,7 +8,7 @@ use jelly_core::{Amount, ScriptKind};
 use jelly_utxo::{DustRule, UtxoParams, test_util::test_key};
 use serde::Deserialize;
 
-use crate::common::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN};
+use crate::common::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN, TABLES};
 
 const DUST: &str = include_str!("../vectors/dust.json");
 
@@ -153,15 +153,29 @@ mod addresses {
         assert_eq!(BITCOIN.address_of(p2sh32().as_script()), None);
     }
 
+    /// From Electrum-LTC's and Electron Cash's `test_transaction.py`.
+    const NEAR_MISSES: [(&str, &str); 5] = [
+        ("0013751e76e8199196d454941c45d1b3a323f1433b", "a 19-byte version zero program"),
+        ("76a9130000000000000000000000000000000000000088ac", "a 19-byte P2PKH hash"),
+        ("a912f47c8954e421031ad04ecd8e7752c947920687", "an 18-byte P2SH hash"),
+        ("76a94c14aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac", "a non-minimal P2PKH push"),
+        ("a94c14aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa87", "a non-minimal P2SH push"),
+    ];
+
     #[test]
     fn a_script_with_no_address_renders_as_nothing() {
-        for script in [
-            ScriptBuf::new(),
-            ScriptBuf::new_op_return([1u8, 2, 3]),
-            ScriptBuf::from(vec![0x51, 0x51]),
-        ] {
-            assert_eq!(BITCOIN.address_of(script.as_script()), None);
-            assert_eq!(LITECOIN.address_of(script.as_script()), None);
+        let mut scripts = vec![
+            (ScriptBuf::new(), "an empty script"),
+            (ScriptBuf::new_op_return([1u8, 2, 3]), "a data output"),
+            (ScriptBuf::from(vec![0x51, 0x51]), "two opcodes"),
+        ];
+        scripts.extend(
+            NEAR_MISSES.map(|(script, name)| (ScriptBuf::from(hex::decode(script).unwrap()), name)),
+        );
+        for params in TABLES {
+            for (script, name) in &scripts {
+                assert_eq!(params.address_of(script), None, "{}: {name}", params.chain);
+            }
         }
     }
 }

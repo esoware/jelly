@@ -15,6 +15,19 @@ pub struct ImportedKey {
     pub named_script: Option<ScriptKind>,
 }
 
+/// How other wallets read the public key of an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountKeyFormat {
+    /// SLIP-132 gives each address type a version of its own. Most wallets read BIP-32's as P2PKH.
+    Xpub { version: [u8; 4] },
+    /// SLIP-132 has none for taproot.
+    TaprootDescriptor,
+}
+
+impl AccountKeyFormat {
+    pub const BIP32: Self = Self::Xpub { version: [0x04, 0x88, 0xb2, 0x1e] };
+}
+
 /// No network access.
 pub trait ChainEntry: Send + Sync + fmt::Debug {
     fn spec(&self) -> &'static ChainSpec;
@@ -52,6 +65,11 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// `script` comes resolved through [`ChainSpec::resolve_script`], so it's `Some` exactly
     /// for a chain with script flavors.
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError>;
+
+    /// For the account of an address of type `script`.
+    fn account_key_format(&self, _script: Option<ScriptKind>) -> AccountKeyFormat {
+        AccountKeyFormat::BIP32
+    }
 
     /// Names the key format of `input` without decoding or decrypting a secret.
     fn recognize_key(&self, _input: &str) -> Option<&'static str> {

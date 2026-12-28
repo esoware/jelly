@@ -13,6 +13,8 @@ wire_enum! {
         GetTransaction => "blockchain.transaction.get",
         Broadcast => "blockchain.transaction.broadcast",
         EstimateFee => "blockchain.estimatefee",
+        /// Protocol 1.6 replaced it with `mempool.get_info`.
+        RelayFee => "blockchain.relayfee",
         FeeHistogram => "mempool.get_fee_histogram",
         MempoolInfo => "mempool.get_info",
     }

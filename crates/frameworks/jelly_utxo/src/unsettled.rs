@@ -42,6 +42,16 @@ impl Unsettled {
         self.txs.values()
     }
 
+    /// Payments that no address of the wallet spent from, and that whoever sent them can still take
+    /// back.
+    pub(crate) fn strangers(&self) -> BTreeSet<Txid> {
+        self.txs
+            .values()
+            .filter(|tx| tx.direction == TxDirection::Incoming && tx.height.is_none())
+            .map(|tx| tx.txid)
+            .collect()
+    }
+
     pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
         self.txs
             .values()
@@ -74,6 +84,20 @@ impl Unsettled {
             }
             txids.extend(grown);
         }
+    }
+
+    /// The pending ones that `spends` builds on, however far back.
+    pub(crate) fn ancestors(&self, spends: &[OutPoint]) -> Vec<&CursorPending> {
+        let mut found: BTreeMap<Txid, &CursorPending> = BTreeMap::new();
+        let mut waiting: Vec<Txid> = spends.iter().map(|outpoint| outpoint.txid).collect();
+        while let Some(txid) = waiting.pop() {
+            if let Some(tx) = self.txs.get(&txid).filter(|tx| tx.height.is_none())
+                && found.insert(txid, tx).is_none()
+            {
+                waiting.extend(tx.spends.iter().map(|outpoint| outpoint.txid));
+            }
+        }
+        found.into_values().collect()
     }
 
     /// `owner` can be a payment built again. What spends that one's outputs stays valid.

@@ -18,9 +18,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::Txid;
 use jelly_core::{
-    AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxId, TxRequest, UnsignedTx,
-    WatchedAddress,
+    Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
+    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, ScriptProbe,
+    SignedTx, TxId, TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -34,6 +34,7 @@ use crate::adapter::send::Plan;
 use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
@@ -184,9 +185,11 @@ impl UtxoAdapter {
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
         let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
         let conflicts = plan.unsettled().conflicts(owner, &outpoints);
-        let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0)?;
+        let ancestors = self.ancestors(plan.unsettled(), &outpoints);
+        let waiting = Waiting::of(&built.payload, ancestors.as_deref(), rate, Amount::ZERO);
+        let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0, waiting)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
-        self.claims.claim(owner, &outpoints)?;
+        self.claims.claim(owner, &outpoints, built.payload.fee())?;
         self.claims.evict(owner, plan.unsettled().spenders(&outpoints));
         Ok(unsigned)
     }
@@ -195,7 +198,7 @@ impl UtxoAdapter {
         self.ensure_readable()?;
         let payload = send::payload_of(&self.params, tx)?;
         let Signed { raw, txid } = send::sign(&self.params, tx, &payload, keys)?;
-        self.claims.spare(payload.unsigned_txid(), txid);
+        self.claims.sign(payload.unsigned_txid(), txid);
         Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
     }
 
@@ -308,6 +311,35 @@ impl ChainAdapter for UtxoAdapter {
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
     }
+
+    fn script_probe(&self) -> Option<&dyn ScriptProbe> {
+        (self.params.script_kinds.len() > 1).then_some::<&dyn ScriptProbe>(self)
+    }
+}
+
+/// A bare WIF names no address type, and older wallets mean P2PKH by one.
+#[async_trait]
+impl ScriptProbe for UtxoAdapter {
+    async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
+        let used = async {
+            let scripts = addresses
+                .iter()
+                .map(|address| self.params.script_pubkey(address.value()))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.client.used(&scripts).await
+        };
+        let used = used.await.map_err(|error| error.into_chain_error(self.params.chain))?;
+        Ok(addresses
+            .iter()
+            .zip(used)
+            .filter(|(_, used)| *used)
+            .map(|(found, _)| found.clone())
+            .collect())
+    }
+
+    fn should_check_derived_keys(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -372,7 +404,7 @@ mod tests {
         let script = ours.script().clone();
         let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
         adapter.state.write().record(7, vec![coin], &[], Arc::default());
-        adapter.claims.claim(txid, &[spent]).unwrap();
+        adapter.claims.claim(txid, &[spent], units(1_000)).unwrap();
 
         let adapter = Arc::new(adapter);
         let passing = Arc::clone(&adapter);

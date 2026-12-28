@@ -128,7 +128,7 @@ async fn every_chain_builds_from_the_curated_defaults() {
         assert_eq!(built.subaddresses().is_some(), spec.has_subaddresses, "{chain}");
         assert_eq!(built.token_reader().is_some(), spec.has_tokens, "{chain}");
         assert_eq!(built.pending_tracker().is_some(), chain != ChainId::Monero, "{chain}");
-        assert_eq!(built.script_probe().is_some(), chain == ChainId::Ton, "{chain}");
+        assert_eq!(built.script_probe().is_some(), spec.script_kinds.len() > 1, "{chain}");
     }
 }
 

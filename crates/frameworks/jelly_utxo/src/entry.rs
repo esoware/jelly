@@ -1,20 +1,27 @@
 use std::fmt;
 
 use jelly_core::{
-    Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SecretText, payment_uri,
+    AccountKeyFormat, Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
 
 use crate::legacy::is_legacy;
 use crate::params::UtxoParams;
+use crate::script::UtxoScript;
 use crate::wif::WifFormat;
+
+/// SLIP-132 registers both for Bitcoin and Litecoin.
+const ZPUB_VERSION: [u8; 4] = [0x04, 0xb2, 0x47, 0x46];
+const YPUB_VERSION: [u8; 4] = [0x04, 0x9d, 0x7c, 0xb2];
 
 pub struct UtxoEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static UtxoParams,
     pub wif: WifFormat,
+    /// The version bytes other wallets give the account key of P2PKH addresses.
+    pub xpub_version: [u8; 4],
     /// The URI scheme is also the address prefix, as in `CashAddr`.
     pub is_scheme_prefix: bool,
     pub default_endpoints: &'static str,
@@ -59,6 +66,15 @@ impl ChainEntry for UtxoEntry {
         self.params.key_address(resolved, &pubkey)
     }
 
+    fn account_key_format(&self, script: Option<ScriptKind>) -> AccountKeyFormat {
+        match script.and_then(UtxoScript::of) {
+            Some(UtxoScript::P2wpkh) => AccountKeyFormat::Xpub { version: ZPUB_VERSION },
+            Some(UtxoScript::P2shP2wpkh) => AccountKeyFormat::Xpub { version: YPUB_VERSION },
+            Some(UtxoScript::P2tr) => AccountKeyFormat::TaprootDescriptor,
+            Some(UtxoScript::P2pkh) | None => AccountKeyFormat::Xpub { version: self.xpub_version },
+        }
+    }
+
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
         self.wif.recognize(input)
     }
@@ -85,13 +101,14 @@ impl UtxoEntry {
     }
 }
 
-/// BIP-21 voids a request with a `req-` parameter the client doesn't understand.
+/// BIP-321 voids a request with a `req-` parameter the client doesn't understand, and ignores the
+/// case of parameter names, since a QR code often holds the whole request in upper case.
 fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, AddressError> {
     let Some(uri) = payment_uri(spec.uri_scheme, value) else {
         return Ok(value);
     };
     let chain = spec.chain;
-    if uri.params().any(|(name, _)| name.starts_with("req-")) {
+    if uri.params().any(|(name, _)| name.to_ascii_lowercase().starts_with("req-")) {
         return Err(AddressError::UnsupportedRequest { chain });
     }
     // A request with only a lightning invoice has no address at all.

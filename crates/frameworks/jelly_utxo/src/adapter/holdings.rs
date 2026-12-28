@@ -56,10 +56,14 @@ impl UtxoAdapter {
 
         let doomed = unsettled.with_descendants(doomed);
         coins.retain(|coin| coin.is_confirmed() || !doomed.contains(&coin.outpoint().txid));
+        let revocable = unsettled.with_descendants(unsettled.strangers());
+        let coins = coins.into_iter().map(|coin| {
+            let can_vanish = !coin.is_confirmed() && revocable.contains(&coin.outpoint().txid);
+            if can_vanish { coin.distrusted() } else { coin }
+        });
         let spent: HashSet<OutPoint> =
             unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();
-        let (contested, free) =
-            coins.into_iter().partition(|coin| spent.contains(&coin.outpoint()));
+        let (contested, free) = coins.partition(|coin| spent.contains(&coin.outpoint()));
         Ok(Holdings { free, contested, unsettled, tip })
     }
 }
