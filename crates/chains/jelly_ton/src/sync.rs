@@ -9,6 +9,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, JettonCursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
+use crate::jetton::{LISTED, listed_wallet};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -176,22 +177,39 @@ impl Pass<'_> {
     async fn find_jettons(&self, cursor: &mut Cursor, tip: u64) -> Result<bool, TonError> {
         let address_id = self.entry.address_id;
         let mut is_resolved = true;
+        let mut can_recheck = true;
         for token in self.states.tokens() {
+            if let Some(wallet) = listed_wallet(token, &self.entry.address)? {
+                // A stored cursor can hold what a node once made up.
+                if !cursor.has_wallet(token, &wallet) {
+                    cursor.learn(token, &wallet, None);
+                }
+                continue;
+            }
             let known = cursor.jettons.iter().find(|known| known.token == token);
             let is_known = known.is_some();
-            // A wallet that never named its owner back is a single node's word.
+            // A wallet that never named its owner back is a single node's word. One that did can
+            // still be made up, so a pass asks about one of them again.
             let is_confirmed = known.is_some_and(JettonCursor::is_confirmed);
             let is_late = self.deadline.is_expired(self.clock);
             if is_late && !is_known {
                 return Ok(false);
             }
-            let should_ask = !is_late && !is_confirmed && self.states.ask_once(address_id, token);
+            let should_ask = !is_late
+                && (!is_confirmed || can_recheck)
+                && self.states.ask_once(address_id, token);
             if is_known && !should_ask {
                 continue;
             }
+            can_recheck &= !is_confirmed;
             match self.learn(cursor, token, tip).await {
                 // Saved one by one, since the pass can end before the last.
-                Ok(()) => self.states.advance(address_id, cursor).await?,
+                Ok(has_changed) => {
+                    if has_changed && is_known {
+                        self.states.ask_again(address_id, token);
+                    }
+                    self.states.advance(address_id, cursor).await?;
+                }
                 Err(error) => {
                     tracing::warn!(
                         target: TARGET,
@@ -208,25 +226,26 @@ impl Pass<'_> {
         Ok(is_resolved)
     }
 
-    async fn learn(&self, cursor: &mut Cursor, token: Token, tip: u64) -> Result<(), TonError> {
+    /// Asks the master of a jetton the user added. Says whether the answer is a new one.
+    async fn learn(&self, cursor: &mut Cursor, token: Token, tip: u64) -> Result<bool, TonError> {
         let owner = &self.entry.address;
-        let wallet = self.client.jetton_wallet_address(token, owner, Some(tip)).await?;
+        let wallet = self.client.jetton_wallet_address(token, owner, tip).await?;
         if cursor.has_wallet(token, &wallet) {
-            return Ok(());
+            return Ok(false);
         }
-        let answered = match token {
-            Token::Listed(_) => None,
-            Token::Custom(_) => {
-                match self.client.jetton_data(&wallet, owner, token, tip).await {
-                    Ok(data) => Some(data.balance),
-                    // Nor does a wallet that isn't deployed yet answer.
-                    Err(error) if is_refusal(token, &error) => None,
-                    Err(error) => return Err(error),
-                }
+        for listed in LISTED {
+            if listed_wallet(listed.into(), owner)?.as_ref() == Some(&wallet) {
+                return Err(TonError::MethodFailed);
             }
+        }
+        let answered = match self.client.jetton_data(&wallet, owner, token, tip).await {
+            Ok(data) => Some(data.balance),
+            // Nor does a wallet that isn't deployed yet answer.
+            Err(error) if is_refusal(token, &error) => None,
+            Err(error) => return Err(error),
         };
         cursor.learn(token, &wallet, answered);
-        Ok(())
+        Ok(true)
     }
 
     async fn sync_wallet(

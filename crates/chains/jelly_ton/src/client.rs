@@ -389,9 +389,9 @@ impl TonClient {
         &self,
         token: Token,
         owner: &TonAddress,
-        tip: Option<u64>,
+        tip: u64,
     ) -> Result<TonAddress, TonError> {
-        self.wallet_address(&master(token)?, owner, tip).await
+        self.wallet_address(&master(token)?, owner, Some(tip)).await
     }
 
     async fn wallet_address(

@@ -14,7 +14,7 @@ use crate::address::TonDestination;
 use crate::client::TonClient;
 use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::jetton::LISTED;
+use crate::jetton::{LISTED, listed_wallet};
 use crate::node::TonNode;
 use crate::payload::Payment;
 use crate::preview;
@@ -178,20 +178,16 @@ impl ScriptProbe for TonAdapter {
             let invalid = TonError::Invalid("The TON address is not valid.");
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
             let mut is_used = self.client.is_used(&owner).await?;
-            let mut failed_lookup = None;
             for token in LISTED.map(Token::Listed) {
                 if is_used {
                     break;
                 }
-                match self.client.jetton_wallet_address(token, &owner, None).await {
-                    Ok(wallet) => is_used = self.client.is_used(&wallet).await?,
-                    Err(error) => failed_lookup = Some(error),
+                if let Some(wallet) = listed_wallet(token, &owner)? {
+                    is_used = self.client.is_used(&wallet).await?;
                 }
             }
             if is_used {
                 used.push(address.clone());
-            } else if let Some(error) = failed_lookup {
-                return Err(error.into());
             }
         }
         Ok(used)

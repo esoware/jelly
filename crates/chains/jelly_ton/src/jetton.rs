@@ -2,7 +2,8 @@
 //! <https://github.com/ton-blockchain/TEPs/blob/master/text/0074-jettons-standard.md>.
 
 use jelly_core::{Token, TokenId};
-use tonlib_core::cell::{Cell, CellParser};
+use sha2::{Digest as _, Sha256};
+use tonlib_core::cell::{Cell, CellBuilder, CellParser};
 use tonlib_core::types::TonAddress;
 
 use crate::error::TonError;
@@ -21,6 +22,15 @@ const BOUNCED: u32 = 0xffff_ffff;
 pub(crate) const LISTED: [TokenId; 3] =
     [TokenId::UsdtJetton, TokenId::XautJetton, TokenId::EnaJetton];
 
+/// The hash and depth of the wallet code each listed master names in `get_jetton_data`. USDT's is a
+/// library cell. All three lay a wallet out as
+/// <https://github.com/ton-blockchain/stablecoin-contract> does.
+const LISTED_WALLET_CODES: [(TokenId, &str, u16); 3] = [
+    (TokenId::UsdtJetton, "89468f02c78e570802e39979c8516fc38df07ea76a48357e0536f2ba7b3ee37b", 0),
+    (TokenId::XautJetton, "fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5),
+    (TokenId::EnaJetton, "fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5),
+];
+
 /// `MyTonWallet`'s `TINY_TOKEN_TRANSFER_AMOUNT` for USDT and `TOKEN_TRANSFER_AMOUNT` otherwise.
 pub(crate) const fn attached_nanogram(token: Token) -> u64 {
     match token {
@@ -32,6 +42,32 @@ pub(crate) const fn attached_nanogram(token: Token) -> u64 {
 pub(crate) fn master(token: Token) -> Result<TonAddress, TonError> {
     TonAddress::from_base64_url(token.contract())
         .map_err(|_| TonError::Internal("a jetton master address does not parse"))
+}
+
+/// The wallet `owner` has of a listed jetton, worked out so that no node can name another contract.
+/// `None` for a jetton the user added.
+pub(crate) fn listed_wallet(
+    token: Token,
+    owner: &TonAddress,
+) -> Result<Option<TonAddress>, TonError> {
+    let known = LISTED_WALLET_CODES.iter().find(|(listed, ..)| Token::Listed(*listed) == token);
+    let Some((_, code_hash, code_depth)) = known else { return Ok(None) };
+    let code_hash = hex::decode(code_hash)
+        .map_err(|_| TonError::Internal("a jetton wallet's code hash does not parse"))?;
+    // `status:uint4 balance:Coins owner:MsgAddress master:MsgAddress`, before any transfer.
+    let mut data = CellBuilder::new();
+    data.store_u8(4, 0)?.store_u8(4, 0)?.store_address(owner)?.store_address(&master(token)?)?;
+    // The account's hash is its `StateInit`'s, whose five bits say it holds code and data. A cell
+    // hashes its descriptor, its bits, and the depth and hash of each reference.
+    let hash: [u8; 32] = Sha256::new()
+        .chain_update([2, 1, 0b0011_0100])
+        .chain_update(code_depth.to_be_bytes())
+        .chain_update([0, 0])
+        .chain_update(code_hash)
+        .chain_update(data.build()?.cell_hash().as_slice())
+        .finalize()
+        .into();
+    Ok(Some(TonAddress::new(0, hash.into())))
 }
 
 #[derive(Debug)]
@@ -89,9 +125,10 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::ChainId;
+    use jelly_core::{ChainId, CustomToken};
 
     use super::*;
+    use crate::fixtures::address;
 
     #[test]
     fn the_listed_jettons_are_every_token_this_chain_serves() {
@@ -104,6 +141,22 @@ mod tests {
         for token in LISTED {
             master(Token::Listed(token)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_listed_jettons_wallet_is_the_one_its_master_names() {
+        // toncenter's answers of 2026-12-28 to `get_wallet_address`. The first is recorded in
+        // `tests/fixtures/usdt_wallet_address.json` too.
+        let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
+        for (token, wallet) in [
+            (TokenId::UsdtJetton, "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC"),
+            (TokenId::XautJetton, "EQB-HDfH3V2yHuhfegArab_4EJqTUzjYegXlGT1g8sKMnaLn"),
+            (TokenId::EnaJetton, "EQDatj_IPMv303fW2Cg-qaI2EQfhidCi1azoaKftB6Jxn3g8"),
+        ] {
+            assert_eq!(listed_wallet(token.into(), &owner).unwrap(), Some(address(wallet)));
+        }
+        let added = CustomToken::new(ChainId::Ton, TokenId::UsdtJetton.contract(), 6).unwrap();
+        assert_eq!(listed_wallet(added.into(), &owner).unwrap(), None);
     }
 
     #[test]

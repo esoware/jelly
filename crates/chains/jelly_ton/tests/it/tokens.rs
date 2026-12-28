@@ -356,17 +356,11 @@ async fn an_added_jetton_never_takes_over_the_history_of_the_wallet_it_names() {
         let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
         jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
         state.jettons.push(jetton);
-        // The first pass learns only the hostile one.
-        state.jetton(TokenId::UsdtJetton).has_wallets = false;
     }
     replay_usdt(&node, TokenId::UsdtJetton);
     let adapter = node.adapter_carrying(&[custom()], watched).await;
-    let (progress, mut events) = pass(&node, &adapter).await;
-    assert!(!progress.is_history_complete);
-    node.state.lock().jetton(TokenId::UsdtJetton).has_wallets = true;
-    let (progress, later) = pass(&node, &adapter).await;
+    let (progress, events) = pass(&node, &adapter).await;
     assert!(progress.is_history_complete);
-    events.extend(later);
 
     let read = records(&events);
     assert!(read.iter().all(|record| record.asset != hostile), "{read:?}");
@@ -385,7 +379,7 @@ async fn an_added_jettons_transfers_are_read_once_its_wallet_is_deployed_and_nam
             state.jettons.push(FakeJetton::new(owner.into(), 8));
             if owner != custom() {
                 let mut hostile = FakeJetton::new(custom().into(), ADDED_SEED);
-                hostile.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+                hostile.wallet = TonAddress::new(0, [ADDED_SEED; 32].into());
                 state.jettons.push(hostile);
             }
         }

@@ -12,10 +12,11 @@ use jelly_core::{
     },
 };
 use jelly_keypair::Ed25519Key;
-use jelly_net::PublicLink;
+use jelly_net::{NetError, PublicLink};
 use jelly_ton::{ENTRY, Method, TonAdapter, TonError, TonNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tonlib_core::cell::dict::predefined_writers::val_writer_ref_cell;
 use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
@@ -49,14 +50,21 @@ pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 /// For a jetton the user added.
 pub(crate) const ADDED_SEED: u8 = 9;
 
-const JETTONS: [(TokenId, u8); 3] =
-    [(TokenId::UsdtJetton, 1), (TokenId::XautJetton, 2), (TokenId::EnaJetton, 3)];
+const JETTONS: [TokenId; 3] = [TokenId::UsdtJetton, TokenId::XautJetton, TokenId::EnaJetton];
+
+/// The hash and depth of the code its wallets run.
+const USDT_WALLET_CODE: (&str, u16) =
+    ("89468f02c78e570802e39979c8516fc38df07ea76a48357e0536f2ba7b3ee37b", 0);
+const OTHER_WALLET_CODE: (&str, u16) =
+    ("fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5);
 
 #[derive(Debug)]
 pub(crate) struct FakeJetton {
     pub(crate) token: Token,
     pub(crate) wallet: TonAddress,
     pub(crate) has_wallets: bool,
+    /// No endpoint takes a call to its master.
+    pub(crate) is_unreachable: bool,
     pub(crate) status: String,
     pub(crate) balance: u128,
     pub(crate) owner: Option<TonAddress>,
@@ -99,11 +107,12 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let jettons = JETTONS.map(|(token, seed)| FakeJetton::new(token.into(), seed)).into();
+        let sender = TonAddress::from_base64_url(watched().address.value())
+            .expect("the watched address is user-friendly");
+        let jettons = JETTONS.map(|token| FakeJetton::listed(token, &sender)).into();
         Self {
             tip: 100,
-            sender: TonAddress::from_base64_url(watched().address.value())
-                .expect("the watched address is user-friendly"),
+            sender,
             version: ScriptKind::TonV5r1,
             balance_nanogram: 5_000_000_000,
             seqno: 1,
@@ -135,6 +144,7 @@ impl FakeJetton {
             token,
             wallet: TonAddress::new(0, [seed; 32].into()),
             has_wallets: true,
+            is_unreachable: false,
             status: String::from("uninitialized"),
             balance: 0,
             owner: None,
@@ -142,6 +152,10 @@ impl FakeJetton {
             pages: VecDeque::new(),
             code: encoded(CellBuilder::new().store_byte(seed).expect("a byte fits")),
         }
+    }
+
+    fn listed(token: TokenId, owner: &TonAddress) -> Self {
+        Self { wallet: jetton_wallet_of(token, owner), ..Self::new(token.into(), 1) }
     }
 }
 
@@ -320,16 +334,29 @@ pub(crate) fn row(
     }))
 }
 
-/// Replays a mainnet wallet's USDT history as `token`'s.
+/// Replays a mainnet wallet's USDT history as `token`'s. For a jetton the user added, the history
+/// has its jetton wallet at [`ADDED_SEED`]'s address, with every hash worked out again.
 pub(crate) fn replay_usdt(node: &Node, token: impl Into<Token>) {
+    let token = token.into();
     let rows = |text: &str| serde_json::from_str::<Vec<Value>>(text).expect("a recorded page");
-    let wallet_rows = rows(include_str!("../../fixtures/usdt_owner.json"));
-    let jetton_rows = rows(include_str!("../../fixtures/usdt_wallet.json"));
+    let (wallet, wallet_rows, jetton_rows) = if token == TokenId::UsdtJetton.into() {
+        (
+            TonAddress::from_base64_url(USDT_WALLET).expect("a recorded wallet"),
+            rows(include_str!("../../fixtures/usdt_owner.json")),
+            rows(include_str!("../../fixtures/usdt_wallet.json")),
+        )
+    } else {
+        (
+            TonAddress::new(0, [ADDED_SEED; 32].into()),
+            rows(include_str!("../../fixtures/added_owner.json")),
+            rows(include_str!("../../fixtures/added_wallet.json")),
+        )
+    };
     let mut state = node.state.lock();
     state.position = wallet_rows[0]["transaction_id"].clone();
     state.pages = [json!(wallet_rows)].into();
     let jetton = state.jetton(token);
-    jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).expect("a recorded wallet");
+    jetton.wallet = wallet;
     jetton.status = String::from("active");
     jetton.position = jetton_rows[0]["transaction_id"].clone();
     jetton.pages = [json!(jetton_rows)].into();
@@ -346,15 +373,34 @@ fn stack_owner(params: &Value) -> TonAddress {
         .expect("the slice holds an address")
 }
 
+/// A listed jetton's wallet is the one mainnet derives, and any other's is made up.
 pub(crate) fn jetton_wallet_of(token: impl Into<Token>, owner: &TonAddress) -> TonAddress {
     let token = token.into();
-    let seed = JETTONS
-        .into_iter()
-        .find(|&(jetton, _)| Token::Listed(jetton) == token)
-        .map_or(ADDED_SEED, |(_, seed)| seed);
-    let mut hash = owner.hash_part.clone();
-    hash.as_mut_slice()[0] ^= seed;
-    TonAddress::new(0, hash)
+    let (code_hash, code_depth) = match token {
+        Token::Listed(TokenId::UsdtJetton) => USDT_WALLET_CODE,
+        Token::Listed(_) => OTHER_WALLET_CODE,
+        Token::Custom(_) => {
+            let mut hash = owner.hash_part.clone();
+            hash.as_mut_slice()[0] ^= ADDED_SEED;
+            return TonAddress::new(0, hash);
+        }
+    };
+    let master = TonAddress::from_base64_url(token.contract()).expect("a master parses");
+    let mut data = CellBuilder::new();
+    let data = data
+        .store_byte(0)
+        .and_then(|data| data.store_address(owner)?.store_address(&master)?.build())
+        .expect("a wallet's data fits one cell");
+    // A `StateInit` with that code and data, hashed as a cell with two references.
+    let hash: [u8; 32] = Sha256::new()
+        .chain_update([2, 1, 0b0011_0100])
+        .chain_update(code_depth.to_be_bytes())
+        .chain_update([0, 0])
+        .chain_update(hex::decode(code_hash).expect("the hash is hex"))
+        .chain_update(data.cell_hash().as_slice())
+        .finalize()
+        .into();
+    TonAddress::new(0, hash.into())
 }
 
 fn run_result(stack: &Value, tip: u64) -> Value {
@@ -419,8 +465,17 @@ impl Node {
         tokens: &[CustomToken],
         watched: WatchedAddress,
     ) -> Result<TonAdapter, ChainError> {
-        self.state.lock().sender = TonAddress::from_base64_url(watched.address.value())
-            .expect("the watched address is user-friendly");
+        {
+            let mut state = self.state.lock();
+            let sender = TonAddress::from_base64_url(watched.address.value())
+                .expect("the watched address is user-friendly");
+            for jetton in &mut state.jettons {
+                if matches!(jetton.token, Token::Listed(_)) {
+                    jetton.wallet = jetton_wallet_of(jetton.token, &sender);
+                }
+            }
+            state.sender = sender;
+        }
         let adapter = self.build(tokens, Arc::<MemoryCursorStore>::clone(&self.cursors));
         adapter.set_watch_set(&[watched]).await?;
         Ok(adapter)
@@ -489,6 +544,12 @@ impl TonNode for Node {
                                     == address
                             })
                             .ok_or(TonError::Protocol)?;
+                        if jetton.is_unreachable {
+                            let operation = method.as_str();
+                            return Err(
+                                NetError::NoneReady { chain: ChainId::Ton, operation }.into()
+                            );
+                        }
                         if !jetton.has_wallets {
                             return Ok(json!({"stack": [], "exit_code": 11,
                                 "block_id": {"seqno": state.tip}}));
@@ -505,12 +566,11 @@ impl TonNode for Node {
                         let jetton = state
                             .jettons
                             .iter()
-                            .find(|jetton| jetton.wallet == address)
-                            .expect("only a known jetton wallet is asked for its data");
-                        if jetton.status != "active" {
+                            .find(|jetton| jetton.wallet == address && jetton.status == "active");
+                        let Some(jetton) = jetton else {
                             return Ok(json!({"stack": [], "exit_code": -13,
                                 "block_id": {"seqno": state.tip}}));
-                        }
+                        };
                         let master = TonAddress::from_base64_url(jetton.token.contract())
                             .expect("a master address is user-friendly");
                         let owner = jetton.owner.clone().unwrap_or_else(|| state.sender.clone());

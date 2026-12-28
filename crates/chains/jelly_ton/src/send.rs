@@ -1,13 +1,14 @@
 use jelly_core::{
     Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, Token, TxRequest, random_bytes,
 };
+use tonlib_core::types::TonAddress;
 
 use crate::address::{TonDestination, non_bounceable};
 use crate::client::{Account, AccountState, TonClient};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::cursor::Cursor;
 use crate::error::TonError;
-use crate::jetton::{attached_nanogram, master};
+use crate::jetton::{attached_nanogram, listed_wallet, master};
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
@@ -143,7 +144,7 @@ pub(crate) async fn resolve(
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
         Some(token) => {
-            jetton_payment(client, &cursor, &sender, request.amount, destination, token).await?
+            jetton_payment(inputs, &cursor, &sender, request.amount, destination, token).await?
         }
     };
     payment.validate()?;
@@ -211,19 +212,49 @@ async fn native_payment(
     Ok(payment)
 }
 
+/// The jetton wallet to spend from. A node can name one of another token the user holds, and that
+/// token would be spent instead.
+async fn own_wallet(
+    inputs: &Inputs<'_>,
+    cursor: &Cursor,
+    sender: &Sender<'_>,
+    token: Token,
+) -> Result<TonAddress, TonError> {
+    const UNEXPECTED: TonError = TonError::Invalid(
+        "The endpoint names a wallet for this token that Jelly does not expect. Try another \
+         endpoint, or update Jelly.",
+    );
+    let Inputs { client, states, .. } = *inputs;
+    let Watched { address_id, address: ref owner, .. } = *sender.source;
+    let named = client.jetton_wallet_address(token, owner, sender.tip).await;
+    if let Some(listed) = listed_wallet(token, owner)? {
+        // The issuer can have given its wallets other code since this release.
+        return if named.is_ok_and(|named| named != listed) { Err(UNEXPECTED) } else { Ok(listed) };
+    }
+    let named = named?;
+    for other in states.tokens().filter(|other| *other != token) {
+        if listed_wallet(other, owner)?.as_ref() == Some(&named) || cursor.has_wallet(other, &named)
+        {
+            return Err(UNEXPECTED);
+        }
+    }
+    if !cursor.has_wallet(token, &named) {
+        states.ask_again(address_id, token);
+    }
+    Ok(named)
+}
+
 async fn jetton_payment(
-    client: &TonClient,
+    inputs: &Inputs<'_>,
     cursor: &Cursor,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
+    let client = inputs.client;
     let owner = &sender.source.address;
-    let wallet = match cursor.jettons.iter().find(|known| known.token == token) {
-        Some(known) if known.is_confirmed() => known.address()?,
-        Some(_) | None => client.jetton_wallet_address(token, owner, Some(sender.tip)).await?,
-    };
+    let wallet = own_wallet(inputs, cursor, sender, token).await?;
     if destination.address == wallet {
         return Err(TOKEN_CONTRACT);
     }
