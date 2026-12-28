@@ -1,8 +1,11 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{Amount, ChainAdapter as _, FeeLevel, FeeSelection, TxRequest};
 use jelly_monero::test_util::estimated_fee;
 use monero_interface::FeeRate;
+use monero_wallet::transaction::Transaction;
+use serde::Deserialize;
 
 use crate::common::{Harness, RATES, row};
 
@@ -117,18 +120,64 @@ async fn a_custom_rate_is_quoted_and_built_as_given_and_refused_below_the_slow_r
 #[tokio::test]
 async fn a_level_too_dear_for_one_coin_is_quoted_with_two() {
     let harness = Harness::new().await;
-    // A one-input transaction weighs over a thousand bytes, so its fast fee exceeds one
-    // fixture output.
-    let one_output = Amount::from(harness.recorded.output_amount);
-    let quote_at = async |level| {
-        harness.adapter.quote_fee(&at(harness.request(Some(1_000)), level)).await.unwrap().fee
+    // A coin of 10,000 covers 5,000 and the 1,536 of the slow level, but not the 6,144 of the
+    // normal one.
+    let quote = harness.adapter.quote_fee(&harness.request(Some(5_000))).await.unwrap();
+    let fee_at = |level: FeeLevel| {
+        quote.levels.iter().find(|row| row.level == level).map(|row| row.fee).unwrap()
     };
-    let cheap = quote_at(FeeLevel::Slow).await;
-    let dear = quote_at(FeeLevel::Fast).await;
-    assert!(cheap < one_output, "one output covers the slow level");
-    assert!(dear > one_output, "and does not cover the fast one");
-    assert!(
-        dear > estimated_fee(rate(FeeLevel::Fast), 1),
-        "so the fast level was quoted for two inputs"
+    assert_eq!(fee_at(FeeLevel::Slow), estimated_fee(rate(FeeLevel::Slow), 1));
+    assert_eq!(fee_at(FeeLevel::Normal), estimated_fee(rate(FeeLevel::Normal), 2));
+    assert_eq!(quote.fee, fee_at(FeeLevel::Normal));
+}
+
+#[derive(Deserialize)]
+struct Mainnet {
+    transaction: String,
+}
+
+/// The estimate, the weight, and the fee of a transaction with `inputs` inputs.
+fn priced(raw: &[u8], inputs: usize) -> (u128, u64, u128) {
+    let transaction = Transaction::read(&mut &*raw).expect("the transaction decodes");
+    assert_eq!(transaction.prefix().inputs.len(), inputs, "its inputs");
+    let Transaction::V2 { proofs: Some(ref proofs), .. } = transaction else {
+        panic!("it carries RingCT proofs");
+    };
+    let estimate = estimated_fee(FeeRate::new(1, 1).expect("a rate"), inputs).base_units();
+    (estimate, transaction.weight() as u64, u128::from(proofs.base.fee))
+}
+
+#[tokio::test]
+async fn the_fee_paid_is_the_signed_weight_times_the_rate() {
+    let mainnet: Mainnet =
+        serde_json::from_str(include_str!("../fixtures/mainnet_transaction.json")).unwrap();
+    let raw = hex::decode(mainnet.transaction).unwrap();
+    assert_eq!(priced(&raw, 1), (1_536, 1_539, 1_539 * 4_000_000));
+
+    let harness = Harness::new().await;
+    let normal = rate(FeeLevel::Normal);
+    for (amount, inputs) in [(Some(1_000), 1), (None, 2)] {
+        let unsigned = harness.adapter.build_tx(&harness.request(amount)).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+        let (estimate, weight, fee) = priced(signed.raw.as_bytes(), inputs);
+        assert_eq!(fee, normal.calculate_fee_from_weight(weight), "{inputs} inputs");
+        // The low positions of a short chain take fewer bytes than mainnet's.
+        let off_by = estimate.abs_diff(u128::from(weight));
+        assert!(off_by * 50 <= u128::from(weight), "estimated {estimate} for {weight}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
+    let harness = Harness::new().await;
+    let clock = Arc::clone(&harness.clock);
+    harness.node.hook_fees(move || clock.advance(Duration::from_secs(130)));
+    for _ in 0..3 {
+        harness.adapter.quote_fee(&harness.request(Some(1_000))).await.unwrap();
+    }
+    assert_eq!(
+        harness.node.fee_calls(),
+        1,
+        "expected a ladder that took 130 seconds to arrive to serve the next two quotes"
     );
 }

@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, TokenId, TxOutcome,
+    Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
+    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SendAmount, SignedTx,
+    Token, TokenId, TxOutcome,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -16,10 +17,11 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
+    Ending, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
     three_passes, watched, watched_as,
 };
 
+const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
 const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 
 #[tokio::test]
@@ -42,6 +44,20 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
 }
 
 #[tokio::test]
+async fn bug_refreshing_an_unchanged_watch_set_reads_nothing() {
+    let node = Node::new();
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    cursors.scan_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&[watched()]).await.expect("nothing is read");
+    let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    other.id = 2;
+    adapter.set_watch_set(&[watched(), other]).await.expect_err("a new address has to be");
+}
+
+#[tokio::test]
 async fn setting_the_watch_set_reads_no_stored_history() {
     let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
@@ -59,17 +75,20 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     for is_watched in [false, true] {
         cursors.reservation_failure().store(true, Ordering::SeqCst);
-        adapter.set_watch_set(&[watched()]).await.unwrap_err();
+        assert_eq!(adapter.set_watch_set(&[watched()]).await.is_ok(), is_watched);
         cursors.reservation_failure().store(false, Ordering::SeqCst);
         assert_eq!(adapter.quote_fee(&request()).await.is_ok(), is_watched);
         adapter.set_watch_set(&[watched()]).await.unwrap();
     }
+    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
     cursors.scan_failure().store(true, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-    adapter.build_tx(&request()).await.unwrap_err();
+    adapter.quote_fee(&request()).await.expect_err("the last block seen is not known");
     cursors.scan_failure().store(false, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    adapter.build_tx(&request()).await.unwrap();
+    cursors.scan_failure().store(true, Ordering::SeqCst);
+    adapter.build_tx(&request()).await.expect("a pass has read it");
 }
 
 #[tokio::test]
@@ -138,16 +157,20 @@ async fn send_before_a_long_walk(node: &Arc<Node>) -> (TonAdapter, SignedTx) {
 }
 
 fn land(node: &Node, signed: &SignedTx) -> Value {
+    land_at(node, signed, 50_000_000_000_001)
+}
+
+fn land_at(node: &Node, signed: &SignedTx, lt: u64) -> Value {
     let mut state = node.state.lock();
     let owner = state.sender.clone();
     let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
     let unix_secs = node.clock.now_secs().expect("the clock reads");
-    let at = (50_000_000_000_001, u32::try_from(unix_secs).expect("the time fits"));
+    let at = (lt, u32::try_from(unix_secs).expect("the time fits"));
     let inbound = Cell::from_boc(signed.raw.as_bytes()).expect("the send is a BOC").to_arc();
     let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at)
         .expect("the message serializes");
-    let landed =
-        row(&owner, &inbound, vec![paid], &state.position, at, false).expect("the row serializes");
+    let landed = row(&owner, &inbound, vec![paid], &state.position, at, Ending::Done)
+        .expect("the row serializes");
     state.position = landed["transaction_id"].clone();
     landed
 }
@@ -185,6 +208,108 @@ async fn a_send_that_lands_past_the_head_of_a_long_walk_is_resent_until_then_and
     assert_eq!((landed.outcome, landed.amount.base_units()), (TxOutcome::Success, 10));
     assert_eq!(node.state.lock().submissions.len(), 2);
     adapter.build_tx(&request()).await.unwrap();
+}
+
+/// What another app with the same key signs for the next payment of the wallet.
+async fn foreign_send() -> SignedTx {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(77) };
+    let tx = adapter.build_tx(&request).await.expect("the wallet can pay");
+    adapter.sign_tx(&tx, &[key()]).expect("its key signs")
+}
+
+#[tokio::test]
+async fn bug_a_send_whose_sequence_number_another_app_used_fails_on_the_next_pass() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let foreign = foreign_send().await;
+    assert_ne!(foreign.txid, signed.txid);
+    let row = land(&node, &foreign);
+    {
+        let mut state = node.state.lock();
+        state.seqno += 1;
+        state.pages.push_back(json!([row]));
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let records = events.records();
+    let outcome_of = |signed: &SignedTx| {
+        let record = records.iter().find(|record| record.txid == signed.txid).unwrap();
+        (record.outcome, record.fee.map(Amount::base_units))
+    };
+    assert_eq!(outcome_of(&signed), (TxOutcome::Failed, Some(0)));
+    assert_eq!(outcome_of(&foreign).0, TxOutcome::Success);
+    assert_eq!(node.state.lock().submissions.len(), 1, "it is not sent again");
+    adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_higher_sequence_number_proves_nothing_until_the_history_shows_what_used_it() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Doubt {
+        NoNewRow,
+        UnreadRow,
+        LongHistory,
+        OwnRow,
+        OtherWallet,
+    }
+    for doubt in
+        [Doubt::NoNewRow, Doubt::UnreadRow, Doubt::LongHistory, Doubt::OwnRow, Doubt::OtherWallet]
+    {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let tx = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        let foreign = foreign_send().await;
+        node.state.lock().seqno += 1;
+        match doubt {
+            Doubt::NoNewRow => {}
+            Doubt::UnreadRow => {
+                land(&node, &foreign);
+                node.state.lock().pages.extend([json!([]), json!([])]);
+            }
+            Doubt::LongHistory => {
+                // A pass reads three pages for the history and three for the payment.
+                let mut rows: Vec<Value> = (50_000_000_000_001..=50_000_000_000_004)
+                    .map(|lt| json!([land_at(&node, &foreign, lt)]))
+                    .collect();
+                rows.reverse();
+                let mut state = node.state.lock();
+                state.pages.extend(rows[..3].iter().cloned());
+                state.pages.extend(rows[..3].iter().cloned());
+            }
+            Doubt::OwnRow => {
+                let row = land(&node, &signed);
+                node.state.lock().pages.push_back(json!([row]));
+            }
+            Doubt::OtherWallet => {
+                let row = land(&node, &foreign);
+                let mut state = node.state.lock();
+                state.pages.push_back(json!([row]));
+                state.version = ScriptKind::TonV4r2;
+            }
+        }
+        let events = FakeEventSink::new();
+        let _ = adapter.sync(Deadline::NEVER, &events).await;
+        let records = events.records();
+        let outcomes: Vec<TxOutcome> = records
+            .iter()
+            .filter(|record| record.txid == signed.txid)
+            .map(|record| record.outcome)
+            .collect();
+        if doubt == Doubt::OwnRow {
+            assert_eq!(outcomes, [TxOutcome::Success]);
+        } else {
+            assert!(outcomes.is_empty(), "{doubt:?}: {outcomes:?}");
+            assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+        }
+    }
 }
 
 #[tokio::test]
@@ -271,6 +396,45 @@ async fn a_send_to_the_zero_account_an_older_release_stored_still_settles() {
 }
 
 #[tokio::test]
+async fn bug_a_stored_token_send_with_another_attachment_is_followed_to_its_end() {
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("../vectors/signing.json")).unwrap();
+    let vector =
+        vectors.iter().find(|vector| vector["name"] == "ton_v5r1_jetton_long_comment").unwrap();
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    let valid_until = vector["valid_until"].as_i64().unwrap();
+    let node = Node::new();
+    node.clock.set_unix_millis(u64::try_from(valid_until - 60).unwrap() * 1_000);
+    let wallet = TonAddress::from_base64_url(vector["to"].as_str().unwrap()).unwrap();
+    let pubkey = hex::decode(vector["pubkey"].as_str().unwrap()).unwrap();
+    let transfer = json!({"kind":"jetton","token":"usdt_jetton","wallet":wallet.to_hex(),
+        "amount":vector["jetton"]["amount"],"query_id":vector["jetton"]["query_id"],
+        "attached_nanogram":vector["amount_nanogram"],"comment":vector["comment"]});
+    let payment = json!({"from":vector["from"],"to":vector["jetton"]["destination"],
+        "pubkey":pubkey,"version":"v5r1","fee_nanogram":481_012,"seqno":vector["seqno"],
+        "before_lt":0,"valid_until":valid_until,"is_deploy":false,"is_max":false,
+        "transfer":transfer});
+    let sends = json!({"version":1,"pending":{"payment":payment,
+        "hash":vector["normalized_hash"],"boc":vector["expected_boc"]}});
+    let bytes = CursorBytes::new(serde_json::to_vec(&sends).unwrap());
+    node.cursors.reserve(CursorScope::Address(1), ReservationSlot::TonSends, bytes).await.unwrap();
+    // The fake's account data names another key, and an undeployed account has none to check.
+    node.state.lock().account_status = String::from("uninitialized");
+    let adapter = node.adapter_watching(watched).await;
+    assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(node.state.lock().submissions, [vector["expected_boc"].as_str().unwrap()]);
+
+    node.clock.advance(Duration::from_secs(61));
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let [failed] = events.records().try_into().unwrap();
+    assert_eq!(failed.txid.value(), vector["normalized_hash"]);
+    assert_eq!((failed.asset, failed.outcome), (USDT, TxOutcome::Failed));
+    adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
 async fn discard_releases_an_unsent_reservation_and_signing_refuses_an_expired_payment() {
     let node = Node::new();
     let adapter = node.adapter().await;
@@ -300,6 +464,7 @@ async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_
             .await
             .unwrap();
         let writes = node.cursors.reserve_count();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
         for _ in 0..2 {
             adapter.set_watch_set(&[watched()]).await.unwrap_err();
             adapter.build_tx(&request()).await.unwrap_err();

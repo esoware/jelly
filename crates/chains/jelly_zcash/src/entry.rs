@@ -66,7 +66,8 @@ impl ChainEntry for ZcashEntry {
         include_str!("../endpoints.json")
     }
 
-    /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path.
+    /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path, and numbers
+    /// the parameters of any payment after the first. Only a shielded payee can receive a memo.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
             return CODEC.validate(value.trim());
@@ -74,7 +75,7 @@ impl ChainEntry for ZcashEntry {
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
         if uri
             .params()
-            .any(|(name, _)| !matches!(name.as_ref(), "address" | "amount" | "label" | "message"))
+            .any(|(name, _)| name.starts_with("req-") || name.contains('.') || name == "memo")
         {
             return Err(unsupported);
         }

@@ -4,7 +4,6 @@ use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
     WalletEvent,
 };
-use tokio::sync::OnceCell;
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -43,7 +42,6 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    fresh_tip_age_secs: OnceCell<Option<i64>>,
     own: &'a BTreeSet<String>,
     /// Asked once per address the user added, whichever histories were read without it.
     unused: BTreeMap<&'a str, bool>,
@@ -70,8 +68,9 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, ZcashError> {
     states.ensure_readable()?;
-    let tip = client.tip().await?;
+    let tip = client.tip(clock).await?;
     let tip_height = u64::from(tip.height);
+    let mut cursors = states.cursors(watched).await?;
     let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();
     let first = watched
         .iter()
@@ -81,7 +80,6 @@ pub(crate) async fn run(
         client,
         states,
         tip: &tip,
-        fresh_tip_age_secs: OnceCell::new(),
         own: &own,
         unused: BTreeMap::new(),
         hashes: BTreeMap::from([(tip.height, tip.hash.clone())]),
@@ -91,27 +89,43 @@ pub(crate) async fn run(
         events,
     };
     let mut failure = None;
-    for position in first..first + watched.len() {
+    let mut newest = Vec::with_capacity(watched.len());
+    // Every balance first, since a history can take many passes.
+    for index in (first..watched.len()).chain(0..first) {
+        let entry = &watched[index];
         if deadline.is_expired(clock) {
+            pass.progress.next_address_id = Some(entry.address_id);
             break;
         }
-        let entry = &watched[position % watched.len()];
-        let next = &watched[(position + 1) % watched.len()];
-        pass.progress.next_address_id = Some(next.address_id);
-        match pass.sync_address(entry).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            // Another address's history may still be readable.
-            Err(error @ (ZcashError::Protocol | ZcashError::Invalid(_))) => {
+        let previous = cursors.remove(&entry.address_id).unwrap_or_default();
+        match pass.newest(entry, &previous).await {
+            Ok(page) => {
+                if newest.is_empty() {
+                    events.try_emit(WalletEvent::SyncProgress(ChainSyncProgress::at_tip(
+                        CHAIN, tip_height, false,
+                    )));
+                }
+                newest.push((index, previous, page));
+            }
+            Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
-                continue;
             }
             Err(error) => return Err(error),
         }
-        if position == first {
-            events.try_emit(WalletEvent::SyncProgress(ChainSyncProgress::at_tip(
-                CHAIN, tip_height, false,
-            )));
+    }
+    for (index, previous, page) in newest {
+        if deadline.is_expired(clock) {
+            break;
+        }
+        let entry = &watched[index];
+        pass.progress.next_address_id = Some(watched[(index + 1) % watched.len()].address_id);
+        match pass.sync_address(entry, &previous, page).await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) if is_answer(&error) => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
         }
     }
     if let Some(error) = failure {
@@ -130,29 +144,65 @@ pub(crate) async fn run(
     })
 }
 
+/// The endpoints answered, so they can still serve another address.
+fn is_answer(error: &ZcashError) -> bool {
+    match error {
+        ZcashError::Net(error) => error.has_answer(),
+        ZcashError::Protocol | ZcashError::Invalid(_) => true,
+        ZcashError::Address(_)
+        | ZcashError::Funds { .. }
+        | ZcashError::Dust { .. }
+        | ZcashError::FeeBelowMinimum { .. }
+        | ZcashError::FeeAboveMaximum { .. }
+        | ZcashError::Held(_)
+        | ZcashError::Key(_)
+        | ZcashError::Storage(_)
+        | ZcashError::Clock(_)
+        | ZcashError::Internal(_) => false,
+    }
+}
+
 impl Pass<'_> {
-    /// Returns whether the endpoints still answer.
-    async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
+    /// The balance, and the first page of the history with it.
+    async fn newest(&self, entry: &Watched, previous: &Cursor) -> Result<History, ZcashError> {
         let tip = self.tip;
-        let previous = self.states.cursor(entry.address_id).await?;
-        let is_chain_shorter = previous.tip_height > tip.height;
-        if is_chain_shorter {
+        if previous.tip_height > tip.height {
             // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
             // likely behind.
-            let read_age = || self.client.fresh_age_secs(tip, self.clock);
-            let fresh_age_secs = *self.fresh_tip_age_secs.get_or_try_init(read_age).await?;
+            let fresh_age_secs = tip.fresh_age_secs(self.clock)?;
             if !fresh_age_secs.is_some_and(|age| tip.disproves(previous.tip_height, age)) {
                 self.client.expect_height(previous.tip_height);
                 return Err(NOT_UP_TO_DATE);
             }
             self.client.expect_height(tip.height);
         }
+        let newest = self.client.history_page(&entry.address, 1).await?;
+        if newest.next_page().is_none() {
+            newest.check_count()?;
+        }
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+            address_id: entry.address_id,
+            asset: AssetId::Native(CHAIN),
+            balance: Amount::from(newest.balance_zat),
+        }));
+        Ok(newest)
+    }
+
+    /// Returns whether the endpoints still answer.
+    async fn sync_address(
+        &mut self,
+        entry: &Watched,
+        previous: &Cursor,
+        newest: History,
+    ) -> Result<bool, ZcashError> {
+        let tip = self.tip;
+        let is_chain_shorter = previous.tip_height > tip.height;
         self.progress.read_to.remove(&entry.address_id);
         let is_same_chain = previous.tip_height > 0
             && !is_chain_shorter
             && self.has_block(previous.tip_height, &previous.tip_hash).await?;
         let can_reuse = is_same_chain && self.is_read_for_own(&previous.own).await?;
-        let Some(history) = self.history(entry).await? else {
+        let Some(history) = self.history(entry, newest).await? else {
             return Ok(true);
         };
         let mut unverified = previous.unverified.clone();
@@ -175,7 +225,7 @@ impl Pass<'_> {
         let is_complete = matches!(read, Ok(true));
         let has_new = draft.has_new;
         if read.is_ok() || has_new {
-            self.commit(entry, &previous, draft, &history, is_complete).await?;
+            self.commit(entry, previous, draft, &history, is_complete).await?;
         }
         if is_complete {
             self.progress.read_to.insert(entry.address_id, tip.height);
@@ -186,7 +236,7 @@ impl Pass<'_> {
             Ok(_) => Ok(true),
             // With nothing new it's returned, so a broken endpoint doesn't look like an endless
             // partial sync.
-            Err(ZcashError::Net(_)) if has_new => Ok(false),
+            Err(ZcashError::Net(error)) if has_new => Ok(error.has_answer()),
             Err(error) => Err(error),
         }
     }
@@ -201,18 +251,12 @@ impl Pass<'_> {
         Ok(is_same)
     }
 
-    async fn history(&mut self, entry: &Watched) -> Result<Option<History>, ZcashError> {
+    async fn history(
+        &mut self,
+        entry: &Watched,
+        newest: History,
+    ) -> Result<Option<History>, ZcashError> {
         let address_id = entry.address_id;
-        let newest = self.client.history_page(&entry.address, 1).await?;
-        if newest.next_page().is_none() {
-            newest.check_count()?;
-        }
-        // First, so a long history or an undecodable transaction doesn't hide the balance.
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(newest.balance_zat),
-        }));
         let histories = &mut self.progress.histories;
         histories.retain(|id, held| *id != address_id || held.is_continued_from(&newest));
         let history = histories.entry(address_id).or_insert(newest);
@@ -241,7 +285,9 @@ impl Pass<'_> {
         let mut read_pages = BTreeSet::new();
         let mut has_unreadable = false;
         for (position, txid) in history.txids.iter().enumerate() {
-            if draft.records.get(txid).is_some_and(|record| record.is_settled(tip.height)) {
+            let is_final =
+                |record: &Record| record.is_settled(tip.height) && record.is_reward.is_some();
+            if draft.records.get(txid).is_some_and(is_final) {
                 draft.unverified.remove(txid);
                 continue;
             }
@@ -264,8 +310,13 @@ impl Pass<'_> {
             };
             match read {
                 Ok(Some(record)) => {
-                    draft.unverified.remove(txid);
-                    draft.records.insert(txid.clone(), record);
+                    let known =
+                        draft.unverified.remove(txid).or_else(|| draft.records.remove(txid));
+                    let spelling = self
+                        .states
+                        .sent_to(entry.address_id, txid)
+                        .or_else(|| known.and_then(|known| known.counterparty));
+                    draft.records.insert(txid.clone(), record.spelled(spelling));
                     draft.has_new = true;
                 }
                 Ok(None) => return Ok(false),
@@ -277,7 +328,7 @@ impl Pass<'_> {
         if has_unreadable {
             return Err(ZcashError::Protocol);
         }
-        // With nothing read since, the only page is as current as another read of it.
+        // With nothing else read for it, the only page is as current as another read of it.
         let is_current = read_pages.is_empty() && cache.is_empty() && history.total_pages <= 1;
         // A busy address can change during every pass, so what this one read still counts.
         let is_unchanged = is_current

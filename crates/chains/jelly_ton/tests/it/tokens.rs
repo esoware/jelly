@@ -8,9 +8,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, CustomToken,
-    ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome, TxRecord,
-    WalletEvent, duration_millis,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
+    CustomToken, ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome,
+    TxRecord, WalletEvent, duration_millis,
     test_util::{FakeEventSink, MemoryCursorStore, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
@@ -28,7 +28,7 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
+    ADDED_SEED, Ending, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
     jetton_request, key, outbound, replay_usdt, request, row, transfer, watched, watched_as,
 };
 
@@ -40,6 +40,8 @@ const NOT_CONTENT: &str = "te6cckEBBgEAiQABAwDAAQIBIAIDAUO/+HLr21FNnJfCg7fwrlF5A
 const HYDRA_CONTENT: &str = "te6cckECEgEAAyUAAQMAwAECASACAwFDv/CC62Y7V6ABkvSmrEZyiN8t/t252hvuKPZSHIvr0h8ewAQCASAFBgCaAGh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9TaGFkb3dUaS90b2tlbl9zb255YS9tYWluL0xPR09fMjU2XzI1Ni5wbmcCASAHCAIBIAsMAUG/RUam/+G3nP3Ya609uHQxPc3i+wXmp0qn81UtlhfHnRMJAUG/btT5QqeEjOLLBmt3oRKMah/4xD9Dii3OJGErqf+riwMKAAwASHlkcmEADABIWURSQQFBv1II3vRvWh1Pnc5mqzCfSoUTBfFm+R73nZI+9Y40+aIJDQFBv10B+l48BpAcRQRsay3c6lr3ZP6g7tcqENQE8jEs6yR9EQH+AE9ubHkgMC42NiUgb2YgdGhlIHRva2VucyBmcm9tIHRoZSB0b3RhbCB2b2x1bWUgYXJlIHByb3ZpZGVkIGZvciBzYWxlLCB3aGlsZSB0aGUgcmVzdCBvZiB0aGUgdG9rZW5zIHdpbGwgYmUgaW50ZW5kZWQgZm9yIGZhcm1pbg4B/GcuIFRoZSB1bmlxdWVuZXNzIG9mIG91ciBmYXJtaW5nIGxpZXMgaW4gaXRzIGxvbmctdGVybSBwZXJzcGVjdGl2ZSAtIGRlc2lnbmVkIGZvciBkZWNhZGVzLiBUaGlzIG1lYW5zIHRoYXQgZWFjaCBwYXJ0aWNpcGFudCBpbg8B/HZlc3RpbmcgaW4gYWdyaWN1bHR1cmUgcGxheXMgYSBrZXkgcm9sZSBpbiBzaGFwaW5nIHRoZSBzdXN0YWluYWJpbGl0eSBhbmQgZ3Jvd3RoIG9mIHRoZSB0b2tlbi4gT25seSAxMDAsMDAwIGh5ZHJhIGNvaW5zIGNhbiBiZRAA3CBtaW5lZCBhbm51YWxseS4gVGVsZWdyYW06IGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFjb2luIGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFfQ29tbXVuaXR5IGh0dHA6Ly90Lm1lL1RPTkh5ZHJhQm90AAQANpMEFbk=";
 
 const UNREAD: &str = "Jelly could not read this token's details. Try again later.";
+const UNREADABLE: &str =
+    "This token keeps its details where Jelly cannot read them, so it cannot be added.";
 
 fn off_chain_content(uri: &str) -> String {
     let mut builder = CellBuilder::new();
@@ -109,10 +111,14 @@ async fn a_scale_kept_off_chain_is_read_or_refused_but_never_guessed() {
         let (facts, _) = facts_of(Some(&linked), document).await;
         assert_refused(&facts.unwrap_err(), UNREAD);
     }
-    let private = off_chain_content("https://192.168.0.1/jetton.json");
-    let (facts, links) = facts_of(Some(&private), Some(r#"{"decimals":"6"}"#)).await;
-    assert_refused(&facts.unwrap_err(), UNREAD);
-    assert!(links.is_empty(), "nothing on the user's own network is asked");
+    // Nothing on the user's own network is asked, and Jelly has no way to read IPFS.
+    for link in ["https://192.168.0.1/jetton.json", "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79"]
+    {
+        let content = off_chain_content(link);
+        let (facts, links) = facts_of(Some(&content), Some(r#"{"decimals":"6"}"#)).await;
+        assert_refused(&facts.unwrap_err(), UNREADABLE);
+        assert!(links.is_empty(), "{links:?}");
+    }
 }
 
 /// Puts `value` straight in the dictionary, where the standard wants a reference to it.
@@ -130,7 +136,7 @@ fn content_with_inline(name: &str, value: &[u8]) -> String {
 #[tokio::test]
 async fn a_scale_in_an_unreadable_layout_is_refused_rather_than_read_as_missing() {
     let (facts, _) = facts_of(Some(&content_with_inline("decimals", &[0xff, 6])), None).await;
-    assert_refused(&facts.unwrap_err(), UNREAD);
+    assert_refused(&facts.unwrap_err(), UNREADABLE);
     let (facts, _) = facts_of(Some(&content_with_inline("name", &[0xff, 6])), None).await;
     let expected = TokenFacts::new(9, None, None);
     assert_eq!(facts.unwrap(), Some(expected), "a label is only a courtesy");
@@ -142,7 +148,7 @@ async fn a_link_that_cannot_be_read_is_refused_rather_than_read_as_missing() {
     builder.store_byte(1).and_then(|builder| builder.store_slice(&[0xff])).unwrap();
     for content in [content_with_inline("uri", &[0xff, 6]), encoded(&mut builder)] {
         let (facts, links) = facts_of(Some(&content), None).await;
-        assert_refused(&facts.unwrap_err(), UNREAD);
+        assert_refused(&facts.unwrap_err(), UNREADABLE);
         assert!(links.is_empty(), "{links:?}");
     }
 }
@@ -171,13 +177,13 @@ async fn an_added_jetton_that_answers_nonsense_stops_only_its_own_reads() {
         hostile.position = json!({"lt":"7","hash":STANDARD.encode([7; 32])});
         node.state.lock().jettons.push(hostile);
         let adapter = node.adapter_carrying(&[custom()], watched()).await;
-        for _ in 0..2 {
+        for expected in [4, 2] {
             let (progress, events) = pass(&node, &adapter).await;
             assert!(progress.is_history_complete, "has wallets: {has_wallets}");
             let balances = balances(&events);
             let added = AssetId::Token(custom().into());
             assert!(balances.iter().all(|(_, asset, _)| *asset != added));
-            assert_eq!(balances.len(), 4, "Gram and the listed jettons");
+            assert_eq!(balances.len(), expected, "Gram, and the listed jettons or one in turn");
         }
     }
 }
@@ -356,17 +362,11 @@ async fn an_added_jetton_never_takes_over_the_history_of_the_wallet_it_names() {
         let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
         jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
         state.jettons.push(jetton);
-        // The first pass learns only the hostile one.
-        state.jetton(TokenId::UsdtJetton).has_wallets = false;
     }
     replay_usdt(&node, TokenId::UsdtJetton);
     let adapter = node.adapter_carrying(&[custom()], watched).await;
-    let (progress, mut events) = pass(&node, &adapter).await;
-    assert!(!progress.is_history_complete);
-    node.state.lock().jetton(TokenId::UsdtJetton).has_wallets = true;
-    let (progress, later) = pass(&node, &adapter).await;
+    let (progress, events) = pass(&node, &adapter).await;
     assert!(progress.is_history_complete);
-    events.extend(later);
 
     let read = records(&events);
     assert!(read.iter().all(|record| record.asset != hostile), "{read:?}");
@@ -385,7 +385,7 @@ async fn an_added_jettons_transfers_are_read_once_its_wallet_is_deployed_and_nam
             state.jettons.push(FakeJetton::new(owner.into(), 8));
             if owner != custom() {
                 let mut hostile = FakeJetton::new(custom().into(), ADDED_SEED);
-                hostile.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+                hostile.wallet = TonAddress::new(0, [ADDED_SEED; 32].into());
                 state.jettons.push(hostile);
             }
         }
@@ -430,7 +430,7 @@ fn batch(
         outbound(owner, usdt_wallet, 50_000_000, transfer(owner, 5_000_000)?, at)?,
     ];
     let first = json!({"lt": "0", "hash": ZERO_HASH});
-    row(owner, &inbound.to_cell()?.to_arc(), sent, &first, at, false)
+    row(owner, &inbound.to_cell()?.to_arc(), sent, &first, at, Ending::Done)
 }
 
 #[tokio::test]
@@ -463,22 +463,20 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
     let gram = AssetId::Native(ChainId::Ton);
     let added = AssetId::Token(custom().into());
     let units = 1_000_000_000;
+    let failed = vec![(gram, TxOutcome::Failed, 0, true), (added, TxOutcome::Failed, 0, false)];
     // The user kept the jetton, removed it before the send landed, or kept it and the send failed.
-    for (kept, is_aborted, expected) in [
-        (&[custom()][..], false, vec![(added, TxOutcome::Success, units, true)]),
+    for (kept, ending, expected) in [
+        (&[custom()][..], Ending::Done, vec![(added, TxOutcome::Success, units, true)]),
         (
             &[],
-            false,
+            Ending::Done,
             vec![
                 (gram, TxOutcome::Success, 50_000_000, true),
                 (added, TxOutcome::Success, units, false),
             ],
         ),
-        (
-            &[custom()],
-            true,
-            vec![(gram, TxOutcome::Failed, 0, true), (added, TxOutcome::Failed, 0, false)],
-        ),
+        (&[custom()], Ending::Aborted, failed.clone()),
+        (&[custom()], Ending::Skipped, failed),
     ] {
         let node = Node::new();
         let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
@@ -497,10 +495,10 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
             let inbound = Cell::from_boc(signed.raw.as_bytes()).unwrap().to_arc();
             let body = transfer(&owner, u32::try_from(units).unwrap()).unwrap();
             let mut sent = vec![outbound(&owner, &jetton_wallet, 50_000_000, body, at).unwrap()];
-            if is_aborted {
+            if ending != Ending::Done {
                 sent.clear();
             }
-            let landed = row(&owner, &inbound, sent, &state.position, at, is_aborted).unwrap();
+            let landed = row(&owner, &inbound, sent, &state.position, at, ending).unwrap();
             state.position = landed["transaction_id"].clone();
             state.pages = [json!([landed])].into();
         }
@@ -516,7 +514,7 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
                 (record.asset, record.outcome, units, record.fee.is_some())
             })
             .collect();
-        assert_eq!(read, expected);
+        assert_eq!(read, expected, "{ending:?}");
         adapter.build_tx(&request()).await.expect("the address can send again");
     }
 }
@@ -628,48 +626,100 @@ fn bug_a_content_dictionary_that_shares_its_branches_is_answered_in_bounded_time
     assert!(answer.is_ok(), "the lookup is still walking the dictionary: {answer:?}");
 }
 
-#[tokio::test]
-async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_is_read() {
+/// What a USDT send of two hours ago reads as once its jetton wallet got `message` from `sender`.
+async fn usdt_send_before(
+    sender: Option<TonAddress>,
+    is_bounced: bool,
+    body: Cell,
+    ending: Ending,
+) -> (TxOutcome, u128) {
     let node = Node::new();
     let adapter = node.adapter().await;
-    let two_hours_ago = u32::try_from(node.clock.now_secs().unwrap()).unwrap() - 7_200;
+    let two_hours_ago = u32::try_from(node.clock.now_secs().expect("the clock reads"));
+    let two_hours_ago = two_hours_ago.expect("the time fits") - 7_200;
     {
         let mut state = node.state.lock();
         let usdt_wallet = state.jetton(TokenId::UsdtJetton).wallet.clone();
-        let sent = batch(&state.sender, &usdt_wallet, 1_000, two_hours_ago).unwrap();
+        let sent =
+            batch(&state.sender, &usdt_wallet, 1_000, two_hours_ago).expect("the row serializes");
         state.position = sent["transaction_id"].clone();
         state.pages = [json!([sent])].into();
 
-        // A bounce carries `0xffffffff`, then the start of the `internal_transfer` it returns.
-        let mut body = CellBuilder::new();
-        body.store_u32(32, 0xffff_ffff).unwrap();
-        body.store_u32(32, 0x178d_4519).unwrap().store_u64(64, 1).unwrap();
-        let body = body.build().unwrap().to_arc();
-        let recipients_wallet = TonAddress::new(0, [7; 32].into());
+        let sender = sender.unwrap_or_else(|| state.sender.clone());
         let at = (1_005, two_hours_ago);
-        let refusal = outbound(&recipients_wallet, &usdt_wallet, 1, body, at).unwrap();
-        let mut refusal = Message::from_cell(&refusal).unwrap();
-        let CommonMsgInfo::Int(info) = &mut refusal.info else {
+        let message =
+            outbound(&sender, &usdt_wallet, 1, body.to_arc(), at).expect("the message serializes");
+        let mut message = Message::from_cell(&message).expect("the message parses");
+        let CommonMsgInfo::Int(info) = &mut message.info else {
             panic!("expected an internal message");
         };
-        info.bounced = true;
-        let refusal = refusal.to_cell().unwrap().to_arc();
+        info.bounced = is_bounced;
+        let message = message.to_cell().expect("the message serializes").to_arc();
         let first = json!({"lt": "0", "hash": ZERO_HASH});
-        let returned = row(&usdt_wallet, &refusal, Vec::new(), &first, at, false).unwrap();
+        let received = row(&usdt_wallet, &message, Vec::new(), &first, at, ending)
+            .expect("the row serializes");
         let jetton = state.jetton(TokenId::UsdtJetton);
         jetton.status = String::from("active");
-        jetton.position = returned["transaction_id"].clone();
-        jetton.pages = [json!([returned])].into();
+        jetton.position = received["transaction_id"].clone();
+        jetton.pages = [json!([received])].into();
     }
     let (_, events) = pass(&node, &adapter).await;
     let usdt = AssetId::Token(TokenId::UsdtJetton.into());
     let records = records(&events);
-    let last = records.iter().rfind(|record| record.asset == usdt).unwrap();
+    let last = records.iter().rfind(|record| record.asset == usdt).expect("the send is recorded");
     assert_eq!(
-        (last.outcome, last.amount.base_units()),
-        (TxOutcome::Failed, 0),
-        "the USDT that came back still counts as sent"
+        last.fee.map(Amount::base_units),
+        Some(50_000_000),
+        "nothing of the attached Gram is back"
     );
+    (last.outcome, last.amount.base_units())
+}
+
+#[tokio::test]
+async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_is_read() {
+    let refused_transfer = || {
+        let mut body = CellBuilder::new();
+        body.store_u32(32, 0x178d_4519).unwrap().store_u64(64, 1).unwrap();
+        body
+    };
+    // A bounce carries `0xffffffff`, then the start of the `internal_transfer` it returns.
+    let mut body = CellBuilder::new();
+    body.store_u32(32, 0xffff_ffff).unwrap();
+    body.store_u32(32, 0x178d_4519).unwrap().store_u64(64, 1).unwrap();
+    // Since TON's version 12 a contract can ask for `new_bounce_body#fffffffe original_body:^Cell
+    // original_info:^NewBounceOriginalInfo bounced_by_phase:uint8 exit_code:int32 ...`.
+    let mut original_info = CellBuilder::new();
+    original_info.store_coins(&1u32.into()).unwrap();
+    original_info.store_u64(64, 1_001).unwrap().store_u32(32, 1).unwrap();
+    let mut newer_body = CellBuilder::new();
+    newer_body.store_u32(32, 0xffff_fffe).unwrap();
+    newer_body.store_child(refused_transfer().build().unwrap()).unwrap();
+    newer_body.store_child(original_info.build().unwrap()).unwrap();
+    newer_body.store_u8(8, 1).unwrap().store_i32(32, 709).unwrap().store_bit(false).unwrap();
+    for body in [body, newer_body].map(|mut body| body.build().unwrap()) {
+        let recipients_wallet = TonAddress::new(0, [7; 32].into());
+        assert_eq!(
+            usdt_send_before(Some(recipients_wallet), true, body, Ending::Done).await,
+            (TxOutcome::Failed, 0),
+            "the USDT that came back still counts as sent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bug_a_jetton_send_the_senders_own_wallet_aborted_fails_and_no_stranger_can_fail_one() {
+    let owner = TonAddress::from_base64_url(watched().address.value()).unwrap();
+    let stranger = TonAddress::new(0, [7; 32].into());
+    let body = || transfer(&owner, 5_000_000).unwrap().as_ref().clone();
+    let sent = (TxOutcome::Success, 5_000_000);
+    for (sender, ending, expected) in [
+        (None, Ending::Aborted, (TxOutcome::Failed, 0)),
+        (None, Ending::Done, sent),
+        (Some(stranger), Ending::Aborted, sent),
+    ] {
+        let read = usdt_send_before(sender.clone(), false, body(), ending).await;
+        assert_eq!(read, expected, "{sender:?}, {ending:?}");
+    }
 }
 
 /// As slow as a node can be over Tor.

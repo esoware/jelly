@@ -1,8 +1,12 @@
-use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{AddressError, Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
 use jelly_net::NetError;
 
 use crate::config::{CHAIN, DUST_ZAT};
+use crate::payload::HeldCoins;
 use crate::preview::zec;
+
+/// zcashd's `RPC_DESERIALIZATION_ERROR`, which Zebra answers with too.
+const DESERIALIZATION_ERROR: i64 = -22;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ZcashError {
@@ -10,6 +14,8 @@ pub enum ZcashError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error(transparent)]
+    Address(#[from] AddressError),
     #[error("the Zcash endpoint returned inconsistent data")]
     Protocol,
     #[error("insufficient spendable Zcash")]
@@ -31,12 +37,8 @@ pub enum ZcashError {
         zec(*maximum_zat)
     )]
     FeeAboveMaximum { maximum_zat: u64 },
-    #[error(
-        "{} of the balance comes from payments that are not confirmed yet. Send it once they \
-         confirm.",
-        zec(*amount_zat)
-    )]
-    Unconfirmed { amount_zat: u64 },
+    #[error("{}", reasons(.0))]
+    Held(HeldCoins),
     #[error("Zcash key operation failed")]
     Key(#[from] KeyError),
     #[error("Zcash state storage failed")]
@@ -48,9 +50,32 @@ pub enum ZcashError {
 }
 
 impl ZcashError {
+    /// No node can have the payment. One that refuses it for anything but its encoding can keep it
+    /// and try again by itself.
     pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unsent())
+        matches!(self, Self::Net(NetError::Rpc { code: DESERIALIZATION_ERROR, .. }))
+            || matches!(self, Self::Net(inner) if inner.is_unsent())
     }
+}
+
+fn reasons(held: &HeldCoins) -> String {
+    let HeldCoins { unconfirmed, rewards, in_pubkey_outputs } = *held;
+    [
+        (
+            unconfirmed,
+            "comes from payments that are not confirmed yet. Send it once they confirm.",
+        ),
+        (
+            rewards,
+            "is mining rewards, which Jelly cannot send. To move them, restore this wallet in one that can shield coins.",
+        ),
+        (in_pubkey_outputs, "is in pay-to-pubkey outputs, an old type that Jelly cannot spend."),
+    ]
+    .into_iter()
+    .filter(|(amount, _)| !amount.is_zero())
+    .map(|(amount, reason)| format!("{} of the balance {reason}", CHAIN.format_amount(amount)))
+    .collect::<Vec<String>>()
+    .join(" ")
 }
 
 impl From<ZcashError> for ChainError {
@@ -58,10 +83,11 @@ impl From<ZcashError> for ChainError {
         match error {
             ZcashError::Net(source) => source.into(),
             error @ (ZcashError::Invalid(_)
+            | ZcashError::Address(_)
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
             | ZcashError::FeeAboveMaximum { .. }
-            | ZcashError::Unconfirmed { .. }) => Self::invalid_input(error),
+            | ZcashError::Held(_)) => Self::invalid_input(error),
             error @ ZcashError::Protocol => Self::rpc(error),
             ZcashError::Funds { needed_zat, available_zat } => Self::InsufficientFunds {
                 asset: AssetId::Native(CHAIN),

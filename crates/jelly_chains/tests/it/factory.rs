@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::common::{direct_network, serve};
 
-const SPEND_KEY_FILL: u8 = 0x11;
+const SPEND_KEY_FILL: u8 = 0x07;
 const RESTORE_HEIGHT: u64 = 3_000_000;
 
 struct Harness {
@@ -291,10 +291,10 @@ async fn an_egress_route_the_client_refuses_costs_every_chain() {
 }
 
 #[tokio::test]
-async fn the_monero_adapter_starts_at_the_requested_restore_height() {
+async fn the_monero_adapter_starts_at_the_requested_height_or_where_its_accounts_began() {
     let harness = Harness::new();
     let fresh = harness.build(&[ChainId::Monero]).await;
-    assert!(rendered(&fresh, ChainId::Monero).contains("synced_height: 0"));
+    assert!(rendered(&fresh, ChainId::Monero).contains("synced_height: 1600000"));
 
     let request = BuildRequest {
         restore_heights: BTreeMap::from([(ChainId::Monero, RESTORE_HEIGHT)]),

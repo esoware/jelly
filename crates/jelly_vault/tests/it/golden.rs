@@ -1,5 +1,5 @@
 //! Every other test writes and reads with the same code, so only this fixture catches format
-//! drift. Rerun `regenerate_golden` only after a deliberate format change, never to make
+//! drift. Rerun a `regenerate_*` test only after a deliberate format change, never to make
 //! drift go away.
 //!
 //! Written at [`Argon2Params::MINIMUM`] for speed. `src/kdf.rs` pins the shipped baseline.
@@ -8,7 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use jelly_core::KeyKind;
-use jelly_vault::{Argon2Params, BlobContent, BlobKind, test_util::password};
+use jelly_vault::{Argon2Params, BlobContent, BlobKind, UnlockedVault, test_util::password};
 
 use crate::common::{TempVault, blob};
 
@@ -19,6 +19,9 @@ const PASSWORD: &str = "correct horse battery staple";
 /// Sealed `v3-decomposed.vault` before passwords were normalized, so it can't be recorded again.
 const DECOMPOSED_PASSWORD: &str = "cafe\u{301}";
 
+/// Sealed `v3.vault` before the scan state had a file of its own, so it can't be recorded again
+/// either.
+///
 /// Ids are random at write time, so entries are looked up by kind.
 const CONTENTS: [(BlobKind, BlobContent, u8, usize); 5] = [
     (BlobKind::SeedEntropy, BlobContent::SeedEntropy, 0x11, 32),
@@ -35,7 +38,7 @@ fn golden(name: &str) -> PathBuf {
 fn read_golden(name: &str) -> Vec<u8> {
     let path = golden(name);
     fs::read(&path).unwrap_or_else(|error| {
-        panic!("read {}: {error}; record one with regenerate_golden", path.display())
+        panic!("read {}: {error}; record one with a regenerate_* test", path.display())
     })
 }
 
@@ -53,7 +56,7 @@ fn staged() -> TempVault {
 
 #[test]
 #[ignore = "records a new fixture; run with --ignored after a deliberate format change"]
-fn regenerate_golden() {
+fn regenerate_golden_with_state_file() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.vault().create(&password(PASSWORD), []).expect("create");
     for (_, content, byte, length) in CONTENTS {
@@ -62,8 +65,27 @@ fn regenerate_golden() {
     drop(vault);
 
     let key = fixture.store().key_bytes(WALLET_ID).expect("the store holds the master key");
-    fs::write(golden("v3.vault"), fixture.read_file()).expect("write the fixture");
-    fs::write(golden("v3.master-key"), hex::encode(key)).expect("write the master key");
+    fs::write(golden("v3-split.vault"), fixture.read_file()).expect("write the fixture");
+    fs::write(golden("v3-split.vault.state"), fixture.read_state()).expect("write the state");
+    fs::write(golden("v3-split.master-key"), hex::encode(key)).expect("write the master key");
+}
+
+fn assert_holds_contents(unlocked: &UnlockedVault) {
+    unlocked.check_state().expect("the state opens");
+    assert_eq!(unlocked.entry_count(), CONTENTS.len(), "every entry and no other");
+    for (kind, content, byte, length) in CONTENTS {
+        let blob = unlocked.read_first(kind).unwrap_or_else(|| panic!("no {kind} entry"));
+        assert_eq!(blob.content(), content, "{kind}");
+        blob.with_bytes(|bytes| assert_eq!(bytes, vec![byte; length], "{kind}"));
+    }
+}
+
+#[test]
+fn the_committed_state_file_still_opens_beside_its_vault() {
+    let fixture = TempVault::with_master_key(WALLET_ID, master_key("v3-split.master-key"));
+    fixture.install(&read_golden("v3-split.vault"));
+    fixture.install_state(&read_golden("v3-split.vault.state"));
+    assert_holds_contents(&fixture.vault().unlock(&password(PASSWORD)).expect("it opens"));
 }
 
 #[test]
@@ -72,13 +94,24 @@ fn the_committed_vault_still_opens_and_holds_what_it_held() {
     let unlocked =
         fixture.vault().unlock(&password(PASSWORD)).expect("the golden vault still opens");
 
-    assert_eq!(unlocked.entry_count(), CONTENTS.len());
     assert_eq!(unlocked.kdf_params(), Argon2Params::MINIMUM);
-    for (kind, content, byte, length) in CONTENTS {
-        let blob = unlocked.read_first(kind).unwrap_or_else(|| panic!("no {kind} entry"));
-        assert_eq!(blob.content(), content);
-        blob.with_bytes(|bytes| assert_eq!(bytes, vec![byte; length]));
-    }
+    assert_holds_contents(&unlocked);
+}
+
+/// What release 0.5.0 wrote, on the first pass of a later one.
+#[test]
+fn the_committed_vault_gives_up_its_state_and_nothing_else() {
+    let fixture = staged();
+    let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");
+    let (id, _) = unlocked.entries_of_kind(BlobKind::MoneroScanState).next().expect("the state");
+    unlocked.replace(id, blob(BlobContent::MoneroScanState, 0x34, 8)).expect("replace");
+    unlocked.replace(id, blob(BlobContent::MoneroScanState, 0x33, 8)).expect("and back");
+    drop(unlocked);
+    assert_holds_contents(&fixture.vault().unlock(&password(PASSWORD)).expect("reopen"));
+
+    fs::remove_file(fixture.state_path()).expect("the state has a file");
+    let alone = fixture.vault().unlock(&password(PASSWORD)).expect("the vault opens alone");
+    assert_eq!(alone.entry_count(), CONTENTS.len() - 1);
 }
 
 #[test]

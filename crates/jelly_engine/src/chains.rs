@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::status::StatusBoard;
+use crate::status::{LoadingChains, StatusBoard};
 use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
@@ -43,7 +43,7 @@ pub(crate) struct ChainSlot {
 }
 
 impl ChainSlot {
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         self.kick.notify_one();
     }
 
@@ -185,8 +185,8 @@ impl WalletEngine {
         Ok(enabled_chains(&states))
     }
 
-    /// The chains whose history isn't all read yet. Empty while locked.
-    pub fn loading_chains(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+    /// Empty while locked.
+    pub fn loading_chains(&self) -> watch::Receiver<LoadingChains> {
         self.inner.chains.status.loading()
     }
 
@@ -231,12 +231,50 @@ impl WalletEngine {
         height: Option<u64>,
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
+        if let Some(height) = height {
+            self.require_reached(chain, height)?;
+        }
         let patch = ChainStatePatch {
             restore_height: Patch::set_or_clear(height),
             ..ChainStatePatch::default()
         };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
         self.rebuild_chains(&[chain]).await
+    }
+
+    /// For a user who knows when they first used a wallet, and not at which block.
+    pub async fn set_restore_date(
+        &self,
+        chain: ChainId,
+        first_used_unix_secs: i64,
+    ) -> Result<(), CoreError> {
+        let entry = self.inner.table.entry(chain);
+        let Some(range) = entry.height_range_at(first_used_unix_secs) else {
+            return Err(CoreError::Unsupported("this chain is not scanned from a height"));
+        };
+        if self.inner.clock.now_secs().is_ok_and(|now_secs| first_used_unix_secs > now_secs) {
+            return Err(CoreError::invalid_input("Enter a date that has passed."));
+        }
+        self.set_restore_height(chain, Some(*range.start())).await
+    }
+
+    /// A height past the tip skips the blocks in between, and the wallet would look empty.
+    fn require_reached(&self, chain: ChainId, height: u64) -> Result<(), CoreError> {
+        let now_secs = self.inner.clock.now_secs().ok();
+        let range =
+            now_secs.and_then(|now_secs| self.inner.table.entry(chain).height_range_at(now_secs));
+        // A node that is still syncing reports a tip the chain passed long ago.
+        let tip = self.inner.chains.status.tip(chain);
+        let tip = tip.filter(|tip| range.as_ref().is_none_or(|range| tip >= range.start()));
+        match (tip, range) {
+            (Some(tip), _) if height > tip => Err(CoreError::invalid_input(format!(
+                "This block does not exist yet. The latest block is {tip}."
+            ))),
+            (None, Some(range)) if height > *range.end() => {
+                Err(CoreError::invalid_input("This block does not exist yet."))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Only wakes the loops and never spawns a pass, so passes can't stack.

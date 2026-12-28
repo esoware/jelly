@@ -23,17 +23,28 @@ pub(crate) struct Record {
     amount_zat: u64,
     /// Only the address that paid it has one.
     pub(crate) fee_zat: Option<u64>,
-    counterparty: Option<String>,
+    pub(crate) counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
     /// The last block that can hold the transaction. `None` when it never expires, or was read
     /// before this was kept.
     expiry_height: Option<u32>,
+    /// `None` when it was read before this was kept.
+    #[serde(default)]
+    pub(crate) is_reward: Option<bool>,
 }
 
 impl Record {
+    /// A reward comes in with no sender, so any other record can't be one.
+    pub(crate) fn rule_out_reward(&mut self) {
+        if self.direction != TxDirection::Incoming || self.counterparty.is_some() {
+            self.is_reward = Some(false);
+        }
+    }
+
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
-        let is_self = payment.sources.iter().any(|source| source.address == payment.to);
+        let recipient = script(&payment.to);
+        let is_self = payment.sources.iter().any(|source| script(&source.address) == recipient);
         Self {
             txid: txid.to_owned(),
             direction: if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
@@ -47,7 +58,19 @@ impl Record {
             height: None,
             timestamp: None,
             expiry_height: Some(payment.expiry_height),
+            is_reward: Some(false),
         }
+    }
+
+    /// Names the counterparty as `spelling` does when both are the same account. A script says
+    /// nothing of the TEX address that was paid.
+    pub(crate) fn spelled(mut self, spelling: Option<String>) -> Self {
+        if let (Some(named), Some(spelling)) = (&mut self.counterparty, spelling)
+            && CODEC.script_pubkey(named) == CODEC.script_pubkey(&spelling)
+        {
+            *named = spelling;
+        }
+        self
     }
 
     pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
@@ -204,6 +227,7 @@ pub(crate) fn summarize(
         height: info.height,
         timestamp: info.block_unix_secs,
         expiry_height: Some(u32::from(info.tx.expiry_height())).filter(|height| *height > 0),
+        is_reward: Some(is_coinbase(&info.tx)),
     })
 }
 
@@ -225,7 +249,7 @@ mod tests {
     use super::*;
     use crate::fixtures::key_address;
 
-    const HEIGHT: u32 = 3_514_158;
+    const HEIGHT: u32 = 3_700_000;
 
     fn output(address: &str, value_zat: u64) -> TxOut<Zatoshis> {
         TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
@@ -246,7 +270,7 @@ mod tests {
             TxVersion::V5,
             BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
             0,
-            BlockHeight::from_u32(HEIGHT + 40),
+            BlockHeight::from_u32(HEIGHT + 120),
             Some(Bundle::from_legacy_parts(vin, outputs, bundle::Authorized)),
             None,
             None,
@@ -316,7 +340,7 @@ mod tests {
         let tx = TransactionData::<Authorized>::from_parts_v7(
             BranchId::Nu8,
             0,
-            BlockHeight::from_u32(3_700_000),
+            BlockHeight::from_u32(HEIGHT + 120),
             ZatBalance::const_from_i64(62_000),
             |point| previous.get(point).map(TxOut::value),
             Zatoshis::const_from_u64(60_000),

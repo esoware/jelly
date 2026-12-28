@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainId, Clock, EndpointLabel, FailureKind, SystemClock, Transport, test_util::FakeClock,
+    ChainId, Clock, EndpointAttempt, EndpointLabel, FailureKind, SystemClock, Transport,
+    test_util::FakeClock,
 };
 use jelly_net::{
     BestAnswer, Connect, Endpoint, EndpointOrigin, HealthClass, HttpEndpoint, HttpRequest,
@@ -727,6 +728,29 @@ async fn a_call_at_a_removed_or_disqualified_endpoint_is_unsent() {
         .expect_err("a serves another network");
     assert!(matches!(error, NetError::WrongNetwork { .. }), "{error}");
     assert!(error.is_unsent());
+}
+
+#[test]
+fn an_endpoint_answered_unless_none_was_reached_or_every_one_turned_the_call_away() {
+    let label = EndpointLabel::new("https", "node.invalid", None);
+    let failed = |kinds: &[FailureKind]| {
+        let attempt = |kind: &FailureKind| EndpointAttempt::new(label.clone(), *kind, "");
+        let attempts = kinds.iter().map(attempt).collect();
+        NetError::AllFailed { chain: ChainId::Ton, operation: "read", attempts, has_sent: true }
+    };
+    for (error, expected) in [
+        (failed(&[FailureKind::Protocol]), true),
+        (failed(&[FailureKind::MissingData]), true),
+        (failed(&[FailureKind::Timeout, FailureKind::Server]), true),
+        (failed(&[FailureKind::Connect, FailureKind::RateLimited]), false),
+        (failed(&[FailureKind::Unavailable, FailureKind::Timeout]), false),
+        (NetError::NoneReady { chain: ChainId::Ton, operation: "read" }, false),
+        (NetError::NoEndpoints { chain: ChainId::Ton }, false),
+        (NetError::TooLarge { endpoint: label.clone(), max_bytes: 1 }, true),
+        (NetError::rate_limited(&label), false),
+    ] {
+        assert_eq!(error.has_answer(), expected, "{error:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -56,6 +56,20 @@ wire_enum! {
     }
 }
 
+impl BlobKind {
+    /// What a chain can find again without it. It changes with every block, so it has a file of
+    /// its own.
+    pub(crate) const fn is_state(self) -> bool {
+        match self {
+            Self::MoneroScanState => true,
+            Self::SeedEntropy
+            | Self::SeedPassphrase
+            | Self::PassphraseVerifier
+            | Self::PrivateKey => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobContent {
     SeedEntropy,

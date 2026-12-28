@@ -326,6 +326,8 @@ pub enum KeyError {
     NoSubaddresses { chain: ChainId },
     #[error("{} has no seed words of its own.", chain.display_name())]
     NoSeedWords { chain: ChainId },
+    #[error("{} has no view key.", chain.display_name())]
+    NoViewKey { chain: ChainId },
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
@@ -338,6 +340,10 @@ pub enum KeyError {
          funds to an address in Jelly."
     )]
     UncompressedKey,
+    #[error("The secret's checksum is incorrect. Check its characters and their order.")]
+    SecretChecksum,
+    #[error("This secret opens an Ed25519 account, which Jelly does not support on {}.", chain.display_name())]
+    Ed25519Unsupported { chain: ChainId },
     #[error(
         "This key is encrypted with BIP-38, which Jelly does not support. Use a wallet that does \
          to send the funds to an address in Jelly."
@@ -403,10 +409,13 @@ impl From<KeyError> for CoreError {
             | KeyError::ScriptNotApplicable { .. }
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
+            | KeyError::NoViewKey { .. }
             | KeyError::UnknownFormat
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
+            | KeyError::SecretChecksum
+            | KeyError::Ed25519Unsupported { .. }
             | KeyError::Bip38Key
             | KeyError::PasswordRequired
             | KeyError::WrongChain { .. }

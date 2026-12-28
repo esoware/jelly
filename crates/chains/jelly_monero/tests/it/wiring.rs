@@ -38,7 +38,8 @@ async fn bug_a_daemon_of_another_chain_is_not_verified_as_monero() {
         let call: Value = serde_json::from_str(&request.body).expect("a json request");
         let result = match call["method"].as_str() {
             Some("get_info") => json!({
-                "status": "OK", "mainnet": true, "nettype": "mainnet", "height": 902_605
+                "status": "OK", "mainnet": true, "nettype": "mainnet", "height": 902_605,
+                "synchronized": true
             }),
             Some("on_get_block_hash") => json!(WOWNERO_GENESIS),
             _ => {

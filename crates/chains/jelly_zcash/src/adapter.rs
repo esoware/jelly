@@ -69,7 +69,7 @@ impl ZcashAdapter {
                 ));
             }
             let tip = self.client.signing_tip(self.clock.as_ref()).await?;
-            if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
+            if tip.height >= payment.expiry_height || tip.branch != decoded.consensus_branch_id() {
                 return Err(ZcashError::Invalid("This Zcash payment has expired. Build it again."));
             }
             self.states.mark_sent(&payment).await
@@ -86,7 +86,7 @@ impl ZcashAdapter {
         let Err(error) = self.client.broadcast(&raw_hex, txid).await else {
             return Ok(());
         };
-        // No pass resends a payment, so one that no endpoint read is simply not sent.
+        // No pass resends a payment, so one that no endpoint took is simply not sent.
         if !can_have_landed && error.is_unsent() && self.states.withdraw(&payment).await.is_ok() {
             self.submitted.write().remove(txid);
             return Err(error.into());
@@ -104,6 +104,7 @@ impl ZcashAdapter {
 impl ChainAdapter for ZcashAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
+        self.states.ensure_readable()?;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -112,7 +113,10 @@ impl ChainAdapter for ZcashAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        if !admitted.is_empty() {
+            self.states.load(&admitted).await?;
+        }
+        self.states.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -145,7 +149,6 @@ impl ChainAdapter for ZcashAdapter {
     /// The custom fee excludes dropped change, so choosing it rebuilds the same
     /// transaction.
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let _guard = self.gate.lock().await;
         let Resolved { payment, normal_fee_zat } = self.resolve(request).await?;
         let paid_zat = payment.fee_zat - payment.dropped_change_zat;
         Ok(FeeQuote {

@@ -16,10 +16,11 @@ use crate::keys::TAG_LEN;
 const PAYLOAD_VERSION: u8 = 1;
 
 /// Sized once, tag included, so no reallocation strands a secret in freed heap.
-pub(crate) fn encode(
-    entries: &BTreeMap<EntryId, SecretBlob>,
+pub(crate) fn encode<'a>(
+    entries: impl IntoIterator<Item = (&'a EntryId, &'a SecretBlob)>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let plaintext_length = encoded_length(entries);
+    let entries: Vec<_> = entries.into_iter().collect();
+    let plaintext_length = encoded_length(&entries);
     let mut encoded = Zeroizing::new(Vec::with_capacity(plaintext_length + TAG_LEN));
 
     encoded.push(PAYLOAD_VERSION);
@@ -79,10 +80,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeMap<EntryId, SecretBlob>, Vaul
     }
 }
 
-fn encoded_length(entries: &BTreeMap<EntryId, SecretBlob>) -> usize {
+fn encoded_length(entries: &[(&EntryId, &SecretBlob)]) -> usize {
     let entries_length: usize = entries
-        .values()
-        .map(|blob| {
+        .iter()
+        .map(|(_, blob)| {
             EntryId::LEN
                 + size_of::<u8>()
                 + blob.kind().as_str().len()

@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount,
+    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxRequest,
     test_util::assert_refused,
 };
 use jelly_xrp::ENTRY;
@@ -74,14 +74,34 @@ async fn reserve_changes_are_read_not_hardcoded() {
 }
 
 #[tokio::test]
-async fn exact_payments_cannot_spend_the_reserve() {
-    let adapter = Node::new().adapter().await;
-    let mut request = request();
-    request.amount = SendAmount::Exact { value: Amount::from_base_units(8_600_000) };
-    assert!(matches!(
-        adapter.build_tx(&request).await.unwrap_err(),
-        ChainError::InsufficientFunds { .. }
-    ));
+async fn a_payment_the_reserve_keeps_back_names_it_and_a_short_balance_is_the_real_one() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let refused = async |amount: SendAmount| {
+        adapter.build_tx(&TxRequest { amount, ..request() }).await.unwrap_err()
+    };
+    let exact = |drops| SendAmount::Exact { value: Amount::from_base_units(drops) };
+    let most = "XRP accounts must keep a reserve, which is 1.4 XRP for yours. You can send up to \
+                8.59999 XRP.";
+    assert_refused(&refused(exact(8_600_000)).await, most);
+    assert_refused(&refused(exact(9_999_990)).await, most);
+    adapter.quote_fee(&TxRequest { amount: exact(8_599_990), ..request() }).await.unwrap();
+
+    let shortfall = |error: ChainError| {
+        let ChainError::InsufficientFunds { needed, available, .. } = error else {
+            panic!("expected a shortfall, got {error:?}");
+        };
+        (needed.base_units(), available.base_units())
+    };
+    assert_eq!(shortfall(refused(exact(9_999_991)).await), (10_000_001, 10_000_000));
+
+    node.state.lock().balance_drops = 1_400_010;
+    let nothing = "XRP accounts must keep a reserve, which is 1.4 XRP for yours. Nothing is left \
+                   above it to send.";
+    assert_refused(&refused(SendAmount::Max).await, nothing);
+    assert_refused(&refused(exact(1_000_000)).await, nothing);
+    node.state.lock().balance_drops = 10;
+    assert_eq!(shortfall(refused(SendAmount::Max).await), (11, 10));
 }
 
 #[tokio::test]

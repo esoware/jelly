@@ -1,5 +1,6 @@
 use jelly_core::{Address, ChainAdapter as _, ChainId, ScriptKind, TokenId};
 use jelly_ton::{ENTRY, Method};
+use parking_lot::Mutex;
 use tonlib_core::types::TonAddress;
 
 use super::common::{Node, jetton_wallet_of, key};
@@ -31,11 +32,8 @@ async fn the_probe_stops_asking_about_an_address_at_its_first_sign_of_use() {
         [
             Method::GetAddressInformation,
             Method::GetAddressInformation,
-            Method::RunGet,
             Method::GetAddressInformation,
-            Method::RunGet,
             Method::GetAddressInformation,
-            Method::RunGet,
             Method::GetAddressInformation,
         ],
         "a candidate in use is asked once, and an unused one about each jetton wallet"
@@ -60,7 +58,7 @@ async fn a_wallet_that_only_ever_received_usdt_is_found_at_the_first_jetton_aske
         node.state.lock().calls[before..].iter().map(|(method, _)| *method).collect();
     assert_eq!(
         methods,
-        [Method::GetAddressInformation, Method::RunGet, Method::GetAddressInformation],
+        [Method::GetAddressInformation, Method::GetAddressInformation],
         "the owner, then USDT's wallet, which most wallets hold"
     );
 }
@@ -77,19 +75,32 @@ async fn a_wallet_that_only_ever_received_jettons_is_found_in_use() {
 }
 
 #[tokio::test]
-async fn a_failed_jetton_lookup_fails_the_probe_only_when_nothing_else_shows_use() {
+async fn bug_a_version_found_before_the_probe_fails_is_still_found() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let candidates = other_versions();
-    let owner = TonAddress::from_base64_url(candidates[0].value()).unwrap();
-    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owner)];
-    let xaut = node.state.lock().jettons.remove(1);
-    assert_eq!(xaut.token, TokenId::XautJetton.into());
+    let owners: Vec<TonAddress> = candidates
+        .iter()
+        .map(|candidate| TonAddress::from_base64_url(candidate.value()).unwrap())
+        .collect();
+    let probe = adapter.script_probe().unwrap();
+    {
+        let mut state = node.state.lock();
+        state.used = vec![owners[0].clone()];
+        state.unreadable = vec![owners[1].clone()];
+    }
+    assert_eq!(probe.used(&candidates).await.unwrap(), candidates[..1]);
+    let found = Mutex::new(Vec::new());
+    probe
+        .find_used(&candidates, &|address| found.lock().push(address))
+        .await
+        .expect_err("whether the other version was used is not known");
+    assert_eq!(found.into_inner(), candidates[..1]);
 
-    let used = adapter.script_probe().unwrap().used(&candidates[..1]).await.unwrap();
-    assert_eq!(used, [candidates[0].clone()], "the ENA wallet past the failed lookup shows use");
+    // What fails is not the last word on an address either.
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owners[1])];
+    assert_eq!(probe.used(&candidates).await.unwrap(), candidates[1..]);
 
-    adapter.script_probe().unwrap().used(&candidates[1..]).await.expect_err(
-        "an address with no other sign of use may still hold the jetton that wasn't looked up",
-    );
+    node.state.lock().used.clear();
+    probe.used(&candidates).await.expect_err("an address it could not check may be in use");
 }

@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jelly_core::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
-    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
+    ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::sign;
+use crate::watched::Watched;
 
+const TARGET: &str = "jelly::zcash::state";
 const MISMATCH: ZcashError =
     ZcashError::Internal("a stored Zcash send does not match its transaction");
 const NOT_SIGNED: ZcashError = ZcashError::Internal("a Zcash send is not signed");
@@ -78,21 +80,25 @@ impl Sends {
     }
 }
 
-/// Once any stored state proves unreadable, every send is refused.
+/// Once a stored send proves unreadable, every send is refused.
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Vec<HeldSend<Payment>>>>,
+    /// The mining rewards the cursor of each address names. A send reads them here, since a read of
+    /// the cursor itself would tell the store that the running pass starts over from it.
+    rewards: RwLock<BTreeMap<i64, BTreeSet<String>>>,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
-        Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
-    }
-
-    fn block_spending(&self) {
-        self.is_blocked.store(true, Ordering::Release);
+        Self {
+            cursors,
+            is_blocked: AtomicBool::new(false),
+            pending: RwLock::default(),
+            rewards: RwLock::default(),
+        }
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), ZcashError> {
@@ -102,49 +108,52 @@ impl States {
         Ok(())
     }
 
-    /// `admitted` are the addresses new to the watch set. Their cursors are read only to
-    /// check that they decode.
-    pub(crate) async fn load(
-        &self,
-        address_ids: &[i64],
-        admitted: &[i64],
-    ) -> Result<(), ZcashError> {
-        self.ensure_readable()?;
-        let scans = if admitted.is_empty() {
-            Vec::new()
-        } else {
-            self.cursors.load_scans(&scopes(admitted), &[ScanStream::ZcashTransactions]).await?
-        };
-        let rows = self
-            .cursors
-            .load_reservations(&scopes(address_ids), &[ReservationSlot::ZcashSends])
-            .await?;
-        let restored = restore(&scans, &rows).inspect_err(|_| self.block_spending())?;
+    pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), ZcashError> {
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::ZcashSends]).await?;
+        let restored =
+            restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
-        pending.retain(|address_id, _| address_ids.contains(address_id));
         for (address_id, stored) in restored {
-            if admitted.contains(&address_id) {
-                pending.entry(address_id).or_default().extend(stored);
-            }
+            pending.entry(address_id).or_insert(stored);
         }
         Ok(())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, ZcashError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
-            .await?;
-        let cursor = stored
-            .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
-            .transpose()?;
-        Ok(cursor.unwrap_or_default())
+    pub(crate) fn retain(&self, address_ids: &[i64]) {
+        self.pending.write().retain(|address_id, _| address_ids.contains(address_id));
+    }
+
+    pub(crate) async fn cursors(
+        &self,
+        watched: &[Watched],
+    ) -> Result<BTreeMap<i64, Cursor>, ZcashError> {
+        let scopes: Vec<CursorScope> =
+            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
+        let stored = self.cursors.load_scans(&scopes, &[ScanStream::ZcashTransactions]).await?;
+        let mut cursors = BTreeMap::new();
+        for row in stored {
+            let Some(address_id) = row.scope.address_id() else { continue };
+            let cursor = row.cursor.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+                tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
+                Cursor::default()
+            });
+            self.rewards.write().insert(address_id, cursor.rewards());
+            cursors.insert(address_id, cursor);
+        }
+        Ok(cursors)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::ZcashTransactions, cursor.encode()).await?;
+        self.rewards.write().insert(address_id, cursor.rewards());
         Ok(())
+    }
+
+    pub(crate) fn is_reward(&self, address_id: i64, txid: &str) -> bool {
+        self.rewards.read().get(&address_id).is_some_and(|rewards| rewards.contains(txid))
     }
 
     pub(crate) fn held(&self, address_id: i64) -> Vec<HeldSend<Payment>> {
@@ -155,6 +164,15 @@ impl States {
         self.pending.read().values().flatten().any(|send| {
             send.payment.inputs.iter().any(|coin| coin.txid == txid && coin.index == index)
         })
+    }
+
+    pub(crate) fn sent_to(&self, address_id: i64, txid: &str) -> Option<String> {
+        self.pending
+            .read()
+            .get(&address_id)?
+            .iter()
+            .find(|send| send.signed().is_some_and(|signed| signed.txid.value() == txid))
+            .map(|send| send.payment.to.clone())
     }
 
     pub(crate) fn is_own_send(&self, txid: &str) -> bool {
@@ -309,17 +327,7 @@ impl States {
     }
 }
 
-fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
-    address_ids.iter().copied().map(CursorScope::Address).collect()
-}
-
-fn restore(
-    scans: &[ScanAdvance],
-    rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, Vec<HeldSend<Payment>>>, ZcashError> {
-    for row in scans {
-        row.cursor.with_bytes(Cursor::decode)?;
-    }
+fn restore(rows: &[HeldReservation]) -> Result<BTreeMap<i64, Vec<HeldSend<Payment>>>, ZcashError> {
     let mut restored = BTreeMap::new();
     for row in rows {
         let address_id = row

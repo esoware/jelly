@@ -145,6 +145,29 @@ async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unre
     assert_eq!(cut.expect_err("half an answer").kind(), FailureKind::Transport);
 }
 
+#[tokio::test]
+async fn the_body_of_a_failed_answer_is_kept_unless_the_request_was_turned_away() {
+    for (status, expected) in [
+        ("200 OK", Ok(200)),
+        ("400 Bad Request", Ok(400)),
+        ("500 Internal Server Error", Ok(500)),
+        ("429 Too Many Requests", Err(FailureKind::RateLimited)),
+        ("503 Service Unavailable", Err(FailureKind::Unavailable)),
+    ] {
+        let server = LoopbackHttp::start(move |_| (status, String::from("reason")))
+            .await
+            .expect("a loopback server");
+        let endpoint = endpoint(server.url()).expect("a loopback endpoint");
+        let http = HttpClient::new(None).expect("the client builds");
+        let response = http
+            .send(&endpoint, "", HttpRequest::get(Duration::from_secs(5)))
+            .await
+            .expect("an answer");
+        let answer = response.into_answer().map_err(|error| error.kind());
+        assert_eq!(answer, expected.map(|status| (status, String::from("reason"))), "{status}");
+    }
+}
+
 const ENDLESS_CHUNK_BYTES: usize = 65_536;
 
 async fn endless_body(mut stream: TcpStream) -> io::Result<()> {

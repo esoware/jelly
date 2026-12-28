@@ -7,7 +7,7 @@ use jelly_xrp::Method;
 use serde_json::{Value, json};
 
 use super::common::{
-    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, deletion, key, transaction,
+    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, RECIPIENT, deletion, key, transaction,
 };
 
 const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -117,6 +117,33 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
 }
 
 #[tokio::test]
+async fn a_sponsored_account_is_deleted_only_to_its_sponsor_and_a_sponsor_not_at_all() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    for (owners, accounts) in [(Some(1), None), (None, Some(1))] {
+        {
+            let sender = &mut node.state.lock().sender;
+            (sender.sponsoring_owner_count, sender.sponsoring_account_count) = (owners, accounts);
+        }
+        assert_refused(
+            &adapter.quote_fee(&deletion()).await.unwrap_err(),
+            "This XRP account sponsors the reserves of others. All of those sponsorships must end before it can be deleted.",
+        );
+    }
+    {
+        let sender = &mut node.state.lock().sender;
+        (sender.sponsoring_owner_count, sender.sponsoring_account_count) = (Some(0), None);
+        sender.sponsor = Some(String::from("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+    }
+    assert_refused(
+        &adapter.quote_fee(&deletion()).await.unwrap_err(),
+        "Another account sponsors the reserve of this XRP account, so it can be deleted only to that sponsor.",
+    );
+    node.state.lock().sender.sponsor = Some(String::from(RECIPIENT));
+    adapter.quote_fee(&deletion()).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_deletion_cannot_refill_an_empty_deposit_auth_account() {
     let node = Node::new();
     {
@@ -193,13 +220,15 @@ async fn bug_an_account_that_owns_over_a_thousand_objects_cannot_be_deleted() {
 }
 
 #[tokio::test]
-async fn a_deletion_refused_with_a_tec_result_records_failed_with_the_fee_charged() {
+async fn a_deletion_refused_with_a_tec_result_can_still_be_charged_and_records_the_fee() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let tx = adapter.build_tx(&deletion()).await.unwrap();
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     node.state.lock().engine_result = String::from("tecHAS_OBLIGATIONS");
-    adapter.broadcast(&signed).await.unwrap();
+    // The server drops it, but one it reached before may have passed it on.
+    let refused = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(refused, ChainError::Unresolved(_)), "{refused:?}");
     let mut applied = transaction(signed.txid.value(), "tecHAS_OBLIGATIONS", 10_000_000, 9_800_000);
     applied["TransactionType"] = "AccountDelete".into();
     applied["Fee"] = "200000".into();

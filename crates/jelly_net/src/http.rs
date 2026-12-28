@@ -293,6 +293,17 @@ impl HttpResponse {
         String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
+    /// The status and body of an answer that can say why the request failed. A status that only turns
+    /// the request away is an error.
+    pub fn into_answer(self) -> Result<(u16, String), NetError> {
+        if matches!(self.status, 429 | 503) {
+            return Err(NetError::refused(self.label, self.status, self.retry_after));
+        }
+        String::from_utf8(self.body)
+            .map(|body| (self.status, body))
+            .map_err(|_| NetError::protocol(&self.label, "the response is not utf-8"))
+    }
+
     /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
     /// 500 for what a node refused. The three statuses left out say more than such a body would.
     fn into_rpc_body(self) -> Result<String, NetError> {
@@ -321,6 +332,10 @@ pub struct HttpEndpoint {
 impl HttpEndpoint {
     pub const fn new(client: HttpClient, endpoint: Endpoint) -> Self {
         Self { client, endpoint }
+    }
+
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     pub const fn label(&self) -> &EndpointLabel {

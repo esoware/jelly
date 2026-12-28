@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::address::{CODEC, pubkey_address};
 use crate::config::CHAIN;
+use crate::secret::{self, Format};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
@@ -74,7 +75,10 @@ impl ChainEntry for XrpEntry {
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
-        is_secret_hex(input).then_some(HEX_KEY_FORMAT)
+        if is_secret_hex(input) {
+            return Some(HEX_KEY_FORMAT);
+        }
+        Format::of(input).map(Format::name)
     }
 
     fn import_key(
@@ -82,9 +86,11 @@ impl ChainEntry for XrpEntry {
         input: &str,
         _password: Option<&SecretText>,
     ) -> Result<ImportedKey, KeyError> {
-        let secret = decode_secret_hex(input).ok_or(KeyError::UnknownFormat)?;
-        let material = Secp256k1Key::from_secret_bytes(&secret)?.key_material();
-        Ok(ImportedKey { material, named_script: None })
+        let key = match decode_secret_hex(input) {
+            Some(secret) => Secp256k1Key::from_secret_bytes(&secret)?,
+            None => secret::decode(input)?,
+        };
+        Ok(ImportedKey { material: key.key_material(), named_script: None })
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

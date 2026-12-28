@@ -13,6 +13,7 @@ mod node;
 mod payload;
 mod preview;
 mod record;
+mod secret;
 mod send;
 mod sign;
 mod state;

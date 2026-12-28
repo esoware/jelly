@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use jelly_core::{ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason};
-use jelly_engine::test_util;
+use jelly_core::{
+    ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason, WalletColor,
+};
+use jelly_engine::{PassphraseInput, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep};
 
-use crate::common::{Harness, harness};
+use crate::common::{Harness, PASSWORD, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -174,10 +178,37 @@ async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<C
 }
 
 #[tokio::test]
+async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() {
+    const BLOCKS_A_MONTH: u64 = 30 * 720;
+    // What monerod's chain can have reached on 1 January 2026, where the test clock stands.
+    const TIP: u64 = 3_577_645;
+    let harness = harness().await;
+    let created = harness.seed_wallet("new").await;
+    let heights = &created.wallet.restore_heights;
+    assert_eq!(heights.keys().collect::<Vec<_>>(), [&ChainId::Monero]);
+    let height = heights[&ChainId::Monero];
+    assert!((TIP - 4 * BLOCKS_A_MONTH..TIP - 2 * BLOCKS_A_MONTH).contains(&height), "{height}");
+    assert_eq!(listed_restore_heights(&harness, created.wallet.id).await, *heights);
+    assert_eq!(harness.builder.last_request().restore_height(ChainId::Monero), height);
+
+    let imported = harness
+        .engine
+        .import_seed_wallet(
+            "imported",
+            WalletColor::default(),
+            secret(PASSWORD),
+            SecretText::new(TEST_PHRASE.to_owned()),
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    assert!(imported.restore_heights.is_empty(), "nothing says when its phrase is from");
+}
+
+#[tokio::test]
 async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
     let harness = harness().await;
     let created = harness.seed_wallet("monero").await;
-    assert!(created.wallet.restore_heights.is_empty());
 
     harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
     let heights = listed_restore_heights(&harness, created.wallet.id).await;
@@ -190,6 +221,83 @@ async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
     assert!(heights.is_empty());
     let request = harness.builder.last_request();
     assert_eq!(request.restore_height(ChainId::Monero), 0);
+}
+
+async fn read_monero_tip(harness: &Harness) {
+    harness.engine.add_address(ChainId::Monero, None, None).await.expect("an address");
+    // A pass that began before the address was there reads nothing.
+    while test_util::tip_height(&harness.engine, ChainId::Monero).is_none() {
+        let passes = test_util::sync_passes(&harness.engine, ChainId::Monero);
+        harness.engine.sync_now(Some(ChainId::Monero)).await.expect("the chain is synced");
+        test_util::wait_for_pass(&harness.engine, ChainId::Monero, passes).await;
+    }
+}
+
+#[tokio::test]
+async fn bug_a_restore_height_no_block_has_reached_is_refused() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    let created = harness.seed_wallet("monero").await;
+    let set = async |height| harness.engine.set_restore_height(ChainId::Monero, height).await;
+    let stored = async || listed_restore_heights(&harness, created.wallet.id).await;
+    let refused = |outcome: Result<(), CoreError>, wanted: &str| {
+        assert!(
+            matches!(outcome, Err(CoreError::InvalidInput { ref detail }) if detail == wanted),
+            "{outcome:?}"
+        );
+    };
+
+    // Before a node says how long the chain is, only the clock can tell.
+    let birthday = stored().await;
+    refused(set(Some(34_000_000)).await, "This block does not exist yet.");
+    assert_eq!(stored().await, birthday, "the height in use stays");
+    set(Some(3_500_000)).await.unwrap();
+
+    let state = harness.builder.state(ChainId::Monero);
+    state.tip.store(3_820_000, Ordering::SeqCst);
+    read_monero_tip(&harness).await;
+    let builds = harness.builder.builds();
+    for height in [3_820_001, 34_000_000] {
+        refused(
+            set(Some(height)).await,
+            "This block does not exist yet. The latest block is 3820000.",
+        );
+    }
+    assert_eq!(stored().await, BTreeMap::from([(ChainId::Monero, 3_500_000)]));
+    assert_eq!(harness.builder.builds(), builds, "the scan goes on");
+    set(Some(3_820_000)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_far_behind_does_not_limit_the_restore_height() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    harness.seed_wallet("monero").await;
+    harness.builder.state(ChainId::Monero).tip.store(1_000_000, Ordering::SeqCst);
+    read_monero_tip(&harness).await;
+    harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restore_date_is_kept_as_a_height_from_before_it() {
+    const MARCH_2024: i64 = 1_709_251_200;
+    const BLOCK_THEN: u64 = 3_095_000;
+    let harness = harness().await;
+    let created = harness.seed_wallet("monero").await;
+    harness.engine.set_restore_date(ChainId::Monero, MARCH_2024).await.unwrap();
+    let height = listed_restore_heights(&harness, created.wallet.id).await[&ChainId::Monero];
+    assert!((BLOCK_THEN - 70_000..BLOCK_THEN - 60_000).contains(&height), "{height}");
+
+    let future = harness.engine.set_restore_date(ChainId::Monero, 2_000_000_000).await;
+    assert!(
+        matches!(future, Err(CoreError::InvalidInput { ref detail })
+            if detail == "Enter a date that has passed."),
+        "{future:?}"
+    );
+    let unscanned = harness.engine.set_restore_date(ChainId::Bitcoin, MARCH_2024).await;
+    assert!(matches!(unscanned, Err(CoreError::Unsupported(_))), "{unscanned:?}");
+    let stored = listed_restore_heights(&harness, created.wallet.id).await;
+    assert_eq!(stored, BTreeMap::from([(ChainId::Monero, height)]));
 }
 
 #[tokio::test]

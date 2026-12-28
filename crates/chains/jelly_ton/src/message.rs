@@ -23,7 +23,7 @@ pub(crate) const FORWARD_NANOGRAM: u32 = 1;
 const COMMENT_HEAD_BYTES: usize = 123;
 const COMMENT_TAIL_BYTES: usize = 127;
 
-/// Expects a validated `payment`.
+/// `payment` must have passed `Payment::validate_stored`.
 pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
     body_naming(payment, |address| MsgAddress::Int(address.to_msg_address_int()))
 }

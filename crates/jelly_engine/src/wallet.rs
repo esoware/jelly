@@ -6,7 +6,7 @@ use std::sync::Arc;
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{NewWallet, WalletRow};
+use jelly_store::{ChainStatePatch, NewWallet, Patch, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -278,9 +278,25 @@ impl WalletEngine {
         require_new_password(&password)?;
         let new =
             NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        let birthdays = match source {
+            SeedSource::Generate(_) => self.birthdays(),
+            SeedSource::Phrase(_) => BTreeMap::new(),
+        };
         let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
-        let wallet = self.create_wallet(&new, VaultPassword::new(password), seed).await?;
+        let password = VaultPassword::new(password);
+        let wallet = self.create_wallet(&new, password, seed, &birthdays).await?;
         Ok(CreatedWallet { wallet, phrase })
+    }
+
+    /// Where each chain that scans can start for a seed no one was paid on before now.
+    fn birthdays(&self) -> BTreeMap<ChainId, u64> {
+        let Ok(now_secs) = self.inner.clock.now_secs() else { return BTreeMap::new() };
+        let entries = self.inner.table.entries().iter();
+        entries
+            .filter_map(|entry| {
+                Some((entry.spec().chain, *entry.height_range_at(now_secs)?.start()))
+            })
+            .collect()
     }
 
     async fn create_wallet(
@@ -288,6 +304,7 @@ impl WalletEngine {
         new: &NewWallet,
         password: VaultPassword,
         seed: NewSeed,
+        birthdays: &BTreeMap<ChainId, u64>,
     ) -> Result<WalletRecord, CoreError> {
         let _transition = self.begin_transition().await?;
         self.lock_inner(LockReason::Requested).await;
@@ -303,7 +320,11 @@ impl WalletEngine {
             }
         };
 
-        let record = match self.wallet_record(row).await {
+        let recorded = match self.store_birthdays(wallet_id, birthdays).await {
+            Ok(()) => self.wallet_record(row).await,
+            Err(error) => Err(error),
+        };
+        let record = match recorded {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -316,6 +337,21 @@ impl WalletEngine {
         self.install_session(Arc::new(session), record.name.clone());
         self.publish_adapters().await;
         Ok(record)
+    }
+
+    async fn store_birthdays(
+        &self,
+        wallet_id: i64,
+        birthdays: &BTreeMap<ChainId, u64>,
+    ) -> Result<(), CoreError> {
+        for (&chain, &height) in birthdays {
+            let patch = ChainStatePatch {
+                restore_height: Patch::Set(height),
+                ..ChainStatePatch::default()
+            };
+            self.inner.store.set_chain_state(wallet_id, chain, patch).await?;
+        }
+        Ok(())
     }
 
     /// A failure leaves the wallet usable, so it's logged instead of reported as an unlock

@@ -1,6 +1,7 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
 use jelly_core::{Address, AddressCodec, AddressError, KeyError};
+use zcash_address::unified::{self, Container as _, Receiver};
 use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
 use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
 use zcash_script::{
@@ -24,11 +25,11 @@ struct ZcashCodec;
 
 impl AddressCodec for ZcashCodec {
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        Ok(Address::assume_canonical(CHAIN, encode(parse(value)?)))
+        Ok(Address::assume_canonical(CHAIN, parse(value)?.spelling()))
     }
 
     fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
-        Some(parse(value).ok()?.script().to_bytes())
+        Some(parse(value).ok()?.payee().script().to_bytes())
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
@@ -37,32 +38,76 @@ impl AddressCodec for ZcashCodec {
     }
 }
 
-/// A ZIP 320 TEX address is a key hash payable only from transparent inputs, which are all
-/// this adapter spends, so it pays as that key hash.
-struct Destination(TransparentAddress);
+/// Each kind keeps its spelling, or the review would name an address the user never entered.
+enum Destination {
+    Transparent(TransparentAddress),
+    /// ZIP 320's key hash, payable only from transparent inputs, which are all this adapter spends.
+    Tex([u8; 20]),
+    /// ZIP 316 has a sender use the most preferred receiver it supports, and Jelly supports only
+    /// transparent ones.
+    Unified(TransparentAddress, unified::Address),
+}
+
+impl Destination {
+    const fn payee(&self) -> TransparentAddress {
+        match *self {
+            Self::Transparent(address) | Self::Unified(address, _) => address,
+            Self::Tex(hash) => TransparentAddress::PublicKeyHash(hash),
+        }
+    }
+
+    fn spelling(self) -> String {
+        match self {
+            Self::Transparent(address) => encode(address),
+            Self::Tex(hash) => ZcashAddress::from_tex(NetworkType::Main, hash).encode(),
+            Self::Unified(_, address) => {
+                ZcashAddress::from_unified(NetworkType::Main, address).encode()
+            }
+        }
+    }
+}
 
 impl TryFromAddress for Destination {
-    type Error = ();
+    type Error = AddressError;
+
+    fn try_from_unified(
+        _net: NetworkType,
+        data: unified::Address,
+    ) -> Result<Self, ConversionError<Self::Error>> {
+        let receiver = data.items().into_iter().find_map(|receiver| match receiver {
+            Receiver::P2pkh(hash) => Some(TransparentAddress::PublicKeyHash(hash)),
+            Receiver::P2sh(hash) => Some(TransparentAddress::ScriptHash(hash)),
+            Receiver::Orchard(_)
+            | Receiver::Sapling(_)
+            | Receiver::PqP2sh(_)
+            | Receiver::Unknown { .. } => None,
+        });
+        // Metadata sets terms, such as an expiry, that this adapter can't keep.
+        receiver
+            .filter(|_| data.metadata_items().is_empty())
+            .map(|receiver| Self::Unified(receiver, data))
+            .ok_or(ConversionError::User(AddressError::Shielded))
+    }
 
     fn try_from_transparent_p2pkh(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(TransparentAddress::PublicKeyHash(data)))
+        Ok(Self::Transparent(TransparentAddress::PublicKeyHash(data)))
     }
 
     fn try_from_transparent_p2sh(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(TransparentAddress::ScriptHash(data)))
+        Ok(Self::Transparent(TransparentAddress::ScriptHash(data)))
     }
 
     fn try_from_tex(
         _net: NetworkType,
         data: [u8; 20],
     ) -> Result<Self, ConversionError<Self::Error>> {
-        Ok(Self(TransparentAddress::PublicKeyHash(data)))
+        Ok(Self::Tex(data))
     }
 }
 
@@ -74,12 +119,20 @@ pub(crate) fn pubkey_address(pubkey: &[u8]) -> Result<String, KeyError> {
 }
 
 pub(crate) fn script(address: &str) -> Script {
-    let transparent = parse(address).expect("a validated Zcash address parses");
-    Script(Code(transparent.script().to_bytes()))
+    let destination = parse(address).expect("a validated Zcash address parses");
+    Script(Code(destination.payee().script().to_bytes()))
+}
+
+/// The transparent address a unified one is paid at, or `None` for any other address.
+pub(crate) fn unified_receiver(address: &str) -> Option<String> {
+    match parse(address) {
+        Ok(Destination::Unified(receiver, _)) => Some(encode(receiver)),
+        Ok(Destination::Transparent(_) | Destination::Tex(_)) | Err(_) => None,
+    }
 }
 
 pub(crate) fn is_key_address(address: &str) -> bool {
-    matches!(parse(address), Ok(TransparentAddress::PublicKeyHash(_)))
+    matches!(parse(address), Ok(Destination::Transparent(TransparentAddress::PublicKeyHash(_))))
 }
 
 /// Blockbook lists a bare pay-to-pubkey output under its key's address, beside the
@@ -104,7 +157,7 @@ fn encode(transparent: TransparentAddress) -> String {
     .encode()
 }
 
-fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
+fn parse(value: &str) -> Result<Destination, AddressError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
@@ -113,27 +166,15 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
     if value.len() > MAX_ADDRESS_LENGTH {
         return Err(AddressError::WrongLength { chain: CHAIN });
     }
-    // Bech32 allows all uppercase, but `zcash_address` reads only lowercase. A Zcash
-    // Base58Check address always has a lowercase letter, so it's never lowered.
-    let lowered;
-    let value = if value.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        value
-    } else {
-        lowered = value.to_ascii_lowercase();
-        lowered.as_str()
-    };
     let parsed = ZcashAddress::try_from_encoded(value).map_err(|error| match error {
         ParseError::InvalidEncoding => AddressError::WrongLength { chain: CHAIN },
         ParseError::NotZcash | ParseError::Unified(_) => AddressError::Invalid { chain: CHAIN },
     })?;
-    parsed
-        .convert_if_network::<Destination>(NetworkType::Main)
-        .map(|destination| destination.0)
-        .map_err(|error| match error {
-            ConversionError::IncorrectNetwork { .. } => AddressError::WrongNetwork { chain: CHAIN },
-            ConversionError::Unsupported(_) => AddressError::UnsupportedRequest { chain: CHAIN },
-            ConversionError::User(()) => AddressError::Invalid { chain: CHAIN },
-        })
+    parsed.convert_if_network::<Destination>(NetworkType::Main).map_err(|error| match error {
+        ConversionError::IncorrectNetwork { .. } => AddressError::WrongNetwork { chain: CHAIN },
+        ConversionError::Unsupported(_) => AddressError::Shielded,
+        ConversionError::User(error) => error,
+    })
 }
 
 #[cfg(test)]

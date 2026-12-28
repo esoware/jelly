@@ -5,6 +5,9 @@ use serde_json::Value;
 use crate::error::XrpError;
 
 const SCAN_VERSION: u8 = 1;
+const LEDGERS_PER_DAY: u32 = 22_000;
+/// About a quarter of an hour.
+const SAVED_LEDGERS: u32 = 256;
 // Earlier mainnet ledgers were lost, so no server has them.
 const FIRST_MAINNET_LEDGER: u32 = 32_570;
 
@@ -38,12 +41,41 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
+    pub(crate) fn from_ledger(next_ledger: u32) -> Self {
+        Self { next_ledger: Some(next_ledger), ..Self::default() }
+    }
+
+    /// A server that reported a ledger far above the validated one was wrong, and what this cursor
+    /// calls read was never listed. A server can be hours behind, which proves nothing.
+    pub(crate) fn is_disproved_by(&self, tip: u32) -> bool {
+        self.next_ledger
+            .max(self.last_ledger)
+            .is_some_and(|reached| reached.saturating_sub(tip) > LEDGERS_PER_DAY)
+    }
+
     pub(crate) fn range(&self, tip: u32) -> (u32, u32) {
         (self.next_ledger.unwrap_or(FIRST_MAINNET_LEDGER), self.last_ledger.unwrap_or(tip))
     }
 
     pub(crate) const fn marker(&self) -> Option<&Value> {
         self.marker.as_ref()
+    }
+
+    /// Skips the ledgers up to `tip` that the account's own last change rules out. A half-read walk
+    /// waits at a ledger that changed the account, so none of its rows are lost. Says whether the
+    /// cursor has moved far enough to be worth a write.
+    pub(crate) fn skip_unchanged(&mut self, previous_ledger: Option<u32>, tip: u32) -> bool {
+        let is_unchanged = self.marker.is_none()
+            && self
+                .next_ledger
+                .zip(previous_ledger)
+                .is_some_and(|(next, previous)| previous < next && next <= tip);
+        if !is_unchanged {
+            return false;
+        }
+        let skipped_ledgers = self.next_ledger.map_or(0, |next| tip - next);
+        *self = Self::from_ledger(tip.saturating_add(1));
+        skipped_ledgers >= SAVED_LEDGERS
     }
 
     pub(crate) fn is_past(&self, tip: u32) -> bool {
