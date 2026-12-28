@@ -1353,3 +1353,74 @@ async fn an_old_mined_send_that_fails_the_check_keeps_its_record_and_its_change(
     let next = harness.request(wallet.theirs.address(), 50_000, "2");
     harness.adapter.build_tx(&next).await.expect("its change is confirmed");
 }
+
+/// Everything the next pass reported about `tx`.
+fn sightings(emitted: &[WalletEvent], tx: &Transaction) -> (Vec<TxRecord>, usize) {
+    let txid = tx.compute_txid().to_string();
+    let dropped = emitted.iter().filter(
+        |event| matches!(**event, WalletEvent::TxDropped(ref dropped) if dropped.value() == txid),
+    );
+    let count = dropped.count();
+    let seen = records(emitted).into_iter().filter(|record| record.txid.value() == txid).collect();
+    (seen, count)
+}
+
+#[tokio::test]
+async fn a_mined_payment_a_reorg_took_back_is_pending_until_another_block_has_it() {
+    for params in CHAINS {
+        for is_restarted in [false, true] {
+            let mut harness = Harness::new(Setup::on(&params));
+            let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
+            for height in [Some(TIP), None, Some(TIP - 2)] {
+                if is_restarted {
+                    harness = Harness::over(Setup::on(&params), Arc::clone(&harness.cursors));
+                }
+                let listed = height.unwrap_or(0);
+                Ledger::new()
+                    .known(&wallet.funding)
+                    .confirmed(&wallet.payment, listed)
+                    .unspent(&wallet.payment, 0, FUNDING_SAT, listed)
+                    .serve(&harness);
+                harness.watch(&[wallet.address()]).await.unwrap();
+                harness.sync().await.unwrap();
+
+                let (seen, dropped) = sightings(&harness.drain(), &wallet.payment);
+                let [record] = seen.as_slice() else { panic!("{}: {seen:?}", params.chain) };
+                assert_eq!(record.height, height.map(u64::from), "{}", params.chain);
+                assert!(record.is_whole, "a store keeps the height of any other record");
+                assert_eq!((record.amount, dropped), (units(FUNDING_SAT), 0));
+                let send = harness.request(wallet.theirs.address(), 50_000, "2");
+                let built = harness.adapter.build_tx(&send).await;
+                assert_eq!(built.is_ok(), height.is_some(), "a stranger's payment has to confirm");
+                if let Ok(unsigned) = built {
+                    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_send_whose_rival_a_reorg_took_back_is_pending_again() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let [original, rival] = [170_000, 160_000].map(|value| {
+        wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)])
+    });
+    let ledger = || Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    ledger().mempool(&original).serve(&harness);
+    harness.sync().await.unwrap();
+    ledger().confirmed(&rival, TIP).serve(&harness);
+    harness.sync().await.unwrap();
+    let (seen, _) = sightings(&harness.drain(), &original);
+    assert_eq!(seen.last().map(|record| record.outcome), Some(TxOutcome::Replaced));
+
+    ledger().mempool(&original).serve(&harness);
+    harness.sync().await.unwrap();
+    let emitted = harness.drain();
+    let (seen, _) = sightings(&emitted, &original);
+    let [record] = seen.as_slice() else { panic!("{seen:?}") };
+    assert_eq!((record.outcome, record.height), (TxOutcome::Success, None));
+    assert_eq!((record.amount, record.fee), (units(170_000), Some(units(20_000))));
+    let (_, dropped) = sightings(&emitted, &rival);
+    assert_eq!(dropped, 1, "the rival is in no block any more");
+}
