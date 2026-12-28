@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
-    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxRequest,
-    UnsignedTx, WatchedAddress, sole_key,
+    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx,
+    TokenFacts, TokenReader, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -281,6 +281,10 @@ impl ChainAdapter for SolanaAdapter {
         }
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
     }
@@ -300,6 +304,28 @@ impl TokenReader for SolanaAdapter {
         };
         let Some(mint) = mint else { return Ok(None) };
         Ok(token::facts(mint, metaplex.as_ref())?)
+    }
+}
+
+#[async_trait]
+impl AddressSearch for SolanaAdapter {
+    /// An account without coins is no account, but its owner can still hold tokens.
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let owners = addresses
+            .iter()
+            .map(|address| address::parse("searched address", address.value()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let read = self.client.holdings(&owners, &self.tokens.known(), 0).await?;
+        for (address, held) in addresses.iter().zip(read) {
+            if held.lamports > 0 || held.tokens.iter().any(|token| token.balance.is_some()) {
+                found(address.clone());
+            }
+        }
+        Ok(())
     }
 }
 

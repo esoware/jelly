@@ -1,5 +1,6 @@
 mod draft;
 mod replacing;
+mod search;
 
 use std::fmt;
 use std::future::pending;
@@ -10,9 +11,9 @@ use std::time::Duration;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
-    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TokenFacts,
-    TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    AddressSearch, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
+    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx,
+    TokenFacts, TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
@@ -381,6 +382,10 @@ impl ChainAdapter for EvmAdapter {
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
+        Some(self)
+    }
+
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
         Some(self)
     }
 
