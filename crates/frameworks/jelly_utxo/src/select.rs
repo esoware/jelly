@@ -18,8 +18,6 @@ pub(crate) struct SelectionRequest<'a> {
     pub(crate) fee_rate: FeeRate,
     pub(crate) long_term_fee_rate: FeeRate,
     pub(crate) recipient_script_pubkey: &'a Script,
-    /// The first source, since Jelly has no change keychain.
-    pub(crate) change_script: &'a SpendableScript,
     pub(crate) tip_height: u32,
 }
 
@@ -64,6 +62,14 @@ pub(crate) struct LeftOut {
     pub(crate) held: HeldCoins,
     pub(crate) overflow_count: usize,
     pub(crate) overflow: Amount,
+}
+
+/// Change goes back to the largest coin, which every selection with change spends. Any other
+/// address of the wallet would show up as the payer's.
+#[derive(Debug, Clone, Copy)]
+struct ChangeTerms<'a> {
+    script: &'a SpendableScript,
+    floor: Amount,
 }
 
 impl Selection {
@@ -183,10 +189,15 @@ fn from_candidates(
     target: Amount,
     candidates: &[Utxo],
 ) -> Result<Selection, UtxoError> {
-    let change_floor = fee::change_floor(params, request.long_term_fee_rate, request.change_script);
-    let fewest = fewest(request, target, candidates, change_floor)?;
-    let cheaper =
-        changeless(request, target, candidates, cost_milli(request, &fewest), change_floor);
+    let Some(largest) = candidates.first() else {
+        return Err(insufficient(request, target, candidates));
+    };
+    let change = ChangeTerms {
+        script: largest.script(),
+        floor: fee::change_floor(params, request.long_term_fee_rate, largest.script()),
+    };
+    let fewest = fewest(request, target, candidates, change)?;
+    let cheaper = changeless(request, target, candidates, cost_milli(request, &fewest), change);
     Ok(cheaper.unwrap_or(fewest))
 }
 
@@ -198,7 +209,7 @@ fn fewest(
     request: &SelectionRequest<'_>,
     target: Amount,
     candidates: &[Utxo],
-    change_floor: Amount,
+    change: ChangeTerms<'_>,
 ) -> Result<Selection, UtxoError> {
     let mut input_wu = 0;
     let mut effective_milli = 0;
@@ -211,14 +222,14 @@ fn fewest(
         effective_milli += coin.effective_milli(request.fee_rate);
         // The fee is never less than what the inputs cost, so until then `price` can't succeed.
         if effective_milli >= milli(target)
-            && let Some(priced) = price(request, target, &candidates[..count], change_floor)
+            && let Some(priced) = price(request, target, &candidates[..count], change)
         {
             weight::check_standard_weight(priced.weight, count)?;
             return Ok(priced.spending(candidates[..count].to_vec(), target));
         }
         too_few = count;
     }
-    if price(request, target, candidates, change_floor).is_none() {
+    if price(request, target, candidates, change).is_none() {
         return Err(insufficient(request, target, candidates));
     }
     // Every candidate adds more than its input costs, so apart from rounding a longer
@@ -226,7 +237,7 @@ fn fewest(
     let mut count = candidates.len();
     while count - too_few > 1 {
         let middle = too_few.midpoint(count);
-        if price(request, target, &candidates[..middle], change_floor).is_some() {
+        if price(request, target, &candidates[..middle], change).is_some() {
             count = middle;
         } else {
             too_few = middle;
@@ -242,7 +253,8 @@ fn fewest(
 fn cost_milli(request: &SelectionRequest<'_>, selection: &Selection) -> i128 {
     let input_wu: u64 = selection.inputs.iter().map(|coin| coin.input_weight().to_wu()).sum();
     let change_term = if selection.change.is_some() {
-        fee::cost_of_change(request.fee_rate, request.long_term_fee_rate, request.change_script)
+        let script = selection.inputs[0].script();
+        fee::cost_of_change(request.fee_rate, request.long_term_fee_rate, script)
     } else {
         selection.donated
     };
@@ -254,7 +266,7 @@ fn changeless(
     target: Amount,
     candidates: &[Utxo],
     cost_to_beat_milli: i128,
-    change_floor: Amount,
+    change: ChangeTerms<'_>,
 ) -> Option<Selection> {
     let first = candidates.first()?;
     let rate_per_kwu = i128::from(request.fee_rate.sat_per_kwu());
@@ -268,9 +280,8 @@ fn changeless(
     let target_milli = milli(target) + rate_per_kwu * i128::from(charged_overhead_wu);
     // `price` makes change only from what's left after the change output's own fee,
     // so the window extends past the change floor by that fee.
-    let change_output_wu =
-        i128::from(weight::output_weight(request.change_script.script_pubkey()).to_wu());
-    let limit_milli = milli(change_floor) + rate_per_kwu * change_output_wu;
+    let change_output_wu = i128::from(weight::output_weight(change.script.script_pubkey()).to_wu());
+    let limit_milli = milli(change.floor) + rate_per_kwu * change_output_wu;
 
     let coins: Vec<Modeled> = candidates
         .iter()
@@ -291,7 +302,7 @@ fn changeless(
     };
     search(&coins, &bounds, |picked| {
         let inputs: Vec<Utxo> = picked.iter().map(|&index| candidates[index].clone()).collect();
-        let priced = price(request, target, &inputs, change_floor)?;
+        let priced = price(request, target, &inputs, change)?;
         if priced.change.is_some() || priced.weight > weight::MAX_STANDARD_WEIGHT {
             return None;
         }
@@ -408,21 +419,21 @@ fn price(
     request: &SelectionRequest<'_>,
     target: Amount,
     inputs: &[Utxo],
-    change_floor: Amount,
+    change: ChangeTerms<'_>,
 ) -> Option<Priced> {
     let total = Utxo::total(inputs);
 
     let with_change = weight::predict_weight(
         inputs.iter().map(Utxo::kind),
-        [request.recipient_script_pubkey, request.change_script.script_pubkey()],
+        [request.recipient_script_pubkey, change.script.script_pubkey()],
     );
     let fee_with_change = fee::fee_for(request.fee_rate, with_change);
-    if let Some(change) =
+    if let Some(value) =
         total.checked_sub(target).and_then(|left| left.checked_sub(fee_with_change))
-        && change >= change_floor
+        && value >= change.floor
     {
         return Some(Priced {
-            change: Some(change),
+            change: Some(value),
             donated: Amount::ZERO,
             fee: fee_with_change,
             weight: with_change,
@@ -966,7 +977,7 @@ mod tests {
                         let floor = change_floor(
                             &scene.params,
                             request.long_term_fee_rate,
-                            request.change_script,
+                            scene.ours.script(),
                         );
                         prop_assert!(change >= floor);
                     }
@@ -996,12 +1007,12 @@ mod tests {
             let floor = change_floor(
                 &scene.params,
                 request.long_term_fee_rate,
-                request.change_script,
+                scene.ours.script(),
             );
             let change_cost = fee::cost_of_change(
                 request.fee_rate,
                 request.long_term_fee_rate,
-                request.change_script,
+                scene.ours.script(),
             );
             let per_input = i128::from(rate)
                 * i128::from(input_weight(UtxoScript::P2wpkh).to_wu());
@@ -1014,7 +1025,7 @@ mod tests {
                 let plain = predict_weight(kinds.clone(), [request.recipient_script_pubkey]);
                 let with_change = predict_weight(
                     kinds,
-                    [request.recipient_script_pubkey, request.change_script.script_pubkey()],
+                    [request.recipient_script_pubkey, scene.ours.script().script_pubkey()],
                 );
                 let spare = Utxo::total(picked).checked_sub(units(target))?;
                 let left = spare.checked_sub(fee_for(request.fee_rate, with_change));

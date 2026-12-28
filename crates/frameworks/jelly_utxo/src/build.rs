@@ -56,7 +56,6 @@ pub(crate) fn build_tx(
     request: &BuildRequest<'_>,
 ) -> Result<BuiltTx, UtxoError> {
     fee::check_relay_floor(params, request.fee_rate, request.relay_floor)?;
-    let change = &request.sources[0];
 
     if let SendAmount::Exact { value } = request.amount {
         let dust = params.dust_threshold(request.to_script);
@@ -72,15 +71,18 @@ pub(crate) fn build_tx(
             fee_rate: request.fee_rate,
             long_term_fee_rate: params.long_term_fee_rate,
             recipient_script_pubkey: request.to_script,
-            change_script: change.script,
             tip_height: request.tip_height,
         },
         request.coins,
     )?;
 
     let mut outputs = vec![tx_out(selection.recipient_value, request.to_script.to_owned())?];
+    let mut sources = request.sources.clone();
     if let Some(value) = selection.change {
-        outputs.push(tx_out(value, change.script.script_pubkey().to_owned())?);
+        let script_pubkey = selection.inputs[0].script_pubkey();
+        outputs.push(tx_out(value, script_pubkey.to_owned())?);
+        // The review tells the change apart by the first source.
+        sources.sort_by_key(|source| source.script.script_pubkey() != script_pubkey);
     }
 
     let tx = assemble(params, &selection.inputs, outputs, request.tip_height)?;
@@ -91,7 +93,7 @@ pub(crate) fn build_tx(
         tx,
         &selection.inputs,
         &Intent {
-            sources: participants(&request.sources, &selection.inputs, selection.change.is_some()),
+            sources: participants(&sources, &selection.inputs, selection.change.is_some()),
             to: request.to.to_owned(),
             donated: selection.donated,
             replaces: None,

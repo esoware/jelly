@@ -1379,6 +1379,7 @@ async fn bug_a_bump_before_the_first_pass_never_hides_the_payment_it_cancels() {
     );
 }
 
+/// Up to 0.5.0 a send paid its change to the first source, even one that it spent nothing from.
 #[tokio::test]
 async fn bug_an_original_is_settled_at_a_source_its_replacement_no_longer_pays_change_to() {
     let harness = Harness::new(Setup::on(&BITCOIN));
@@ -1394,16 +1395,14 @@ async fn bug_an_original_is_settled_at_a_source_its_replacement_no_longer_pays_c
         .unwrap();
     harness.sync().await.unwrap();
 
-    let mut request = harness.request(theirs.address(), PAYMENT_SAT, RATE);
-    request.from_address_ids = vec![7, 8];
-    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.from, [first.address(), second.address()], "the change goes first");
-    let signed =
-        harness.adapter.sign_tx(&unsigned, &[first.material(), second.material()]).unwrap();
-    ledger.clone().known(&decode(signed.raw.as_bytes())).serve(&harness, &keys);
+    let outputs = [(theirs.script_pubkey(), PAYMENT_SAT), (first.script_pubkey(), 3_436)];
+    let unsigned = tx_spending(&deposit, 0, &outputs);
+    let original = signed_by(&BITCOIN, &[&second], &[&deposit], unsigned);
+    let original_txid = TxId::new(BITCOIN.chain, original.compute_txid().to_string());
+    ledger.clone().known(&original).serve(&harness, &keys);
     let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
     let rate = FeeRate::from_sat_per_kwu(7_000);
-    let unsigned = payload(&bump.build_bump(&signed.txid, &at(rate)).await.unwrap()).tx;
+    let unsigned = payload(&bump.build_bump(&original_txid, &at(rate)).await.unwrap()).tx;
     let replacement = signed_by(&BITCOIN, &[&second], &[&deposit], unsigned);
     assert_eq!(replacement.output.len(), 1, "the higher fee uses up the change");
 
@@ -1413,7 +1412,7 @@ async fn bug_an_original_is_settled_at_a_source_its_replacement_no_longer_pays_c
     let settled: Vec<i64> = harness
         .records()
         .into_iter()
-        .filter(|record| record.txid == signed.txid && record.outcome == TxOutcome::Replaced)
+        .filter(|record| record.txid == original_txid && record.outcome == TxOutcome::Replaced)
         .map(|record| record.address_id)
         .collect();
     assert!(

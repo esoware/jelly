@@ -58,6 +58,10 @@ impl Utxo {
         self.value
     }
 
+    pub(crate) const fn script(&self) -> &SpendableScript {
+        &self.script
+    }
+
     pub(crate) fn script_pubkey(&self) -> &Script {
         self.script.script_pubkey()
     }

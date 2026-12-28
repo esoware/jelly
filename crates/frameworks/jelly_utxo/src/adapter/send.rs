@@ -23,7 +23,7 @@ use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
-    /// Never empty. Change goes to the first.
+    /// Never empty.
     sources: Vec<Watched>,
     to: String,
     to_script: ScriptBuf,

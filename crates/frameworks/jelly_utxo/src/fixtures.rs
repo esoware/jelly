@@ -271,7 +271,6 @@ impl Scene {
             fee_rate: rate,
             long_term_fee_rate: ONE_PER_VB,
             recipient_script_pubkey: self.theirs.script().script_pubkey(),
-            change_script: self.ours.script(),
             tip_height: TIP,
         }
     }
