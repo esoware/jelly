@@ -30,6 +30,7 @@ impl Unsettled {
             let both = known.unlisted.zip(tx.unlisted);
             known.unlisted = both.map(|(a, b)| if a.blocks < b.blocks { a } else { b });
             known.is_checked |= tx.is_checked;
+            known.is_given_up &= tx.is_given_up;
             // An address that only gets the change records a send as incoming.
             if known.direction == TxDirection::Incoming {
                 known.direction = tx.direction;
@@ -79,7 +80,9 @@ impl Unsettled {
     /// What spends the wallet's coins, though nothing says that the wallet signed it.
     pub(crate) fn unchecked_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
         let unlisted = self.unlisted_for(blocks);
-        unlisted.filter(|tx| !tx.is_checked && !tx.is_from_strangers()).map(|tx| tx.txid)
+        let is_unknown =
+            |tx: &&CursorPending| !(tx.is_checked || tx.is_given_up || tx.is_from_strangers());
+        unlisted.filter(is_unknown).map(|tx| tx.txid)
     }
 
     /// Leaves out what strangers sent, even if checked. An address the user adds can turn out to
@@ -97,9 +100,19 @@ impl Unsettled {
             .collect()
     }
 
+    /// The coins that a payment takes only when no others do.
+    pub(crate) fn held(&self) -> BTreeSet<OutPoint> {
+        let holding = self.txs.values().filter(|tx| !tx.is_given_up);
+        holding.flat_map(|tx| &tx.spends).copied().collect()
+    }
+
+    pub(crate) fn is_given_up(&self, txid: &Txid) -> bool {
+        self.txs.get(txid).is_some_and(|tx| tx.is_given_up)
+    }
+
     pub(crate) fn rivals(&self) -> BTreeSet<Txid> {
         let mut spenders: BTreeMap<OutPoint, Vec<Txid>> = BTreeMap::new();
-        for tx in self.txs.values() {
+        for tx in self.txs.values().filter(|tx| !tx.is_given_up) {
             for outpoint in &tx.spends {
                 spenders.entry(*outpoint).or_default().push(tx.txid);
             }
@@ -205,6 +218,7 @@ mod tests {
             block: None,
             unlisted: None,
             is_checked: false,
+            is_given_up: false,
         }
     }
 
@@ -229,6 +243,27 @@ mod tests {
         assert_eq!(eviction.txids, (1..=7).map(fixture_txid).collect());
         assert_eq!(eviction.signed, [1, 2, 6, 7].map(fixture_txid).into());
         assert_eq!(eviction.descendant_fee, units(1_000_100), "2 and 6, and 7 at no known fee");
+    }
+
+    #[test]
+    fn a_transaction_is_given_up_only_while_no_address_knows_better() {
+        let given_up = CursorPending { is_given_up: true, ..pending(1, &[9]) };
+        let checked = CursorPending { is_checked: true, ..pending(1, &[9]) };
+        let rival = CursorPending { is_checked: true, ..pending(2, &[9]) };
+        let coin = OutPoint { txid: fixture_txid(9), vout: 0 };
+        for (known, expected) in [
+            ([&given_up, &given_up], true),
+            ([&given_up, &checked], false),
+            ([&checked, &given_up], false),
+        ] {
+            let mut unsettled = Unsettled::default();
+            unsettled.extend(known);
+            assert_eq!(unsettled.is_given_up(&fixture_txid(1)), expected);
+            assert_eq!(unsettled.held().is_empty(), expected);
+            unsettled.extend([&rival]);
+            assert_eq!(unsettled.rivals().is_empty(), expected, "the rival's change is free");
+            assert_eq!(unsettled.spenders(&[coin]).len(), 2);
+        }
     }
 
     #[test]

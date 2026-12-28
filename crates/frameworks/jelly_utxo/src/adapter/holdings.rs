@@ -1,7 +1,3 @@
-use std::collections::HashSet;
-
-use bitcoin::OutPoint;
-
 use crate::adapter::UtxoAdapter;
 use crate::adapter::watched::Watched;
 use crate::unsettled::Unsettled;
@@ -40,9 +36,8 @@ impl UtxoAdapter {
             let can_vanish = !coin.is_confirmed() && revocable.contains(&coin.outpoint().txid);
             if can_vanish { coin.distrusted() } else { coin }
         });
-        let spent: HashSet<OutPoint> =
-            unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();
-        let (contested, free) = coins.partition(|coin| spent.contains(&coin.outpoint()));
+        let held = unsettled.held();
+        let (contested, free) = coins.partition(|coin| held.contains(&coin.outpoint()));
         Holdings { free, contested, unsettled, tip }
     }
 }

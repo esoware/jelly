@@ -29,11 +29,12 @@ jobs:
 
             - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
               with:
-                  tool: just@1.59.0,cargo-nextest@0.9.148
+                  tool: cargo-nextest@0.9.148
 
             # By name, since the other ignored tests rewrite committed files or a credential store.
+            # Without just, which passes the parentheses of a filter on unquoted.
             - name: Run the live tests
-              run: just test --no-fail-fast --run-ignored only -E 'test(/(^|::)(live|mainnet)_/)'
+              run: cargo nextest run --workspace --no-fail-fast --run-ignored only -E 'test(/(^|::)(live|mainnet)_/)'
 
     stress:
         name: Repeat the tests
@@ -58,7 +59,7 @@ jobs:
               run: just test --no-fail-fast
 
             - name: Repeat the tests that depend on timing
-              run: just test --no-fail-fast --stress-count 30 -E 'package(jelly_engine) + package(jelly_net) + package(jelly_electrum)'
+              run: cargo nextest run --workspace --no-fail-fast --stress-count 30 -E 'package(jelly_engine) + package(jelly_net) + package(jelly_electrum)'
 
     report:
         name: Open an issue

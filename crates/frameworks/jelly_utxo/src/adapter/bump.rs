@@ -22,7 +22,7 @@ use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{BumpMethod, FeeMarket, UtxoParams};
 use crate::pass::Decoded;
-use crate::preview::conflict_warning;
+use crate::preview::{conflict_warning, given_up_warning};
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 use crate::verify::{Commitment, is_signed};
@@ -268,13 +268,16 @@ impl UtxoAdapter {
         let payload = &built.payload;
         let mut unsigned =
             send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted, waiting)?;
+        let (owner, outpoints) = (payload.unsigned_txid(), payload.outpoints());
+        let conflicts = resolved.unsettled.conflicts(owner, &outpoints);
+        let (given_up, mut rivals): (BTreeSet<Txid>, BTreeSet<Txid>) =
+            conflicts.into_iter().partition(|txid| resolved.unsettled.is_given_up(txid));
         match resolved.bumping {
             Bumping::Replace(ref replacing) => {
-                let owner = payload.unsigned_txid();
                 let original = replacing.original();
                 let spends = original.spends();
                 let evicted = &replacing.eviction().txids;
-                let rivals = &resolved.unsettled.conflicts(owner, &spends) - evicted;
+                rivals.retain(|txid| !evicted.contains(txid));
                 unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
                 // Without this, no pass could settle an original that none has seen.
                 if resolved.unsettled.get(&original.txid()).is_none_or(|known| !known.is_checked) {
@@ -283,14 +286,15 @@ impl UtxoAdapter {
                     let signed = sent.signed();
                     self.sends.adopt(sources.collect(), sent, signed).await?;
                 }
-                self.claims.take_over(owner, &payload.outpoints(), &spends);
+                self.claims.take_over(owner, &outpoints, &spends);
                 let spenders = resolved.unsettled.spenders(&spends);
                 self.claims.evict(owner, evicted | &spenders);
             }
             Bumping::Child(_) => {
-                self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
+                self.claims.claim(owner, &outpoints)?;
             }
         }
+        unsigned.preview.warnings.extend(given_up_warning(&given_up));
         Ok(unsigned)
     }
 

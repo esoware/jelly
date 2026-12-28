@@ -191,7 +191,8 @@ pub(super) async fn poll_sends(
             let address_id = address_of(watched, entry.from)?;
             Some(record::of_sent(ledger.entry(entry.txid)?, address_id, entry.txid))
         };
-        in_flight.iter().filter_map(of_sent).collect()
+        let answered = in_flight.iter().filter(|entry| !ledger.is_in_first_attempt(entry.txid));
+        answered.filter_map(of_sent).collect()
     };
     for record in sent {
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
