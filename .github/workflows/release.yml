@@ -3,6 +3,9 @@ name: Release
 on:
     push:
         tags: ["v*"]
+    # Without a tag nothing is published, so this finds a broken package before a release does.
+    schedule:
+        - cron: "41 3 * * 1"
     workflow_dispatch:
 
 permissions:
@@ -58,9 +61,15 @@ jobs:
                   GH_REPO: ${{ github.repository }}
               run: |
                   commit=$(git rev-parse HEAD)
-                  passed=$(gh run list --workflow ci.yml --commit "$commit" --event push --status success --json databaseId --jq length)
-                  if [ "$passed" = 0 ]; then
+                  run=$(gh run list --workflow ci.yml --commit "$commit" --event push --status success --json databaseId --jq '.[0].databaseId // empty')
+                  if [ -z "$run" ]; then
                     echo "::error::CI hasn't passed on $commit. Wait for it to pass, then rerun this workflow."
+                    exit 1
+                  fi
+                  # A run succeeds even if a job under continue-on-error failed.
+                  failed=$(gh run view "$run" --json jobs --jq '[.jobs[] | select(.conclusion != "success") | .name] | join(", ")')
+                  if [ -n "$failed" ]; then
+                    echo "::error::$failed didn't pass on $commit."
                     exit 1
                   fi
 
@@ -75,7 +84,9 @@ jobs:
               with:
                   tool: just@1.59.0,cargo-deny@0.20.2,git-cliff@2.14.2
 
+            # advisories.yml runs every day, and an open advisory would stop the weekly build.
             - name: Fail if an advisory affects a locked dependency
+              if: github.event_name != 'schedule'
               run: just advisories
 
             - name: Write the release notes
@@ -195,6 +206,80 @@ jobs:
                     echo "::error::Tauri's tool cache holds $actual. Pin the tools this Tauri version downloads."
                     exit 1
                   fi
+
+            - name: Fail if the exe looks for its imports outside System32
+              if: runner.os == 'Windows'
+              shell: python
+              env:
+                  EXE: ${{ matrix.artifact }}
+              run: |
+                  import os, struct
+                  data = open(os.environ["EXE"], "rb").read()
+                  pe = struct.unpack_from("<I", data, 0x3C)[0]
+                  section_count, header_size = struct.unpack_from("<H12xH", data, pe + 6)
+                  optional = pe + 24
+                  # Data directory 10 of a 64-bit image is the load configuration.
+                  rva = struct.unpack_from("<I", data, optional + 112 + 10 * 8)[0]
+                  for index in range(section_count):
+                      section = optional + header_size + index * 40
+                      size, start, _, raw = struct.unpack_from("<4I", data, section + 8)
+                      if start <= rva < start + size:
+                          config = rva - start + raw
+                  flags = struct.unpack_from("<H", data, config + 0x4E)[0]
+                  if flags != 0x800:
+                      raise SystemExit(f"::error::DependentLoadFlags is {flags:#x}, not 0x800.")
+
+            # The macOS runner can't be relied on to run the other architecture's build.
+            - name: Fail if the packaged app doesn't start
+              if: matrix.platform != 'macos-x64'
+              shell: bash
+              env:
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  fail() {
+                    echo "::error::$1"
+                    cat "$RUNNER_TEMP/jelly.log" "$data"/logs/* || true
+                    exit 1
+                  }
+                  release=target/$TARGET/release
+                  case $RUNNER_OS in
+                    Windows)
+                      data=$(cygpath "$LOCALAPPDATA")/Jelly
+                      app=("$release/jelly.exe")
+                      ;;
+                    macOS)
+                      data="$HOME/Library/Application Support/Jelly"
+                      hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$release"/bundle/dmg/*.dmg
+                      app=("$RUNNER_TEMP/dmg/Jelly.app/Contents/MacOS/jelly")
+                      ;;
+                    Linux)
+                      data=$HOME/.local/share/Jelly
+                      DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address)
+                      export DBUS_SESSION_BUS_ADDRESS
+                      echo -n ci | gnome-keyring-daemon --unlock --components=secrets
+                      sudo apt-get install -y --no-install-recommends xvfb xauth
+                      app=(xvfb-run --auto-servernum "$release"/bundle/appimage/*.AppImage --appimage-extract-and-run)
+                      ;;
+                  esac
+                  "${app[@]}" > "$RUNNER_TEMP/jelly.log" 2>&1 &
+                  started=$!
+                  sleep 20
+                  kill -0 "$started" || fail "The app ended by itself."
+                  [ -f "$data/jelly.sqlite" ] || fail "The app made no database."
+                  if grep -rq "a thread panicked" "$data/logs"; then fail "The app panicked."; fi
+                  kill "$started"
+
+            # The runner has the development packages, so only a clean system shows a missing dependency.
+            - name: Fail if the deb leaves out a library it needs
+              if: runner.os == 'Linux'
+              env:
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  docker run --rm --volume "$PWD/target/$TARGET/release/bundle/deb:/deb:ro" ubuntu:24.04 bash -ec '
+                    apt-get update -q
+                    apt-get install -qy --no-install-recommends /deb/*.deb
+                    libraries=$(ldd /usr/bin/jelly)
+                    if grep "not found" <<< "$libraries"; then exit 1; fi'
 
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
