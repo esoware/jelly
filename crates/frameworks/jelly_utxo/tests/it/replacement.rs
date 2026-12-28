@@ -886,6 +886,30 @@ async fn bug_a_send_an_address_outside_the_wallet_also_funds_is_refused_before_i
     );
 }
 
+/// Another wallet on the same seed can pay several people at once, or send its change to an
+/// address this one never derived.
+#[tokio::test]
+async fn bug_a_replacement_never_keeps_an_output_its_review_leaves_out() {
+    let sent = sent(&BITCOIN).await;
+    let theirs = sent.wallet.theirs.script_pubkey();
+    let ours = sent.wallet.ours.script_pubkey();
+    let unknown = sent.harness.key(ScriptKind::P2wpkh, 9).script_pubkey();
+    let batch = [(theirs.clone(), 100_000), (unknown.clone(), 390_000), (ours, 9_000)];
+    let unknown_change_first = [(unknown.clone(), 399_000), (theirs.clone(), 100_000)];
+    let unknown_change_last = [(theirs, 100_000), (unknown, 399_000)];
+    for outputs in [&batch[..], &unknown_change_first, &unknown_change_last] {
+        let signed = sent.wallet.spending(&sent.wallet.payment, 0, outputs);
+        sent.ledger().mempool(&signed).serve(&sent.harness);
+        let outcome = sent.bump_of(&signed).await;
+        assert!(
+            matches!(outcome, Err(ChainError::InvalidInput { ref detail, .. })
+                if detail.contains("has an output Jelly does not recognize")),
+            "the replacement pays {outputs:?}, but the user is asked to approve only {:?}",
+            outcome.map(|unsigned| (unsigned.preview.to, unsigned.preview.amount))
+        );
+    }
+}
+
 #[tokio::test]
 async fn bug_the_change_of_an_original_already_replaced_never_funds_the_next_send() {
     let sent = sent(&BITCOIN).await;

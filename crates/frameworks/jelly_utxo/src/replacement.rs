@@ -1,6 +1,6 @@
 use std::iter::once;
 
-use bitcoin::{Transaction, TxOut, Weight};
+use bitcoin::{TxOut, Weight};
 use jelly_core::{Amount, FeeRate};
 
 use crate::build::{BuiltTx, Source, assemble, participants};
@@ -71,8 +71,6 @@ fn plan_replacement(
     let own = request.sources[0].script;
     let layout = request.layout;
     let payment = &original.tx().output[layout.recipient];
-    let fixed = fixed_outputs(original.tx(), layout);
-    let fixed_total = sum(fixed.iter().map(|&(_, txout)| value_of(txout)));
 
     let already = original.spends();
     let extras: Vec<Utxo> =
@@ -89,8 +87,6 @@ fn plan_replacement(
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
         payment,
-        fixed: &fixed,
-        fixed_total,
         own,
         layout,
         change_floor: fee::change_floor(params, params.long_term_fee_rate, own),
@@ -145,22 +141,11 @@ pub(crate) fn min_replacement_rate(
     Ok(by_floor.max(above_old))
 }
 
-/// Jelly never builds these, but a transaction from elsewhere might have them.
-fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
-    tx.output
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| index != layout.recipient && Some(index) != layout.change)
-        .collect()
-}
-
 struct Planner<'a> {
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
     payment: &'a TxOut,
-    fixed: &'a [(usize, &'a TxOut)],
-    fixed_total: Amount,
     own: &'a SpendableScript,
     layout: Layout,
     change_floor: Amount,
@@ -173,10 +158,7 @@ impl Planner<'_> {
         let mut inputs = self.original.inputs().to_vec();
         let mut extras = extras.into_iter();
         loop {
-            if let Some(spendable) = Utxo::total(&inputs)
-                .checked_sub(self.fixed_total)
-                .and_then(|left| left.checked_sub(payment_value))
-            {
+            if let Some(spendable) = Utxo::total(&inputs).checked_sub(payment_value) {
                 let (weight, required) = self.requirement(&inputs, true);
                 if let Some(change) = spendable.checked_sub(required)
                     && change >= self.change_floor
@@ -227,7 +209,7 @@ impl Planner<'_> {
         let payment_value = value_of(self.payment);
         let available = Utxo::total(&inputs);
         let (weight, required) = self.requirement(&inputs, false);
-        let reduced = available.saturating_sub(self.fixed_total).saturating_sub(required);
+        let reduced = available.saturating_sub(required);
         if reduced >= self.recipient_dust {
             return self.finish(
                 inputs,
@@ -241,15 +223,11 @@ impl Planner<'_> {
                 },
             );
         }
-        Err(UtxoError::InsufficientFunds {
-            needed: sum([self.fixed_total, payment_value, required]),
-            available,
-        })
+        Err(UtxoError::InsufficientFunds { needed: sum([payment_value, required]), available })
     }
 
     fn requirement(&self, inputs: &[Utxo], has_change: bool) -> (Weight, Amount) {
         let scripts = once(self.payment.script_pubkey.as_script())
-            .chain(self.fixed.iter().map(|&(_, txout)| txout.script_pubkey.as_script()))
             .chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
         let by_rate = fee::fee_for(self.request.fee_rate, weight);
@@ -259,25 +237,20 @@ impl Planner<'_> {
     }
 
     fn finish(&self, inputs: Vec<Utxo>, priced: Priced) -> Result<PlannedReplacement, UtxoError> {
-        let count = self.original.tx().output.len();
-        let mut outputs: Vec<TxOut> = Vec::with_capacity(count + 1);
-        for index in 0..count {
-            if index == self.layout.recipient {
-                outputs.push(tx_out(priced.payment, self.payment.script_pubkey.clone())?);
-            } else if Some(index) == self.layout.change {
-                if let Some(value) = priced.change {
-                    outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
-                }
-            } else if let Some(&(_, txout)) =
-                self.fixed.iter().find(|&&(position, _)| position == index)
-            {
-                outputs.push(txout.clone());
+        let mut outputs = self.original.tx().output.clone();
+        outputs[self.layout.recipient] =
+            tx_out(priced.payment, self.payment.script_pubkey.clone())?;
+        let change = priced
+            .change
+            .map(|value| tx_out(value, self.own.script_pubkey().to_owned()))
+            .transpose()?;
+        match (self.layout.change, change) {
+            (Some(index), Some(txout)) => outputs[index] = txout,
+            (Some(index), None) => {
+                outputs.remove(index);
             }
-        }
-        if self.layout.change.is_none()
-            && let Some(value) = priced.change
-        {
-            outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
+            (None, Some(txout)) => outputs.push(txout),
+            (None, None) => {}
         }
         Ok(PlannedReplacement { inputs, outputs, priced })
     }

@@ -142,6 +142,10 @@ pub enum UtxoError {
         "The server's copy of transaction {txid} has no valid signature from this wallet, so Jelly cannot speed it up."
     )]
     UnsignedOriginal { txid: Txid },
+    #[error(
+        "Transaction {txid} has an output Jelly does not recognize, so Jelly cannot replace it."
+    )]
+    UnknownOutput { txid: Txid },
     #[error("Transaction {txid} is already confirmed.")]
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
@@ -228,6 +232,7 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => None,
@@ -276,6 +281,7 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => Outcome::Fail,
@@ -334,6 +340,7 @@ impl UtxoError {
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
             | Self::UnsignedOriginal { .. }
+            | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
         }
     }

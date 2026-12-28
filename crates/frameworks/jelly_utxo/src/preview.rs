@@ -67,6 +67,14 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
                 && txout.script_pubkey == change_script_pubkey,
         })
         .collect();
+    // The review names only the payment, so nothing else may leave the wallet.
+    if outputs
+        .iter()
+        .enumerate()
+        .any(|(index, output)| Some(index) != recipient_index && !output.is_change)
+    {
+        return Err(UtxoError::payload("an output is neither the payment nor the change"));
+    }
 
     let paid = recipient_index.map_or(Amount::ZERO, |index| outputs[index].value);
     let weight = payload.predicted_weight();
@@ -568,5 +576,17 @@ mod tests {
         request.to = stranger.address();
         let built = build_tx(&scene.params, &request).unwrap();
         assert!(matches!(decode(&scene.params, &built.payload), Err(UtxoError::RecipientNotFound)));
+    }
+
+    #[test]
+    fn a_payload_with_an_output_that_is_neither_the_payment_nor_change_is_refused() {
+        let scene = bitcoin_scene();
+        let stranger = test_key(&scene.params, ScriptKind::P2wpkh, 9);
+        let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
+        let mut redirected = built.payload.psbt().clone();
+        redirected.unsigned_tx.output[1].script_pubkey = stranger.script_pubkey();
+        let payload = UtxoPayload::decode(&redirected.serialize()).unwrap();
+        let outcome = preview(&scene.params, &payload, FLOOR_QUOTE);
+        assert!(matches!(outcome, Err(UtxoError::Payload { .. })), "{outcome:?}");
     }
 }

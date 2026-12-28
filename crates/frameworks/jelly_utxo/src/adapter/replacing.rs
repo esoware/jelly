@@ -62,6 +62,9 @@ impl Replacing {
                 let owner = watched.iter().find(|entry| pays(entry, &txout.script_pubkey))?;
                 Some((index, owner))
             });
+        if outputs.len() > 1 + usize::from(change.is_some()) {
+            return Err(UtxoError::UnknownOutput { txid });
+        }
         let layout = Layout { recipient: recipient_index, change: change.map(|(index, _)| index) };
         let sources = sources_led_by(change.map(|(_, owner)| owner), spenders);
         let recipient_address =
