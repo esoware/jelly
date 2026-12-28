@@ -69,7 +69,9 @@ const TICK_MS = 250
 
 interface SecretRevealDialogProps extends DialogStateProps {
     title: string
+    description?: string | undefined
     warning: string
+    warningHeading?: string | undefined
     isWordGrid?: boolean | undefined
     details?: ReactNode | undefined
     fetchSecret: (password: string) => Promise<string>
@@ -80,7 +82,9 @@ export function SecretRevealDialog({
     onOpenChange,
     onOpenChangeComplete,
     title,
+    description = "Keep this private. Never share it with support staff or enter it on a website.",
     warning,
+    warningHeading = "Protect your funds",
     isWordGrid,
     details,
     fetchSecret,
@@ -143,8 +147,7 @@ export function SecretRevealDialog({
                 <DialogHeader>
                     <DialogTitle>{title}</DialogTitle>
                     <DialogDescription>
-                        Keep this private. Never share it with support staff or enter it on a
-                        website. Close any screen sharing first.
+                        {`${description} Close any screen sharing first.`}
                     </DialogDescription>
                 </DialogHeader>
 
@@ -158,7 +161,7 @@ export function SecretRevealDialog({
                             }}
                         >
                             <DialogBody>
-                                <Callout tone="danger" heading="Protect your funds">
+                                <Callout tone="danger" heading={warningHeading}>
                                     {warning}
                                 </Callout>
                                 <Field

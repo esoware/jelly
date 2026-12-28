@@ -131,6 +131,7 @@ export const ipc = {
     exportSeedPassphrase: unwrapped(commands.exportSeedPassphrase),
     exportSeedEntropyHex: unwrapped(commands.exportSeedEntropyHex),
     exportAccountSeed: unwrapped(commands.exportAccountSeed),
+    exportAccountViewKey: unwrapped(commands.exportAccountViewKey),
     exportPrivateKey: unwrapped(commands.exportPrivateKey),
     setSecretScreen: unwrapped(commands.setSecretScreen),
     quoteFees: unwrapped(commands.quoteFees),

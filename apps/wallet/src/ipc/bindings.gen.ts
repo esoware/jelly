@@ -93,6 +93,8 @@ export const commands = {
 	exportSeedPassphrase: (password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_seed_passphrase", { password })),
 	exportSeedEntropyHex: (password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_seed_entropy_hex", { password })),
 	exportAccountSeed: (chain: ChainId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_account_seed", { chain, password })),
+	/**  Shows every payment to the account and spends nothing. */
+	exportAccountViewKey: (chain: ChainId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_account_view_key", { chain, password })),
 	exportPrivateKey: (addressId: number, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_private_key", { addressId, password })),
 	/**  The component that shows the secret turns protection off on cleanup. */
 	setSecretScreen: (isProtected: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_secret_screen", { isProtected })),

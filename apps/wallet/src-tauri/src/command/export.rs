@@ -56,6 +56,20 @@ pub(crate) async fn export_account_seed(
     .await
 }
 
+/// Shows every payment to the account and spends nothing.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn export_account_view_key(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    password: SecretText,
+) -> Result<RevealedSecret, IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.export_account_view_key(chain, password).await.map(RevealedSecret::from)
+    })
+    .await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn export_private_key(

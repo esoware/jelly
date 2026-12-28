@@ -55,6 +55,7 @@ jelly_commands! {
         export_seed_passphrase,
         export_seed_entropy_hex,
         export_account_seed,
+        export_account_view_key,
         export_private_key,
         set_secret_screen,
     ],
