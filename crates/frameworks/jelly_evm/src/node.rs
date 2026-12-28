@@ -295,7 +295,11 @@ impl PooledNode {
         let run = move |endpoint: Arc<HttpEndpoint>| {
             let request = request.clone();
             async move {
-                let result = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await?;
+                let answer = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await;
+                let result = match attempts {
+                    Attempts::UntilAnswered => answer?,
+                    Attempts::Once => answer.map_err(error::unsent_when_limited)?,
+                };
                 let result = call.checked(endpoint.label(), result)?;
                 Ok(Answered::new(endpoint.label().clone(), vec![result]))
             }

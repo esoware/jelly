@@ -362,6 +362,19 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
     }
 }
 
+/// For a host over its rate limit that says so in a JSON-RPC error. It never passed the bytes on,
+/// so another host may take them.
+///
+/// `jelly_net` can't do this for every chain, because Solana's nodes answer `-32005` when behind.
+pub(crate) fn unsent_when_limited(error: NetError) -> NetError {
+    if let NetError::Rpc { endpoint, code: LIMIT_CODE | POCKET_LIMIT_CODE, message } = &error
+        && BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified
+    {
+        return NetError::rate_limited(endpoint);
+    }
+    error
+}
+
 /// No provider gives this a code. A bare `limit exceeded` doesn't count, because the
 /// BNB Chain data seeds send it for every `eth_getLogs` at any width.
 fn is_range_complaint(message: &str) -> bool {
@@ -412,6 +425,11 @@ fn is_revert(message: &str) -> bool {
 const GETH_REVERT_CODE: i64 = 3;
 
 const INVALID_PARAMS_CODE: i64 = -32_602;
+
+/// EIP-1474's `limit exceeded`.
+const LIMIT_CODE: i64 = -32_005;
+
+const POCKET_LIMIT_CODE: i64 = -32_097;
 
 #[cfg(test)]
 mod tests {

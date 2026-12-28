@@ -217,7 +217,7 @@ pub(super) async fn poll_sends(
         confirmed,
         landings,
         retired,
-        resends,
+        mut resends,
         unmined,
     } = judge(inputs, watched, cursors, &polled, recheck.as_ref(), carried, tip);
     credits.extend(new_credits);
@@ -250,7 +250,6 @@ pub(super) async fn poll_sends(
     for txid in confirmed {
         inputs.events.emit(WalletEvent::TxConfirmed(txid)).await;
     }
-    resend(inputs, &resends).await;
     {
         let mut ledger = inputs.ledger.lock();
         for (txid, landing) in landings {
@@ -258,11 +257,16 @@ pub(super) async fn poll_sends(
         }
         if let Some(found) = &recheck {
             let step_blocks = blocks_in(UNMINED_STEP_SECS, inputs.params);
-            touched.extend(
-                unmined
-                    .into_iter()
-                    .filter_map(|txid| ledger.mark_unmined(txid, found.at_block, step_blocks)),
-            );
+            for txid in unmined {
+                let marked = ledger.mark_unmined(txid, found.at_block, step_blocks);
+                let Some((owner, was_marked)) = marked else { continue };
+                touched.insert(owner);
+                // A rollup's replica keeps a copy of what it passed on, even once its sequencer
+                // lost it.
+                if was_marked && found.place_of(txid) == Some(Place::Mempool) {
+                    resends.push(txid);
+                }
+            }
         }
         for (txid, receipt) in retired {
             let Some(tracked) = ledger.entry(txid) else { continue };
@@ -280,6 +284,7 @@ pub(super) async fn poll_sends(
             cursor.own_income.retain(|txid| ledger.was_sent(*txid));
         }
     }
+    resend(inputs, &resends).await;
     changed.extend(touched);
     for owner in changed {
         sent_set::store(inputs.cursors, inputs.ledger, inputs.writing, watched, owner).await?;
@@ -334,13 +339,13 @@ async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
             Ok(_) => tracing::info!(
                 target: TARGET,
                 %txid,
-                "a node didn't know a pending send, so its signed bytes went out again"
+                "the signed bytes of a pending send went out again"
             ),
             Err(error) => tracing::debug!(
                 target: TARGET,
                 %txid,
                 %error,
-                "a pending send a node didn't know was refused when it went out again"
+                "a pending send was refused when it went out again"
             ),
         }
     }

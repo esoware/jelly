@@ -169,6 +169,25 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     );
 }
 
+/// An account another wallet delegated takes one pending transaction at a time.
+#[tokio::test]
+async fn bug_a_second_send_from_a_delegated_account_is_refused_and_not_sent_later() {
+    for message in [
+        "in-flight transaction limit reached for delegated accounts",
+        "gapped-nonce tx from delegated accounts",
+    ] {
+        let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused(message));
+        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
+        assert!(
+            matches!(error, ChainError::Rejected(ref rejection)
+                if rejection.retry == RetryPolicy::DidNotLand),
+            "a user told that it may still go through pays again: {error:?}"
+        );
+        assert_eq!(harness.adapter.in_flight(), 0, "{message}");
+    }
+}
+
 #[tokio::test]
 async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
     for message in [

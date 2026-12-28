@@ -413,6 +413,7 @@ async fn a_send_no_receipt_answers_for_is_watched_however_long_that_takes() {
     let harness = Harness::sent().await;
     harness.node.quiet(&sheet(5 * ETH));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
     known(&harness);
 
     for tip in [TIP, TIP + 600, TIP + 10_000_000] {
@@ -425,7 +426,29 @@ async fn a_send_no_receipt_answers_for_is_watched_however_long_that_takes() {
         records.iter().all(|record| record.outcome != TxOutcome::Replaced),
         "nothing took its nonce: {records:?}"
     );
-    assert!(harness.node.calls_to(Method::SendRawTransaction).is_empty(), "every node knew it");
+}
+
+/// A rollup's replica keeps a copy of what it passed on, even when its sequencer lost it.
+#[tokio::test]
+async fn bug_a_send_a_node_only_lists_as_pending_goes_out_again_after_a_while() {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
+    known(&harness);
+    let resent_after = |minutes: u64| {
+        let resent = harness.node.calls_to(Method::SendRawTransaction).len();
+        (minutes, resent)
+    };
+    let mut resent = Vec::new();
+    for minutes in 0..=31 {
+        let tip = TIP + minutes * 60_000 / ETHEREUM.block_millis;
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+        resent.push(resent_after(minutes));
+    }
+    resent.dedup_by_key(|(_, resent)| *resent);
+    assert_eq!(resent, [(0, 0), (15, 1), (30, 2)], "once every quarter of an hour");
 }
 
 #[tokio::test]

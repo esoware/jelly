@@ -9,6 +9,10 @@ wire_enum! {
         /// A node that queues a future nonce answers with its hash, so this refusal
         /// means it holds nothing.
         NonceGap => "nonce_gap",
+        /// An account delegated under EIP-7702 has one transaction pending at a time.
+        DelegatedLimit => "delegated_limit",
+        /// The node's own limit, so another node may still take it.
+        AboveNodeFeeCap => "above_node_fee_cap",
         ReplacementUnderpriced => "replacement_underpriced",
         InsufficientFunds => "insufficient_funds",
         IntrinsicGasTooLow => "intrinsic_gas_too_low",
@@ -25,12 +29,15 @@ impl BroadcastRefusal {
             Self::AlreadyKnown => RejectionKind::AlreadyKnown,
             Self::NonceTooLow => RejectionKind::NonceTooLow,
             Self::NonceGap => RejectionKind::NonceTooHigh,
+            Self::DelegatedLimit => RejectionKind::TooLongMempoolChain,
             Self::ReplacementUnderpriced => RejectionKind::ReplacementUnderpriced,
             Self::InsufficientFunds => RejectionKind::InsufficientFunds,
             Self::IntrinsicGasTooLow => RejectionKind::GasTooLow,
             Self::FeeTooLow => RejectionKind::BelowRelayFee,
             Self::Reverted => RejectionKind::Reverted,
-            Self::Oversized | Self::Unclassified => RejectionKind::Unclassified,
+            Self::AboveNodeFeeCap | Self::Oversized | Self::Unclassified => {
+                RejectionKind::Unclassified
+            }
         }
     }
 
@@ -43,7 +50,9 @@ impl BroadcastRefusal {
             | Self::FeeTooLow
             | Self::Oversized
             | Self::Reverted => RetryPolicy::FinalEverywhere,
-            Self::NonceGap => RetryPolicy::DidNotLand,
+            Self::NonceGap | Self::DelegatedLimit | Self::AboveNodeFeeCap => {
+                RetryPolicy::DidNotLand
+            }
             // The transaction itself may have used the nonce, because a gateway can deliver it
             // twice and pass on the refusal of the second copy.
             Self::NonceTooLow | Self::Unclassified => RetryPolicy::TryAnotherEndpoint,
@@ -66,6 +75,7 @@ impl BroadcastRefusal {
             "already in the tx pool",
             "txpool: already exists",
             "duplicate transaction",
+            "existing txn with same hash",
         ]) || (has(&["known transaction"]) && !has(&["unknown transaction"]))
         {
             Self::AlreadyKnown
@@ -73,20 +83,42 @@ impl BroadcastRefusal {
             "replacement transaction underpriced",
             "replacement fee too low",
             "gas price too low to replace",
+            "could not replace existing tx",
+            "replacementnotallowed",
         ]) {
             Self::ReplacementUnderpriced
         } else if has(&["nonce too low", "nonce is too low", "old nonce", "oldnonce"]) {
             Self::NonceTooLow
-        } else if has(&["nonce too high", "nonce gap", "noncegap", "nonce is too high"]) {
+        } else if has(&[
+            "nonce too high",
+            "nonce gap",
+            "noncegap",
+            "nonce is too high",
+            "gapped-nonce",
+        ]) {
             Self::NonceGap
+        } else if has(&[
+            "in-flight transaction limit reached",
+            "delegation authority has pending transaction",
+        ]) {
+            Self::DelegatedLimit
+        } else if has(&["exceeds the configured cap"]) {
+            Self::AboveNodeFeeCap
         } else if has(&[
             "insufficient funds",
             "insufficient balance",
             "insufficientfunds",
             "insufficientbalance",
+            "upfront gas cost exceeds account balance",
         ]) {
             Self::InsufficientFunds
-        } else if has(&["intrinsic gas too low", "gas limit too low", "intrinsicgastoolow"]) {
+        } else if has(&[
+            "intrinsic gas too low",
+            "gas limit too low",
+            "intrinsicgas",
+            "intrinsic gas exceeds gas limit",
+            "insufficient gas for floor data gas cost",
+        ]) {
             Self::IntrinsicGasTooLow
         } else if has(&[
             "fee cap less than block base fee",
@@ -94,7 +126,11 @@ impl BroadcastRefusal {
             "gas price below minimum",
             "gas tip cap",
             "gasprice is less than gas price minimum",
+            "gas price below configured minimum",
+            "gas price below current base fee",
+            "priority fee below minimum",
             "feetoolow",
+            "fee too low",
             "underpriced",
         ]) {
             Self::FeeTooLow
@@ -103,6 +139,8 @@ impl BroadcastRefusal {
             "exceeds block gas limit",
             "tx too large",
             "transaction too large",
+            "gas limit is too high",
+            "gas limit too high",
         ]) {
             Self::Oversized
         } else if has(&["execution reverted", "always failing transaction"]) {
@@ -117,7 +155,7 @@ impl BroadcastRefusal {
 mod tests {
     use super::*;
 
-    const RECORDED: [(&str, &str, BroadcastRefusal, RejectionKind, RetryPolicy); 15] = [
+    const RECORDED: [(&str, &str, BroadcastRefusal, RejectionKind, RetryPolicy); 40] = [
         (
             "geth",
             "nonce too low: address 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045, tx: 3 state: 5",
@@ -223,12 +261,194 @@ mod tests {
             RejectionKind::InsufficientFunds,
             RetryPolicy::FinalEverywhere,
         ),
+        (
+            "geth",
+            "in-flight transaction limit reached for delegated accounts",
+            BroadcastRefusal::DelegatedLimit,
+            RejectionKind::TooLongMempoolChain,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "erigon",
+            "in-flight transaction limit reached for delegated account",
+            BroadcastRefusal::DelegatedLimit,
+            RejectionKind::TooLongMempoolChain,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "nethermind",
+            "delegation authority has pending transaction",
+            BroadcastRefusal::DelegatedLimit,
+            RejectionKind::TooLongMempoolChain,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "geth",
+            "gapped-nonce tx from delegated accounts",
+            BroadcastRefusal::NonceGap,
+            RejectionKind::NonceTooHigh,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "erigon",
+            "gapped-nonce transaction from delegated account",
+            BroadcastRefusal::NonceGap,
+            RejectionKind::NonceTooHigh,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "geth",
+            "tx fee (1.20 ether) exceeds the configured cap (1.00 ether)",
+            BroadcastRefusal::AboveNodeFeeCap,
+            RejectionKind::Unclassified,
+            RetryPolicy::DidNotLand,
+        ),
+        (
+            "geth",
+            "insufficient gas for floor data gas cost: gas 21000, minimum needed 21400",
+            BroadcastRefusal::IntrinsicGasTooLow,
+            RejectionKind::GasTooLow,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "erigon",
+            "IntrinsicGas",
+            BroadcastRefusal::IntrinsicGasTooLow,
+            RejectionKind::GasTooLow,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "besu",
+            "Intrinsic gas exceeds gas limit",
+            BroadcastRefusal::IntrinsicGasTooLow,
+            RejectionKind::GasTooLow,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "erigon",
+            "fee too low",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "reth",
+            "transaction priority fee below minimum required priority fee 1000000",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "besu",
+            "Gas price below configured minimum gas price",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "besu",
+            "Gas price below current base fee",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "erigon",
+            "gas limit is too high",
+            BroadcastRefusal::Oversized,
+            RejectionKind::Unclassified,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "geth",
+            "transaction gas limit too high (cap: 16777216, tx: 20000000)",
+            BroadcastRefusal::Oversized,
+            RejectionKind::Unclassified,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "erigon",
+            "could not replace existing tx",
+            BroadcastRefusal::ReplacementUnderpriced,
+            RejectionKind::ReplacementUnderpriced,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "nethermind",
+            "ReplacementNotAllowed",
+            BroadcastRefusal::ReplacementUnderpriced,
+            RejectionKind::ReplacementUnderpriced,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "besu",
+            "Upfront gas cost exceeds account balance",
+            BroadcastRefusal::InsufficientFunds,
+            RejectionKind::InsufficientFunds,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "erigon",
+            "existing txn with same hash",
+            BroadcastRefusal::AlreadyKnown,
+            RejectionKind::AlreadyKnown,
+            RetryPolicy::AlreadyLanded,
+        ),
+        (
+            "bor",
+            "transaction gas price below minimum: gas tip cap 1, minimum needed 25000000000",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "arbitrum",
+            "max fee per gas less than block base fee: address 0x5041ed759Dd4aFc3a72b8192C143F72f4724081A, maxFeePerGas: 1, baseFee: 2",
+            BroadcastRefusal::FeeTooLow,
+            RejectionKind::BelowRelayFee,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "geth",
+            "insufficient funds for transfer",
+            BroadcastRefusal::InsufficientFunds,
+            RejectionKind::InsufficientFunds,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "besu",
+            "Known transaction",
+            BroadcastRefusal::AlreadyKnown,
+            RejectionKind::AlreadyKnown,
+            RetryPolicy::AlreadyLanded,
+        ),
+        (
+            "optimism",
+            "FEE_TOO_LOW: replacement transaction underpriced",
+            BroadcastRefusal::ReplacementUnderpriced,
+            RejectionKind::ReplacementUnderpriced,
+            RetryPolicy::FinalEverywhere,
+        ),
+        (
+            "optimism",
+            "ALREADY_EXISTS: already known",
+            BroadcastRefusal::AlreadyKnown,
+            RejectionKind::AlreadyKnown,
+            RetryPolicy::AlreadyLanded,
+        ),
     ];
 
     #[test]
     fn every_recorded_wording_resolves_to_one_refusal_one_kind_and_one_policy() {
+        let misread: Vec<_> = RECORDED
+            .into_iter()
+            .map(|(client, message, expected, ..)| {
+                (client, message, expected, BroadcastRefusal::classify(message))
+            })
+            .filter(|(_, _, expected, read)| expected != read)
+            .collect();
+        assert!(misread.is_empty(), "{misread:#?}");
         for (client, message, expected, kind, retry) in RECORDED {
-            assert_eq!(BroadcastRefusal::classify(message), expected, "{client}: {message}");
             let shared = expected.into_rejection(message);
             assert_eq!(shared.kind, kind, "{client}: {message}");
             assert_eq!(shared.retry, retry, "{client}: {message}");

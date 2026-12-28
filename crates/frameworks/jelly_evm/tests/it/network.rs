@@ -370,6 +370,32 @@ async fn endpoints_that_look_equally_old_are_not_all_asked_each_time() {
     assert_eq!(idle.count(), 1, "either is as good as the other");
 }
 
+/// The BNB Chain data seeds answer their limit with HTTP 200, and Pocket Network has a code of its
+/// own.
+#[tokio::test]
+async fn bug_a_broadcast_one_host_limits_goes_to_the_next() {
+    for code in [-32_005, -32_097] {
+        let limited = LoopbackHttp::json_rpc(move |method, params| {
+            if method == "eth_sendRawTransaction" {
+                return Err((code, "limit exceeded"));
+            }
+            let answered = sending(TIP, method, &params.to_string());
+            let answered = answered.map_err(|message| (-32_000, message))?;
+            Ok(serde_json::from_str(&answered).expect("a result is json"))
+        })
+        .await
+        .expect("the loopback service starts");
+        let open = rpc_service(|method, params| sending(TIP, method, params)).await;
+        let adapter = following(ETHEREUM, &[&limited, &open]).await;
+        signer(&adapter).await;
+        let unsigned = adapter.build_tx(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
+        let sent = adapter.broadcast(&signed).await;
+        assert!(sent.is_ok(), "{code}: no node took it, and the next host would: {sent:?}");
+        assert_eq!(asked(&open).last().map(String::as_str), Some("eth_sendRawTransaction"));
+    }
+}
+
 /// A stored nonce can be wrong, so it only says when to ask again.
 #[tokio::test]
 async fn a_nonce_below_the_judged_one_is_asked_for_again_and_taken_when_all_agree() {

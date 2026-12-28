@@ -422,19 +422,20 @@ impl Ledger {
         }
     }
 
-    /// Returns the sender whose stored sends are now out of date.
+    /// Returns the sender whose stored sends are now out of date, and whether the send was marked
+    /// before.
     pub(crate) fn mark_unmined(
         &mut self,
         txid: B256,
         height: u64,
         step_blocks: u64,
-    ) -> Option<Address> {
+    ) -> Option<(Address, bool)> {
         let entry = self.entries.iter_mut().find(|entry| entry.txid() == Some(txid))?;
         if entry.unmined_height.is_some_and(|known| known.abs_diff(height) < step_blocks) {
             return None;
         }
-        entry.unmined_height = Some(height);
-        Some(entry.from)
+        let was_marked = entry.unmined_height.replace(height).is_some();
+        Some((entry.from, was_marked))
     }
 
     pub(crate) fn outbound(
