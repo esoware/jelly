@@ -19,6 +19,8 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::sync";
 
+const LONG_OVER_MILLIS: i64 = 3_600_000;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
     pub(crate) client: &'a TronClient,
@@ -201,11 +203,18 @@ async fn follow_up_send(
         // A user told that a payment failed pays again, so it takes a second endpoint to say so.
         let first = &receipt.endpoint;
         let second =
-            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await?;
-        if second.row.height().is_none() {
-            return Ok(FollowedUp::Waiting);
+            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await;
+        // Nobody else may ever have the block, as once the other full nodes dropped it. By then one
+        // endpoint's word is enough, since a payment the others don't know can't land anymore either.
+        let is_long_over = is_over
+            && now_millis.is_some_and(|now| now - mined_millis >= LONG_OVER_MILLIS)
+            && receipt.row.height().is_some_and(|height| tip.has_settled(height));
+        match second {
+            Ok(second) if second.row.height().is_some() => second,
+            Ok(_) | Err(_) if is_long_over => receipt,
+            Ok(_) => return Ok(FollowedUp::Waiting),
+            Err(error) => return Err(error),
         }
-        second
     } else {
         receipt
     };

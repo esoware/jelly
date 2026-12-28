@@ -706,6 +706,56 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
     );
 }
 
+fn receipt(result: &str) -> String {
+    format!(
+        r#"{{"id":"{ASKED}","blockNumber":85304915,"blockTimeStamp":1786585812000,
+            "result":"{result}","receipt":{{}}}}"#
+    )
+}
+
+/// The first shipped full node has the block of the payment. The others dropped it, as a lite node
+/// does after about two days, and the archive is off or out.
+#[tokio::test]
+async fn bug_a_failed_payment_settles_when_only_one_endpoint_still_has_its_block() {
+    const DAYS: i64 = 4 * 24 * 60 * 60;
+    fn head_after_days(path: &str) -> Option<String> {
+        (path == "/wallet/getblock").then(|| head_json(DAYS))
+    }
+    let failed: Served = |url, path| {
+        let has_it = url == PUBLICNODE && path == "/wallet/gettransactioninfobyid";
+        let own = has_it.then(|| receipt("FAILED"));
+        own.or_else(|| head_after_days(path)).or_else(|| pruned(url, path))
+    };
+    let landed: Served = |url, path| {
+        let has_it = url == PUBLICNODE && path == "/wallet/gettransactioninfobyid";
+        let own = has_it.then(|| receipt("SUCESS"));
+        own.or_else(|| head_after_days(path)).or_else(|| pruned(url, path))
+    };
+    for (served, outcome) in [(failed, TxOutcome::Failed), (landed, TxOutcome::Success)] {
+        for is_archive_off in [false, true] {
+            let signer = ready(&sender()).await;
+            let payment = request(TRX, RECIPIENT, 1_000_000);
+            let unsigned = signer.adapter.build_tx(&payment).await.unwrap();
+            let signed = signer.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+            signer.adapter.broadcast(&signed).await.unwrap();
+
+            let down = if is_archive_off { Vec::new() } else { vec![TRONGRID.to_owned()] };
+            let mut later = Hosts::serving(&down, served).await;
+            later.clock.advance(Duration::from_secs(DAYS.unsigned_abs()));
+            later.pace_by_the_system_clock();
+            let off =
+                EndpointOverride { is_enabled: !is_archive_off, ..EndpointOverride::new(TRONGRID) };
+            let endpoints = later.configured(vec![off]);
+            let adapter = later.adapter_over(signer.cursors, endpoints, None).await;
+            assert_eq!(adapter.in_flight(), 1, "the payment was read back in");
+            let reported = records(&later.pass_events(&adapter).await);
+            let outcomes: Vec<TxOutcome> = reported.iter().map(|record| record.outcome).collect();
+            assert_eq!(outcomes, [outcome], "archive off: {is_archive_off}");
+            assert_eq!(adapter.in_flight(), 0);
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_old_send_no_full_node_has_is_followed_while_the_archive_is_off() {
     let signer = ready(&sender()).await;
