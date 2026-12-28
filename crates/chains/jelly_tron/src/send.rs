@@ -146,7 +146,7 @@ struct Common {
 }
 
 impl Common {
-    fn plan(&self, cost: TxCost, raw_data: Vec<u8>) -> Plan {
+    const fn plan(&self, cost: TxCost, raw_data: Vec<u8>) -> Plan {
         let payload = TronPayload::new(raw_data);
         Plan { window: self.window, params: self.params, cost, payload }
     }

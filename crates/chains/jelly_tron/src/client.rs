@@ -20,6 +20,8 @@ use crate::rpc::{
     TransactionInfo, TransactionRow,
 };
 
+const TARGET: &str = "jelly::tron::client";
+
 /// Every full node still has blocks this old. java-tron's `DbLite` starts a lite node with its last
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
@@ -133,7 +135,11 @@ impl TronClient {
         head: &Head,
     ) -> Result<Amount, TronError> {
         let request = Request::balance_of(owner, token.contract()).at(head);
-        let (answer, call) = self.constant_call(&request).await?;
+        let called = self.constant_call(&request).await;
+        if matches!(called, Err(TronError::WouldFail)) {
+            return Err(TronError::CallFailed { detail: String::from("balanceOf reverted") });
+        }
+        let (answer, call) = called?;
         let word = call.first_word().ok_or_else(|| answer.unusable("return word"))?;
         abi::decode_balance(word)
             .map(Amount::from_base_units)
@@ -169,7 +175,7 @@ impl TronClient {
     ) -> Result<Option<T>, TronError> {
         match self.constant_call(request).await {
             Ok((_, call)) => Ok(call.first_word().and_then(decode)),
-            Err(TronError::CallFailed { .. }) => Ok(None),
+            Err(TronError::CallFailed { .. } | TronError::WouldFail) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -195,7 +201,12 @@ impl TronClient {
         let answer = self.node.call(request).await?;
         let call: ConstantCall = answer.decode()?;
         if let Some(detail) = call.failure() {
-            return Err(TronError::CallFailed { detail });
+            tracing::debug!(target: TARGET, detail, "a contract call failed");
+            return Err(if call.has_run() {
+                TronError::WouldFail
+            } else {
+                TronError::CallFailed { detail }
+            });
         }
         Ok((answer, call))
     }

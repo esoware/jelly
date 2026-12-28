@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::broadcast::BroadcastReply;
 use crate::error::TronError;
 use crate::route::{Request, Route, Wanted};
-use crate::rpc::NowBlock;
+use crate::rpc::{ConstantCall, NowBlock};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -116,6 +116,7 @@ impl Answered {
                 return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
             }
             None => match wanted {
+                Wanted::Anything if self.is_call_not_run() => "it did not run the contract call",
                 Wanted::Head { oldest_millis, newest_millis } => {
                     let block: NowBlock = serde_json::from_str(&self.body).ok()?;
                     if block.timestamp_millis() < oldest_millis {
@@ -140,6 +141,12 @@ impl Answered {
         let block: NowBlock = serde_json::from_str(&self.body).ok()?;
         let millis = Some(block.timestamp_millis()).filter(|millis| *millis <= newest_millis);
         Some(millis.and_then(|millis| u64::try_from(millis).ok()).unwrap_or_default())
+    }
+
+    /// java-tron ships with constant calls off, and answers such a call with HTTP 200.
+    fn is_call_not_run(&self) -> bool {
+        self.route == Route::ConstantContract
+            && serde_json::from_str::<ConstantCall>(&self.body).is_ok_and(|call| !call.has_run())
     }
 
     fn is_empty(&self) -> bool {
@@ -259,7 +266,8 @@ impl TronNode for PooledNode {
                 if !can_settle_for || !matches!(shortfall, NetError::PassedOver { .. }) {
                     return Err(shortfall);
                 }
-                let rank = answer.head_rank(request.wanted()).unwrap_or(u64::from(is_empty));
+                let rank =
+                    answer.head_rank(request.wanted()).unwrap_or_else(|| u64::from(is_empty));
                 Err(best.set_aside(endpoint.label(), rank, answer))
             })
             .await;

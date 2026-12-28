@@ -229,6 +229,11 @@ impl ConstantCall {
         self.energy_penalty
     }
 
+    /// Not so when the node refused the request, or the VM stopped with anything but a revert.
+    pub(crate) const fn has_run(&self) -> bool {
+        self.result.result
+    }
+
     /// `result.result` stays true on a revert, so the message is the only failure signal.
     pub(crate) fn failure(&self) -> Option<String> {
         let message = self.result.message.as_deref().unwrap_or_default();

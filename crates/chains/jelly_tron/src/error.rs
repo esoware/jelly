@@ -62,6 +62,12 @@ pub enum TronError {
          clock, or try another endpoint."
     )]
     HeadTooNew,
+    /// The contract ran the transfer and reverted it.
+    #[error(
+        "The network expects this transfer to fail, so Jelly will not send it. The token may be \
+         paused or may block one of the addresses."
+    )]
+    WouldFail,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -123,6 +129,7 @@ impl From<TronError> for ChainError {
             | TronError::KeyCannotSignAlone
             | TronError::HeadTooOld
             | TronError::HeadTooNew
+            | TronError::WouldFail
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),

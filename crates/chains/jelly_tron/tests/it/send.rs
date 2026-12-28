@@ -1,5 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeSelection, TokenId, TxWarningKind,
+    test_util::assert_refused,
 };
 use jelly_tron::{
     Route,
@@ -251,27 +252,35 @@ async fn a_trx_transfer_to_the_sending_address_is_refused_before_anything_is_sig
 }
 
 #[tokio::test]
-async fn a_contract_call_whose_measurement_reverts_is_refused_with_the_nodes_reason() {
-    let fake = FakeNode::new();
-    let fake = base(&fake)
-        .on_matching(Route::Account, OWNER, account(OWNER, 100_000_000))
-        .on_matching(
-            Route::ConstantContract,
-            "balanceOf(address)",
-            Answer::body(fixture!("constant_balance_of")),
-        )
-        .on_matching(
-            Route::ConstantContract,
-            "transfer(address,uint256)",
-            Answer::body(fixture!("constant_reverted")),
-        );
-    let harness = ready(&fake).await;
-    let error = harness
-        .adapter
-        .build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000))
-        .await
-        .expect_err("the measurement reverted");
-    assert!(error.to_string().contains("REVERT opcode executed"), "{error}");
+async fn bug_a_token_transfer_the_contract_reverts_is_refused_with_a_reason_to_act_on() {
+    const NOT_RUN: &str = r#"{"result":{"code":"OTHER_ERROR","message":"6f7574206f662074696d65"}}"#;
+    for (measured, is_the_contracts_answer) in
+        [(fixture!("constant_reverted"), true), (NOT_RUN, false)]
+    {
+        let fake = FakeNode::new();
+        let fake = base(&fake)
+            .on_matching(Route::Account, OWNER, account(OWNER, 100_000_000))
+            .on_matching(
+                Route::ConstantContract,
+                "balanceOf(address)",
+                Answer::body(fixture!("constant_balance_of")),
+            )
+            .on_matching(
+                Route::ConstantContract,
+                "transfer(address,uint256)",
+                Answer::body(measured),
+            );
+        let harness = ready(&fake).await;
+        let payment = request(USDT_ASSET, RECIPIENT, 5_000_000);
+        let error = harness.adapter.build_tx(&payment).await.expect_err("the measurement failed");
+        if is_the_contracts_answer {
+            let text = "The network expects this transfer to fail, so Jelly will not send it. The \
+                        token may be paused or may block one of the addresses.";
+            assert_refused(&error, text);
+        } else {
+            assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+        }
+    }
 }
 
 #[tokio::test]

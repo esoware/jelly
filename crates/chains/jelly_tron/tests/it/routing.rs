@@ -6,7 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, EndpointHealth,
-    EndpointOverride, FailureKind, SecretText, SystemClock, Transport, TxOutcome, WalletEvent,
+    EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _, Transport, TxOutcome,
+    WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_net::{
@@ -594,6 +595,33 @@ async fn bug_a_node_that_has_stopped_is_passed_over_for_one_that_goes_on() {
         let too_much = adapter.build_tx(&request(TRX, RECIPIENT, 8_000_000)).await;
         assert!(matches!(too_much, Err(ChainError::InsufficientFunds { .. })), "{too_much:?}");
     }
+}
+
+/// java-tron ships with `vm.supportConstant` off.
+#[tokio::test]
+async fn bug_a_node_without_contract_calls_is_passed_over_for_one_that_runs_them() {
+    const OFF: &str = r#"{"result":{"code":"CONTRACT_VALIDATE_ERROR","message":"7468697320"}}"#;
+    let own = LoopbackHttp::start(|request| {
+        let body = match request.path() {
+            "/wallet/getblock" => head_json(0),
+            "/wallet/getaccount" => format!(r#"{{"address":"{OWNER}","balance":7000000}}"#),
+            "/wallet/triggerconstantcontract" => OFF.to_owned(),
+            _ => String::from("{}"),
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("a loopback server");
+    let other = full_node(0, Some(7_000_000), 7).await;
+    let clock = Arc::new(clock_at_head());
+    let adapter = over(&[&own, &other], &clock).await;
+    let sink = FakeEventSink::new();
+    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+    assert!(balances(&sink.drain()).contains(&(1, USDT_ASSET, Amount::from_base_units(7))));
+
+    let alone = over(&[&own], &clock).await;
+    let facts = alone.token_facts(USDT).await;
+    assert_eq!(facts.unwrap(), None, "the refusal of every endpoint is all there is to go by");
 }
 
 #[tokio::test]
