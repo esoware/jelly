@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use zeroize::Zeroizing;
 
@@ -90,5 +91,11 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
 
     fn account_seed_words(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Err(KeyError::NoSeedWords { chain: self.spec().chain })
+    }
+
+    /// What the chain's height can have been at a time. Its start is a safe restore height for a
+    /// wallet first used then. Override where a scan has to start somewhere.
+    fn height_range_at(&self, _unix_secs: i64) -> Option<RangeInclusive<u64>> {
+        None
     }
 }
