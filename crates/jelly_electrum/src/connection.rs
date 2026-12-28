@@ -196,13 +196,17 @@ impl Connection {
         self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
-    pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<Transaction>, ElectrumError> {
+    pub(crate) async fn txs(
+        &self,
+        txids: &[Txid],
+    ) -> Result<Vec<Result<Transaction, ElectrumError>>, ElectrumError> {
         let params: Vec<(Txid,)> = txids.iter().map(|txid| (*txid,)).collect();
-        let hexes: Vec<String> = self.socket.call_many(Method::GetTransaction, &params).await?;
+        let hexes: Vec<Result<String, ElectrumError>> =
+            self.socket.call_each(Method::GetTransaction, &params).await?;
         let mut txs = Vec::with_capacity(hexes.len());
-        for (text, wanted) in hexes.iter().zip(txids) {
-            let tx = self.decode_tx(text)?;
-            if tx.compute_txid() != *wanted {
+        for (text, wanted) in hexes.into_iter().zip(txids) {
+            let tx = text.and_then(|text| self.decode_tx(&text));
+            if tx.as_ref().is_ok_and(|tx| tx.compute_txid() != *wanted) {
                 return Err(ElectrumError::protocol(
                     self.label(),
                     Method::GetTransaction,

@@ -119,7 +119,10 @@ impl ElectrumClient {
         self.read(async |connection| connection.unspents(scripts).await).await
     }
 
-    pub async fn txs(&self, txids: &[Txid]) -> Result<Vec<Transaction>, ElectrumError> {
+    pub async fn txs(
+        &self,
+        txids: &[Txid],
+    ) -> Result<Vec<Result<Transaction, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.txs(txids).await).await
     }
 

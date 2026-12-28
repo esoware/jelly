@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
-use jelly_core::{FeeRate, is_too_young_to_lag};
+use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, is_too_young_to_lag};
 use jelly_electrum::{
     ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
 };
-use jelly_net::{NetError, Pool};
+use jelly_net::{Endpoint, NetError, Pool, Standing};
 use parking_lot::Mutex;
 
 use crate::error::{UtxoError, classify};
@@ -14,6 +16,9 @@ use crate::original::Original;
 use crate::pass::{Fetched, Snapshot, WatchedScript};
 
 const MAX_REFUSALS: usize = 3;
+
+/// Long enough for a node to catch up, short enough that a user's own server isn't left for good.
+const DEMOTED_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Horizon {
@@ -25,11 +30,30 @@ pub(super) struct Horizon {
 #[derive(Debug)]
 pub(super) struct UtxoClient {
     pool: Arc<Pool<ElectrumClient>>,
+    clock: Arc<dyn Clock>,
+    demoted: Mutex<HashMap<EndpointLabel, Deadline>>,
 }
 
 impl UtxoClient {
-    pub(super) const fn new(pool: Arc<Pool<ElectrumClient>>) -> Self {
-        Self { pool }
+    pub(super) fn new(pool: Arc<Pool<ElectrumClient>>, clock: Arc<dyn Clock>) -> Self {
+        Self { pool, clock, demoted: Mutex::default() }
+    }
+
+    /// Asks every other server first for a while. Its answers came in time, so its health says
+    /// nothing.
+    pub(super) fn demote(&self, server: &EndpointLabel) {
+        let until = self.clock.deadline_in(DEMOTED_FOR);
+        self.demoted.lock().insert(server.clone(), until);
+    }
+
+    fn standing(&self, endpoint: &Endpoint) -> Standing {
+        let demoted = self.demoted.lock();
+        let until = demoted.get(endpoint.label());
+        if until.is_some_and(|until| !until.is_expired(self.clock.as_ref())) {
+            Standing::Fallback
+        } else {
+            Standing::Preferred
+        }
     }
 
     pub(super) async fn tip_height(&self) -> Result<u32, UtxoError> {
@@ -60,10 +84,12 @@ impl UtxoClient {
     pub(super) async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
         self.call("original transaction", async |client| {
             let mut fetched = client.txs(&[txid]).await?;
-            let tx = fetched.pop().expect("the client refuses a short batch");
+            let tx = fetched.pop().expect("the client refuses a short batch")?;
             let parents: BTreeSet<Txid> =
                 tx.input.iter().map(|txin| txin.previous_output.txid).collect();
-            let funding = client.txs(&parents.into_iter().collect::<Vec<Txid>>()).await?;
+            let parents: Vec<Txid> = parents.into_iter().collect();
+            let funding =
+                client.txs(&parents).await?.into_iter().collect::<Result<Vec<Transaction>, _>>()?;
             Original::new(tx, &funding)
                 .map_err(|error| UtxoError::from_server(client.label(), error))
         })
@@ -85,9 +111,14 @@ impl UtxoClient {
     /// One attempt only, since a failed send leaves its outcome unknown.
     pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<Txid, UtxoError> {
         self.pool
-            .broadcast_once("broadcast", classify_broadcast, async |client: Arc<ElectrumClient>| {
-                client.broadcast(tx).await.map_err(NetError::from)
-            })
+            .broadcast_once_ranked(
+                "broadcast",
+                classify_broadcast,
+                |endpoint| self.standing(endpoint),
+                async |client: Arc<ElectrumClient>| {
+                    client.broadcast(tx).await.map_err(NetError::from)
+                },
+            )
             .await
             .map_err(UtxoError::from_net)
     }
@@ -134,22 +165,31 @@ impl UtxoClient {
     }
 
     /// `fetched` fills a batch at a time, so a server too slow for all of it still brings the next
-    /// attempt closer.
+    /// attempt closer. Leaves out what none of [`MAX_REFUSALS`] servers has.
     pub(super) async fn fetch_txs(
         &self,
         txids: &[Txid],
         fetched: &mut Fetched,
     ) -> Result<(), UtxoError> {
         let fetched = Mutex::new(fetched);
-        self.call("transactions", async |client| {
-            let missing = fetched.lock().lacking(txids);
-            for batch in missing.chunks(MAX_BATCH) {
-                let served = client.txs(batch).await?;
-                fetched.lock().add(served);
-            }
-            Ok(())
-        })
-        .await
+        let refusals = AtomicUsize::new(0);
+        let outcome = self
+            .call("transactions", async |client| {
+                let missing = fetched.lock().lacking(txids);
+                for batch in missing.chunks(MAX_BATCH) {
+                    let served = client.txs(batch).await?;
+                    fetched.lock().add(served.into_iter().flatten());
+                }
+                if fetched.lock().lacking(txids).is_empty()
+                    || refusals.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS
+                {
+                    return Ok(());
+                }
+                let detail = "it lacks a transaction this request needs";
+                Err(UtxoError::Net(NetError::set_aside(client.label(), detail)))
+            })
+            .await;
+        if refusals.into_inner() == 0 { outcome } else { Ok(()) }
     }
 
     pub(super) async fn fetch_headers(
@@ -182,7 +222,10 @@ impl UtxoClient {
             let running = attempt(client);
             async move { running.await.map_err(NetError::from) }
         };
-        self.pool.call(operation, classify, mapped).await.map_err(UtxoError::from_net)
+        self.pool
+            .call_ranked(operation, classify, |endpoint| self.standing(endpoint), mapped)
+            .await
+            .map_err(UtxoError::from_net)
     }
 }
 

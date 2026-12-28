@@ -256,7 +256,7 @@ mod txs {
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("one transaction");
-        let tx = fetched.first().expect("one txid, one transaction");
+        let tx = fetched[0].as_ref().expect("one txid, one transaction");
         assert_eq!(tx.compute_txid(), txid);
     }
 
@@ -323,7 +323,7 @@ mod txs {
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = LITECOIN_HOGEX_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("a HogEx is a transaction");
-        let tx = fetched.first().expect("one txid, one transaction");
+        let tx = fetched[0].as_ref().expect("one txid, one transaction");
         assert_eq!(tx.compute_txid(), txid);
         assert_eq!((tx.input.len(), tx.output.len()), (2, 1));
     }
@@ -348,7 +348,7 @@ mod txs {
         for body in [format!("01{every_byte}"), "01".to_owned()] {
             fake.always(Method::GetTransaction, Answer::Result(quoted(&served(&body))));
             let fetched = client.txs(&[txid]).await.expect("a peg-in is a transaction");
-            let tx = fetched.first().expect("one txid, one transaction");
+            let tx = fetched[0].as_ref().expect("one txid, one transaction");
             assert_eq!(tx.compute_txid(), txid);
             assert_eq!(tx.output.len(), 2);
             assert_eq!(tx.input[0].witness.len(), 2);
@@ -356,6 +356,7 @@ mod txs {
         }
 
         fake.always(Method::GetTransaction, Answer::Result(quoted(&served(""))));
-        client.txs(&[txid]).await.expect_err("the flag promises at least one byte");
+        let fetched = client.txs(&[txid]).await.expect("one answer");
+        assert!(fetched[0].is_err(), "the flag promises at least one byte");
     }
 }

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{
-    Amount, AssetId, ChainSyncProgress, EventSink, TxOutcome, TxRecord, WalletEvent, confirmations,
+    Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxOutcome, TxRecord, WalletEvent,
+    confirmations,
 };
 use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, Unspent};
 
@@ -33,6 +34,10 @@ pub(crate) struct WatchedScript<'a> {
 impl WatchedScript<'_> {
     fn verified(&self) -> &[CursorUtxo] {
         self.cursor.as_ref().map_or(&[][..], SyncCursor::coins)
+    }
+
+    fn known_history(&self) -> Vec<HistoryEntry> {
+        self.cursor.as_ref().map_or_default(SyncCursor::history)
     }
 }
 
@@ -138,6 +143,7 @@ impl PassOutcome {
 /// One server answers all of it, so the histories and the coins describe the same chain.
 #[derive(Debug)]
 pub(crate) struct Snapshot {
+    pub(crate) server: EndpointLabel,
     pub(crate) tip_height: u32,
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     /// Keyed by watch index. An address changed exactly when it has an entry here.
@@ -150,6 +156,9 @@ pub(crate) struct Snapshot {
     /// history gives. The next pass reads it again, since another server can have the right
     /// witness.
     unsigned: BTreeMap<Txid, Option<u32>>,
+    /// The cursors [`Self::forget_reshared`] took transactions from, until a round reads those
+    /// again.
+    remembered: BTreeMap<usize, SyncCursor>,
 }
 
 impl Snapshot {
@@ -160,8 +169,6 @@ impl Snapshot {
     ) -> Result<Self, UtxoError> {
         let scripts: Vec<ScriptBuf> =
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
-        let known =
-            |index: usize| watched[index].cursor.as_ref().map_or_default(SyncCursor::history);
         let mut refused: BTreeSet<usize> = BTreeSet::new();
         let mut refusal = None;
         let mut histories: Vec<Vec<HistoryEntry>> = Vec::with_capacity(watched.len());
@@ -169,7 +176,7 @@ impl Snapshot {
             histories.push(listed.unwrap_or_else(|error| {
                 refused.insert(index);
                 refusal = Some(error);
-                known(index)
+                watched[index].known_history()
             }));
         }
         let shared = shared_among(watched, &histories);
@@ -207,7 +214,7 @@ impl Snapshot {
                 Err(error) => {
                     refused.insert(index);
                     refusal = Some(error);
-                    histories[index] = known(index);
+                    histories[index] = watched[index].known_history();
                 }
             }
         }
@@ -216,18 +223,50 @@ impl Snapshot {
         {
             return Err(error.into());
         }
-        Ok(Self { tip_height, histories, unspents, refused, shared, unsigned: BTreeMap::new() })
+        Ok(Self {
+            server: client.label().clone(),
+            tip_height,
+            histories,
+            unspents,
+            refused,
+            shared,
+            unsigned: BTreeMap::new(),
+            remembered: BTreeMap::new(),
+        })
+    }
+
+    /// Leaves each address that lists one of `txids` as its cursor has it.
+    pub(crate) fn refuse_listing(
+        &mut self,
+        txids: &BTreeSet<Txid>,
+        watched: &mut [WatchedScript<'_>],
+    ) {
+        let Self { histories, unspents, refused, remembered, .. } = self;
+        unspents.retain(|&index, listed| {
+            let history = histories[index].iter().map(|item| item.txid);
+            let coins = listed.iter().map(|unspent| unspent.outpoint.txid);
+            if !history.chain(coins).any(|txid| txids.contains(&txid)) {
+                return true;
+            }
+            if let Some(cursor) = remembered.remove(&index) {
+                watched[index].cursor = Some(cursor);
+            }
+            histories[index] = watched[index].known_history();
+            refused.insert(index);
+            false
+        });
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
     /// the transactions it shares with the others.
     ///
     /// No round reads a refused address again, so its cursor keeps them until a server serves it.
-    pub(crate) fn forget_reshared(&self, watched: &mut [WatchedScript<'_>]) {
+    pub(crate) fn forget_reshared(&mut self, watched: &mut [WatchedScript<'_>]) {
         for &index in self.unspents.keys() {
             if let Some(cursor) = &mut watched[index].cursor {
                 let reshared = cursor.reshared(&self.histories[index], &self.shared[index]);
                 if !reshared.is_empty() {
+                    self.remembered.insert(index, cursor.clone());
                     cursor.forget(&reshared);
                 }
             }
@@ -329,6 +368,12 @@ pub(crate) struct Round {
     later: BTreeSet<Txid>,
 }
 
+impl Round {
+    pub(crate) fn leave_out(&mut self, unread: &BTreeSet<Txid>) {
+        self.txids.retain(|txid| !unread.contains(txid));
+    }
+}
+
 /// Outlives a pass cut short, so the next one fetches only what is missing. Each transaction
 /// was checked against its id, so any server may serve any of them.
 ///
@@ -340,7 +385,7 @@ pub(crate) struct Fetched {
 }
 
 impl Fetched {
-    pub(crate) fn add(&mut self, served: Vec<Transaction>) {
+    pub(crate) fn add(&mut self, served: impl IntoIterator<Item = Transaction>) {
         self.txs.extend(served.into_iter().map(|tx| (tx.compute_txid(), tx)));
     }
 
@@ -352,17 +397,28 @@ impl Fetched {
         self.lacking(&round.txids)
     }
 
-    /// Call once nothing of the round itself is missing.
+    /// Call once the round itself has been asked for.
     pub(crate) fn missing_parents(&self, round: &Round) -> Vec<Txid> {
-        let parents: BTreeSet<Txid> = round
-            .txids
-            .iter()
-            .filter_map(|txid| self.txs.get(txid))
-            .filter(|tx| !tx.is_coinbase())
-            .flat_map(|tx| tx.input.iter().map(|txin| txin.previous_output.txid))
-            .filter(|parent| !self.txs.contains_key(parent))
-            .collect();
+        let read = round.txids.iter().filter_map(|txid| self.txs.get(txid));
+        let parents: BTreeSet<Txid> = read.flat_map(|tx| self.lacking_parents(tx)).collect();
         parents.into_iter().collect()
+    }
+
+    fn lacking_parents<'a>(&'a self, tx: &'a Transaction) -> impl Iterator<Item = Txid> + 'a {
+        tx.input
+            .iter()
+            .filter(|_| !tx.is_coinbase())
+            .map(|txin| txin.previous_output.txid)
+            .filter(|parent| !self.txs.contains_key(parent))
+    }
+
+    /// What of the round no server returned, or not with all of its parents. Without those nothing
+    /// can say who signed it.
+    pub(crate) fn unread(&self, round: &Round) -> BTreeSet<Txid> {
+        let is_read = |txid: &Txid| {
+            self.txs.get(txid).is_some_and(|tx| self.lacking_parents(tx).next().is_none())
+        };
+        round.txids.iter().filter(|txid| !is_read(txid)).copied().collect()
     }
 
     /// Rounds go newest first, so a round's parents are often history a later one decodes.
@@ -372,7 +428,7 @@ impl Fetched {
     }
 }
 
-/// Changes only what `snapshot` calls unsigned, so a failed round leaves stored cursors intact and
+/// Changes only what `snapshot` remembers between rounds, so a failed round leaves stored cursors intact and
 /// a reorg needs no special case.
 pub(crate) fn reconcile(
     params: &UtxoParams,
@@ -390,6 +446,7 @@ pub(crate) fn reconcile(
     let unsigned = unsigned_among(params, round, &fetched.txs, &prevouts, &own_scripts);
     let height_of = |txid: &Txid| heights.get(txid).copied().flatten();
     snapshot.unsigned.extend(unsigned.iter().map(|txid| (*txid, height_of(txid))));
+    snapshot.remembered.clear();
     let snapshot = &*snapshot;
     let replaced =
         replaced_pending(watched, &heights, round, &fetched.txs, &prevouts, &snapshot.unsigned);
@@ -771,8 +828,9 @@ mod tests {
         let watched = watched.as_slice();
         let round = snapshot.next_round(watched, usize::MAX);
         let mut fetched = Fetched::default();
-        fetched.add(client.txs(&fetched.missing(&round)).await?);
-        fetched.add(client.txs(&fetched.missing_parents(&round)).await?);
+        fetched.add(client.txs(&fetched.missing(&round)).await?.into_iter().flatten());
+        fetched.add(client.txs(&fetched.missing_parents(&round)).await?.into_iter().flatten());
+        assert!(fetched.unread(&round).is_empty());
         let heights: Vec<u32> = round.heights.iter().copied().collect();
         let headers = client.block_headers(&heights).await?;
         fetched.headers.extend(heights.into_iter().zip(headers));
@@ -1037,7 +1095,7 @@ mod tests {
             let round = snapshot.next_round(&watched, 1);
             let mut fetched = Fetched::default();
             let served = [&forged[0], &forged[1], &chain.payment, &chain.funding];
-            fetched.add(served.map(Transaction::clone).to_vec());
+            fetched.add(served.map(Transaction::clone));
             let outcome = reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
             let [address] = <[AddressPass; 1]>::try_from(outcome.addresses).unwrap();
             decoded.extend(address.records.into_iter().map(|record| record.txid));
@@ -1069,7 +1127,7 @@ mod tests {
         assert_eq!(round.txids, wanted, "the coin's transaction and the newest of the rest");
         let mut fetched = Fetched::default();
         let served = [&chain.payment, &newer, &chain.funding, &older];
-        fetched.add(served.map(Transaction::clone).to_vec());
+        fetched.add(served.map(Transaction::clone));
         let first = reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
         fetched.keep_later(&round);
         assert_eq!(fetched.txs.len(), 1, "only what a later round decodes is kept");

@@ -85,7 +85,7 @@ impl UtxoAdapter {
         params.check_chain(pool.chain()).map_err(|error| error.into_chain_error(chain))?;
         Ok(Self {
             params: *params,
-            client: UtxoClient::new(pool),
+            client: UtxoClient::new(pool, Arc::clone(&clock)),
             cursors,
             clock,
             watched: RwLock::new(Arc::from([])),
