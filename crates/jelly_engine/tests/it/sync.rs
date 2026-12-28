@@ -186,6 +186,7 @@ fn confirmed_in(events: Vec<WalletEvent>) -> Vec<TxId> {
         .filter_map(|event| match event {
             WalletEvent::TxConfirmed(txid) => Some(txid),
             WalletEvent::BalanceChanged(_)
+            | WalletEvent::ControlChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
             | WalletEvent::TxDropped(_)

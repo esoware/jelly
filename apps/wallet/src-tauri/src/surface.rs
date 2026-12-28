@@ -25,6 +25,7 @@ pub(crate) fn builder() -> Builder<Wry> {
             crate::event::TxConfirmed,
             crate::event::LoadingChainsChanged,
             crate::event::StaleChainsChanged,
+            crate::event::AddressControlsChanged,
             crate::event::LockChanged,
             crate::event::StartupChanged,
             crate::event::PricesChanged,

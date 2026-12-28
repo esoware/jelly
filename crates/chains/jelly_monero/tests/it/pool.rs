@@ -58,6 +58,7 @@ fn retracted(events: &[WalletEvent]) -> Vec<TxRetraction> {
     let of_event = |event: &WalletEvent| match event {
         WalletEvent::TxRetracted(retraction) => Some(retraction.clone()),
         WalletEvent::BalanceChanged(_)
+        | WalletEvent::ControlChanged(_)
         | WalletEvent::TxDetected(_)
         | WalletEvent::TxUpdated(_)
         | WalletEvent::TxConfirmed(_)

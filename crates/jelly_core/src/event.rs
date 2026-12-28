@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::chain::ChainId;
+use crate::control::ControlUpdate;
 use crate::record::TxRecord;
 use crate::txid::TxId;
 use crate::wire_enum;
@@ -85,6 +86,9 @@ pub struct TxRetraction {
 pub enum WalletEvent {
     /// Coalesced by `(address_id, asset)`.
     BalanceChanged(BalanceUpdate),
+    /// Coalesced by address. Emitted once per change, so never with
+    /// [`try_emit`](EventSink::try_emit).
+    ControlChanged(ControlUpdate),
     /// Lossless and in order. Adapters emit every transaction they read, and the engine
     /// passes on only those the store never held.
     TxDetected(TxRecord),

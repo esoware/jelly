@@ -6,6 +6,7 @@ mod build;
 mod chain;
 mod clock;
 mod coin;
+mod control;
 mod cursor;
 mod endpoint;
 mod entry;
@@ -50,6 +51,7 @@ pub use crate::build::{
 pub use crate::chain::ChainId;
 pub use crate::clock::{Backoff, Clock, ClockError, Deadline, SystemClock, duration_millis};
 pub use crate::coin::Coin;
+pub use crate::control::{AddressControl, ControlUpdate, ControlWatch};
 pub use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,

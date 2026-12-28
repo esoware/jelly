@@ -554,7 +554,8 @@ impl World {
                 WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::TxRetracted(_)
-                | WalletEvent::SyncProgress(_) => {}
+                | WalletEvent::SyncProgress(_)
+                | WalletEvent::ControlChanged(_) => {}
             }
         }
         balances

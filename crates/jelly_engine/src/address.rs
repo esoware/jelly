@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Address, ChainAdapter, ChainEntry, ChainId, ChainSpec, ChainTable, CoreError, DerivationPath,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText, Subaddresses,
+    Address, AddressControl, ChainAdapter, ChainEntry, ChainId, ChainSpec, ChainTable, CoreError,
+    DerivationPath, ImportedKey, KeyError, KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText,
+    Subaddresses,
 };
 use jelly_keypair::{
     Bip32Path, PathTemplate, account_prefix, child_index, generate_key, parse_path, purpose_of,
@@ -44,6 +45,7 @@ pub struct AddressRecord {
     pub script_kind: Option<ScriptKind>,
     pub label: Option<String>,
     pub derivation_index: Option<u32>,
+    pub control: AddressControl,
 }
 
 impl From<AddressRow> for AddressRecord {
@@ -56,6 +58,7 @@ impl From<AddressRow> for AddressRecord {
             script_kind: row.script_kind,
             label: row.label,
             derivation_index: row.derivation_index,
+            control: AddressControl::Sole,
         }
     }
 }
@@ -136,8 +139,12 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let rows = self.inner.store.list_addresses(session.wallet_id(), chain).await?;
         let (matching, mismatched) = derive::split_rows(&session, rows).await?;
-        let records =
-            |rows: Vec<AddressRow>| rows.into_iter().map(AddressRecord::from).collect::<Vec<_>>();
+        let controls = self.inner.chains.status.controls().borrow().clone();
+        let record = |row: AddressRow| {
+            let control = controls.get(&row.id).copied().unwrap_or(AddressControl::Sole);
+            AddressRecord { control, ..AddressRecord::from(row) }
+        };
+        let records = |rows: Vec<AddressRow>| rows.into_iter().map(record).collect::<Vec<_>>();
         Ok((records(matching), records(mismatched)))
     }
 
