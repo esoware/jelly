@@ -1,6 +1,5 @@
 use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
-use jelly_engine::AddressRecord;
-use secrecy::SecretString;
+use jelly_engine::{AddressRecord, UnlistedKey};
 use tauri::State;
 
 use crate::command::{open_in_browser, with_engine};
@@ -16,6 +15,54 @@ pub(crate) async fn list_addresses(
     chain: ChainId,
 ) -> Result<Vec<AddressRecord>, IpcError> {
     with_engine(&state, async move |engine| engine.list_addresses(Some(chain)).await).await
+}
+
+/// Those the wallet has no key for, on every chain. They're left out of `list_addresses`, and no
+/// money should be sent to one. `delete_address` removes one.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_mismatched_addresses(
+    state: State<'_, AppState>,
+) -> Result<Vec<AddressRecord>, IpcError> {
+    with_engine(&state, async move |engine| engine.list_mismatched_addresses().await).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_unlisted_keys(
+    state: State<'_, AppState>,
+) -> Result<Vec<UnlistedKey>, IpcError> {
+    with_engine(&state, async move |engine| engine.list_unlisted_keys().await).await
+}
+
+/// Lists an unlisted key's address on one of its chains.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn adopt_key(
+    state: State<'_, AppState>,
+    vault_entry: String,
+    chain: ChainId,
+    script: Option<ScriptKind>,
+    label: Option<String>,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.adopt_key(&vault_entry, chain, script, label).await.map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn delete_unlisted_key(
+    state: State<'_, AppState>,
+    vault_entry: String,
+    password: SecretText,
+    confirmation: String,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.delete_unlisted_key(&vault_entry, password, &confirmation).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -81,13 +128,11 @@ pub(crate) async fn create_imported_address(
 pub(crate) async fn import_private_key(
     state: State<'_, AppState>,
     chain: ChainId,
-    input: String,
-    key_password: Option<String>,
+    input: SecretText,
+    key_password: Option<SecretText>,
     script: Option<ScriptKind>,
     label: Option<String>,
 ) -> Result<(), IpcError> {
-    let input = SecretText::new(input);
-    let key_password = key_password.map(SecretText::new);
     with_engine(&state, async move |engine| {
         engine.import_private_key(chain, input, key_password, script, label).await.map(|_| ())
     })
@@ -122,10 +167,9 @@ pub(crate) async fn delete_address(
 pub(crate) async fn delete_key(
     state: State<'_, AppState>,
     address_id: i64,
-    password: String,
+    password: SecretText,
     confirmation: String,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.delete_key(address_id, password, &confirmation).await
     })

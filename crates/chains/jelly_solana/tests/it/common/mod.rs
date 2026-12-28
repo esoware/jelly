@@ -154,6 +154,7 @@ struct Ledger {
     rows: Vec<(String, u64)>,
     is_pruned: bool,
     is_limited_to_one_page: bool,
+    unknown_anchors: HashSet<String>,
 }
 
 impl Ledger {
@@ -180,15 +181,13 @@ impl Ledger {
                 has_sent: false,
             }));
         }
-        for signature in before.into_iter().chain(until) {
-            if !self.rows.iter().any(|(known, _)| known == signature) {
-                return Err(SolanaError::Rpc {
-                    endpoint: endpoint(),
-                    method: Method::GetSignaturesForAddress,
-                    code: -32020,
-                    message: format!("Transaction {signature} not found"),
-                });
-            }
+        let is_known = |signature: &str| {
+            !self.unknown_anchors.contains(signature)
+                && self.rows.iter().any(|(known, _)| known == signature)
+        };
+        if before.is_some_and(|before| !is_known(before)) {
+            // What `PooledNode` makes of Agave's -32020.
+            return Ok(Value::Null);
         }
         let start = before.map_or(0, |marker| {
             let at = self.rows.iter().position(|(signature, _)| signature == marker);
@@ -339,6 +338,18 @@ impl FakeNode {
             lacking.insert(signature.to_owned());
         } else {
             lacking.remove(signature);
+        }
+        self
+    }
+
+    /// Makes every node answer as if it had never seen the signature a page is to start below.
+    pub(crate) fn lose_anchor(&self, address: &str, signature: &str, is_lost: bool) -> &Self {
+        let mut ledgers = self.ledgers.lock();
+        let unknown = &mut ledgers.entry(address.to_owned()).or_default().unknown_anchors;
+        if is_lost {
+            unknown.insert(signature.to_owned());
+        } else {
+            unknown.remove(signature);
         }
         self
     }

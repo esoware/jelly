@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 /// Returning a failure prints it. A log line would be lost, since the log opens in `setup`.
 fn main() -> Result<ExitCode, Box<dyn Error>> {
+    #[cfg(unix)]
+    disable_core_dumps();
     #[cfg(windows)]
     jelly_win32::search_system_dlls_only()?;
     #[cfg(windows)]
@@ -13,6 +15,19 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     }
     jelly_lib::run()?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// A dump of an open wallet would write its keys to the disk.
+///
+/// The Linux kernel ignores a limit of 0 for a dump that goes to a program such as Apport, and
+/// drops it at exactly 1. A file that small is never written either.
+#[cfg(unix)]
+fn disable_core_dumps() {
+    use rustix::process::{Resource, Rlimit, setrlimit};
+
+    let limit = Rlimit { current: Some(1), maximum: Some(1) };
+    // Refused only where a lower limit is already set, and the wallet has to open there too.
+    let _ = setrlimit(Resource::Core, limit);
 }
 
 /// The Windows webview reads `WEBVIEW2_*` variables at startup, so another program could set

@@ -127,6 +127,7 @@ impl From<CoreError> for IpcError {
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)
                 | ChainError::Unsupported(_)
+                | ChainError::Storage { .. }
                 | ChainError::Internal { .. },
             )
             | CoreError::ConfirmationRequired { .. }
@@ -142,6 +143,10 @@ impl From<CoreError> for IpcError {
             | CoreError::AddressMismatch { .. }
             | CoreError::Storage { .. }
             | CoreError::Keychain { .. }
+            | CoreError::VaultMissing(_)
+            | CoreError::VaultUnreadable(_)
+            | CoreError::VaultTooNew(_)
+            | CoreError::MasterKeyMissing(_)
             | CoreError::Internal { .. } => None,
         };
         Self { code, message: String::from(GENERIC_MESSAGE), detail: detail.map(Box::new) }
@@ -162,12 +167,11 @@ impl From<StartupError> for IpcError {
                 (ErrorCode::Storage.into(), Some(IpcErrorDetail::SchemaTooNew { found, supported }))
             }
             StartupError::KeychainUnavailable => (ErrorCode::Keychain.into(), None),
-            StartupError::DatabaseLocked | StartupError::Corrupt => {
-                (ErrorCode::Storage.into(), None)
-            }
             // The frontend shows the message only for `InvalidInput`, and its text for `Storage`
             // can't name what failed.
-            StartupError::SettingsInvalid { .. }
+            StartupError::DatabaseLocked
+            | StartupError::Corrupt
+            | StartupError::SettingsInvalid { .. }
             | StartupError::NetworkSettings { .. }
             | StartupError::DataDirUnwritable { .. }
             | StartupError::Failed { .. } => (ErrorCode::InvalidInput.into(), None),

@@ -1,5 +1,4 @@
-use jelly_core::ChainId;
-use secrecy::SecretString;
+use jelly_core::{ChainId, SecretText};
 use tauri::{State, WebviewWindow};
 
 use crate::command::{RevealedSecret, TARGET, with_engine};
@@ -12,9 +11,8 @@ use crate::state::AppState;
 #[specta::specta]
 pub(crate) async fn export_seed_phrase(
     state: State<'_, AppState>,
-    password: String,
+    password: SecretText,
 ) -> Result<RevealedSecret, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.export_seed_phrase(password).await.map(RevealedSecret::from)
     })
@@ -25,9 +23,8 @@ pub(crate) async fn export_seed_phrase(
 #[specta::specta]
 pub(crate) async fn export_seed_passphrase(
     state: State<'_, AppState>,
-    password: String,
+    password: SecretText,
 ) -> Result<RevealedSecret, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.export_seed_passphrase(password).await.map(RevealedSecret::from)
     })
@@ -38,9 +35,8 @@ pub(crate) async fn export_seed_passphrase(
 #[specta::specta]
 pub(crate) async fn export_seed_entropy_hex(
     state: State<'_, AppState>,
-    password: String,
+    password: SecretText,
 ) -> Result<RevealedSecret, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.export_seed_entropy_hex(password).await.map(RevealedSecret::from)
     })
@@ -52,9 +48,8 @@ pub(crate) async fn export_seed_entropy_hex(
 pub(crate) async fn export_account_seed(
     state: State<'_, AppState>,
     chain: ChainId,
-    password: String,
+    password: SecretText,
 ) -> Result<RevealedSecret, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.export_account_seed(chain, password).await.map(RevealedSecret::from)
     })
@@ -66,9 +61,8 @@ pub(crate) async fn export_account_seed(
 pub(crate) async fn export_private_key(
     state: State<'_, AppState>,
     address_id: i64,
-    password: String,
+    password: SecretText,
 ) -> Result<RevealedSecret, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.export_private_key(address_id, password).await.map(RevealedSecret::from)
     })

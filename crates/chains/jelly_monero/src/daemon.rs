@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -8,8 +9,10 @@ use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_interface::{
-    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks, ScannableBlock,
-    TransactionsError,
+    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks,
+    ProvidesUnvalidatedScannableBlocks, ProvidesUnvalidatedTransactions,
+    PrunedTransactionWithPrunableHash, ScannableBlock, TransactionsError,
+    UnvalidatedScannableBlock,
 };
 use monero_wallet::block::Block;
 use monero_wallet::ed25519::Point;
@@ -19,10 +22,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::join;
 
+use crate::blocks::{self, ReadBlock};
 use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
-use crate::params::{LAST_HARDFORK_BLOCK, MAX_HARDFORK_VERSION};
+use crate::params::{LAST_HARDFORK_BLOCK, MAX_ASKED_TRANSACTIONS, MAX_HARDFORK_VERSION};
 use crate::rpc::{
     FeeEstimateAnswer, Header, HeadersAnswer, InfoAnswer, PoolHashesAnswer, PoolStatsAnswer,
     SendRawAnswer, TipAnswer, TransactionsAnswer,
@@ -164,14 +168,50 @@ impl DaemonEndpoint {
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
         let end = *range.end() as u64;
-        let answer =
-            ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await;
+        let source = BlockSource(self);
+        let answer = ProvidesScannableBlocks::contiguous_scannable_blocks(&source, range).await;
         let blocks = self.checked_at(end, answer).await?;
         if blocks.iter().any(|block| is_past_its_fork(&block.block)) {
             // A node that missed the fork can go on extending a chain the network left.
             return Err(MoneroError::answer(self.label(), "its chain missed a hard fork").into());
         }
         Ok(blocks)
+    }
+
+    /// `None` for an answer that can't be read this way.
+    async fn binary_blocks(
+        &self,
+        range: RangeInclusive<usize>,
+    ) -> Result<Option<Vec<UnvalidatedScannableBlock>>, InterfaceError> {
+        let (mut next, end) = (*range.start() as u64, *range.end() as u64);
+        if next == 0 {
+            return Ok(None);
+        }
+        let mut blocks = Vec::new();
+        while next <= end {
+            let left = end - next + 1;
+            let request = blocks::request(next, left);
+            let answer = self.daemon.bin_call(blocks::ROUTE, request, blocks::ANSWER_BYTES).await?;
+            let read = blocks::read(&answer, left).filter(|read| !read.is_empty());
+            drop(answer);
+            let Some(read) = read else { return Ok(None) };
+            next += read.len() as u64;
+
+            // All of them. A choice among them would tell the node something about the wallet.
+            let unhashed: Vec<[u8; 32]> = read.iter().flat_map(ReadBlock::unhashed).collect();
+            let mut hashes = BTreeMap::new();
+            for txids in unhashed.chunks(MAX_ASKED_TRANSACTIONS) {
+                let answer = self.transactions(txids).await;
+                let answer = answer.map_err(|error| self.transport.stash(error))?;
+                let Some(found) = answer.prunable_hashes() else { return Ok(None) };
+                hashes.extend(found);
+            }
+            for block in read {
+                let Some(block) = block.complete(&hashes) else { return Ok(None) };
+                blocks.push(block);
+            }
+        }
+        Ok(Some(blocks))
     }
 
     pub(crate) async fn block_hashes(
@@ -270,14 +310,18 @@ impl DaemonEndpoint {
         &self,
         txids: &[[u8; 32]],
     ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, NetError> {
-        let hashes: Vec<String> = txids.iter().map(hex::encode).collect();
-        let params = json!({ "txs_hashes": hashes, "prune": true });
-        let limit = TRANSACTION_ANSWER_BYTES.saturating_mul(txids.len());
-        let answer: TransactionsAnswer = self.rpc("get_transactions", &params, limit).await?;
+        let answer = self.transactions(txids).await?;
         answer.pooled().ok_or_else(|| {
             MoneroError::answer(self.label(), "the node did not send transactions of its pool")
                 .into()
         })
+    }
+
+    async fn transactions(&self, txids: &[[u8; 32]]) -> Result<TransactionsAnswer, NetError> {
+        let hashes: Vec<String> = txids.iter().map(hex::encode).collect();
+        let params = json!({ "txs_hashes": hashes, "prune": true });
+        let limit = TRANSACTION_ANSWER_BYTES.saturating_mul(txids.len());
+        self.rpc("get_transactions", &params, limit).await
     }
 
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
@@ -408,6 +452,57 @@ impl DaemonEndpoint {
     }
 }
 
+/// Reads a range from its binary answer where the library would ask for every block alone.
+///
+/// The library checks what comes out either way: the range, that each block builds on the one
+/// before, and that every transaction has the id the block gives it.
+struct BlockSource<'a>(&'a DaemonEndpoint);
+
+impl ProvidesUnvalidatedScannableBlocks for BlockSource<'_> {
+    fn contiguous_scannable_blocks(
+        &self,
+        range: RangeInclusive<usize>,
+    ) -> impl Send + Future<Output = Result<Vec<UnvalidatedScannableBlock>, InterfaceError>> {
+        async move {
+            if let Some(blocks) = self.0.binary_blocks(range.clone()).await? {
+                return Ok(blocks);
+            }
+            tracing::debug!(
+                target: TARGET,
+                endpoint = %self.0.label(),
+                "the binary blocks can't be read, so they're asked for one by one"
+            );
+            let daemon = &self.0.daemon;
+            ProvidesUnvalidatedScannableBlocks::contiguous_scannable_blocks(daemon, range).await
+        }
+    }
+
+    fn scannable_block(
+        &self,
+        hash: [u8; 32],
+    ) -> impl Send + Future<Output = Result<UnvalidatedScannableBlock, InterfaceError>> {
+        ProvidesUnvalidatedScannableBlocks::scannable_block(&self.0.daemon, hash)
+    }
+}
+
+/// The library reads a transaction of version 1 whole to check it.
+impl ProvidesUnvalidatedTransactions for BlockSource<'_> {
+    fn transactions(
+        &self,
+        hashes: &[[u8; 32]],
+    ) -> impl Send + Future<Output = Result<Vec<Transaction>, TransactionsError>> {
+        ProvidesUnvalidatedTransactions::transactions(&self.0.daemon, hashes)
+    }
+
+    fn pruned_transactions(
+        &self,
+        hashes: &[[u8; 32]],
+    ) -> impl Send + Future<Output = Result<Vec<PrunedTransactionWithPrunableHash>, TransactionsError>>
+    {
+        ProvidesUnvalidatedTransactions::pruned_transactions(&self.0.daemon, hashes)
+    }
+}
+
 fn is_past_its_fork(block: &Block) -> bool {
     block.header.hardfork_version < MAX_HARDFORK_VERSION
         && block.number() as u64 >= LAST_HARDFORK_BLOCK
@@ -444,15 +539,19 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use jelly_core::Transport;
     use jelly_net::test_util::LoopbackHttp;
+    use monero_epee::{Array, Type};
     use monero_wallet::block::BlockHeader;
     use monero_wallet::transaction::{Input, Timelock, TransactionPrefix};
     use serde::Deserialize;
 
     use super::*;
+    use crate::epee;
+    use crate::fixtures::{AnsweredBlock, blocks_answer};
     use crate::params::CHAIN;
 
     const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
@@ -463,13 +562,17 @@ mod tests {
         let server = LoopbackHttp::start(move |request| ("200 OK", answer(request.path())))
             .await
             .expect("a loopback server");
+        let daemon = open(&server).await;
+        (server, daemon)
+    }
+
+    async fn open(server: &LoopbackHttp) -> DaemonEndpoint {
         let endpoint =
             Endpoint::parse(CHAIN, Transport::MoneroRpc, server.url()).expect("a loopback url");
         let client = HttpClient::new(None).expect("an http client");
-        let daemon = DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
+        DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
             .await
-            .expect("the daemon answers");
-        (server, daemon)
+            .expect("the daemon answers")
     }
 
     #[test]
@@ -581,6 +684,289 @@ mod tests {
         for (route, refused) in ["blocks", "outputs", "distribution"].iter().zip(refusals) {
             assert!(matches!(refused, Err(NetError::Protocol { .. })), "{route}: {refused:?}");
         }
+    }
+
+    const RECORDED_FIRST_BLOCK: usize = 1_790_151;
+    const RECORDED_LAST_BLOCK: usize = 1_790_250;
+
+    /// What a restricted mainnet node answered on 2026-12-28 for a hundred blocks. All 353
+    /// prunable hashes are zeros, and the ones from `get_transactions` are in a second file.
+    struct RecordedBlocks {
+        without_hashes: Vec<u8>,
+        blocks: Vec<UnvalidatedScannableBlock>,
+        hashes: BTreeMap<[u8; 32], [u8; 32]>,
+    }
+
+    impl RecordedBlocks {
+        fn new() -> Self {
+            let without_hashes =
+                include_bytes!("../tests/fixtures/mainnet_blocks_without_hashes.bin").to_vec();
+            let hashes = include_bytes!("../tests/fixtures/mainnet_prunable_hashes.bin");
+            let read = blocks::read(&without_hashes, 1_000).expect("the recording reads");
+            let txids: Vec<[u8; 32]> = read.iter().flat_map(ReadBlock::unhashed).collect();
+            let (hashes, []) = hashes.as_chunks::<32>() else { panic!("a hash is 32 bytes") };
+            assert_eq!((read.len(), txids.len(), hashes.len()), (100, 353, 353));
+            let hashes = txids.into_iter().zip(hashes.iter().copied()).collect();
+            let blocks = read.into_iter().map(|block| block.complete(&hashes).unwrap()).collect();
+            Self { without_hashes, blocks, hashes }
+        }
+
+        /// As a node answers that sends them.
+        fn with_hashes(&self) -> Vec<u8> {
+            const FIELD: &[u8] = b"\x0dprunable_hash\x0a\x80";
+            let mut answer = self.without_hashes.clone();
+            let txids = self.blocks.iter().flat_map(|block| &block.block.transactions);
+            let mut from = 0;
+            for txid in txids {
+                let rest = &answer[from..];
+                let field = rest.windows(FIELD.len()).position(|bytes| bytes == FIELD).unwrap();
+                from += field + FIELD.len();
+                answer[from..from + 32].copy_from_slice(&self.hashes[txid]);
+            }
+            answer
+        }
+
+        fn answered(&self, part: Range<usize>) -> Vec<AnsweredBlock> {
+            let answered = |block: &UnvalidatedScannableBlock| {
+                let mut next = block.output_index_for_first_ringct_output.unwrap();
+                let mut indexes_of = |count: usize| {
+                    let indexes = next..next + count as u64;
+                    next = indexes.end;
+                    indexes.collect()
+                };
+                let miner = block.block.miner_transaction().prefix().outputs.len();
+                let mut indexes = vec![indexes_of(miner)];
+                let mut transactions = Vec::new();
+                for transaction in &block.transactions {
+                    let transaction = transaction.as_ref();
+                    indexes.push(indexes_of(transaction.prefix().outputs.len()));
+                    transactions.push((transaction.serialize(), [0; 32]));
+                }
+                AnsweredBlock { block: block.block.serialize(), transactions, indexes }
+            };
+            self.blocks[part].iter().map(answered).collect()
+        }
+
+        /// Answers the way nodes do that take no batch of JSON requests.
+        ///
+        /// The binary requests get `answers` in turn, and the last one from then on.
+        async fn serve(self, answers: Vec<Vec<u8>>) -> (LoopbackHttp, DaemonEndpoint) {
+            let miners_asked = AtomicUsize::new(0);
+            let blocks_asked = AtomicUsize::new(0);
+            let server = LoopbackHttp::start(move |request| {
+                let call: Value = serde_json::from_str(&request.body).unwrap_or_default();
+                let answer = match (request.path(), call["method"].as_str()) {
+                    ("/get_blocks.bin", _) => {
+                        let at = blocks_asked.fetch_add(1, Ordering::Relaxed);
+                        return ("200 OK", answers[at.min(answers.len() - 1)].clone());
+                    }
+                    ("/get_o_indexes.bin", _) => {
+                        // The body is a transaction id, and the miner's are asked for in turn.
+                        let at = miners_asked.fetch_add(1, Ordering::Relaxed) % self.blocks.len();
+                        let index = self.blocks[at].output_index_for_first_ringct_output;
+                        return ("200 OK", output_indexes_answer(&[index.unwrap()]));
+                    }
+                    ("/get_transactions", _) => self.transactions(&call["txs_hashes"]),
+                    ("/json_rpc", Some("get_block")) => {
+                        let height = call["params"]["height"].as_u64().unwrap();
+                        let at = usize::try_from(height).unwrap() - RECORDED_FIRST_BLOCK;
+                        let blob = hex::encode(self.blocks[at].block.serialize());
+                        json!({"jsonrpc": "2.0", "id": call["id"], "result": {"blob": blob}})
+                    }
+                    _ => return ("200 OK", NO_BATCHES.as_bytes().to_vec()),
+                };
+                ("200 OK", answer.to_string().into_bytes())
+            })
+            .await
+            .expect("a loopback server");
+            let daemon = open(&server).await;
+            (server, daemon)
+        }
+
+        fn transactions(&self, asked: &Value) -> Value {
+            let asked: Vec<&str> =
+                asked.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            assert!(asked.len() <= 100, "a restricted node refuses {} at once", asked.len());
+            let mut held = BTreeMap::new();
+            for block in &self.blocks {
+                for (txid, transaction) in block.block.transactions.iter().zip(&block.transactions)
+                {
+                    held.insert(hex::encode(txid), (self.hashes[txid], transaction));
+                }
+            }
+            let entry = |txid: &&str| {
+                let (hash, transaction) = &held[*txid];
+                let blob = hex::encode(transaction.as_ref().serialize());
+                json!({
+                    "tx_hash": txid, "in_pool": false, "as_hex": "", "pruned_as_hex": blob,
+                    "prunable_hash": hex::encode(hash),
+                })
+            };
+            json!({"status": "OK", "txs": asked.iter().map(entry).collect::<Vec<_>>()})
+        }
+    }
+
+    fn output_indexes_answer(indexes: &[u64]) -> Vec<u8> {
+        let count = u8::try_from(indexes.len()).unwrap() << 2;
+        let values: Vec<u8> = indexes.iter().flat_map(|index| index.to_le_bytes()).collect();
+        epee::request(&[
+            (
+                "o_indexes",
+                Type::Uint64 as u8 | Array::Array as u8,
+                &[&[count], &values[..]].concat(),
+            ),
+            ("status", Type::String as u8, b"\x08OK"),
+        ])
+    }
+
+    /// By route, since `daemon` was opened.
+    fn counted(server: &LoopbackHttp, before: usize) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for request in server.requests().iter().skip(before) {
+            *counts.entry(request.path().to_owned()).or_default() += 1;
+        }
+        counts
+    }
+
+    #[tokio::test]
+    async fn bug_a_hundred_blocks_without_prunable_hashes_take_five_requests() {
+        const RANGE: RangeInclusive<usize> = RECORDED_FIRST_BLOCK..=RECORDED_LAST_BLOCK;
+        let recorded = RecordedBlocks::new();
+        let (answer, whole_answer) = (recorded.without_hashes.clone(), recorded.with_hashes());
+        let txids: Vec<String> = recorded
+            .blocks
+            .iter()
+            .flat_map(|block| &block.block.transactions)
+            .map(hex::encode)
+            .collect();
+        let (server, daemon) = recorded.serve(vec![answer]).await;
+
+        let opened = server.requests().len();
+        let library = ProvidesScannableBlocks::contiguous_scannable_blocks(&daemon.daemon, RANGE);
+        let by_library = library.await.unwrap();
+        let expected = [
+            ("/get_blocks.bin", 1),
+            ("/get_o_indexes.bin", 100),
+            ("/get_transactions", 79),
+            ("/json_rpc", 100),
+        ];
+        let expected = expected.map(|(route, count)| (route.to_owned(), count));
+        assert_eq!(counted(&server, opened), BTreeMap::from(expected), "the library alone");
+
+        let before = server.requests().len();
+        let blocks = daemon.scannable_blocks(RANGE).await.unwrap();
+        let expected = [("/get_blocks.bin", 1), ("/get_transactions", 4)];
+        let expected = expected.map(|(route, count)| (route.to_owned(), count));
+        assert_eq!(counted(&server, before), BTreeMap::from(expected));
+        assert!(blocks == by_library, "both ways read the same blocks");
+
+        // Leaving any out would tell the node something about the wallet.
+        let asked: Vec<String> = server.requests()[before + 1..]
+            .iter()
+            .flat_map(|request| {
+                let call: Value = serde_json::from_str(&request.body).unwrap();
+                serde_json::from_value::<Vec<String>>(call["txs_hashes"].clone()).unwrap()
+            })
+            .collect();
+        assert_eq!(asked, txids, "every transaction of the range, in the order of the chain");
+
+        // A node that sends the hashes is asked for nothing else.
+        let (server, daemon) = RecordedBlocks::new().serve(vec![whole_answer]).await;
+        let opened = server.requests().len();
+        let library = ProvidesScannableBlocks::contiguous_scannable_blocks(&daemon.daemon, RANGE);
+        assert!(
+            library.await.unwrap() == blocks,
+            "the output indexes are where the library has them"
+        );
+        let whole = daemon.scannable_blocks(RANGE).await.unwrap();
+        assert!(whole == blocks, "and so are the rest");
+        assert_eq!(counted(&server, opened), BTreeMap::from([("/get_blocks.bin".to_owned(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn blocks_past_the_range_are_ignored_and_ones_short_of_it_asked_for() {
+        const LAST_BLOCK: usize = RECORDED_FIRST_BLOCK + 39;
+        let recorded = RecordedBlocks::new();
+        let in_range = |blocks: &[UnvalidatedScannableBlock]| {
+            blocks.iter().map(|block| block.transactions.len()).sum::<usize>()
+        };
+        let wanted = in_range(&recorded.blocks[..40]);
+        let answer = recorded.without_hashes.clone();
+        let (server, daemon) = recorded.serve(vec![answer]).await;
+        let opened = server.requests().len();
+        let blocks = daemon.scannable_blocks(RECORDED_FIRST_BLOCK..=LAST_BLOCK).await.unwrap();
+        assert_eq!(blocks.len(), 40, "an old node sends as many as fit");
+        let asked: usize = server.requests()[opened + 1..]
+            .iter()
+            .map(|request| request.body.matches(',').count())
+            .sum();
+        assert_eq!(asked, wanted, "one comma each, the last before `prune`");
+
+        let recorded = RecordedBlocks::new();
+        let answers = [0..25, 25..40].map(|part| blocks_answer(&recorded.answered(part))).to_vec();
+        let (server, daemon) = recorded.serve(answers).await;
+        let opened = server.requests().len();
+        let again = daemon.scannable_blocks(RECORDED_FIRST_BLOCK..=LAST_BLOCK).await.unwrap();
+        assert!(again == blocks, "a node stops at its limit, and the rest comes after");
+        let requests = server.requests();
+        let binary: Vec<&str> = requests[opened..]
+            .iter()
+            .filter(|request| request.path() == "/get_blocks.bin")
+            .map(|request| request.body.as_str())
+            .collect();
+        // Block 1790176, which is 0x1b50e0, is no valid UTF-8, so this reads the count after it.
+        let [_, second] = binary[..] else { panic!("two requests, not {}", binary.len()) };
+        assert!(second.ends_with("max_block_count\u{5}\u{f}\0\0\0\0\0\0\0"), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn a_false_transaction_hash_or_chain_is_refused() {
+        const RANGE: RangeInclusive<usize> = RECORDED_FIRST_BLOCK..=RECORDED_FIRST_BLOCK + 9;
+        let recorded = RecordedBlocks::new;
+        let first_txid = recorded().blocks[0].block.transactions[0];
+
+        let mut other_hash = recorded();
+        other_hash.hashes.insert(first_txid, [1; 32]);
+        let honest = other_hash.without_hashes.clone();
+
+        let mut other_transaction = recorded().answered(0..10);
+        // The last bytes are a commitment.
+        *other_transaction[0].transactions[0].0.last_mut().unwrap() ^= 1;
+
+        let mut other_block = recorded().answered(0..10);
+        other_block[4] = recorded().answered(50..51).remove(0);
+        let mut gap = recorded().answered(0..11);
+        gap.remove(5);
+        for (case, node, answer) in [
+            ("a hash of nothing", other_hash, honest),
+            ("another commitment", recorded(), blocks_answer(&other_transaction)),
+            ("a block from elsewhere", recorded(), blocks_answer(&other_block)),
+            ("a block left out", recorded(), blocks_answer(&gap)),
+        ] {
+            let (_server, daemon) = node.serve(vec![answer]).await;
+            let refused = daemon.scannable_blocks(RANGE).await.map(drop);
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "{case}: {refused:?}");
+        }
+        let (_server, daemon) = recorded().serve(vec![recorded().without_hashes]).await;
+        assert_eq!(daemon.scannable_blocks(RANGE).await.unwrap().len(), 10, "as it was sent");
+    }
+
+    #[tokio::test]
+    async fn blocks_in_an_answer_of_another_shape_are_asked_for_one_by_one() {
+        const RANGE: RangeInclusive<usize> = RECORDED_FIRST_BLOCK..=RECORDED_FIRST_BLOCK + 9;
+        let recorded = RecordedBlocks::new();
+        let mut answer = recorded.without_hashes.clone();
+        let name = b"output_indices";
+        let at = answer.windows(name.len()).rposition(|bytes| bytes == name).unwrap();
+        answer[at] = b'x';
+        let honest = recorded.without_hashes.clone();
+        let (server, daemon) = recorded.serve(vec![answer]).await;
+        let opened = server.requests().len();
+        let blocks = daemon.scannable_blocks(RANGE).await.unwrap();
+        let counts = counted(&server, opened);
+        assert_eq!((counts["/json_rpc"], counts["/get_o_indexes.bin"]), (10, 10), "{counts:?}");
+        let (_server, daemon) = RecordedBlocks::new().serve(vec![honest]).await;
+        assert!(daemon.scannable_blocks(RANGE).await.unwrap() == blocks, "the same blocks");
     }
 
     /// What a restricted mainnet node answered on 2026-12-28.

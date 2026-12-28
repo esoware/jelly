@@ -1,6 +1,5 @@
-use jelly_core::{FeeQuote, FeeSelection, PendingTxId, TxId, TxRequest};
+use jelly_core::{FeeQuote, FeeSelection, PendingTxId, SecretText, TxId, TxRequest};
 use jelly_engine::{PreparedTx, PreviewDigest, TxPage, TxQuery};
-use secrecy::SecretString;
 use tauri::State;
 
 use crate::command::{open_in_browser, with_engine};
@@ -38,10 +37,9 @@ pub(crate) async fn prepare_tx(
 pub(crate) async fn submit_tx(
     state: State<'_, AppState>,
     pending_id: PendingTxId,
-    password: String,
+    password: SecretText,
     preview_digest: PreviewDigest,
 ) -> Result<TxId, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.submit_tx(pending_id, password, preview_digest).await
     })

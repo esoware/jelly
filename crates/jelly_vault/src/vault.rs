@@ -73,20 +73,22 @@ impl Vault {
         // Whatever vault it belonged to is gone.
         disk::remove_if_present(&self.state_path())?;
 
+        // The file comes first, so a crash before the key is stored leaves one that
+        // `authorize_destruction` allows to be deleted. A key alone could belong to a moved vault.
         let master = MasterKey::generate()?;
-        self.store.put(&self.wallet_id, &master)?;
-        let unlocked = self.provision(&master, password, blobs).inspect_err(|_| {
-            // No file was sealed under this key, so nothing needs it.
-            if let Err(cleanup_error) = self.store.delete(&self.wallet_id) {
-                tracing::warn!(
-                    target: TARGET,
-                    error = %cleanup_error,
-                    "couldn't remove the orphaned master key"
-                );
-            }
-        })?;
+        let unlocked = self.provision(&master, password, blobs)?;
+        self.store.put(&self.wallet_id, &master).inspect_err(|_| self.abandon_creation())?;
         tracing::info!(target: TARGET, "vault created");
         Ok(unlocked)
+    }
+
+    /// The file goes first, since a store that failed may hold the key all the same.
+    fn abandon_creation(&self) {
+        let removed =
+            disk::remove_if_present(&self.path).and_then(|()| self.store.delete(&self.wallet_id));
+        if let Err(error) = removed {
+            tracing::warn!(target: TARGET, %error, "couldn't remove a vault that wasn't finished");
+        }
     }
 
     /// A header MAC failure means corruption, a commitment mismatch means a wrong password,
@@ -107,6 +109,11 @@ impl Vault {
             vault.is_state_unreadable = true;
         }
         Ok(vault)
+    }
+
+    /// Whether the file is whole and sealed under this machine's master key. Takes no password.
+    pub fn check(&self) -> Result<(), VaultError> {
+        self.read_authentic().map(drop)
     }
 
     fn read_authentic(

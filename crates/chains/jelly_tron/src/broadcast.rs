@@ -122,8 +122,16 @@ impl BroadcastCode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
-    Accepted { txid: Option<String> },
-    Refused { rejection: Rejection, can_be_held: bool },
+    /// `is_repeat` when the node had seen the ID before. It notes one before it judges the
+    /// transaction, so it can have refused it then.
+    Accepted {
+        txid: Option<String>,
+        is_repeat: bool,
+    },
+    Refused {
+        rejection: Rejection,
+        can_be_held: bool,
+    },
 }
 
 impl BroadcastReply {
@@ -137,7 +145,8 @@ impl BroadcastReply {
             (_, None) => BroadcastCode::OtherError,
         };
         if code.is_accepted() {
-            return Ok(Self::Accepted { txid: reply.txid });
+            let is_repeat = code == BroadcastCode::DupTransactionError;
+            return Ok(Self::Accepted { txid: reply.txid, is_repeat });
         }
         let rejection = code.into_rejection(reply.message.as_deref());
         Ok(Self::Refused { rejection, can_be_held: code.can_be_held() })

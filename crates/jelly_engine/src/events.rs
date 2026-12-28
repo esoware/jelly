@@ -65,6 +65,11 @@ impl Events {
         self.losses.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Whether nothing takes results to store anymore, after a shutdown or a failure.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     pub(crate) fn sink(&self, wallet_id: i64) -> EngineSink {
         EngineSink { wallet_id, sender: self.sender.clone() }
     }
@@ -112,10 +117,11 @@ impl EventSink for EngineSink {
     }
 }
 
-pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEvent {
+pub(crate) fn announcement(record: TxRecord, write: TxWrite) -> Option<WalletEvent> {
     match write {
-        TxWrite::Inserted => WalletEvent::TxDetected(record),
-        TxWrite::Updated => WalletEvent::TxUpdated(record),
+        TxWrite::Inserted => Some(WalletEvent::TxDetected(record)),
+        TxWrite::Updated => Some(WalletEvent::TxUpdated(record)),
+        TxWrite::Unchanged => None,
     }
 }
 

@@ -3,8 +3,8 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
 use jelly_core::{
-    ChainId, Clock, ClockError, PassphrasePolicy, ScriptKind, TxDetection, TxDirection, TxOutcome,
-    test_util::FailingClock,
+    ChainId, Clock, ClockError, DatabasePart, PassphrasePolicy, ScriptKind, TxDetection,
+    TxDirection, TxOutcome, test_util::FailingClock,
 };
 use jelly_store::{Recovered, Store, StoreError};
 use rusqlite::{Connection, ffi};
@@ -225,13 +225,15 @@ async fn a_damaged_file_is_moved_aside_and_replaced() {
     }
 
     let (store, recovered) = common::open_in(&closed.directory, &closed.clock).await.unwrap();
-    let Recovered::Rebuilt { moved_to } = recovered else {
+    let Recovered::Rebuilt { moved_to, lost } = recovered else {
         panic!("the damaged file was opened as if it were healthy");
     };
     assert!(moved_to.exists(), "the damaged file was deleted instead of kept");
     let moved_name = moved_to.file_name().and_then(|name| name.to_str()).unwrap();
     assert!(moved_name.starts_with("jelly.damaged."), "{moved_name}");
+    // The second page is the root of `wallets`, and every address hangs off one.
     assert!(store.list_wallets().await.unwrap().is_empty());
+    assert!(lost.contains(&DatabasePart::Wallets), "{lost:?}");
 
     let fresh = common::wallet(&store, "after").await;
     assert!(store.list_addresses(fresh.id, None).await.unwrap().is_empty());

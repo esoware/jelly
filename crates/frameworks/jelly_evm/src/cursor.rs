@@ -360,9 +360,13 @@ mod tests {
     use std::slice::from_ref;
 
     use jelly_core::TxId;
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
 
     use super::*;
     use crate::fixtures::ETHEREUM;
+
+    const PROPERTY_SEED: u64 = 20_261_021;
 
     fn indexed(cursor: &mut ScanCursor, from: u64, to: u64) {
         cursor.is_indexed = true;
@@ -720,5 +724,131 @@ mod tests {
             to_self.replaces.is_some(),
             "the coin came straight back, so the fee is all that left the balance"
         );
+    }
+
+    /// A transfer that shows up `late` blocks after its own, as one a reorganization moved does.
+    #[derive(Debug, Clone, Copy)]
+    struct Transfer {
+        height: u64,
+        shown_at: u64,
+    }
+
+    /// One pass over the logs, the way `sync::logs` walks them.
+    #[derive(Debug, Clone)]
+    struct Pass {
+        new_blocks: u64,
+        /// By how far below the tip it is, and how late it shows up.
+        transfers: Vec<(u64, u64)>,
+        window: u64,
+        backfills: usize,
+        /// How far the node that answers is behind the tip.
+        lag: u64,
+        does_newest_fail: bool,
+        /// A tip no chain ever had, which the next pass forgets.
+        has_wrong_tip: bool,
+    }
+
+    const OVERLAP: u64 = 12;
+    const FLOOR: u64 = 1_000;
+
+    fn passes() -> impl Strategy<Value = Vec<Pass>> {
+        let pass = (1..5_000u64, 32..1_000u64).prop_flat_map(|(new_blocks, window)| {
+            let below = prop_oneof![0..new_blocks, 0..new_blocks.min(OVERLAP)];
+            (
+                prop::collection::vec((below, 0..OVERLAP), 0..8),
+                0..5usize,
+                prop_oneof![3 => Just(0), 1 => 0..window],
+                prop::bool::weighted(0.2),
+                prop::bool::weighted(0.1),
+            )
+                .prop_map(
+                    move |(transfers, backfills, lag, does_newest_fail, has_wrong_tip)| Pass {
+                        new_blocks,
+                        transfers,
+                        window,
+                        backfills,
+                        lag,
+                        does_newest_fail,
+                        has_wrong_tip,
+                    },
+                )
+        });
+        prop::collection::vec(pass, 1..12)
+    }
+
+    /// Returns the ranges it read, each up to the block its node had.
+    fn run(frontiers: &mut Frontiers, pass: &Pass, tip: u64) -> Vec<(u64, u64)> {
+        let mut read = Vec::new();
+        if !pass.does_newest_fail
+            && let Some(window) = frontiers.next_forward(tip, pass.window, OVERLAP)
+        {
+            // A node that lacks the window's first block isn't asked.
+            let reached = tip.saturating_sub(pass.lag).max(window.from);
+            let to = frontiers.forward_to.map_or(reached, |done| done.max(reached));
+            frontiers.leave_gap(window, OVERLAP);
+            frontiers.apply(Window { to, ..window });
+            read.push((window.from, reached));
+        }
+        for _ in 0..pass.backfills {
+            let Some(window) = frontiers.next_backfill(FLOOR, pass.window) else { break };
+            frontiers.apply(window);
+            read.push((window.from, window.to));
+        }
+        read
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_log_walk_over_any_history_reads_every_transfer(passes in passes()) {
+            let mut cursor = ScanCursor::default();
+            // The oldest token is far more than a window old on every network.
+            let mut tip = FLOOR + 1_000;
+            let mut unread: Vec<Transfer> = Vec::new();
+            for pass in &passes {
+                tip += pass.new_blocks;
+                unread.extend(pass.transfers.iter().map(|&(below, late)| {
+                    let height = tip - below;
+                    Transfer { height, shown_at: height + late }
+                }));
+                let mut read = Vec::new();
+                if pass.has_wrong_tip {
+                    read.extend(run(&mut cursor.frontiers, pass, tip + 100_000_000));
+                }
+                cursor.forget_beyond(tip);
+                read.extend(run(&mut cursor.frontiers, pass, tip));
+                for (from, to) in read {
+                    unread.retain(|transfer| {
+                        !(from..=to).contains(&transfer.height) || transfer.shown_at > tip
+                    });
+                }
+            }
+
+            let honest = Pass {
+                new_blocks: OVERLAP,
+                transfers: Vec::new(),
+                window: 1_000,
+                backfills: 4,
+                lag: 0,
+                does_newest_fail: false,
+                has_wrong_tip: false,
+            };
+            let most_passes = 2 + (tip - FLOOR) / 1_000;
+            for _ in 0..most_passes {
+                tip += honest.new_blocks;
+                for (from, to) in run(&mut cursor.frontiers, &honest, tip) {
+                    unread.retain(|transfer| !(from..=to).contains(&transfer.height));
+                }
+            }
+            prop_assert!(cursor.frontiers.is_backfill_complete(FLOOR), "{:?}", cursor.frontiers);
+            prop_assert!(!cursor.frontiers.has_gap(), "{:?}", cursor.frontiers);
+            prop_assert!(unread.is_empty(), "{:?} never read", unread);
+        }
     }
 }

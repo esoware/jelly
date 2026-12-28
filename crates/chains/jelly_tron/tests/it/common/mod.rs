@@ -420,7 +420,7 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
 }
 
 /// The time of the block `now_block.json` holds.
-const HEAD_MILLIS: i64 = 1_786_585_806_000;
+pub(crate) const HEAD_MILLIS: i64 = 1_786_585_806_000;
 
 pub(crate) const fn clock_at_head() -> FakeClock {
     FakeClock::new(HEAD_MILLIS.unsigned_abs())

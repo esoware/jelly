@@ -19,6 +19,7 @@ use jelly_tron::{
     PooledNode, TronAdapter, TronIdentity,
     test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, account_resource},
 };
+use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
@@ -37,6 +38,15 @@ const MAINNET_BLOCK_ZERO: &str =
 
 type Served = fn(url: &str, path: &str) -> Option<String>;
 
+/// Stands in a served body for the address or the ID that was asked for.
+const ASKED: &str = "<asked>";
+
+fn asked(request: &ServedRequest) -> String {
+    let body: Value = serde_json::from_str(&request.body).unwrap_or_default();
+    let asked = body["address"].as_str().or_else(|| body["value"].as_str());
+    asked.unwrap_or_default().to_owned()
+}
+
 #[derive(Debug)]
 struct Host {
     url: String,
@@ -46,7 +56,12 @@ struct Host {
 }
 
 impl Host {
-    fn reply(&self, path: &str) -> (&'static str, String) {
+    fn reply(&self, request: &ServedRequest) -> (&'static str, String) {
+        let (status, body) = self.answer(request.path());
+        (status, body.replace(ASKED, &asked(request)))
+    }
+
+    fn answer(&self, path: &str) -> (&'static str, String) {
         if self.is_down {
             return ("500 Internal Server Error", String::from("{}"));
         }
@@ -58,7 +73,7 @@ impl Host {
             "/wallet/getblock" => ("200 OK", fixture!("now_block").to_owned()),
             "/wallet/getaccount" => (
                 "200 OK",
-                format!(r#"{{"address":"{OWNER}","balance":7000000,"create_time":1542274980000}}"#),
+                format!(r#"{{"address":"{ASKED}","balance":7000000,"create_time":1542274980000}}"#),
             ),
             "/wallet/triggerconstantcontract" => {
                 ("200 OK", fixture!("constant_balance_of").to_owned())
@@ -139,7 +154,7 @@ impl Hosts {
                 can_serve_history: entry.url == TRONGRID,
                 is_down: down.contains(&entry.url),
             };
-            let server = LoopbackHttp::start(move |request| host.reply(request.path()))
+            let server = LoopbackHttp::start(move |request| host.reply(request))
                 .await
                 .expect("a loopback server");
             local.insert(
@@ -547,7 +562,10 @@ async fn full_node(behind_secs: i64, balance_sun: Option<u64>, usdt: u128) -> Lo
             "/wallet/getblock" => head_json(-behind_secs),
             "/wallet/getaccount" => balance_sun.map_or_else(
                 || String::from("{}"),
-                |sun| format!(r#"{{"address":"{OWNER}","balance":{sun},"create_time":1}}"#),
+                |sun| {
+                    let address = asked(request);
+                    format!(r#"{{"address":"{address}","balance":{sun},"create_time":1}}"#)
+                },
             ),
             "/wallet/triggerconstantcontract" => {
                 format!(r#"{{"result":{{"result":true}},"constant_result":["{}"]}}"#, word(usdt))
@@ -666,10 +684,10 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
     let a_month_later = Hosts::serving(&[], |url, path| match path {
         "/wallet/getblock" => Some(head_json(30 * 24 * 60 * 60)),
         "/wallet/gettransactioninfobyid" if url == TOKENPOCKET => Some(String::from(
-            r#"{"id":"aa","blockNumber":85304915,"blockTimeStamp":1786585812000}"#,
+            r#"{"id":"<asked>","blockNumber":85304915,"blockTimeStamp":1786585812000}"#,
         )),
         "/wallet/gettransactionbyid" if url == TOKENPOCKET => {
-            Some(String::from(r#"{"txID":"aa"}"#))
+            Some(String::from(r#"{"txID":"<asked>"}"#))
         }
         _ => pruned(url, path),
     })

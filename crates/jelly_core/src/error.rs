@@ -43,6 +43,12 @@ pub enum ChainError {
     },
     #[error("{} speaks protocol v{version}, which is newer than this build", chain.display_name())]
     ProtocolTooNew { chain: ChainId, version: String },
+    #[error("storage: {context}")]
+    Storage {
+        context: &'static str,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -109,7 +115,37 @@ impl ChainError {
             Self::Unsupported(_) => ErrorCode::Unsupported,
             Self::InvalidInput { .. } => ErrorCode::InvalidInput,
             Self::ProtocolTooNew { .. } => ErrorCode::ProtocolTooNew,
+            Self::Storage { .. } => ErrorCode::Storage,
             Self::Internal { .. } => ErrorCode::Internal,
+        }
+    }
+}
+
+/// What the [`crate::CursorStore`] answered an adapter.
+impl From<CoreError> for ChainError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Chain(error) => error,
+            CoreError::Storage { context, source } => Self::Storage { context, source },
+            CoreError::Internal { context, source } => Self::Internal { context, source },
+            error @ (CoreError::Locked
+            | CoreError::WrongPassword
+            | CoreError::WrongPassphrase
+            | CoreError::PassphraseRequired
+            | CoreError::NotFound { .. }
+            | CoreError::AlreadyExists { .. }
+            | CoreError::InvalidInput { .. }
+            | CoreError::NoAdapter { .. }
+            | CoreError::Unsupported(_)
+            | CoreError::ConfirmationRequired { .. }
+            | CoreError::UnknownPendingTx(_)
+            | CoreError::RebuildRequired
+            | CoreError::AddressMismatch { .. }
+            | CoreError::Keychain { .. }
+            | CoreError::VaultMissing(_)
+            | CoreError::VaultUnreadable(_)
+            | CoreError::VaultTooNew(_)
+            | CoreError::MasterKeyMissing(_)) => Self::internal("an adapter's stored state", error),
         }
     }
 }
@@ -221,6 +257,16 @@ pub enum CoreError {
         #[source]
         source: BoxedSource,
     },
+    #[error("the vault file is missing")]
+    VaultMissing(#[source] BoxedSource),
+    #[error("the vault file is unreadable")]
+    VaultUnreadable(#[source] BoxedSource),
+    #[error("the vault file is from a newer build")]
+    VaultTooNew(#[source] BoxedSource),
+    /// The keychain answered, so this isn't [`CoreError::Keychain`]. No password opens the vault
+    /// without the key.
+    #[error("the keychain holds no master key for the vault")]
+    MasterKeyMissing(#[source] BoxedSource),
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -272,6 +318,10 @@ impl CoreError {
             Self::Chain(error) => error.code(),
             Self::Storage { .. } => ErrorCode::Storage,
             Self::Keychain { .. } => ErrorCode::Keychain,
+            Self::VaultMissing(_) => ErrorCode::VaultMissing,
+            Self::VaultUnreadable(_) => ErrorCode::VaultUnreadable,
+            Self::VaultTooNew(_) => ErrorCode::VaultTooNew,
+            Self::MasterKeyMissing(_) => ErrorCode::MasterKeyMissing,
             Self::Internal { .. } => ErrorCode::Internal,
         }
     }
@@ -291,6 +341,19 @@ pub enum KeyError {
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
     PhraseChecksum,
+    /// One mistyped phrase in 128 matches too, so the words can still be wrong.
+    #[error(
+        "These words are not a wallet's seed phrase, but they match a {0} one. Check them, or \
+         create a wallet and import them as a key on {0}.",
+        chain.display_name()
+    )]
+    ChainSeedPhrase { chain: ChainId },
+    /// One mistyped phrase in 215 matches too.
+    #[error(
+        "This looks like an Electrum seed, which Jelly cannot restore. Send its coins from \
+         Electrum to an address in Jelly."
+    )]
+    ElectrumSeed,
     #[error("Entropy must be 16, 20, 24, 28 or 32 bytes. This has {got}.")]
     InvalidEntropyLength { got: usize },
 
@@ -399,6 +462,8 @@ impl From<KeyError> for CoreError {
             | KeyError::TonSeedWordCount { .. }
             | KeyError::UnknownWord { .. }
             | KeyError::PhraseChecksum
+            | KeyError::ChainSeedPhrase { .. }
+            | KeyError::ElectrumSeed
             | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation
             | KeyError::InvalidKeyLength { .. }
@@ -454,6 +519,10 @@ wire_enum! {
         AddressMismatch => "address_mismatch",
         Storage => "storage",
         Keychain => "keychain",
+        VaultMissing => "vault_missing",
+        VaultUnreadable => "vault_unreadable",
+        VaultTooNew => "vault_too_new",
+        MasterKeyMissing => "master_key_missing",
         Internal => "internal",
     }
 }

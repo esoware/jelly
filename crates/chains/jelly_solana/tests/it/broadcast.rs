@@ -314,6 +314,7 @@ impl SolanaNode for FullDisk {
 
 mod overlapping_pass {
     use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -349,6 +350,78 @@ mod overlapping_pass {
             }
             self.inner.broadcast(call).await
         }
+    }
+
+    /// Keeps the first history read waiting until it is let go.
+    #[derive(Debug)]
+    struct HeldHistory {
+        inner: Arc<FakeNode>,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl SolanaNode for HeldHistory {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+            self.inner.call(call).await
+        }
+
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            if calls[0].method() == Method::GetSignaturesForAddress {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
+        }
+
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+            self.inner.broadcast(call).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payment_leaves_while_a_pass_waits_on_a_request() {
+        let node = FakeNode::new();
+        node.priced();
+        let held = Arc::new(HeldHistory {
+            inner: Arc::clone(&node),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let clock = Arc::new(FakeClock::default());
+        let adapter = SolanaAdapter::builder(
+            Arc::<HeldHistory>::clone(&held),
+            Arc::new(MemoryCursorStore::new()),
+            Arc::<FakeClock>::clone(&clock),
+        )
+        .build();
+        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
+        let paying = async {
+            held.entered.notified().await;
+            let sent = timeout(Duration::from_secs(5), async {
+                let payment = request(PEER, native(), 1_000);
+                let discarded = adapter.build_tx(&payment).await.unwrap();
+                adapter.pending_tracker().unwrap().discard(&discarded).await.unwrap();
+                let unsigned = adapter.build_tx(&payment).await.unwrap();
+                let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+                node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
+                adapter.broadcast(&signed).await.unwrap();
+            })
+            .await;
+            held.release.notify_one();
+            sent
+        };
+        let events = FakeEventSink::new();
+        let deadline = clock.deadline_in(Duration::from_secs(60));
+        let (progress, sent) = tokio::join!(adapter.sync(deadline, &events), paying);
+        sent.expect("the pass holds nothing a payment needs");
+        progress.unwrap();
+        assert_eq!(node.count(Method::SendTransaction), 1);
+        assert_eq!(adapter.in_flight(), 1);
     }
 
     #[tokio::test]

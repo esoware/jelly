@@ -87,4 +87,4 @@ pub use crate::token::{
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
 pub use crate::uri::{PaymentUri, payment_uri};
-pub use crate::wallet::{PassphrasePolicy, WalletColor};
+pub use crate::wallet::{DatabasePart, PassphrasePolicy, WalletColor};

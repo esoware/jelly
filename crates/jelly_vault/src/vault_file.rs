@@ -66,6 +66,13 @@ struct AeadBlock {
     nonce: [u8; NONCE_LEN],
 }
 
+/// What every version of the format starts with, whatever else it holds.
+#[derive(Deserialize)]
+struct Preamble {
+    magic: String,
+    format_version: u32,
+}
+
 /// Holds no secrets, so `Debug` is safe.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,17 +189,17 @@ impl VaultFile {
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
-        let file: Self = serde_json::from_slice(bytes)?;
-
-        if file.magic != MAGIC {
+        let Preamble { magic, format_version } = serde_json::from_slice(bytes)?;
+        if magic != MAGIC {
             return Err(VaultError::corrupt("the file magic is wrong"));
         }
-        if file.format_version != FORMAT_VERSION {
+        if format_version != FORMAT_VERSION {
             return Err(VaultError::UnsupportedVersion {
-                found: file.format_version,
+                found: format_version,
                 supported: FORMAT_VERSION,
             });
         }
+        let file: Self = serde_json::from_slice(bytes)?;
         if file.kdf.algorithm != KDF_ALGORITHM || file.kdf.version != u32::from(ARGON2_VERSION) {
             return Err(VaultError::corrupt("the kdf isn't argon2id v1.3"));
         }

@@ -2,7 +2,11 @@ use std::fs;
 use std::sync::Arc;
 
 use jelly_core::{ChainId, CoreError, CursorScope, ScanStream, SpkiPin, WalletEvent};
-use jelly_engine::{TxQuery, test_util};
+use jelly_engine::{
+    EngineDeps, StartupError, TxQuery, WalletEngine,
+    test_util::{self, BreakableClock, NullAdapterBuilder},
+};
+use jelly_vault::test_util::MemoryKeyStore;
 
 use crate::common::{self, PASSWORD, harness, harness_in, record, secret};
 
@@ -68,4 +72,45 @@ async fn a_locked_engine_still_shuts_down() {
     harness.engine.lock_wallet().await;
 
     harness.shut_down().await;
+}
+
+#[tokio::test]
+async fn bug_a_second_copy_cannot_open_the_same_data_directory() {
+    let first = harness().await;
+    let keystore = Arc::clone(&first.keystore);
+    let deps = EngineDeps {
+        data_dir: first.scratch.path().to_path_buf(),
+        clock: Arc::new(BreakableClock::default()),
+        keystore: Arc::<MemoryKeyStore>::clone(&keystore),
+        builder: Arc::new(NullAdapterBuilder),
+        table: jelly_chains::chains(),
+    };
+    let second = WalletEngine::start(test_util::config(), deps.clone()).await;
+    let refused = second.expect_err("the first copy holds the directory");
+    assert!(matches!(refused.error, StartupError::DatabaseLocked), "{refused:?}");
+
+    let scratch = first.shut_down().await;
+    let settings = scratch.path().join("settings.json");
+    let saved = fs::read(&settings).unwrap();
+    fs::write(&settings, b"{ not json").unwrap();
+    WalletEngine::start(test_util::config(), deps).await.expect_err("the settings are broken");
+    fs::write(&settings, saved).unwrap();
+    harness_in(test_util::config(), scratch, keystore).await.shut_down().await;
+}
+
+#[tokio::test]
+async fn bug_a_start_removes_what_a_crash_left_of_a_settings_or_vault_write() {
+    let harness = harness().await;
+    let id = harness.seed_wallet("kept").await.wallet.id;
+    let keystore = Arc::clone(&harness.keystore);
+    let scratch = harness.shut_down().await;
+    let vaults = test_util::vault_path(scratch.path(), id).with_file_name("");
+    let leftovers = [scratch.path().join(".jelly-a.tmp"), vaults.join(".jelly-b.tmp")];
+    for leftover in &leftovers {
+        fs::write(leftover, b"{\"etherscanApiKey\":\"key\"").unwrap();
+    }
+
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    assert!(leftovers.iter().all(|leftover| !leftover.exists()));
+    harness.engine.unlock_wallet(id, secret(PASSWORD), None).await.unwrap();
 }

@@ -2,17 +2,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, PhraseLength, TxPreview, WalletColor, test_util::FakeClock,
+    Amount, AssetId, ChainId, PhraseLength, SecretText, TxPreview, WalletColor,
+    test_util::FakeClock,
 };
 use jelly_vault::test_util::MemoryKeyStore;
-use secrecy::SecretString;
 use tempfile::TempDir;
 
 use crate::test_util::{NullAdapterBuilder, config};
 use crate::{EngineDeps, PassphraseInput, WalletEngine, WalletRecord};
 
-pub(crate) fn password() -> SecretString {
-    SecretString::from("test wallet password")
+pub(crate) fn password() -> SecretText {
+    SecretText::new("test wallet password".to_owned())
 }
 
 /// The frozen digest in `digest.rs` hashes this preview.

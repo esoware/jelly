@@ -193,7 +193,8 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
-    /// Transactions an archive listed and then answered `null` for, how often, and when to ask again.
+    /// Transactions an archive listed and then answered `null` for, and those it didn't know as a
+    /// page's anchor, how often, and when to ask again.
     nulls: Mutex<BTreeMap<String, (u8, Deadline)>>,
     /// Signatures an endpoint may have, kept once their sends are settled.
     handed_out: Mutex<BTreeSet<String>>,

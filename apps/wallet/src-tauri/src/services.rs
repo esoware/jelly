@@ -209,11 +209,11 @@ impl Services {
         Ok(())
     }
 
-    pub async fn endpoints_changed(&self) -> Result<(), IpcError> {
+    pub async fn endpoints_changed(&self, chain: ChainId) -> Result<(), IpcError> {
         let engine = self.engine()?;
         let _reloading = self.endpoint_reload.lock().await;
         load_endpoint_overrides(&engine, self.network.registry()).await?;
-        engine.endpoints_changed();
+        engine.endpoints_changed(&[chain]);
         Ok(())
     }
 
@@ -241,7 +241,7 @@ impl Services {
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
         self.engine()?.add_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn delete_endpoint_override(
@@ -259,7 +259,7 @@ impl Services {
             engine.forget_pin(chain, host.to_owned(), port).await;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_enabled(
@@ -270,7 +270,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn set_endpoint_pinned(
@@ -281,7 +281,7 @@ impl Services {
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
         self.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     pub(crate) async fn probe_endpoint(
@@ -309,7 +309,7 @@ impl Services {
             .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
         let (host, port) = endpoint.host_port();
         self.engine()?.pin_store().put(chain, host, port, pin);
-        self.endpoints_changed().await
+        self.endpoints_changed(chain).await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one

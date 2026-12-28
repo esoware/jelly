@@ -1,8 +1,9 @@
 use jelly_core::ChainId;
 use jelly_engine::ContactRecord;
-use tauri::State;
+use tauri::{AppHandle, Manager as _, State};
+use tokio::task::spawn_blocking;
 
-use crate::command::with_engine;
+use crate::command::{TARGET, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -53,4 +54,29 @@ pub(crate) async fn delete_contact(
     contact_id: i64,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.delete_contact(contact_id).await).await
+}
+
+/// Writes the contacts and address labels to the downloads folder, shows the file in the file
+/// manager, and returns its name.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn save_contacts_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, IpcError> {
+    // Linux names no downloads folder without an XDG configuration.
+    let directory =
+        app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| {
+            IpcError::internal("Jelly could not find a folder to save the file in.")
+        })?;
+    let path =
+        with_engine(&state, async move |engine| engine.save_contacts_file(directory).await).await?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    spawn_blocking(move || {
+        if tauri_plugin_opener::reveal_item_in_dir(&path).is_err() {
+            tracing::warn!(target: TARGET, "the file manager could not show the exported contacts");
+        }
+    })
+    .await?;
+    Ok(name)
 }

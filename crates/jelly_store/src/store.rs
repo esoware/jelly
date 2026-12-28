@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, CustomToken, EndpointHealthRecord,
-    EndpointOverride, HeldReservation, ReservationSlot, ScanAdvance, ScanStream, Token,
-    WalletColor,
+    EndpointOverride, HeldReservation, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
+    Token, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
@@ -13,14 +13,13 @@ use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
 use crate::balance::BalanceRow;
-use crate::batch::SyncBatch;
+use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
 use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
-use crate::tx::TxWrite;
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
 #[derive(Debug)]
@@ -85,6 +84,9 @@ forward! { read =>
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
 
+    fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount) -> bool =
+        |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount);
+
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);
 
@@ -96,6 +98,8 @@ forward! { read =>
 
 forward! { transact =>
     fn insert_wallet(new: NewWallet) -> WalletRow = |writer| writer.insert_wallet(&new);
+    fn set_passphrase_policy(wallet_id: i64, policy: PassphrasePolicy) -> () =
+        |writer| writer.set_passphrase_policy(wallet_id, policy);
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
     fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
@@ -144,7 +148,7 @@ forward! { transact =>
     fn delete_pin(chain: ChainId, host: String, port: u16) -> () =
         |writer| writer.delete_pin(chain, &host, port);
 
-    fn apply_sync_batch(batch: SyncBatch) -> Vec<TxWrite> =
+    fn apply_sync_batch(batch: SyncBatch) -> SyncWrites =
         |writer| writer.apply_sync_batch(&batch);
 }
 
@@ -184,6 +188,25 @@ impl Store {
         .await
     }
 
+    /// Takes back a wallet whose vault file outlived its row, under the id the file is named after.
+    pub async fn adopt_wallet(
+        &self,
+        wallet_id: i64,
+        name: String,
+        passphrase_policy: PassphrasePolicy,
+    ) -> Result<(), StoreError> {
+        self.transact(move |writer| {
+            let wallet = WalletRow {
+                id: wallet_id,
+                name,
+                color: WalletColor::default(),
+                created_at_unix_secs: writer.now_unix_secs,
+            };
+            writer.adopt_wallet(&wallet, passphrase_policy)
+        })
+        .await
+    }
+
     /// One transaction for the whole set, because this runs on exit and `synchronous = FULL`
     /// costs an fsync per transaction.
     pub async fn put_endpoint_health(
@@ -194,6 +217,19 @@ impl Store {
             return Ok(());
         }
         self.transact(move |writer| writer.put_endpoint_health(&records)).await
+    }
+
+    /// `SQLite` answers as it does on a full disk once the file would grow.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn set_disk_full(&self, is_full: bool) {
+        // It rounds the limit up to the pages the file has.
+        let limit = if is_full { 1 } else { 4_294_967_294_i64 };
+        self.transact(move |writer| {
+            let sql = format!("PRAGMA max_page_count = {limit}");
+            Ok(writer.connection.query_row(&sql, [], |row| row.get::<_, i64>(0)).map(drop)?)
+        })
+        .await
+        .expect("the limit is set");
     }
 
     /// Waits for the writer, so a replacement adapter sees reservations whose callers were
@@ -231,14 +267,17 @@ mod tests {
     use std::time::Duration;
 
     use jelly_core::{
-        ChainId, Clock as _, DerivationPath, KeySource, PassphrasePolicy, WalletColor,
-        test_util::FakeClock,
+        Amount, AssetId, BalanceUpdate, ChainId, Clock as _, CursorBytes, CursorScope,
+        DerivationPath, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
+        TxDirection, TxId, TxRecord, WalletColor, test_util::FakeClock,
     };
     use tempfile::TempDir;
 
     use super::Store;
     use crate::address::NewAddress;
+    use crate::batch::SyncBatch;
     use crate::error::StoreError;
+    use crate::history::TxFilter;
     use crate::wallet::{ChainStatePatch, NewWallet};
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -259,6 +298,18 @@ mod tests {
         }
     }
 
+    fn new_address(wallet_id: i64, address: &str) -> NewAddress {
+        NewAddress {
+            wallet_id,
+            chain: ChainId::Bitcoin,
+            address: address.to_owned(),
+            source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
+            script_kind: None,
+            derivation_index: Some(0),
+            label: None,
+        }
+    }
+
     #[tokio::test]
     async fn one_transaction_creates_a_wallet_and_its_first_address_under_one_timestamp() {
         let clock = Arc::new(FakeClock::default());
@@ -270,15 +321,7 @@ mod tests {
             .transact(move |writer| {
                 let wallet = writer.insert_wallet(&new_wallet("first run"))?;
                 ticking.advance(Duration::from_secs(60));
-                let address = writer.insert_address(&NewAddress {
-                    wallet_id: wallet.id,
-                    chain: ChainId::Bitcoin,
-                    address: String::from("bc1qunit"),
-                    source: KeySource::Derived { path: DerivationPath::new("m/84'/0'/0'/0/0") },
-                    script_kind: None,
-                    derivation_index: Some(0),
-                    label: None,
-                })?;
+                let address = writer.insert_address(&new_address(wallet.id, "bc1qunit"))?;
                 Ok((wallet, address))
             })
             .await
@@ -310,5 +353,48 @@ mod tests {
             .await;
         assert!(matches!(outcome, Err(StoreError::Internal { .. })), "{outcome:?}");
         assert!(store.list_wallets().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_refuses_a_batch_whole_and_a_reservation_until_there_is_room() {
+        let clock = Arc::new(FakeClock::default());
+        let (_scratch, store) = opened(&clock).await;
+        let wallet = store.insert_wallet(new_wallet("full")).await.unwrap();
+        let address = store.insert_address(new_address(wallet.id, "bc1qfull")).await.unwrap();
+        let scope = CursorScope::Address(address.id);
+        let native = AssetId::Native(ChainId::Bitcoin);
+        let received = |n: usize| {
+            let txid = TxId::new(ChainId::Bitcoin, format!("{n:064}"));
+            let amount = Amount::from_base_units(1);
+            TxRecord::builder(native, address.id, txid, TxDirection::Incoming, amount).build()
+        };
+        let batch = SyncBatch {
+            txs: (0..500).map(received).collect(),
+            balances: vec![BalanceUpdate {
+                address_id: address.id,
+                asset: native,
+                balance: Amount::from_base_units(500),
+            }],
+            scans: vec![ScanAdvance {
+                scope,
+                stream: ScanStream::BitcoinElectrumStatus,
+                cursor: CursorBytes::copied(b"past them"),
+            }],
+        };
+        let signed = || CursorBytes::new(vec![7; 1 << 16]);
+
+        store.set_disk_full(true).await;
+        let refused = store.apply_sync_batch(batch.clone()).await;
+        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
+        let refused = store.reserve(scope, ReservationSlot::EvmNonces, signed()).await;
+        assert!(matches!(refused, Err(StoreError::DiskFull)), "{refused:?}");
+        assert!(store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
+        assert!(store.list_balances(wallet.id).await.unwrap().is_empty());
+        let streams = vec![ScanStream::BitcoinElectrumStatus];
+        assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
+
+        store.set_disk_full(false).await;
+        assert_eq!(store.apply_sync_batch(batch).await.unwrap().txs.len(), 500);
+        store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }
 }

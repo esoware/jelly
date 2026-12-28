@@ -2,10 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, EntryId, MasterKey, MasterKeyStore, Vault, VaultError,
+    remove_leftovers,
     test_util::{FailingKeyStore, MemoryKeyStore, password},
 };
 
@@ -57,6 +59,66 @@ fn an_entry_replaced_with_what_it_holds_leaves_the_file_alone() {
     assert_eq!(fs::read(fixture.path()).expect("read the vault"), written);
     vault.replace(id, blob(BlobContent::MoneroScanState, 0x34, 8)).expect("replace");
     assert_ne!(fs::read(fixture.path()).expect("read the vault"), written);
+}
+
+/// Fails every write to the vault while `work` runs, on every platform.
+fn without_a_writable_file<T>(fixture: &TempVault, work: impl FnOnce() -> T) -> T {
+    let aside = fixture.path().with_extension("aside");
+    fs::rename(fixture.path(), &aside).expect("move the vault aside");
+    fs::create_dir(fixture.path()).expect("take its place");
+    fs::write(fixture.path().join("blocker"), b"").expect("fill the directory");
+    let outcome = work();
+    fs::remove_dir_all(fixture.path()).expect("free its place");
+    fs::rename(&aside, fixture.path()).expect("move the vault back");
+    outcome
+}
+
+#[test]
+fn a_failed_write_leaves_the_open_vault_and_its_password_as_they_were() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.create().expect("create");
+    let seed_id = vault.insert(seed()).expect("insert seed");
+    let key_id = vault.insert(key()).expect("insert key");
+    let new_password = password("a new one");
+
+    without_a_writable_file(&fixture, || {
+        assert!(matches!(vault.insert(key()), Err(VaultError::Io { .. })));
+        let other = blob(BlobContent::SeedEntropy, 0x55, 32);
+        assert!(matches!(vault.replace(seed_id, other), Err(VaultError::Io { .. })));
+        assert!(matches!(vault.remove(key_id), Err(VaultError::Io { .. })));
+        assert!(matches!(
+            vault.change_password(&password(TEST_PASSWORD), &new_password),
+            Err(VaultError::Io { .. })
+        ));
+    });
+
+    assert_eq!(vault.entry_count(), 2);
+    vault.read(seed_id).expect("read seed").with_bytes(|bytes| assert_eq!(bytes, &[0x11; 32]));
+    vault.key_material(key_id).expect("the key is still there");
+    vault.verify_password(&password(TEST_PASSWORD)).expect("the old password verifies");
+    assert!(matches!(vault.verify_password(&new_password), Err(VaultError::WrongPassword)));
+
+    let scan_id = vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert");
+    drop(vault);
+    let reopened = fixture.unlock().expect("the next write reopens under the old password");
+    assert_eq!(reopened.entry_count(), 3);
+    for id in [seed_id, key_id, scan_id] {
+        reopened.read(id).expect("every entry survives");
+    }
+}
+
+#[test]
+fn a_file_deleted_while_the_vault_is_open_is_written_back_whole() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed(), key()]).unwrap();
+    fs::remove_file(fixture.path()).expect("delete the file");
+    vault.insert(blob(BlobContent::SeedPassphrase, 0x33, 8)).expect("insert");
+    drop(vault);
+
+    let reopened = fixture.unlock().expect("unlock");
+    for kind in [BlobKind::SeedEntropy, BlobKind::PrivateKey, BlobKind::SeedPassphrase] {
+        assert_eq!(ids_of_kind(&reopened, kind).len(), 1, "{kind}");
+    }
 }
 
 #[test]
@@ -168,13 +230,14 @@ struct AppearingFileStore {
 }
 
 impl MasterKeyStore for AppearingFileStore {
+    /// The last thing a creation does before it derives keys and writes its file.
     fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        fs::write(&self.path, b"an independently appearing file")
+            .map_err(|source| VaultError::Io { path: self.path.clone(), source })?;
         self.store.get(wallet_id)
     }
 
     fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
-        fs::write(&self.path, b"an independently appearing file")
-            .map_err(|source| VaultError::Io { path: self.path.clone(), source })?;
         self.store.put(wallet_id, key)
     }
 
@@ -184,7 +247,7 @@ impl MasterKeyStore for AppearingFileStore {
 }
 
 #[test]
-fn a_file_that_appears_mid_create_is_kept_and_the_new_master_key_removed() {
+fn a_file_that_appears_mid_create_is_kept_and_no_master_key_stored() {
     let fixture = TempVault::new(WALLET_ID);
     let store = Arc::new(AppearingFileStore {
         store: MemoryKeyStore::new(),
@@ -202,6 +265,48 @@ fn a_file_that_appears_mid_create_is_kept_and_the_new_master_key_removed() {
     ));
     assert_eq!(fs::read(fixture.path()).unwrap(), b"an independently appearing file");
     assert!(!store.store.contains(WALLET_ID));
+}
+
+#[derive(Debug)]
+struct RefusingKeyStore {
+    store: MemoryKeyStore,
+    should_store_anyway: bool,
+}
+
+impl MasterKeyStore for RefusingKeyStore {
+    fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        self.store.get(wallet_id)
+    }
+
+    fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
+        if self.should_store_anyway {
+            self.store.put(wallet_id, key)?;
+        }
+        Err(VaultError::KeychainUnavailable)
+    }
+
+    fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {
+        self.store.delete(wallet_id)
+    }
+}
+
+#[test]
+fn a_create_whose_master_key_was_not_stored_leaves_nothing_behind() {
+    for should_store_anyway in [false, true] {
+        let fixture = TempVault::new(WALLET_ID);
+        let store =
+            Arc::new(RefusingKeyStore { store: MemoryKeyStore::new(), should_store_anyway });
+        let vault = Vault::new(
+            fixture.path(),
+            WALLET_ID,
+            Arc::<RefusingKeyStore>::clone(&store),
+            Argon2Params::MINIMUM,
+        );
+        let refused = vault.create(&password(TEST_PASSWORD), [seed()]);
+        assert!(matches!(refused, Err(VaultError::KeychainUnavailable)), "{refused:?}");
+        assert!(!fixture.path().exists());
+        assert!(store.store.is_empty());
+    }
 }
 
 #[test]
@@ -435,4 +540,39 @@ fn changing_the_password_never_weakens_the_file() {
 
     let reopened = fixture.vault().unlock(&password("a new one")).expect("reopen");
     assert_eq!(reopened.kdf_params(), strong);
+}
+
+#[test]
+fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed()]).expect("create");
+    vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert scan state");
+    drop(vault);
+    let state = fixture.read_state();
+    let directory = fixture.path().parent().expect("the vault is in a directory");
+    let written_at = fs::metadata(fixture.path()).unwrap().modified().unwrap();
+    let minute = Duration::from_secs(60);
+    let leave = |name: &str, bytes: &[u8], at: SystemTime| {
+        let path = directory.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        path
+    };
+    let whole = fixture.read_file();
+    let older = leave(".jelly-older.tmp", &whole, written_at - minute);
+    let newer = leave(".jelly-newer.tmp", &whole, written_at + minute);
+    let cut = leave(".jelly-cut.tmp", &whole[..whole.len() / 2], written_at + minute);
+    let settings = leave(".jelly-settings.tmp", b"{\"etherscanApiKey\":\"key\"}", written_at);
+    let other = leave("notes.tmp", b"mine", written_at - minute);
+
+    let path = fixture.path().to_path_buf();
+    remove_leftovers(directory, |_| path.clone()).unwrap();
+    let left = [&older, &newer, &cut, &settings, &other].map(|path| path.exists());
+    assert_eq!(left, [false, true, false, false, true]);
+    assert_eq!(fixture.read_state(), state, "the state beside the vault is no leftover");
+    fixture.unlock().expect("the vault itself is untouched");
+
+    remove_leftovers(directory, |_| directory.join("missing.vault")).unwrap();
+    assert!(newer.exists(), "without a vault beside it, it's the only copy");
+    remove_leftovers(&directory.join("missing"), |_| path.clone()).unwrap();
 }

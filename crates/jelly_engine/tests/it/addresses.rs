@@ -2,18 +2,32 @@ use std::fs;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText, WalletColor,
+    Amount, AssetId, ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText,
+    WalletColor, test_util::TxRequestBuilder,
 };
 use jelly_engine::{AddressRecord, PassphraseInput, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{sleep, timeout};
 
-use crate::common::{OTHER_PASSWORD, PASSWORD, harness, secret};
+use crate::common::{
+    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, harness, prompt, run_pass, secret,
+    stored,
+};
 
 fn path_of(record: &AddressRecord) -> String {
     let KeySource::Derived { ref path } = record.source else {
         panic!("the address is not a derived one");
     };
     path.as_str().to_owned()
+}
+
+async fn import(harness: &Harness, phrase: &str, passphrase: PassphraseInput) {
+    let (password, phrase) = (secret(PASSWORD), secret(phrase));
+    harness
+        .engine
+        .import_seed_wallet("imported", WalletColor::default(), password, phrase, passphrase)
+        .await
+        .expect("the wallet imports");
 }
 
 #[tokio::test]
@@ -410,9 +424,12 @@ async fn only_a_standalone_key_can_be_deleted() {
 }
 
 #[tokio::test]
-async fn a_row_whose_address_is_not_its_key_is_refused() {
+async fn bug_a_row_whose_address_is_not_its_key_hides_no_other_address() {
     let harness = harness().await;
+    harness.builder.install(&[ChainId::Bitcoin]);
     let created = harness.seed_wallet("tampered").await;
+    test_util::wait_for_pass(&harness.engine, ChainId::Bitcoin, 0).await;
+    let honest = add_synced_address(&harness, ChainId::Bitcoin).await;
     let id = test_util::insert_underived_address(
         &harness.engine,
         created.wallet.id,
@@ -423,11 +440,81 @@ async fn a_row_whose_address_is_not_its_key_is_refused() {
     )
     .await;
 
-    let refused = harness.engine.list_addresses(Some(ChainId::Bitcoin)).await;
+    let engine = &harness.engine;
+    assert_eq!(engine.list_addresses(None).await.unwrap(), vec![honest.clone()]);
+    let mismatched = engine.list_mismatched_addresses().await.unwrap();
+    assert_eq!(mismatched.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
+    run_pass(&harness, ChainId::Bitcoin).await;
+    let watched = harness.builder.state(ChainId::Bitcoin).last_watch_set.lock().clone();
+    assert_eq!(watched.iter().map(|row| row.id).collect::<Vec<_>>(), [honest.id]);
+    let send = TxRequestBuilder::new(
+        id,
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        AssetId::Native(ChainId::Bitcoin),
+        Amount::from_base_units(1),
+    )
+    .build();
+    let refused = engine.prepare_tx(send).await;
     assert!(
         matches!(refused, Err(CoreError::AddressMismatch { address_id }) if address_id == id),
         "{refused:?}"
     );
+
+    engine.lock_wallet().await;
+    engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
+    engine.delete_address(id).await.unwrap();
+    assert!(engine.list_mismatched_addresses().await.unwrap().is_empty());
+    assert_eq!(engine.list_addresses(None).await.unwrap(), [honest]);
+}
+
+/// The first derived row used to be what told a wrong passphrase.
+#[tokio::test]
+async fn bug_a_damaged_row_never_reads_as_a_wrong_passphrase() {
+    for (policy, passphrase) in [
+        ("none", PassphraseInput::None),
+        ("stored", stored("eleven marmots")),
+        ("prompt", prompt("eleven marmots")),
+    ] {
+        let harness = harness().await;
+        let created = harness.seed_wallet_with("damaged", passphrase).await;
+        test_util::insert_underived_address(
+            &harness.engine,
+            created.wallet.id,
+            ChainId::Bitcoin,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            DerivationPath::new("m/86'/0'/0'/0/0"),
+            ScriptKind::P2tr,
+        )
+        .await;
+        harness.engine.lock_wallet().await;
+        let supplied = SecretText::new("eleven marmots".to_owned());
+        let opened =
+            harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), Some(supplied)).await;
+        assert!(opened.is_ok(), "{policy}: {opened:?}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_row_whose_key_is_lost_can_be_deleted_and_hides_no_other_address() {
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keys").await.wallet;
+    let (engine, id) = (&harness.engine, wallet.id);
+    let path = test_util::vault_path(harness.scratch.path(), id);
+    let kept = engine.create_imported_address(ChainId::Solana, None, None).await.unwrap();
+    let before = fs::read(&path).unwrap();
+    let lost = engine.create_imported_address(ChainId::Solana, None, None).await.unwrap();
+    engine.lock_wallet().await;
+    // A power cut can take back the vault's last write and leave the row that followed it.
+    fs::write(&path, before).unwrap();
+
+    engine.unlock_wallet(id, secret(PASSWORD), None).await.unwrap();
+    assert_eq!(engine.list_addresses(Some(ChainId::Solana)).await.unwrap(), vec![kept.clone()]);
+    assert_eq!(engine.list_mismatched_addresses().await.unwrap(), vec![lost.clone()]);
+    engine.delete_key(lost.id, secret(PASSWORD), "DELETE").await.expect_err("there is no key");
+    engine.delete_address(lost.id).await.unwrap();
+    assert!(engine.list_mismatched_addresses().await.unwrap().is_empty());
+    let refused = engine.delete_address(kept.id).await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
 }
 
 #[tokio::test]
@@ -442,16 +529,83 @@ async fn an_address_of_another_wallet_is_not_found() {
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
 }
 
+/// BIP-84's account, wallet-core's `HDWallet.ExtendedKeys` for BIP-44 and BIP-49, and BIP-86's
+/// account in a descriptor, all of the all-abandon phrase.
 #[tokio::test]
-async fn a_derived_address_reports_the_xpub_of_its_account() {
+async fn bug_an_account_key_says_which_addresses_other_wallets_should_watch() {
     let harness = harness().await;
-    harness.seed_wallet("keys").await;
-    let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    import(&harness, TEST_PHRASE, PassphraseInput::None).await;
+    let engine = &harness.engine;
+    for (script, account_key) in [
+        (
+            ScriptKind::P2wpkh,
+            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs",
+        ),
+        (
+            ScriptKind::P2shP2wpkh,
+            "ypub6Ww3ibxVfGzLrAH1PNcjyAWenMTbbAosGNB6VvmSEgytSER9azLDWCxoJwW7Ke7icmizBMXrzBx9979FfaHxHcrArf3zbeJJJUZPf663zsP",
+        ),
+        (
+            ScriptKind::P2pkh,
+            "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj",
+        ),
+        (
+            ScriptKind::P2tr,
+            "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/<0;1>/*)#kjk9q86c",
+        ),
+    ] {
+        let added = engine.add_address(ChainId::Bitcoin, Some(script), None).await.unwrap();
+        let shown = engine.get_xpub_for_address(added.id).await.unwrap();
+        assert_eq!(shown.as_deref(), Some(account_key), "{script:?}");
+    }
 
-    let xpub = harness.engine.get_xpub(&DerivationPath::new("m/84'/0'/0'")).await.unwrap();
-    assert!(xpub.starts_with("xpub"), "{xpub}");
-    let for_address = harness.engine.get_xpub_for_address(added.id).await.unwrap();
-    assert_eq!(for_address.as_deref(), Some(xpub.as_str()));
+    let at_path = engine.get_xpub(&DerivationPath::new("m/84'/0'/0'")).await.unwrap();
+    assert!(at_path.starts_with("xpub"), "a path names no address type: {at_path}");
+}
+
+/// wallet-core's Litecoin, Bitcoin Cash, Zcash, and Bitcoin `DeriveAddress` tests.
+#[tokio::test]
+async fn a_fifteen_word_phrase_gives_the_published_addresses_of_four_chains() {
+    const PHRASE: &str = "ripple scissors kick mammal hire column oak again sun offer wealth \
+                          tomorrow wagon turn fatal";
+    for (passphrase, published) in [
+        (
+            PassphraseInput::Stored { value: SecretText::new("TREZOR".to_owned()) },
+            &[
+                (
+                    ChainId::Litecoin,
+                    "m/84'/2'/0'/0/4",
+                    "ltc1qcgnevr9rp7aazy62m4gen0tfzlssa52axwytt6",
+                ),
+                (
+                    ChainId::Litecoin,
+                    "m/84'/2'/0'/0/11",
+                    "ltc1qy072y8968nzp6mz3j292h8lp72d678fcmms6vl",
+                ),
+                (
+                    ChainId::BitcoinCash,
+                    "m/44'/145'/0'/0/2",
+                    "bitcoincash:qq4cm0hcc4trsj98v425f4ackdq7h92rsy6zzstrgy",
+                ),
+                (ChainId::Zcash, "m/44'/133'/0'/0/5", "t1TWk2mmvESDnE4dmCfT7MQ97ij6ZqLpNVU"),
+            ][..],
+        ),
+        (
+            PassphraseInput::None,
+            &[
+                (ChainId::Bitcoin, "m/84'/0'/0'/0/0", "bc1qpsp72plnsqe6e2dvtsetxtww2cz36ztmfxghpd"),
+                (ChainId::Bitcoin, "m/44'/0'/0'/0/0", "1GVb4mfQrvymPLz7zeZ3LnQ8sFv3NedZXe"),
+            ],
+        ),
+    ] {
+        let harness = harness().await;
+        import(&harness, PHRASE, passphrase).await;
+        for &(chain, path, address) in published {
+            let path = DerivationPath::new(path);
+            let added = harness.engine.add_address_at(chain, &path, None, None).await.unwrap();
+            assert_eq!(added.address, address, "{chain:?} at {path:?}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ mod account;
 mod adapter;
 mod address;
 mod balance;
+mod blocks;
 mod broadcast;
 mod config;
 mod cursor;
@@ -12,6 +13,7 @@ mod daemon;
 mod decoys;
 mod distribution;
 mod entry;
+mod epee;
 mod error;
 mod fee;
 #[cfg(test)]

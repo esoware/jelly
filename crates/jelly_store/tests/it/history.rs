@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use crate::common::{self, group_filter, record};
 
 async fn write(store: &Store, txs: Vec<TxRecord>) -> Result<Vec<TxWrite>, StoreError> {
-    store.apply_sync_batch(SyncBatch { txs, ..SyncBatch::default() }).await
+    Ok(store.apply_sync_batch(SyncBatch { txs, ..SyncBatch::default() }).await?.txs)
 }
 
 fn txids(rows: &[TxRow]) -> Vec<String> {
@@ -614,9 +614,53 @@ async fn a_write_says_whether_the_row_was_already_there() {
     .unwrap();
     assert_eq!(
         again,
-        vec![TxWrite::Updated, TxWrite::Updated, TxWrite::Inserted],
+        vec![TxWrite::Unchanged, TxWrite::Updated, TxWrite::Inserted],
         "another address's share of a known transaction is no news, and a new one is"
     );
+}
+
+#[tokio::test]
+async fn a_record_that_says_nothing_new_leaves_its_row_unchanged() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "repeats").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let eth = AssetId::Native(ChainId::Ethereum);
+    let transfer = TxRecord::builder(
+        eth,
+        owner.id,
+        TxId::new(ChainId::Ethereum, "transfer"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(500),
+    )
+    .counterparty("0xpeer");
+    let one = async |record: TxRecord| write(&harness.store, vec![record]).await.unwrap()[0];
+
+    let fee = Amount::from_base_units(9);
+    let mined = || transfer.clone().confirmed_at(100, Some(1_700_000_000), 100);
+    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Inserted);
+    assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Unchanged);
+    assert_eq!(one(mined().build()).await, TxWrite::Unchanged, "a log carries no fee");
+    let sent = transfer.clone().outcome(TxOutcome::Unknown).build();
+    assert_eq!(one(sent).await, TxWrite::Unchanged, "a late record of the send");
+    let other_fee = Amount::from_base_units(10);
+    assert_eq!(one(mined().fee(other_fee).build()).await, TxWrite::Updated);
+
+    let placeholder = TxId::new(ChainId::Ethereum, "balance-change");
+    let moved = TxRecord::builder(
+        eth,
+        owner.id,
+        placeholder.clone(),
+        TxDirection::Outgoing,
+        Amount::from_base_units(509),
+    )
+    .detection(TxDetection::BalanceDelta)
+    .outcome(TxOutcome::Unknown)
+    .build();
+    assert_eq!(one(moved).await, TxWrite::Inserted);
+    let mut explained = mined().fee(other_fee).build();
+    explained.replaces = Some(placeholder);
+    assert_eq!(one(explained.clone()).await, TxWrite::Updated, "the placeholder went");
+    assert_eq!(one(explained).await, TxWrite::Unchanged);
 }
 
 #[tokio::test]
