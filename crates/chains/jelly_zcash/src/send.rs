@@ -16,8 +16,6 @@ use crate::state::States;
 use crate::watched::Watched;
 use crate::zat::add;
 
-const UNSUPPORTED_DESTINATION: &str =
-    "Enter a Zcash transparent mainnet address. Shielded and unified addresses are not supported.";
 const CHOOSE_SOURCE: &str = "Choose a Zcash source address.";
 
 #[derive(Debug)]
@@ -66,10 +64,7 @@ pub(crate) async fn resolve(
     let Some(change) = sources.first() else {
         return Err(ZcashError::Invalid(CHOOSE_SOURCE));
     };
-    let to = ENTRY
-        .validate_address(&request.to)
-        .map_err(|_| ZcashError::Invalid(UNSUPPORTED_DESTINATION))?
-        .into_value();
+    let to = ENTRY.validate_address(&request.to)?.into_value();
     let tip = client.signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
     let mut coins = Vec::new();

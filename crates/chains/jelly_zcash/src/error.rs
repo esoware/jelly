@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{AddressError, Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
 use jelly_net::NetError;
 
 use crate::config::{CHAIN, DUST_ZAT};
@@ -10,6 +10,8 @@ pub enum ZcashError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error(transparent)]
+    Address(#[from] AddressError),
     #[error("the Zcash endpoint returned inconsistent data")]
     Protocol,
     #[error("insufficient spendable Zcash")]
@@ -58,6 +60,7 @@ impl From<ZcashError> for ChainError {
         match error {
             ZcashError::Net(source) => source.into(),
             error @ (ZcashError::Invalid(_)
+            | ZcashError::Address(_)
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
             | ZcashError::FeeAboveMaximum { .. }

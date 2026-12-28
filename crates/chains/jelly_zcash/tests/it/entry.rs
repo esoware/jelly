@@ -98,12 +98,12 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         (
             "zc8E5gYid86n4bo2Usdq1cpr7PpfoJGzttwBHEEgGhGkLUg7SPPVFNB2AkRFXZ7usfphup5426dt1buMmY3fk\
              YeRrQGLa8y",
-            unsupported,
+            AddressError::Shielded,
         ),
         (
             "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt2\
              7ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf",
-            unsupported,
+            AddressError::Shielded,
         ),
     ] {
         assert_eq!(ENTRY.validate_address(value), Err(refusal), "{value}");
@@ -137,18 +137,17 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
 }
 
 #[test]
-fn an_uppercase_shielded_address_is_refused_as_unsupported_like_its_lowercase_spelling() {
+fn an_uppercase_shielded_address_is_refused_as_shielded_like_its_lowercase_spelling() {
     let sapling = "zs10lpewlejk9lvdnnx4jwf7vssstcag2whqxj8e6s38kdwu6xtsh85d25fhqcrt6fz9wpxvsw0nsl";
-    let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
     assert_eq!(
         ENTRY.validate_address(sapling),
-        Err(unsupported),
+        Err(AddressError::Shielded),
         "the lowercase spelling is refused as shielded"
     );
     let refused = ENTRY.validate_address(&sapling.to_uppercase());
     assert_eq!(
         refused,
-        Err(unsupported),
+        Err(AddressError::Shielded),
         "expected the uppercase spelling bech32 allows to be refused as shielded, like the \
          lowercase one, got {refused:?}"
     );

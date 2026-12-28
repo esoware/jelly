@@ -131,7 +131,7 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
         .map(|destination| destination.0)
         .map_err(|error| match error {
             ConversionError::IncorrectNetwork { .. } => AddressError::WrongNetwork { chain: CHAIN },
-            ConversionError::Unsupported(_) => AddressError::UnsupportedRequest { chain: CHAIN },
+            ConversionError::Unsupported(_) => AddressError::Shielded,
             ConversionError::User(()) => AddressError::Invalid { chain: CHAIN },
         })
 }

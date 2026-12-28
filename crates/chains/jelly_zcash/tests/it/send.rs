@@ -295,14 +295,21 @@ async fn stale_nodes_unknown_upgrades_and_shielded_destinations_fail_closed() {
         "The Zcash endpoint is not synchronized. Try another endpoint.",
     );
     node.state.lock().is_synced = true;
-    for destination in ["u1unified", "zs1shielded", "zcash:?address.1=ignored"] {
+    for (destination, message) in [
+        (
+            "zs10lpewlejk9lvdnnx4jwf7vssstcag2whqxj8e6s38kdwu6xtsh85d25fhqcrt6fz9wpxvsw0nsl",
+            "Jelly sends only to transparent Zcash addresses. Ask the recipient for one that \
+             starts with t1, t3, or tex1.",
+        ),
+        (
+            "zcash:?address.1=ignored",
+            "This Zcash payment request needs something Jelly cannot send. Ask the recipient for \
+             a plain address.",
+        ),
+    ] {
         let mut request = request();
         request.to = destination.to_owned();
-        assert_refused(
-            &adapter.build_tx(&request).await.unwrap_err(),
-            "Enter a Zcash transparent mainnet address. Shielded and unified addresses are not \
-             supported.",
-        );
+        assert_refused(&adapter.build_tx(&request).await.unwrap_err(), message);
     }
 }
 
