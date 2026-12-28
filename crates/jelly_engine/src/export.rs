@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError};
+use jelly_core::{ChainId, CoreError, KeySource};
 use jelly_mnemonic::Mnemonic;
 use jelly_vault::{BlobKind, SecretBlob, VaultPassword};
 use secrecy::SecretString;
@@ -66,6 +66,11 @@ impl WalletEngine {
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
+        // Another wallet hashes a view key from a subaddress's spend key and opens an empty
+        // account. `export_account_seed` covers every subaddress.
+        if matches!(row.source, KeySource::Subaddress { .. }) {
+            return Err(CoreError::Unsupported("a subaddress has no key that restores it"));
+        }
         session.verify_password(password).await?;
         let key = session
             .derive(move |session| {
