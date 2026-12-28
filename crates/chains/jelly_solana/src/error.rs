@@ -65,6 +65,18 @@ pub enum SolanaError {
     AmountTooLarge,
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
+    #[error(
+        "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
+        sol_text(*lamports),
+        sol_text(*minimum)
+    )]
+    LeftoverBelowRent { lamports: u64, minimum: u64 },
+    #[error(
+        "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
+        sol_text(*lamports),
+        sol_text(*minimum)
+    )]
+    NewAccountBelowRent { lamports: u64, minimum: u64 },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
@@ -199,6 +211,8 @@ impl SolanaError {
             | Self::AmountZero
             | Self::AmountTooLarge
             | Self::InsufficientFunds { .. }
+            | Self::LeftoverBelowRent { .. }
+            | Self::NewAccountBelowRent { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
@@ -242,6 +256,8 @@ impl SolanaError {
             | Self::AmountZero
             | Self::AmountTooLarge
             | Self::InsufficientFunds { .. }
+            | Self::LeftoverBelowRent { .. }
+            | Self::NewAccountBelowRent { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
@@ -332,6 +348,8 @@ impl From<SolanaError> for ChainError {
             | SolanaError::PayerNotAWallet
             | SolanaError::AmountZero
             | SolanaError::AmountTooLarge
+            | SolanaError::LeftoverBelowRent { .. }
+            | SolanaError::NewAccountBelowRent { .. }
             | SolanaError::NotAnInteger { .. }
             | SolanaError::Overflow { .. }
             | SolanaError::PriorityFeeAboveMaximum

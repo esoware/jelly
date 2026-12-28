@@ -135,6 +135,7 @@ pub(crate) struct BlockhashInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawAccount {
+    pub(crate) lamports: u64,
     #[serde(deserialize_with = "base58_pubkey")]
     pub(crate) owner: Pubkey,
     /// `None` unless it arrived as valid base64.
@@ -524,20 +525,24 @@ mod tests {
 
     #[test]
     fn an_account_hands_over_its_data_only_when_it_arrived_as_base64() {
-        let account: RawAccount =
-            parse(r#"{"data":["AQID","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let account: RawAccount = parse(
+            r#"{"lamports":1,"data":["AQID","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(account.data, Some(vec![1, 2, 3]));
-        let parsed: RawAccount =
-            parse(r#"{"data":["AQID","jsonParsed"],"owner":"11111111111111111111111111111111"}"#);
+        let parsed: RawAccount = parse(
+            r#"{"lamports":1,"data":["AQID","jsonParsed"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(parsed.data, None, "only base64 is read as bytes");
-        let broken: RawAccount =
-            parse(r#"{"data":["not base64","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let broken: RawAccount = parse(
+            r#"{"lamports":1,"data":["not base64","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(broken.data, None);
-        let escaped: RawAccount =
-            parse(r#"{"data":["\u0041QID","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let escaped: RawAccount = parse(
+            r#"{"lamports":1,"data":["\u0041QID","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(escaped.data, Some(vec![1, 2, 3]));
         serde_json::from_str::<RawAccount>(
-            r#"{"data":["AQID","base58"],"owner":"11111111111111111111111111111111"}"#,
+            r#"{"lamports":1,"data":["AQID","base58"],"owner":"11111111111111111111111111111111"}"#,
         )
         .expect_err("an encoding this build never asks for is no account");
     }
@@ -553,11 +558,14 @@ mod tests {
         )
         .unwrap_err();
 
-        let account: RawAccount =
-            parse(r#"{"data":["","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let account: RawAccount = parse(
+            r#"{"lamports":1,"data":["","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(account.owner, SYSTEM_PROGRAM);
-        serde_json::from_str::<RawAccount>(r#"{"data":["","base64"],"owner":"not an address"}"#)
-            .unwrap_err();
+        serde_json::from_str::<RawAccount>(
+            r#"{"lamports":1,"data":["","base64"],"owner":"not an address"}"#,
+        )
+        .unwrap_err();
     }
 
     #[test]

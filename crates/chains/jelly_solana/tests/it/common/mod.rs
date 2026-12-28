@@ -368,6 +368,17 @@ impl FakeNode {
         self.calls_to(method).iter().map(Call::first).collect()
     }
 
+    /// The account sizes a rent minimum was asked for, in order.
+    pub(crate) fn first_rent_sizes(&self) -> Vec<u64> {
+        let calls = self.calls_to(Method::GetMinimumBalanceForRentExemption);
+        let size = |call: &Call| {
+            let params: Value =
+                serde_json::from_str(&call.params).expect("rpc parameters are json");
+            params[0].as_u64().expect("an account size")
+        };
+        calls.iter().map(size).collect()
+    }
+
     pub(crate) fn count(&self, method: Method) -> usize {
         self.calls_to(method).len()
     }
@@ -661,16 +672,6 @@ pub(crate) const fn is_token_2022(token: TokenId) -> bool {
     matches!(token, TokenId::PumpSpl | TokenId::UsdgSpl | TokenId::PyusdSpl | TokenId::PaxgSpl)
 }
 
-pub(crate) const fn account_bytes(token: TokenId) -> u64 {
-    if matches!(token, TokenId::PumpSpl) {
-        175
-    } else if is_token_2022(token) {
-        187
-    } else {
-        165
-    }
-}
-
 pub(crate) fn watched(id: i64, address: &str) -> WatchedAddress {
     WatchedAddressBuilder::new(id, ChainId::Solana, address).build()
 }
@@ -715,9 +716,13 @@ pub(crate) fn contextual(value: &Value) -> Value {
 }
 
 pub(crate) fn system_account() -> Value {
+    wallet_account(BALANCE_LAMPORTS)
+}
+
+pub(crate) fn wallet_account(lamports: u64) -> Value {
     contextual(&json!({
         "owner": SYSTEM_PROGRAM,
-        "lamports": BALANCE_LAMPORTS,
+        "lamports": lamports,
         "data": ["", "base64"],
     }))
 }
@@ -789,19 +794,15 @@ pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_c
         let mint = recorded_mint(token.coin().as_str());
         node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&mint));
     }
-    // Mainnet charges 6,960 lamports a byte, counting 128 bytes of account overhead.
-    let rent_lamports = (account_bytes(token) + 128) * 6_960;
-    node.at(
-        Method::GetMinimumBalanceForRentExemption,
-        &account_bytes(token).to_string(),
-        Answer::ok(&json!(rent_lamports)),
-    );
 }
 
 pub(crate) fn recorded_mint(name: &str) -> Value {
     let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))
         .expect("the recorded mints are json");
-    contextual(recorded.get(name).expect("a recorded mint"))
+    let mut mint = recorded.get(name).expect("a recorded mint").clone();
+    // The recordings leave the balance out.
+    mint["lamports"] = json!(1);
+    contextual(&mint)
 }
 
 pub(crate) fn statuses(rows: &[Option<(u64, &str, bool)>]) -> Value {

@@ -9,7 +9,7 @@ use serde_json::json;
 use crate::common::{
     self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, detail, missing_account, native,
     request, send_max, sent, signed, statuses, stock_usdc, system_account, token_account_address,
-    token_program_account, usdc, warns, watched,
+    token_program_account, usdc, wallet_account, warns, watched,
 };
 
 /// 450 simulated units plus the 20% margin.
@@ -182,12 +182,47 @@ mod native_transfers {
     }
 
     #[tokio::test]
+    async fn bug_a_taken_over_account_is_refused_after_another_send_was_measured() {
+        let harness = Harness::priced().await;
+        let payment = request(PEER, native(), 2_000_000);
+        harness.adapter.build_tx(&payment).await.unwrap();
+        let refused = json!({ "err": "InvalidAccountForFee", "unitsConsumed": 0, "logs": [] });
+        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::contextual(&refused)));
+
+        let mut taken = system_account();
+        taken["value"]["owner"] = json!(common::DERIVED);
+        let mut holding_data = system_account();
+        holding_data["value"]["data"] = json!([BASE64.encode([1; 80]), "base64"]);
+        for account in [taken, holding_data] {
+            harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&account));
+            for outcome in [
+                harness.adapter.build_tx(&payment).await.map(|_| ()),
+                harness.adapter.quote_fee(&payment).await.map(|_| ()),
+            ] {
+                let Err(ChainError::InvalidInput { detail, .. }) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                assert!(detail.contains("belongs to a program"), "{detail}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_wallet_holds_nothing_to_send() {
+        let harness = Harness::priced().await;
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&missing_account()));
+        let error = harness.adapter.build_tx(&request(PEER, native(), 1)).await.unwrap_err();
+        let ChainError::InsufficientFunds { available, .. } = error else { panic!("{error}") };
+        assert_eq!(available, Amount::ZERO);
+    }
+
+    #[tokio::test]
     async fn bug_a_send_the_balance_already_shows_is_not_taken_from_it_again() {
         const PAID: u64 = 3_000_000_000;
         const LEFT: u64 = common::BALANCE_LAMPORTS - PAID - 10_000;
         let harness = Harness::priced().await;
         sent(&harness, &request(PEER, native(), PAID)).await;
-        harness.node.always(Method::GetBalance, Answer::ok(&common::contextual(&json!(LEFT))));
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&wallet_account(LEFT)));
         let next = request(PEER, native(), LEFT / 2);
         let landed_at = |slot, level| Answer::ok(&statuses(&[Some((slot, level, false))]));
 
@@ -273,18 +308,70 @@ mod native_transfers {
 mod rent_and_warnings {
     use super::*;
 
+    /// What the review says about a transfer, or why there is none.
+    async fn verdict(harness: &Harness, amount: u64) -> Result<Option<String>, String> {
+        match harness.adapter.build_tx(&request(PEER, native(), amount)).await {
+            Ok(unsigned) => Ok(unsigned
+                .preview
+                .warnings
+                .into_iter()
+                .find(|warning| warning.kind == TxWarningKind::RentExemption)
+                .map(|warning| warning.message)),
+            Err(ChainError::InvalidInput { detail, .. }) => Err(detail),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[tokio::test]
-    async fn a_recipient_that_does_not_exist_yet_is_warned_about_below_the_minimum() {
+    async fn bug_a_transfer_below_the_rent_minimum_is_refused_unless_the_minimum_is_a_guess() {
+        const LEFTOVER: u64 = common::BALANCE_LAMPORTS - common::BASE_FEE_LAMPORTS - 162 - 200;
+        let new_account = "The recipient needs a new account. The network will reject 0.000001 SOL \
+                           because it is below the 0.00089088 SOL rent minimum.";
+        let leftover = "This leaves 0.0000002 SOL, below the 0.00089088 SOL rent minimum. The \
+                        network will reject this transfer.";
+        for (amount, has_recipient, text) in
+            [(1_000, false, new_account), (LEFTOVER, true, leftover)]
+        {
+            let harness = Harness::priced().await;
+            if !has_recipient {
+                harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
+            }
+            assert_eq!(verdict(&harness, amount).await, Err(text.to_owned()));
+
+            let unread = Harness::priced().await;
+            if !has_recipient {
+                unread.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
+            }
+            unread.node.always(Method::GetMinimumBalanceForRentExemption, Answer::Unreachable);
+            assert_eq!(verdict(&unread, amount).await, Ok(Some(text.to_owned())));
+        }
+    }
+
+    /// Agave's `transition_allowed` lets an account from before the minimum was enforced spend down.
+    #[tokio::test]
+    async fn an_account_below_the_rent_minimum_already_can_still_spend() {
+        let harness = Harness::priced().await;
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&wallet_account(500_000)));
+        assert_eq!(verdict(&harness, 100_000).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn bug_the_newest_rent_figure_counts_and_the_last_one_stands_in_for_a_failed_read() {
         let harness = Harness::priced().await;
         harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        let warning = unsigned
-            .preview
-            .warnings
-            .iter()
-            .find(|warning| warning.kind == TxWarningKind::RentExemption)
-            .expect("a rent warning");
-        assert!(warning.message.contains("network will reject"), "{}", warning.message);
+        assert!(verdict(&harness, 700_000).await.is_err());
+        let lowered = Answer::ok(&json!(650_240));
+        harness.node.always(Method::GetMinimumBalanceForRentExemption, lowered);
+        assert_eq!(verdict(&harness, 700_000).await, Ok(None));
+        harness.node.always(Method::GetMinimumBalanceForRentExemption, Answer::Unreachable);
+        assert_eq!(verdict(&harness, 700_000).await, Ok(None));
+        assert!(verdict(&harness, 600_000).await.is_err());
+
+        stock_usdc(&harness.node, 50_000_000, true);
+        let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
+        let rent = (128 + 165) * 5_080;
+        assert_eq!(unsigned.preview.rent, Some(Amount::from_base_units(rent)));
+        assert_eq!(harness.node.first_rent_sizes(), [0; 5], "one figure covers every size");
     }
 
     #[tokio::test]
@@ -314,27 +401,6 @@ mod rent_and_warnings {
         let unsigned =
             harness.adapter.build_tx(&request(common::DERIVED, native(), 2_000_000)).await.unwrap();
         assert!(warns(&unsigned.preview.warnings, TxWarningKind::AmbiguousAddress));
-    }
-
-    #[tokio::test]
-    async fn a_leftover_below_the_minimum_is_warned_about() {
-        let harness = Harness::priced().await;
-        let unsigned = harness
-            .adapter
-            .build_tx(&request(
-                PEER,
-                native(),
-                common::BALANCE_LAMPORTS - common::BASE_FEE_LAMPORTS - 200,
-            ))
-            .await
-            .unwrap();
-        let warning = unsigned
-            .preview
-            .warnings
-            .iter()
-            .find(|warning| warning.kind == TxWarningKind::RentExemption)
-            .expect("a rent warning");
-        assert!(warning.message.contains("rent minimum"), "{}", warning.message);
     }
 
     #[tokio::test]
@@ -502,11 +568,7 @@ mod token_transfers {
     async fn usdg_requires_sol_for_the_larger_account_even_when_sending_all_tokens() {
         let harness = Harness::priced().await;
         common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, true);
-        harness.node.at(
-            Method::GetBalance,
-            OWNER,
-            Answer::ok(&common::contextual(&serde_json::json!(2_100_000))),
-        );
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&wallet_account(2_100_000)));
         let error = harness
             .adapter
             .build_tx(&send_max(PEER, AssetId::Token(TokenId::UsdgSpl.into())))
@@ -769,6 +831,7 @@ mod token_transfers {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, true);
         let program = common::contextual(&serde_json::json!({
+            "lamports": 1,
             "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
             "data": ["AgAAACfxkLHTr5i4znFMROjK3/n4/EXLjl+sQgLv+BENl903", "base64"],
         }));
@@ -786,6 +849,7 @@ mod token_transfers {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, true);
         let mint = common::contextual(&serde_json::json!({
+            "lamports": 1,
             "owner": common::TOKEN_PROGRAM,
             "data": [BASE64.encode([0u8; 82]), "base64"],
         }));

@@ -8,6 +8,7 @@ use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
+use solana_system_interface::program::ID as SYSTEM_PROGRAM;
 use solana_transaction::versioned::VersionedTransaction;
 
 use crate::broadcast::{Attempt, BroadcastReply};
@@ -104,8 +105,8 @@ pub(crate) struct BuildReads {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OptionalReads {
-    pub(crate) account_rent_lamports: Option<u64>,
-    pub(crate) token_account_rent_lamports: Option<u64>,
+    /// The minimum for an account without data.
+    pub(crate) rent_lamports: Option<u64>,
     pub(crate) fee_samples: Vec<PrioritizationFee>,
 }
 
@@ -211,10 +212,9 @@ impl SolanaClient {
         block_height: u64,
         sends: &[Tracked],
     ) -> Result<BuildReads, SolanaError> {
-        let query = CommitmentQuery::at(READ_COMMITMENT);
         let mut calls = vec![
             RpcCall::blockhash(READ_COMMITMENT, block_height),
-            RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query)),
+            account_call(&route.payer),
             account_call(&route.recipient),
         ];
         if let Leg::Token { token, source, destination } = route.leg {
@@ -251,8 +251,10 @@ impl SolanaClient {
                 })
                 .fold(balance, |left, (send, _)| left.saturating_sub(send.spends(asset)))
         };
-        let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
-        let available_lamports = available(lamports.value, NATIVE, lamports.context.slot);
+        let payer: Contextual<Option<RawAccount>> =
+            answered.decode_at(1, Method::GetAccountInfo)?;
+        let lamports = payer_lamports(payer.value.as_ref())?;
+        let available_lamports = available(lamports, NATIVE, payer.context.slot);
         let recipient = account_at(&answered, 2)?;
         let (spendable, destination) = match route.leg {
             Leg::Native => (available_lamports, None),
@@ -277,7 +279,7 @@ impl SolanaClient {
         };
         Ok(BuildReads {
             blockhash: blockhash.value,
-            lamports: lamports.value,
+            lamports,
             available: Balances { lamports: available_lamports, spendable },
             recipient_program: recipient.map(|account| account.owner),
             destination,
@@ -287,19 +289,10 @@ impl SolanaClient {
     /// A failure here only degrades the estimate. Fee samples are read even for a custom fee,
     /// because a quote prices every level.
     pub(crate) async fn optional_reads(&self, route: &Route) -> OptionalReads {
-        let token_account_bytes = match route.leg {
-            Leg::Native => None,
-            Leg::Token { token, .. } => Some(token.account_bytes()),
-        };
-        let sizes: Vec<u64> = iter::once(0).chain(token_account_bytes).collect();
-        let fee_call =
-            RpcCall::new(Method::GetRecentPrioritizationFees, &(route.writable_accounts(),));
-        let calls: Vec<RpcCall> = sizes
-            .iter()
-            .map(|bytes| RpcCall::new(Method::GetMinimumBalanceForRentExemption, &(bytes,)))
-            .chain(iter::once(fee_call))
-            .collect();
-
+        let calls = [
+            RpcCall::new(Method::GetMinimumBalanceForRentExemption, &(0,)),
+            RpcCall::new(Method::GetRecentPrioritizationFees, &(route.writable_accounts(),)),
+        ];
         let answered = match self.node.batch(&calls).await {
             Ok(answered) => answered,
             Err(error) => {
@@ -312,16 +305,11 @@ impl SolanaClient {
                 return OptionalReads::default();
             }
         };
-        let rent_at = |index: usize| {
-            answered.decode_at::<u64>(index, Method::GetMinimumBalanceForRentExemption).ok()
-        };
-        let fee_samples = answered
-            .decode_at::<Vec<PrioritizationFee>>(sizes.len(), Method::GetRecentPrioritizationFees)
-            .unwrap_or_default();
         OptionalReads {
-            account_rent_lamports: rent_at(0),
-            token_account_rent_lamports: token_account_bytes.and_then(|_| rent_at(1)),
-            fee_samples,
+            rent_lamports: answered.decode_at(0, Method::GetMinimumBalanceForRentExemption).ok(),
+            fee_samples: answered
+                .decode_at(1, Method::GetRecentPrioritizationFees)
+                .unwrap_or_default(),
         }
     }
 
@@ -344,11 +332,7 @@ impl SolanaClient {
         );
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
-        if let Some(failure) = result.value.err {
-            // Only for a fee payer the system program doesn't own, which no signature can change.
-            if failure.name() == "InvalidAccountForFee" {
-                return Err(SolanaError::PayerNotAWallet);
-            }
+        if result.value.err.is_some() {
             return Ok(None);
         }
         Ok(result.value.units_consumed.filter(|units| *units > 0))
@@ -524,6 +508,17 @@ fn statuses_call(signatures: &[&str], min_context_slot: Option<u64>) -> RpcCall 
 
 fn first_block_call() -> RpcCall {
     RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0])
+}
+
+/// The network takes a fee only from an account the system program owns, and moves SOL only out of
+/// one without data. A phishing site can have the owner sign either away.
+fn payer_lamports(account: Option<&RawAccount>) -> Result<u64, SolanaError> {
+    let Some(account) = account else { return Ok(0) };
+    let has_data = account.data.as_ref().is_some_and(|data| !data.is_empty());
+    if account.owner != SYSTEM_PROGRAM || has_data {
+        return Err(SolanaError::PayerNotAWallet);
+    }
+    Ok(account.lamports)
 }
 
 fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, SolanaError> {

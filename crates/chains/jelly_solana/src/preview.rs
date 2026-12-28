@@ -178,34 +178,14 @@ fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
 
 fn rent_warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let is_native = matches!(plan.route.leg, Leg::Native);
-    if plan.should_send_max && is_native {
+    if plan.should_send_max && matches!(plan.route.leg, Leg::Native) {
         warnings.push(TxWarning::new(
             TxWarningKind::RentExemption,
             "This empties the account. Solana may remove it, but you can fund the same address again.",
         ));
-    } else if remainder > 0 && remainder < plan.account_rent.lamports() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
-                sol_text(remainder),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
     }
-    if is_native
-        && !plan.route.has_destination_account
-        && plan.amount < plan.account_rent.lamports()
-    {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
-                sol_text(plan.amount),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
+    if let Some(shortfall) = plan.rent_shortfall(remainder) {
+        warnings.push(TxWarning::new(TxWarningKind::RentExemption, shortfall.to_string()));
     }
     warnings
 }

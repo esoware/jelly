@@ -492,9 +492,11 @@ mod tests {
     }
 
     fn recorded_mint(name: &str) -> RawAccount {
-        let recorded: Value =
+        let mut recorded: Value =
             serde_json::from_str(include_str!("../tests/fixtures/mints.json")).unwrap();
-        serde_json::from_value(recorded[name].clone()).unwrap()
+        // The recordings leave the balance out.
+        recorded[name]["lamports"] = 1.into();
+        serde_json::from_value(recorded[name].take()).unwrap()
     }
 
     fn mint_data(account: &mut RawAccount) -> &mut Vec<u8> {
@@ -616,7 +618,7 @@ mod tests {
     #[test]
     fn an_associated_address_is_nothing_lamports_or_this_tokens_account() {
         assert_eq!(usdc().associated(None).unwrap(), None);
-        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().associated(Some(&funded)).unwrap(), None, "lamports are no account");
         let held = token_account(&usdc(), &PEER, 3, TokenState::default());
         assert_eq!(usdc().associated(Some(&held)).unwrap().map(|held| held.amount), Some(3));
@@ -636,7 +638,7 @@ mod tests {
 
     #[test]
     fn an_associated_address_holding_only_lamports_holds_no_tokens() {
-        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().balance_of(&OWNER, Some(&funded)).expect("a balance"), None);
     }
 
@@ -707,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_program_address_is_refused() {
-        let vault = RawAccount { owner: Pubkey::new_unique(), data: Some(Vec::new()) };
+        let vault = RawAccount { lamports: 1, owner: Pubkey::new_unique(), data: Some(Vec::new()) };
         for account in [None, Some(&vault)] {
             let refused = credited(OFF_CURVE, account, None).expect_err("a program address");
             assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
@@ -738,7 +740,7 @@ mod tests {
 
     #[test]
     fn only_a_mint_jelly_can_send_has_facts() {
-        let wallet = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let wallet = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         let holding = token_account(&usdc(), &PEER, 7, TokenState::default());
         for no_mint in [&wallet, &holding] {
             assert_eq!(facts(no_mint, None).unwrap(), None);

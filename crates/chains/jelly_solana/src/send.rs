@@ -89,10 +89,11 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let account_rent = inputs.rent.quote(0, optional.account_rent_lamports);
-    let token_account_rent = token.filter(|_| route.is_account_creation()).map(|token| {
-        inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
-    });
+    let rent = inputs.rent.newest(optional.rent_lamports);
+    let account_rent = rent.minimum(0);
+    let token_account_rent = token
+        .filter(|_| route.is_account_creation())
+        .map(|token| rent.minimum(token.account_bytes()));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
     let units = compute_units(inputs, &route, probe).await?;
@@ -190,7 +191,6 @@ async fn compute_units(
             );
             Ok(compiled)
         }
-        Err(refused @ SolanaError::PayerNotAWallet) => Err(refused),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -285,6 +285,19 @@ impl Plan {
         Ok(total)
     }
 
+    /// Why the network would refuse what the transfer leaves in either account.
+    pub(crate) fn rent_shortfall(&self, remainder: u64) -> Option<SolanaError> {
+        let minimum = self.account_rent.lamports();
+        // One that is below it already may go on to spend.
+        if remainder > 0 && remainder < minimum && self.lamports >= minimum {
+            return Some(SolanaError::LeftoverBelowRent { lamports: remainder, minimum });
+        }
+        let is_new_account =
+            matches!(self.route.leg, Leg::Native) && !self.route.has_destination_account;
+        (is_new_account && self.amount < minimum)
+            .then_some(SolanaError::NewAccountBelowRent { lamports: self.amount, minimum })
+    }
+
     /// The same payment at the same fee, in other bytes.
     fn vary(&mut self) -> Result<(), SolanaError> {
         let priority_fee = self.priority_fee()?;
@@ -326,11 +339,17 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         }
     }
     let needed = plan.lamports_out()?;
-    plan.available.lamports.checked_sub(needed).ok_or_else(|| SolanaError::InsufficientFunds {
-        asset: NATIVE,
-        needed: Amount::from(needed),
-        available: Amount::from(plan.available.lamports),
-    })
+    let remainder = plan.available.lamports.checked_sub(needed).ok_or_else(|| {
+        SolanaError::InsufficientFunds {
+            asset: NATIVE,
+            needed: Amount::from(needed),
+            available: Amount::from(plan.available.lamports),
+        }
+    })?;
+    match plan.rent_shortfall(remainder) {
+        Some(refusal) if !plan.account_rent.is_ceiling() => Err(refusal),
+        _ => Ok(remainder),
+    }
 }
 
 pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {

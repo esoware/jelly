@@ -27,7 +27,7 @@ pub(crate) fn token_account(
     state: TokenState,
 ) -> RawAccount {
     let data = token_account_data(&token.program(), &token.mint(), owner, amount, state);
-    RawAccount { owner: token.program(), data: Some(data) }
+    RawAccount { lamports: 2_039_280, owner: token.program(), data: Some(data) }
 }
 
 pub(crate) fn usdc() -> SolanaToken {
