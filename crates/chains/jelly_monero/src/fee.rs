@@ -14,8 +14,12 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
-/// Must stay at or above the elevated tier, or an honest node's quote is refused.
+/// For a rate the user enters.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
+
+/// Per unit of weight, as wallet2 bounds the first three tiers. Its `MAX_2021_FEES_PER_BYTE` is the
+/// most each can cost under the fee rules of 2021.
+pub(crate) const TIER_CEILINGS_PICONERO: [u64; 3] = [1_200_000, 4_700_000, 19_000_000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chosen {

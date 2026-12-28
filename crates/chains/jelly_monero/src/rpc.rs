@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 use crate::broadcast::{BroadcastRefusal, BroadcastReply};
 use crate::error::MoneroError;
-use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT};
+use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT, TIER_CEILINGS_PICONERO};
 
 /// A daemon that omits `quantization_mask` quantizes by one.
 #[derive(Debug, Deserialize)]
@@ -37,12 +37,12 @@ impl FeeEstimateAnswer {
         }
         let ladder = FeeLadder::new(per_weight, self.quantization_mask)
             .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
-        for rate in ladder.rates() {
-            if rate.per_weight() > MAX_PICONERO_PER_WEIGHT {
+        for (rate, ceiling) in ladder.rates().iter().zip(TIER_CEILINGS_PICONERO) {
+            if rate.per_weight() > ceiling {
                 return Err(MoneroError::FeeCeiling {
                     endpoint: endpoint.clone(),
                     piconero_per_weight: rate.per_weight(),
-                    ceiling_piconero_per_weight: MAX_PICONERO_PER_WEIGHT,
+                    ceiling_piconero_per_weight: ceiling,
                 });
             }
         }
@@ -225,6 +225,26 @@ mod tests {
         }
         let rate = FeeRate::new(890, 10_000).expect("a rate");
         assert_eq!(estimate_fee(rate, 1).base_units(), 1_370_000);
+    }
+
+    #[test]
+    fn bug_each_tier_has_a_ceiling_of_its_own() {
+        // wallet2's `MAX_2021_FEES_PER_BYTE`.
+        let maxima = [1_200_000, 4_700_000, 19_000_000];
+        let quoted = |fees: [u64; 3]| {
+            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
+            estimate(&body.to_string()).ladder(&endpoint())
+        };
+        assert_eq!(quoted(maxima).expect("a ladder").rates().map(|rate| rate.per_weight()), maxima);
+        for tier in 0..3 {
+            let mut fees = maxima;
+            fees[tier] += 1;
+            let refused = quoted(fees);
+            assert!(
+                matches!(refused, Err(MoneroError::FeeCeiling { .. })),
+                "expected {fees:?} to be refused for its tier {tier}, got {refused:?}"
+            );
+        }
     }
 
     #[test]
