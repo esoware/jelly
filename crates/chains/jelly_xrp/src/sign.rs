@@ -91,6 +91,7 @@ mod tests {
         test_util::{assert_refused, key_material_of},
     };
     use serde::Deserialize;
+    use serde_json::Value;
 
     use super::*;
 
@@ -152,6 +153,33 @@ mod tests {
             assert_eq!(hex::encode_upper(signed.raw.as_bytes()), vector.blob);
             assert_eq!(signed.txid.value(), vector.hash);
         }
+    }
+
+    #[test]
+    fn a_payment_the_ledger_applied_serializes_to_its_own_hash() {
+        let row: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/payment_creating_account.json"))
+                .unwrap();
+        let applied = &row["tx"];
+        let text = |field: &str| applied[field].as_str().unwrap().to_owned();
+        let number = |field: &str| u32::try_from(applied[field].as_u64().unwrap()).unwrap();
+        let payment = Payment {
+            kind: SendKind::Payment,
+            from: text("Account"),
+            to: text("Destination"),
+            destination_tag: None,
+            amount_drops: text("Amount").parse().unwrap(),
+            fee_drops: text("Fee").parse().unwrap(),
+            sequence: number("Sequence"),
+            first_ledger: number("ledger_index"),
+            last_ledger: number("LastLedgerSequence"),
+            reserve_drops: 0,
+            base_reserve_drops: 1,
+            is_activation: true,
+        };
+        let pubkey = hex::decode(text("SigningPubKey")).unwrap().try_into().unwrap();
+        let signature = hex::decode(text("TxnSignature")).unwrap();
+        assert_eq!(txid(&serialize(&payment, &pubkey, Some(&signature))), text("hash"));
     }
 
     #[test]

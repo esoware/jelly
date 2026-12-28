@@ -19,26 +19,81 @@ struct Derived {
     address: String,
 }
 
-fn vectors() -> Vectors {
+fn vectors() -> Vec<Vectors> {
     serde_json::from_str(include_str!("../vectors/addresses.json")).expect("the vectors parse")
 }
 
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
-    let suite = vectors();
-    let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
-    for row in &suite.derived {
-        let material =
-            seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
-        assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
-        assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
+    for suite in vectors() {
+        let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
+        for row in &suite.derived {
+            let material =
+                seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
+            assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
+            assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
+        }
+        assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
     }
-    assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
+}
+
+#[derive(Deserialize)]
+struct XAddresses {
+    published: Vec<XAddress>,
+    malformed: Malformed,
+}
+
+#[derive(Deserialize)]
+struct XAddress {
+    classic: String,
+    tag: Option<u32>,
+    mainnet: String,
+    testnet: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Malformed {
+    hidden_tag: String,
+    tag_of_64_bits: String,
+    prefix: String,
+    checksum: String,
+}
+
+#[test]
+fn x_addresses_carry_the_account_and_tag_other_wallets_read_in_them() {
+    let XAddresses { published, malformed } =
+        serde_json::from_str(include_str!("../vectors/x_addresses.json")).unwrap();
+    assert_eq!(published.len(), 25);
+    for row in &published {
+        let request = match row.tag {
+            Some(tag) => format!("xrpl:{}?dt={tag}", row.classic),
+            None => row.classic.clone(),
+        };
+        let canonical = if row.tag.is_some() { &row.mainnet } else { &row.classic };
+        for spelling in [&request, &row.mainnet] {
+            let address = ENTRY.validate_address(spelling).unwrap();
+            assert_eq!(address.value(), canonical, "{spelling}");
+        }
+        if let Some(testnet) = &row.testnet {
+            let wrong_network = AddressError::WrongNetwork { chain: ChainId::Xrp };
+            assert_eq!(ENTRY.validate_address(testnet), Err(wrong_network), "{testnet}");
+        }
+    }
+    let invalid = AddressError::Invalid { chain: ChainId::Xrp };
+    let checksum = AddressError::Checksum { chain: ChainId::Xrp };
+    for (value, refusal) in [
+        (malformed.hidden_tag, invalid),
+        (malformed.tag_of_64_bits, invalid),
+        (malformed.prefix, invalid),
+        (malformed.checksum, checksum),
+    ] {
+        assert_eq!(ENTRY.validate_address(&value), Err(refusal), "{value}");
+    }
 }
 
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
-    for row in vectors().derived {
+    for row in vectors().into_iter().flat_map(|suite| suite.derived) {
         for input in [row.secret.clone(), format!(" 0x{} ", row.secret.to_uppercase())] {
             assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
             let imported = ENTRY.import_key(&input, None).unwrap();
