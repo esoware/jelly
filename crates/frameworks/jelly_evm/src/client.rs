@@ -3,7 +3,7 @@ use std::sync::Arc;
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::sol_types::SolCall;
-use jelly_core::{FailureKind, TokenFacts};
+use jelly_core::{EndpointLabel, FailureKind, TokenFacts};
 use jelly_net::NetError;
 
 use crate::abi::IGasPriceOracle::getL1FeeUpperBoundCall;
@@ -202,6 +202,25 @@ impl EvmClient {
                 Ok(head.map(|head| head.timestamp))
             })
             .collect()
+    }
+
+    /// The code at each address as of the block `at`, or of the newest one, and who said so.
+    /// Another endpoint than `but` where there is one that may be asked.
+    pub(crate) async fn codes(
+        &self,
+        owners: &[Address],
+        at: Option<u64>,
+        but: Option<&EndpointLabel>,
+    ) -> Result<(Vec<Bytes>, EndpointLabel), EvmError> {
+        let mut calls = vec![RpcCall::height(at.unwrap_or_default()).but(but)];
+        calls.extend(
+            owners.iter().map(|owner| RpcCall::new(Method::GetCode, &(owner, block_of(at)))),
+        );
+        let answered = self.node.batch(&calls).await?;
+        let codes = (1..=owners.len())
+            .map(|index| answered.decode_at(index, Method::GetCode))
+            .collect::<Result<_, _>>()?;
+        Ok((codes, answered.endpoint().clone()))
     }
 
     /// For a transaction in an old block, whose receipt one node can have pruned and another not.
