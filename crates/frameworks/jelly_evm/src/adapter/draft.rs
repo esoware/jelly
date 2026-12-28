@@ -71,6 +71,9 @@ impl EvmAdapter {
         let from = self.sender(draft.from_address_id)?;
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = draft.token;
+        if token.is_some_and(|token| token.address() == to) && overrides.calldata.is_none() {
+            return Err(EvmError::OwnContract);
+        }
 
         let (read, market) = self.preflight(from, draft).await?;
 

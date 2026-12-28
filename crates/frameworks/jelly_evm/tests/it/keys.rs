@@ -155,6 +155,21 @@ fn the_invalid_address_vectors_are_refused_on_every_network() {
     }
 }
 
+/// Explorers name the zero address as the sender of every minted token, so it gets copied.
+#[test]
+fn bug_the_zero_address_is_no_recipient_and_the_burn_address_is_one() {
+    let zero = format!("0x{}", "0".repeat(40));
+    let burn = "0x000000000000000000000000000000000000dEaD";
+    for entry in ENTRIES {
+        let chain = entry.spec().chain;
+        for recipient in [zero.clone(), "0".repeat(40), format!("ethereum:{zero}")] {
+            let refused = Err(AddressError::Invalid { chain });
+            assert_eq!(entry.validate_address(&recipient), refused, "{chain}: {recipient}");
+        }
+        assert_eq!(entry.validate_address(burn).unwrap().value(), burn, "{chain}");
+    }
+}
+
 #[test]
 fn valid_addresses_canonicalise_to_themselves_whatever_surrounds_them() {
     for entry in ENTRIES {

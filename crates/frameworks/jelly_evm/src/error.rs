@@ -49,6 +49,10 @@ pub enum EvmError {
     /// The codec's refusal never quotes its input.
     #[error("Enter a valid EVM address. {0}")]
     InvalidAddress(AddressError),
+    #[error(
+        "This address is the token's own contract, and tokens sent to it would be lost. Paste the recipient's address instead."
+    )]
+    OwnContract,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
@@ -199,6 +203,7 @@ impl EvmError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::InvalidAddress(_)
+            | Self::OwnContract
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
@@ -255,6 +260,7 @@ impl From<EvmError> for ChainError {
 
             error @ (EvmError::NotWatched { .. }
             | EvmError::NotOneSource
+            | EvmError::OwnContract
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }

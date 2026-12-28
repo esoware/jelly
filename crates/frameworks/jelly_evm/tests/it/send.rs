@@ -371,6 +371,27 @@ async fn the_hazards_a_build_can_see_become_typed_warnings() {
 }
 
 #[tokio::test]
+async fn bug_a_token_cannot_be_sent_to_its_own_contract() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    ready(&harness, 0, 5 * ETH, Some(10_000_000));
+    let own = pinned(USDT, usdt(), 1_000_000, 30 * GWEI, GWEI, 65_000);
+    for refused in
+        [build(&harness, &own).await.map(drop), harness.adapter.quote_fee(&own).await.map(drop)]
+    {
+        assert!(
+            matches!(refused, Err(ChainError::InvalidInput { detail: ref text, .. })
+                if text.contains("contract")),
+            "USDT's contract takes it and nobody can get it back: {refused:?}"
+        );
+    }
+
+    let another = pinned(USDC, usdt(), 1_000_000, 30 * GWEI, GWEI, 65_000);
+    let warnings = build(&harness, &another).await.unwrap().preview.warnings;
+    assert!(warnings.iter().any(|warning| warning.message.contains("unrecoverable")));
+}
+
+#[tokio::test]
 async fn a_calldata_override_replaces_the_transfer_and_says_so() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
