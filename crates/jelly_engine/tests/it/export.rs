@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError, ScriptKind};
+use jelly_core::{ChainId, CoreError, ScriptKind, TxId};
 use jelly_engine::PassphraseInput;
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, prompt, secret, stored};
@@ -138,4 +138,32 @@ async fn only_monero_has_a_view_key_to_export() {
 
 fn is_hex(value: &str) -> bool {
     value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_of_a_payment_is_exported_only_with_the_password() {
+    const KEY: &str = "5e5e5e";
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    harness.seed_wallet("payments").await;
+    let sent = TxId::new(ChainId::Monero, "ab".repeat(32));
+    *harness.builder.state(ChainId::Monero).tx_key.lock() = Some((sent.clone(), KEY));
+
+    let refused = harness.engine.export_tx_key(&sent, secret(OTHER_PASSWORD)).await;
+    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
+    let key = harness.engine.export_tx_key(&sent, secret(PASSWORD)).await.unwrap();
+    assert_eq!(key.as_str(), KEY);
+
+    let other = TxId::new(ChainId::Monero, "cd".repeat(32));
+    let refused = harness.engine.export_tx_key(&other, secret(PASSWORD)).await;
+    assert!(
+        matches!(&refused, Err(CoreError::InvalidInput { detail })
+            if detail == "Jelly has no key for this payment. Another wallet sent it, or a version \
+                          of Jelly that did not keep keys."),
+        "{refused:?}"
+    );
+
+    harness.engine.lock_wallet().await;
+    let refused = harness.engine.export_tx_key(&sent, secret(PASSWORD)).await;
+    assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }
