@@ -1,5 +1,6 @@
 //! Cursors and sends persist as separate blobs, so a scan write can't overwrite a concurrent send.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -23,29 +24,27 @@ const TARGET: &str = "jelly::tron::state";
 const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 
 const SCAN_VERSION: u8 = 2;
-/// Its native stream passed over a call that only burned TRX.
-const TRANSFERS_ONLY_SCAN_VERSION: u8 = 1;
+/// Walked from the newest row down, and passed over a call that only burned TRX.
+const DOWNWARD_SCAN_VERSION: u8 = 1;
 const SENDS_VERSION: u8 = 1;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StreamCursors {
     native: StreamCursor,
     token: StreamCursor,
     internal: StreamCursor,
     /// Asset keys of the tokens the user added whose transfers the cursors cover. A key names the
     /// scale, and a token added again at another one is a new asset with no records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_tokens: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ScanWire {
+struct ScanWire<'a> {
     version: u8,
-    native: StreamCursor,
-    token: StreamCursor,
-    internal: StreamCursor,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    custom_tokens: Vec<String>,
+    #[serde(flatten)]
+    streams: Cow<'a, StreamCursors>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -64,31 +63,23 @@ struct StoredSend {
     is_sent: bool,
 }
 
-impl ScanWire {
+impl ScanWire<'_> {
     fn encode(streams: &StreamCursors) -> Vec<u8> {
-        let wire = Self {
-            version: SCAN_VERSION,
-            native: streams.native.clone(),
-            token: streams.token.clone(),
-            internal: streams.internal.clone(),
-            custom_tokens: streams.custom_tokens.clone(),
-        };
+        let wire = ScanWire { version: SCAN_VERSION, streams: Cow::Borrowed(streams) };
         serde_json::to_vec(&wire).expect("the history cursors always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<StreamCursors> {
-        let wire: Self = serde_json::from_slice(bytes).ok()?;
-        let native = match wire.version {
-            SCAN_VERSION => wire.native,
-            TRANSFERS_ONLY_SCAN_VERSION => StreamCursor::default(),
-            _ => return None,
-        };
-        Some(StreamCursors {
-            native,
-            token: wire.token,
-            internal: wire.internal,
-            custom_tokens: wire.custom_tokens,
-        })
+        let ScanWire { version, streams } = serde_json::from_slice(bytes).ok()?;
+        let streams = streams.into_owned();
+        match version {
+            SCAN_VERSION => Some(streams),
+            DOWNWARD_SCAN_VERSION => Some(StreamCursors {
+                custom_tokens: streams.custom_tokens,
+                ..StreamCursors::default()
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -159,9 +150,7 @@ impl StreamCursors {
     }
 
     const fn is_complete(&self) -> bool {
-        self.native.is_read_through()
-            && self.token.is_read_through()
-            && self.internal.is_read_through()
+        self.native.is_complete && self.token.is_complete && self.internal.is_complete
     }
 }
 
@@ -299,7 +288,6 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::cursor::Position;
     use crate::fixtures::tracked;
 
     fn states() -> (States, Arc<MemoryCursorStore>) {
@@ -349,11 +337,9 @@ mod tests {
     async fn the_stream_cursors_and_a_sent_send_round_trip_through_the_store() {
         let (states, store) = states();
         states.load(&[7]).await.expect("a first load");
-        let mut native = StreamCursor::default();
-        native.advance_forward("aa", Some(9), 1_786_585_806_000);
+        let native = StreamCursor { from_millis: Some(9), ..StreamCursor::default() };
         states.set_cursor(7, Stream::Native, native.clone());
-        let mut token = StreamCursor::default();
-        token.advance_backfill(Some(Position::from("Fp1".to_owned())), 1);
+        let token = StreamCursor { is_complete: true, ..StreamCursor::default() };
         states.set_cursor(7, Stream::Token, token.clone());
         let (send, signed) = adopted("one", 7);
         states.sends.adopt(vec![7], send.clone(), signed.clone()).await.unwrap();
@@ -370,35 +356,35 @@ mod tests {
         assert_eq!(fresh.sends.all(), [HeldSend { payment: send, stage }]);
     }
 
-    /// Written by version 0.5.0.
     #[tokio::test]
-    async fn a_scan_that_passed_over_burned_trx_reads_only_the_native_stream_again() {
-        const STREAM: &str = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
-            "complete":true}"#;
+    async fn a_scan_version_0_5_0_walked_downward_starts_over_and_keeps_its_tokens() {
         let custom = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
-        let store = Arc::new(MemoryCursorStore::new());
         let tokens = TokenTable::new(&[custom]);
         let [key] = tokens.custom_keys().try_into().unwrap();
-        let stored = |version: u8| {
-            format!(
-                r#"{{"version":{version},"native":{STREAM},"token":{STREAM},"internal":{STREAM},
-                    "customTokens":["{key}"]}}"#
-            )
-        };
-        let known: StreamCursor = serde_json::from_str(STREAM).unwrap();
-        for (version, native, other) in [
-            (1, StreamCursor::default(), known.clone()),
-            (2, known.clone(), known.clone()),
-            (3, StreamCursor::default(), StreamCursor::default()),
+        let downward = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
+            "complete":true}"#;
+        let upward = r#"{"fromMs":7,"complete":true}"#;
+        let known =
+            StreamCursor { from_millis: Some(7), is_complete: true, ..StreamCursor::default() };
+        for (version, stored, read, advances) in [
+            (1, downward, StreamCursor::default(), 1),
+            (2, upward, known, 1),
+            (3, upward, StreamCursor::default(), 2),
         ] {
-            let bytes = CursorBytes::copied(stored(version).as_bytes());
+            let store = Arc::new(MemoryCursorStore::new());
+            let bytes = format!(
+                r#"{{"version":{version},"native":{stored},"token":{stored},"internal":{stored},
+                    "customTokens":["{key}"]}}"#
+            );
+            let bytes = CursorBytes::copied(bytes.as_bytes());
             store.advance(CursorScope::Address(7), SCAN_STREAM, bytes).await.unwrap();
             let states = States::new(Arc::<MemoryCursorStore>::clone(&store), &tokens);
             states.load(&[7]).await.unwrap();
-            assert_eq!(states.cursor(7, Stream::Native), native, "version {version}");
-            assert_eq!(states.cursor(7, Stream::Token), other, "version {version}");
-            assert_eq!(states.cursor(7, Stream::Internal), other, "version {version}");
+            for stream in Stream::ALL {
+                assert_eq!(states.cursor(7, stream), read, "version {version}");
+            }
             assert_eq!(states.is_complete(7), version == 2);
+            assert_eq!(store.advance_count(), advances, "an unread version forgets the tokens");
         }
     }
 
@@ -413,8 +399,7 @@ mod tests {
     fn an_address_is_complete_only_when_every_stream_is() {
         let (states, _) = states();
         assert!(!states.is_complete(7));
-        let mut finished = StreamCursor::default();
-        finished.finish_backfill();
+        let finished = StreamCursor { is_complete: true, ..StreamCursor::default() };
         states.set_cursor(7, Stream::Native, finished.clone());
         assert!(!states.is_complete(7));
         states.set_cursor(7, Stream::Token, finished.clone());
@@ -444,11 +429,8 @@ mod tests {
         let states = |custom: &[CustomToken]| {
             States::new(Arc::<MemoryCursorStore>::clone(&store), &TokenTable::new(custom))
         };
-        let walked = StreamCursor {
-            newest: Some(String::from("aa")),
-            is_complete: true,
-            ..StreamCursor::default()
-        };
+        let walked =
+            StreamCursor { from_millis: Some(7), is_complete: true, ..StreamCursor::default() };
         let before = states(&[]);
         before.load(&[7]).await.unwrap();
         for stream in Stream::ALL {

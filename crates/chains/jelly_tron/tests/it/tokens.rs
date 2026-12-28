@@ -178,9 +178,11 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
     let mut fees = Vec::new();
     for (tokens, has_failed) in [(&[][..], false), (&[usdd()], true), (&[], false)] {
         let fake = quiet_history(&balances_only(OWNER));
+        let later = paid_transfer_row().replace("1786000000000", "1786000003000");
+        let later = later.replace(r#""txID":"cd""#, r#""txID":"ce""#);
         let next = has_failed.then_some("Fp1");
-        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row()], next));
-        fake.on_matching(Route::NativeHistory, "fingerprint=Fp1", Answer::Status(429));
+        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row(), &later], next));
+        fake.on_matching(Route::NativeHistory, "_timestamp=1786000003000", Answer::Status(429));
         if has_failed {
             fake.always(Route::TokenHistory, Answer::Status(429));
             fake.always(Route::InternalHistory, Answer::Status(429));

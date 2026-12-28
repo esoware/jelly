@@ -8,11 +8,11 @@ use serde::de::DeserializeOwned;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::{Position, Stream};
+use crate::cursor::Stream;
 use crate::error::TronError;
 use crate::fee::{EnergyReading, OriginShare};
 use crate::history::{NativeRow, Page, Row};
-use crate::node::{Answered, TronNode, has_status};
+use crate::node::{Answered, TronNode};
 use crate::params::ChainParams;
 use crate::route::{Request, Wanted};
 use crate::rpc::{
@@ -58,6 +58,13 @@ pub(crate) enum Parent {
     Listed(NativeRow),
     /// As a full node holds it, with no block, fee, or internal transfers.
     Unlisted(NativeRow),
+}
+
+#[derive(Debug)]
+pub(crate) struct Stretch<T> {
+    pub(crate) rows: Vec<T>,
+    /// The time of the next row, or `None` after the newest one.
+    pub(crate) next_millis: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -327,31 +334,68 @@ impl TronClient {
         Ok(Lookup { row: answer.decode()?, is_conclusive, endpoint })
     }
 
+    /// The rows from `from_millis` on, oldest first, in whole blocks.
     pub(crate) async fn history<T: DeserializeOwned + Row>(
         &self,
         stream: Stream,
         address: &str,
-        position: Option<&Position>,
-    ) -> Result<Page<T>, TronError> {
-        let mut position = position.cloned().unwrap_or_default();
+        from_millis: Option<i64>,
+        deadline: Deadline,
+        clock: &dyn Clock,
+    ) -> Result<Stretch<T>, TronError> {
+        let mut page_rows = stream.page_rows();
+        let mut rows: Vec<T> = Vec::new();
+        let mut fingerprint: Option<String> = None;
         loop {
-            let request = Request::history(stream, address, &position);
+            let request =
+                Request::history(stream, address, from_millis, page_rows, fingerprint.as_deref());
             let answer = match self.node.call(&request).await {
-                Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
-                    position = position.narrowed().ok_or(error)?;
+                Err(TronError::Net(NetError::TooLarge { .. })) if page_rows > 1 => {
+                    page_rows = (page_rows / 10).max(1);
+                    rows.clear();
+                    fingerprint = None;
                     continue;
                 }
-                Err(TronError::Net(error)) if has_status(&error, 400) => {
-                    position = position.by_time().ok_or(TronError::Net(error))?;
-                    continue;
-                }
-                other => other?,
+                answer => answer?,
             };
-            let mut page: Page<T> = answer.decode()?;
-            let oldest_millis = page.data.last().and_then(Row::timestamp_millis);
-            page.next = position.after(page.fingerprint(), oldest_millis);
-            return Ok(page);
+            let page: Page<T> = answer.decode()?;
+            let next = page.fingerprint().map(str::to_owned);
+            let is_repeat = next.is_some() && next == fingerprint;
+            // `TronGrid` gives no fingerprint on a page that ends the list, even on a full one.
+            if !rows.is_empty() && (is_repeat || (next.is_none() && page.data.is_empty())) {
+                return Err(answer.unusable("row after the last page"));
+            }
+            rows.extend(page.data);
+            rows.retain(|row| row.timestamp_millis().is_none_or(|at| Some(at) >= from_millis));
+            if next.is_none() || is_repeat {
+                return Ok(Stretch { rows, next_millis: None });
+            }
+            // A page can end within a block, which the next one starts with.
+            let next_millis = rows.iter().rev().find_map(Row::timestamp_millis);
+            if rows.iter().find_map(Row::timestamp_millis) != next_millis {
+                let whole = rows.iter().position(|row| row.timestamp_millis() == next_millis);
+                rows.truncate(whole.unwrap_or_default());
+                return Ok(Stretch { rows, next_millis });
+            }
+            // Only a fingerprint gets past a block that fills a page.
+            if deadline.is_expired(clock) {
+                return Err(TronError::OutOfTime);
+            }
+            fingerprint = next;
         }
+    }
+
+    /// The newest page, less a block it may cut.
+    pub(crate) async fn newest_history<T: DeserializeOwned + Row>(
+        &self,
+        stream: Stream,
+        address: &str,
+    ) -> Result<Vec<T>, TronError> {
+        let request = Request::newest_history(stream, address);
+        let Page { data: mut rows, .. }: Page<T> = self.node.call(&request).await?.decode()?;
+        let oldest_millis = rows.last().and_then(Row::timestamp_millis);
+        rows.retain(|row| row.timestamp_millis() != oldest_millis);
+        Ok(rows)
     }
 
     pub(crate) async fn parent(

@@ -374,7 +374,7 @@ mod tests {
 
     use super::*;
     use crate::client::TronClient;
-    use crate::cursor::{Position, Stream};
+    use crate::cursor::Stream;
     use crate::fixtures::{answered, body, header};
     use crate::test_util::{OWNER, RECIPIENT};
     use crate::{broadcast, raw};
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn a_page_without_a_list_is_no_page_and_one_with_an_odd_row_is() {
         for stream in Stream::ALL {
-            let request = Request::history(stream, OWNER, &Position::default());
+            let request = Request::history(stream, OWNER, None, 1, None);
             for (body, is_page) in [
                 (r#"{"success":true}"#, false),
                 (r#"{"data":null}"#, false),

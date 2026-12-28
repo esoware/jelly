@@ -443,19 +443,6 @@ pub(crate) struct TransactionInfo {
     result: Option<Value>,
     #[serde(default)]
     receipt: Receipt,
-    #[serde(rename = "log", default)]
-    logs: Vec<EventLog>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct EventLog {
-    /// Without the `41` that starts every other address a node writes in hex.
-    #[serde(default)]
-    pub(crate) address: String,
-    #[serde(default)]
-    pub(crate) topics: Vec<String>,
-    #[serde(default)]
-    pub(crate) data: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -464,7 +451,7 @@ struct Receipt {
 }
 
 impl TransactionInfo {
-    pub(crate) fn without_logs(block_number: Option<u64>) -> Self {
+    pub(crate) fn mined_at(block_number: Option<u64>) -> Self {
         Self { block_number, ..Self::default() }
     }
 
@@ -478,10 +465,6 @@ impl TransactionInfo {
 
     pub(crate) const fn fee_sun(&self) -> u64 {
         self.fee
-    }
-
-    pub(crate) fn logs(&self) -> &[EventLog] {
-        &self.logs
     }
 
     /// Only a contract call's receipt has a result.
