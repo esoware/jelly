@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use tokio::time::sleep;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::WalletEngine;
+use crate::derive::Claim;
 use crate::error::{blocking, derivation_slot, task_error};
 use crate::search::Searches;
 use crate::seed::SeedKeys;
@@ -90,6 +91,8 @@ pub(crate) struct Session {
     /// From then on they block their runtime worker until the write is done.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
+    /// These never change within a session, so neither does what they prove.
+    proven: RwLock<HashSet<Claim>>,
     last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
@@ -115,6 +118,7 @@ impl Session {
             table,
             vault: Arc::new(RwLock::new(vault)),
             keys,
+            proven: RwLock::default(),
             last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
@@ -159,6 +163,14 @@ impl Session {
             .get(&chain)
             .map(Arc::as_ref)
             .ok_or(CoreError::Unsupported("this chain has no account key"))
+    }
+
+    pub(crate) fn has_proven(&self, claim: &Claim) -> bool {
+        self.proven.read().contains(claim)
+    }
+
+    pub(crate) fn note_proven(&self, claim: Claim) {
+        self.proven.write().insert(claim);
     }
 
     pub(crate) fn account_keys(&self) -> BTreeMap<ChainId, Arc<KeyMaterial>> {

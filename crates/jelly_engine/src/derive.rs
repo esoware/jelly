@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{CoreError, KeyMaterial, KeySource, ScriptKind};
+use jelly_core::{ChainId, CoreError, KeyMaterial, KeySource, ScriptKind};
 use jelly_keypair::{parse_path, purpose_of};
 use jelly_store::AddressRow;
 use jelly_vault::EntryId;
@@ -58,6 +58,23 @@ pub(crate) async fn verify_rows(
         .await
 }
 
+/// All that decides whether a row is right.
+pub(crate) type Claim = (ChainId, String, KeySource, Option<ScriptKind>);
+
+/// Derives each address once per session, since a wallet with hundreds takes a tenth of a second.
+/// The row of a standalone key goes before the key does.
+fn is_ours(session: &Session, row: &AddressRow) -> bool {
+    let claim = (row.chain, row.address.clone(), row.source.clone(), row.script_kind);
+    if session.has_proven(&claim) {
+        return true;
+    }
+    let is_proven = verify_row(session, row).is_ok();
+    if is_proven {
+        session.note_proven(claim);
+    }
+    is_proven
+}
+
 /// Splits off the rows that no key of the open vault accounts for, so one damaged row doesn't hide
 /// the others.
 pub(crate) async fn split_rows(
@@ -66,7 +83,7 @@ pub(crate) async fn split_rows(
 ) -> Result<(Vec<AddressRow>, Vec<AddressRow>), CoreError> {
     session
         .derive(move |session| {
-            Ok::<_, CoreError>(rows.into_iter().partition(|row| verify_row(session, row).is_ok()))
+            Ok::<_, CoreError>(rows.into_iter().partition(|row| is_ours(session, row)))
         })
         .await
 }

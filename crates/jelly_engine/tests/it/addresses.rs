@@ -475,13 +475,15 @@ async fn bug_the_last_balance_of_an_address_without_a_key_is_not_counted() {
     let wallet_id = harness.seed_wallet("tampered").await.wallet.id;
     let engine = &harness.engine;
     let honest = engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    assert!(engine.list_balances().await.unwrap().is_empty());
+    let KeySource::Derived { path } = honest.source.clone() else { panic!("{honest:?}") };
     let keyless_id = test_util::insert_underived_address(
         engine,
         wallet_id,
         ChainId::Bitcoin,
         "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
-        DerivationPath::new("m/86'/0'/0'/0/0"),
-        ScriptKind::P2tr,
+        path,
+        honest.script_kind.unwrap(),
     )
     .await;
     let sink = test_util::event_sink(engine);
