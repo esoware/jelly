@@ -401,6 +401,10 @@ pub enum KeyError {
          funds to an address in Jelly."
     )]
     UncompressedKey,
+    #[error("The secret's checksum is incorrect. Check its characters and their order.")]
+    SecretChecksum,
+    #[error("This secret opens an Ed25519 account, which Jelly does not support on {}.", chain.display_name())]
+    Ed25519Unsupported { chain: ChainId },
     #[error(
         "This key is encrypted with BIP-38, which Jelly does not support. Use a wallet that does \
          to send the funds to an address in Jelly."
@@ -472,6 +476,8 @@ impl From<KeyError> for CoreError {
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
+            | KeyError::SecretChecksum
+            | KeyError::Ed25519Unsupported { .. }
             | KeyError::Bip38Key
             | KeyError::PasswordRequired
             | KeyError::WrongChain { .. }

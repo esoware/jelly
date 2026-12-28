@@ -6,6 +6,7 @@ use jelly_net::{NetError, PublicLink};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use tonlib_core::TonHash;
 use tonlib_core::cell::{ArcCell, CellBuilder};
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
@@ -21,7 +22,7 @@ use crate::error::TonError;
 use crate::jetton::master;
 use crate::message;
 use crate::method::Method;
-use crate::node::{TonNode, newest_block};
+use crate::node::{TonNode, block_of, newest_block};
 use crate::payload::Payment;
 use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
@@ -32,6 +33,29 @@ const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
+const UNREADABLE_TOKEN: TonError = TonError::Invalid(
+    "This token keeps its details where Jelly cannot read them, so it cannot be added.",
+);
+pub(crate) const UNREASONABLE_FEE: TonError =
+    TonError::Invalid("The TON fee estimate is not reasonable. Try again later.");
+
+/// What a jetton wallet says of itself.
+#[derive(Debug)]
+pub(crate) struct JettonData {
+    pub(crate) balance: Amount,
+    code_hash: Option<TonHash>,
+}
+
+impl JettonData {
+    /// Whether `account` is another wallet of the same jetton.
+    pub(crate) fn has_code_of(&self, account: &Account) -> bool {
+        let code_hash = || {
+            let code = boc::root(&base64_bytes(&account.code).ok()?).ok()?;
+            Some(code.as_ref().cell_hash())
+        };
+        self.code_hash.is_some() && self.code_hash == code_hash()
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct TonClient {
@@ -82,9 +106,31 @@ jelly_core::wire_enum! {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Nanogram(u64);
+
+/// TON Center's own servers disagree on whether an amount is a string or a number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireAmount {
+    Text(String),
+    Number(u64),
+}
+
+impl<'de> Deserialize<'de> for Nanogram {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match WireAmount::deserialize(deserializer)? {
+            WireAmount::Text(text) => decimal_u64(&text)
+                .map(Self)
+                .map_err(|_| D::Error::custom("an amount is not a decimal u64")),
+            WireAmount::Number(nanogram) => Ok(Self(nanogram)),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct Account {
-    balance: String,
+    balance: Nanogram,
     code: String,
     data: String,
     pub(crate) state: AccountState,
@@ -107,8 +153,17 @@ impl Account {
         latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
     }
 
-    pub(crate) fn balance_nanogram(&self) -> Result<u64, TonError> {
-        decimal_u64(&self.balance)
+    pub(crate) const fn balance_nanogram(&self) -> u64 {
+        self.balance.0
+    }
+
+    /// The wallet takes only the next number, so the payment can no longer land. Without a newer
+    /// transaction, nothing can have used the number.
+    pub(crate) fn has_used_sequence_of(&self, payment: &Payment) -> bool {
+        self.last_transaction_id.lt > payment.before_lt
+            && self
+                .sequence(&payment.pubkey, payment.version)
+                .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno)
     }
 
     /// The next seqno, and whether the payment deploys the wallet.
@@ -155,6 +210,19 @@ impl Account {
             }
         }
     }
+}
+
+/// tonlib's `fees`, for the account that sends the message.
+#[derive(Debug, Deserialize)]
+struct SourceFees {
+    #[serde(rename = "in_fwd_fee")]
+    delivery: Nanogram,
+    #[serde(rename = "storage_fee")]
+    storage: Nanogram,
+    #[serde(rename = "gas_fee")]
+    gas: Nanogram,
+    #[serde(rename = "fwd_fee")]
+    forward: Nanogram,
 }
 
 pub(crate) fn base64_bytes(text: &str) -> Result<Vec<u8>, TonError> {
@@ -212,6 +280,32 @@ fn stack_number(entry: Option<&Value>) -> Result<u128, TonError> {
     u128::from_str_radix(digits, 16).map_err(|_| TonError::Protocol)
 }
 
+/// Whether an endpoint's answer says what `method` asks for, so the pool can ask another. What a
+/// contract answers is no fault of the endpoint, nor is a transaction this build can't read.
+pub(crate) fn is_readable(method: Method, params: &Value, answer: &Value) -> bool {
+    let block = block_of(answer);
+    let is_at_block =
+        block.is_some() && (params["seqno"].is_null() || params["seqno"].as_u64() == block);
+    match method {
+        Method::GetMasterchainInfo => newest_block(answer).is_some(),
+        Method::GetAddressInformation => is_at_block && Account::deserialize(answer).is_ok(),
+        Method::RunGet => {
+            is_at_block
+                && match answer["exit_code"].as_i64() {
+                    Some(0) => answer["stack"].is_array(),
+                    Some(_) => true,
+                    None => false,
+                }
+        }
+        Method::EstimateFee => SourceFees::deserialize(&answer["source_fees"]).is_ok(),
+        Method::GetTransactions => Position::deserialize(params).is_ok_and(|position| {
+            Vec::<AccountTx>::deserialize(answer)
+                .is_ok_and(|rows| rows.first().is_some_and(|row| row.transaction_id == position))
+        }),
+        Method::SendBoc => true,
+    }
+}
+
 impl TonClient {
     pub(crate) fn new(node: Arc<dyn TonNode>) -> Self {
         Self { node }
@@ -251,7 +345,7 @@ impl TonClient {
         let params = json!({"address": non_bounceable(address)});
         let account: Account =
             decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(account.balance_nanogram()? > 0
+        Ok(account.balance_nanogram() > 0
             || account.state != AccountState::Uninitialized
             || account.last_transaction_id.lt > 0)
     }
@@ -302,16 +396,25 @@ impl TonClient {
         let Some(mut content) = Content::read(&content) else {
             return Ok(None);
         };
+        let link = content.uri.as_deref().and_then(PublicLink::parse);
+        // Labels are a courtesy, but a guessed scale would misstate every amount.
+        let has_scale = if content.has_decimals() {
+            content.decimals().is_some()
+        } else {
+            content.uri.is_none() || link.is_some()
+        };
+        if !has_scale {
+            return Err(UNREADABLE_TOKEN);
+        }
         let document = async {
-            match content.uri.as_deref() {
-                Some(uri) if !content.is_whole() => self.document(uri).await,
+            match &link {
+                Some(link) if !content.is_whole() => self.document(link).await,
                 Some(_) | None => None,
             }
         };
         let (document, wallet) = tokio::join!(document, self.wallet_address(master, master, None));
         match document {
             Some(document) => content.fill(&document),
-            // Labels are a courtesy, but a guessed scale would misstate every amount.
             None if content.uri.is_some() && !content.has_decimals() => return Err(UNREAD_TOKEN),
             None => {}
         }
@@ -326,8 +429,8 @@ impl TonClient {
         Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
-    async fn document(&self, uri: &str) -> Option<Value> {
-        let bytes = self.node.metadata(&PublicLink::parse(uri)?).await.ok()?;
+    async fn document(&self, link: &PublicLink) -> Option<Value> {
+        let bytes = self.node.metadata(link).await.ok()?;
         serde_json::from_slice(&bytes).ok().filter(is_metadata)
     }
 
@@ -335,9 +438,9 @@ impl TonClient {
         &self,
         token: Token,
         owner: &TonAddress,
-        tip: Option<u64>,
+        tip: u64,
     ) -> Result<TonAddress, TonError> {
-        self.wallet_address(&master(token)?, owner, tip).await
+        self.wallet_address(&master(token)?, owner, Some(tip)).await
     }
 
     async fn wallet_address(
@@ -351,13 +454,13 @@ impl TonClient {
         stack_address(result.first()).map_err(|_| TonError::MethodFailed)
     }
 
-    pub(crate) async fn jetton_balance(
+    pub(crate) async fn jetton_data(
         &self,
         wallet: &TonAddress,
         owner: &TonAddress,
         token: Token,
         tip: u64,
-    ) -> Result<Amount, TonError> {
+    ) -> Result<JettonData, TonError> {
         let master = master(token)?;
         let result = self.run_get_method(wallet, "get_wallet_data", json!([]), Some(tip)).await?;
         let read = || {
@@ -366,7 +469,11 @@ impl TonClient {
                 stack_address(result.get(1))? == *owner && stack_address(result.get(2))? == master;
             is_named.then_some(balance).ok_or(TonError::Protocol)
         };
-        read().map(Amount::from_base_units).map_err(|_| TonError::MethodFailed)
+        let balance = read().map_err(|_| TonError::MethodFailed)?;
+        Ok(JettonData {
+            balance: Amount::from_base_units(balance),
+            code_hash: stack_cell(result.get(3)).ok().map(|code| code.as_ref().cell_hash()),
+        })
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
@@ -391,17 +498,17 @@ impl TonClient {
             "init_data": init_data,
             "ignore_chksig": true,
         });
-        let result = self.node.call(Method::EstimateFee, params).await?;
-        let mut total_nanogram = 0u64;
-        for field in ["in_fwd_fee", "storage_fee", "gas_fee", "fwd_fee"] {
-            let value = &result["source_fees"][field];
-            let fee_nanogram = match value.as_str() {
-                Some(text) => decimal_u64(text)?,
-                None => value.as_u64().ok_or(TonError::Protocol)?,
-            };
-            total_nanogram = total_nanogram.checked_add(fee_nanogram).ok_or(TonError::Protocol)?;
+        let mut result = self.node.call(Method::EstimateFee, params).await?;
+        let fees: SourceFees = decode(result["source_fees"].take())?;
+        let SourceFees { delivery, storage, gas, forward } = fees;
+        // tonlib leaves these out of a run the wallet refused, and reports no error.
+        if gas.0 == 0 || forward.0 == 0 {
+            return Err(UNREASONABLE_FEE);
         }
-        Ok(total_nanogram)
+        [delivery, storage, gas, forward]
+            .into_iter()
+            .try_fold(0u64, |total, Nanogram(fee)| total.checked_add(fee))
+            .ok_or(TonError::Protocol)
     }
 
     /// Newest first, from `position` down. The node named `position`, so an empty page is
@@ -443,8 +550,6 @@ impl TonClient {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use jelly_core::{SystemClock, Transport};
     use jelly_net::{
         HttpClient,
@@ -455,6 +560,7 @@ mod tests {
     use super::*;
     use crate::config::CHAIN;
     use crate::node::PooledNode;
+    use crate::spacing::Spacing;
 
     fn fixture(text: &str) -> Vec<Value> {
         let result: Value = serde_json::from_str(text).unwrap();
@@ -493,6 +599,28 @@ mod tests {
     }
 
     #[test]
+    fn an_anycast_bit_never_shifts_the_account_that_is_read() {
+        // `addr_std$10`, the anycast bit, workchain 0, and a hash, with no rewrite prefix.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        stack_address(Some(&entry)).unwrap_err();
+
+        // With one, five bits of depth and that many of the account's first bits.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(5, 8).unwrap().store_u8(8, 0x7f).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        let mut rewritten = [0x42; 32];
+        rewritten[0] = 0x7f;
+        assert_eq!(stack_address(Some(&entry)).unwrap(), TonAddress::new(0, rewritten.into()));
+    }
+
+    #[test]
     fn only_a_num_entry_in_non_negative_hex_reads_as_a_number() {
         for text in ["-0x1", "12", "0xzz"] {
             stack_number(Some(&json!(["num", text]))).unwrap_err();
@@ -521,9 +649,10 @@ mod tests {
         .await
         .expect("a loopback server");
         let http = HttpClient::new(None).expect("an http client");
-        let clock = Arc::new(SystemClock);
-        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO)));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::clone(&clock), &[server.url()]);
+        let spacing = Arc::new(Spacing::new(clock));
+        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, spacing)));
 
         let page = client.transactions(&TonAddress::NULL, &position).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

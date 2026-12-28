@@ -110,6 +110,60 @@ mod tests {
         assert_eq!(CODEC.validate(&address.to_hex()).unwrap().value(), address.to_hex());
     }
 
+    /// wallet-core's `ton_address.rs`.
+    #[test]
+    fn a_published_address_is_read_and_one_with_any_part_wrong_is_refused() {
+        for (value, spelling) in [
+            (
+                "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe",
+                "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe",
+            ),
+            (
+                "Ef_drj6m7jcME0fWTA-OwFC-6F0Le2SuOUQ6ibRc3Vz8HL8H",
+                "Ef_drj6m7jcME0fWTA-OwFC-6F0Le2SuOUQ6ibRc3Vz8HL8H",
+            ),
+            (
+                "-1:8a8627861a5dd96c9db3ce0807b122da5ed473934ce7568a5b4b1c361cbb28ae",
+                "-1:8a8627861a5dd96c9db3ce0807b122da5ed473934ce7568a5b4b1c361cbb28ae",
+            ),
+            (
+                "EQAN6Dr3vziti1Kp9D3aEFqJX4bBVfCaV57Z+9jwKTBXICv8",
+                "EQAN6Dr3vziti1Kp9D3aEFqJX4bBVfCaV57Z-9jwKTBXICv8",
+            ),
+            (
+                "EQCmGW+z+UL00FmnhWaMvJq/i86YY5GlJP3uJW19KC5Tzq4C",
+                "EQCmGW-z-UL00FmnhWaMvJq_i86YY5GlJP3uJW19KC5Tzq4C",
+            ),
+        ] {
+            assert_eq!(CODEC.validate(value).unwrap().value(), spelling);
+        }
+        let invalid = AddressError::Invalid { chain: CHAIN };
+        let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
+        for (value, refusal, what) in [
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_YyzoE", invalid, "49 characters"),
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_YyE", invalid, "47 characters"),
+            ("EQIcIZpPoMnWXd8FbC1KaLtcyIgVUlwsbFK_3P6f5uf_Yyw=", invalid, "padding"),
+            (
+                "1:0ccd5119f27f7fe4614476c34f7e5e93c7ae098e577cf2012f8b8043165cb809",
+                wrong_network,
+                "workchain 1",
+            ),
+            ("EQEMzVEZ8n9_5GFEdsNPfl6Tx64Jjld88gEvi4BDFly4CSyl", wrong_network, "workchain 1"),
+            (
+                "-2:e0e98cfcf743292298ad9e379a3c2e6401797b9cbfc0fe98b4e14fd0ce07ecdf",
+                wrong_network,
+                "workchain -2",
+            ),
+            ("Ef7g6Yz890MpIpitnjeaPC5kAXl7nL_A_pi04U_Qzgfs3-Cj", wrong_network, "workchain -2"),
+            ("MwCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsorsn8", invalid, "tag 0x33"),
+            ("swCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsornJ2", invalid, "tag 0xb3"),
+            ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsormVH", invalid, "swapped checksum"),
+            ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsorpcF", invalid, "wrong checksum"),
+        ] {
+            assert_eq!(CODEC.validate(value), Err(refusal), "{what}: {value}");
+        }
+    }
+
     #[test]
     fn a_payment_request_keeps_its_comment_and_refuses_fields_it_cannot_honor() {
         let address = wallet_address(&[1; 32], Version::V5r1);

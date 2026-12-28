@@ -5,7 +5,7 @@ use jelly_core::{
     test_util::{MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{
-    Seed, generate_key, parse_path,
+    Ed25519Key, Seed, generate_key, parse_path,
     test_util::{BIP84_WIF, TEST_PHRASE},
 };
 use jelly_ton::{ENTRY, SPEC};
@@ -49,6 +49,31 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
             assert_eq!(SPEC.default_path.replace("{index}", "0"), row.path);
         }
     }
+}
+
+/// `MyTonWallet`'s first vector in `tests/fixtures/tonMnemonic.ts`.
+#[test]
+fn a_ton_phrase_gives_the_key_address_and_signature_another_wallet_publishes() {
+    let phrase = "this solve pencil path magnet sea extra input kangaroo economy home define \
+        spoil anger arctic document van display devote monitor wedding exile jewel cause";
+    let imported = ENTRY.import_key(phrase, None).unwrap().material;
+    assert_eq!(
+        ENTRY.export_key(&imported).unwrap().as_str(),
+        "e99b542a1216dc62d840855cdc0dd69b5bf86be836fe9426d7fae11f25bf0cf3"
+    );
+    let address = ENTRY.address(&imported, Some(ScriptKind::TonV4r2)).unwrap();
+    let raw = "0:494135bb376f4e436bf295644e9a62fbd7fe3ec86c2f3d835c92af2c07790d0a";
+    assert_eq!(ENTRY.token_contract(&address), ENTRY.token_contract(raw), "the same account");
+    let key = Ed25519Key::try_from(&imported).unwrap();
+    assert_eq!(
+        hex::encode(key.public_bytes()),
+        "b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a"
+    );
+    assert_eq!(
+        hex::encode(key.sign(b"TON mnemonic migration test")),
+        "f64dc150f6a8ae4c89159ebe25a18335574eeea76ce398bbb03e7cd8ee4791965c6cb6a1917dfdb01f20488ed3\
+         b31743267e45636050accc9468289dee2b470c"
+    );
 }
 
 #[test]

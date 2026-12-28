@@ -1,5 +1,6 @@
 use std::slice::from_ref;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
     Token, TokenId, TxWarningKind,
@@ -7,7 +8,7 @@ use jelly_core::{
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
-use tonlib_core::cell::Cell;
+use tonlib_core::cell::{Cell, CellBuilder};
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
 use tonlib_core::tlb_types::block::msg_address::MsgAddress;
 use tonlib_core::tlb_types::primitives::either::EitherRefLayout;
@@ -18,10 +19,13 @@ use tonlib_core::wallet::versioned::v3::WalletExtMsgBodyV3;
 use tonlib_core::wallet::versioned::v4::WalletExtMsgBodyV4;
 use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
-use super::common::{Node, RECIPIENT, SECRET, ZERO_HASH, jetton_request, key, request, watched_as};
+use super::common::{
+    Node, RECIPIENT, SECRET, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
+    watched_as,
+};
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
-const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
+const USDT_ATTACHED_NANOGRAM: u128 = 5_000_000;
 
 fn v5_message(raw: &[u8]) -> (Message, u8) {
     let message = Message::from_boc(raw).expect("a signed message parses");
@@ -96,6 +100,28 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
         state.calls.iter().find(|(method, _)| *method == Method::EstimateFee).unwrap();
     assert!(!estimate["init_code"].as_str().unwrap().is_empty());
     assert!(!estimate["init_data"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_payment_to_a_masterchain_account_signs_its_workchain() {
+    // wallet-core once read workchain -1 as 255.
+    let masterchain = "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe";
+    let node = Node::new();
+    node.state.lock().used.push(TonAddress::from_base64_url(masterchain).unwrap());
+    let adapter = node.adapter().await;
+    let mut request = request();
+    request.to = masterchain.to_owned();
+    let tx = adapter.build_tx(&request).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (outgoing, _) = v5_message(signed.raw.as_bytes());
+    let CommonMsgInfo::Int(info) = outgoing.info else { panic!("expected an internal message") };
+    let mut destination = CellBuilder::new();
+    let destination = info.dest.write(&mut destination).map(|()| destination.build().unwrap());
+    let mut parser = destination.as_ref().unwrap().parser();
+    assert_eq!(parser.load_u8(3).unwrap(), 0b100, "`addr_std$10` with no anycast");
+    assert_eq!(parser.load_i8(8).unwrap(), -1);
+    let bytes = URL_SAFE.decode(masterchain).unwrap();
+    assert_eq!(parser.load_bytes(32).unwrap(), bytes[2..34]);
 }
 
 #[tokio::test]
@@ -220,6 +246,24 @@ async fn a_raw_recipient_bounces_only_when_it_is_deployed() {
 }
 
 #[tokio::test]
+async fn bug_an_estimate_from_a_run_the_wallet_refused_is_no_fee() {
+    // tonlib charges no gas and no forwarding for a message the wallet didn't accept, and still
+    // names what its delivery would cost.
+    for (gas, forward) in [(0, 0), (200_000, 0), (0, 100_000)] {
+        let node = Node::new();
+        node.state.lock().fees =
+            json!({"in_fwd_fee":100_000,"storage_fee":10,"gas_fee":gas,"fwd_fee":forward});
+        let adapter = node.adapter().await;
+        for refused in [
+            adapter.quote_fee(&request()).await.unwrap_err(),
+            adapter.build_tx(&request()).await.unwrap_err(),
+        ] {
+            assert_refused(&refused, "The TON fee estimate is not reasonable. Try again later.");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_friendly_address_keeps_its_own_flag_whatever_the_recipient_state() {
     let node = Node::new();
     node.state.lock().recipient_status = String::from("active");
@@ -238,7 +282,8 @@ async fn stale_nodes_disabled_keys_and_excessive_fees_are_refused() {
     node.state.lock().is_stale = true;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
-        "The TON node is not up to date. Try again shortly.",
+        "The newest TON block your endpoints report does not match this computer's clock. Check \
+         the clock, or try another endpoint.",
     );
     node.state.lock().is_stale = false;
     node.state.lock().is_signature_allowed = false;
@@ -334,7 +379,7 @@ fn deploy_usdt(node: &Node, balance: u128) -> TonAddress {
 }
 
 #[tokio::test]
-async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches() {
+async fn a_jetton_transfer_follows_tep_74_and_attaches_the_gas_of_the_token_wallets() {
     let node = Node::new();
     let wallet = deploy_usdt(&node, 2_500_000);
     let adapter = node.adapter().await;
@@ -346,6 +391,11 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
     assert_eq!(tx.preview.amount.base_units(), 1_250_000);
     assert_eq!(tx.preview.to, RECIPIENT);
     assert_eq!(tx.preview.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
+    assert_eq!(
+        tx.preview.warnings[1].message,
+        "The fee includes 0.005 GRAM for the token wallets. They spend up to about 0.0018 GRAM, \
+         and the rest comes back to you."
+    );
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let (outgoing, mode) = v5_message(signed.raw.as_bytes());
     assert_eq!(mode, 3, "the wallet pays the forwarding fees on top of the attachment");
@@ -402,7 +452,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
         ),
         "{error:?}"
     );
-    node.state.lock().balance_nanogram = 18_400_000;
+    node.state.lock().balance_nanogram = 5_400_000;
     let error = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 1_000)).await.unwrap_err();
     let ChainError::InsufficientFunds { asset, needed, available } = error else {
         panic!("expected a shortfall of Gram, got {error:?}");
@@ -410,7 +460,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
     assert_eq!(asset, AssetId::Native(ChainId::Ton));
     assert_eq!(
         (needed.base_units(), available.base_units()),
-        (481_012 + USDT_ATTACHED_NANOGRAM, 18_400_000)
+        (481_012 + USDT_ATTACHED_NANOGRAM, 5_400_000)
     );
     node.state.lock().balance_nanogram = 5_000_000_000;
     let mut max = jetton_request(TokenId::UsdtJetton, 0);
@@ -511,6 +561,54 @@ async fn bug_a_send_to_the_zero_address_never_signs_a_message_without_a_recipien
         "the signed message doesn't pay {}, which the preview names",
         tx.preview.to
     );
+}
+
+#[tokio::test]
+async fn bug_a_token_send_to_a_jetton_contract_is_refused() {
+    let node = Node::new();
+    let own_wallet = deploy_usdt(&node, 1_000);
+    // toncenter's answers for the same mainnet USDT wallet.
+    let account: Value =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet_account.json")).unwrap();
+    let data: Value =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet_data.json")).unwrap();
+    let someones_wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.jetton(TokenId::UsdtJetton).code =
+            data["stack"][3][1]["bytes"].as_str().unwrap().to_owned();
+        let code = account["code"].as_str().unwrap().to_owned();
+        state.contracts.push((someones_wallet.clone(), code));
+    }
+    let adapter = node.adapter().await;
+    let master = |token: TokenId| TonAddress::from_base64_url(token.contract()).unwrap();
+    for (contract, name) in [
+        (master(TokenId::UsdtJetton), "the token's own master"),
+        (master(TokenId::XautJetton), "another token's master"),
+        (own_wallet, "the sender's jetton wallet"),
+        (someones_wallet, "someone else's jetton wallet"),
+    ] {
+        let mut request = jetton_request(TokenId::UsdtJetton, 10);
+        for is_non_bounceable in [false, true] {
+            request.to = contract.to_base64_url_flags(is_non_bounceable, false);
+            for refused in [
+                adapter.quote_fee(&request).await.map(|_| ()),
+                adapter.build_tx(&request).await.map(|_| ()),
+            ] {
+                assert_refused(
+                    &refused.expect_err(name),
+                    "This is the address of a token contract, and tokens sent to it are lost. \
+                     Enter the recipient's wallet address.",
+                );
+            }
+        }
+    }
+    // Any other contract can hold tokens.
+    node.state.lock().contracts.push((
+        TonAddress::from_base64_url(RECIPIENT).unwrap(),
+        encoded(CellBuilder::new().store_byte(99).unwrap()),
+    ));
+    adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
 }
 
 #[tokio::test]

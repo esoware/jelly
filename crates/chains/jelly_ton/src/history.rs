@@ -130,7 +130,8 @@ enum Back {
         query_id: u64,
     },
     /// The recipient's jetton wallet refused the `internal_transfer`, or the master the
-    /// `burn_notification`. The sender's jetton wallet keeps the Gram it carried.
+    /// `burn_notification`, or the sender's own jetton wallet failed without a bounce. The
+    /// sender's jetton wallet keeps the Gram it carried.
     RecipientBounce {
         query_id: u64,
     },
@@ -151,23 +152,44 @@ impl Orphan {
         self.value_nanogram.saturating_sub(self.fee_nanogram)
     }
 
-    fn is_return_of(&self, part: &Await) -> bool {
+    /// What this returns of `part`, if it is one of its returns.
+    fn returned_of(&self, part: &Await) -> Option<Returned> {
+        let is_first = part.returned_by.is_none();
         match (self.back, &part.part) {
-            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. }) => query_id == *sent,
-            (
-                Back::JettonBounce { query_id } | Back::RecipientBounce { query_id },
-                Part::Jetton { query_id: sent, .. },
-            ) => part.returned_by.is_none() && query_id == *sent,
-            (Back::Bounce, Part::Bounce { to, value_nanogram: sent }) => {
-                part.returned_by.is_none() && *to == self.from && *sent >= self.value_nanogram
+            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. })
+                if query_id == *sent =>
+            {
+                Some(Returned { amount: Amount::ZERO, value_nanogram: 0 })
             }
             (
-                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-                Part::Bounce { .. },
-            )
-            | (Back::Bounce, Part::Jetton { .. }) => false,
+                Back::JettonBounce { query_id } | Back::RecipientBounce { query_id },
+                Part::Jetton { query_id: sent, amount },
+            ) if is_first && query_id == *sent => {
+                Some(Returned { amount: *amount, value_nanogram: 0 })
+            }
+            (Back::Bounce, Part::Bounce { to, value_nanogram })
+                if is_first && *to == self.from && *value_nanogram >= self.value_nanogram =>
+            {
+                Some(Returned {
+                    amount: Amount::from(*value_nanogram),
+                    value_nanogram: *value_nanogram,
+                })
+            }
+            (
+                Back::Excess { .. }
+                | Back::JettonBounce { .. }
+                | Back::RecipientBounce { .. }
+                | Back::Bounce,
+                Part::Jetton { .. } | Part::Bounce { .. },
+            ) => None,
         }
     }
+}
+
+struct Returned {
+    amount: Amount,
+    /// The Gram among it. What doesn't come back of it is a cost.
+    value_nanogram: u64,
 }
 
 impl Sent {
@@ -180,7 +202,7 @@ impl Sent {
         };
         is_within_fee
             && orphan.utime <= self.utime.saturating_add(RETURN_WINDOW_SECONDS)
-            && self.awaits.iter().any(|part| orphan.is_return_of(part))
+            && self.awaits.iter().any(|part| orphan.returned_of(part).is_some())
     }
 
     fn has_absorbed(&self, txid: &str) -> bool {
@@ -190,40 +212,16 @@ impl Sent {
 
     fn absorb(&mut self, orphan: &Orphan) -> Result<(), TonError> {
         let Self { awaits, amount, fee_nanogram, outcome, excesses, .. } = self;
-        let part = awaits
+        let (part, returned) = awaits
             .iter_mut()
-            .filter(|part| orphan.is_return_of(part))
-            .min_by_key(|part| part.returned_by.is_some())
+            .filter_map(|part| orphan.returned_of(part).map(|returned| (part, returned)))
+            .min_by_key(|(part, _)| part.returned_by.is_some())
             .expect("a send absorbs only a return it claims");
-        let refund_nanogram = orphan.refund_nanogram();
+        *amount = amount.saturating_sub(returned.amount);
         let lost_nanogram = orphan.fee_nanogram.saturating_sub(orphan.value_nanogram);
-        match (&part.part, orphan.back) {
-            (Part::Jetton { .. }, Back::Excess { .. }) => {
-                *fee_nanogram =
-                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
-            }
-            (Part::Jetton { amount: returned, .. }, Back::JettonBounce { .. }) => {
-                *amount = amount.saturating_sub(*returned);
-                *fee_nanogram =
-                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
-            }
-            (Part::Jetton { amount: returned, .. }, Back::RecipientBounce { .. }) => {
-                *amount = amount.saturating_sub(*returned);
-            }
-            (Part::Bounce { value_nanogram, .. }, Back::Bounce) => {
-                *amount = amount.saturating_sub(Amount::from(*value_nanogram));
-                // The part of the bounced value that didn't come back is a cost.
-                *fee_nanogram = add_u64(
-                    add_u64(*fee_nanogram, *value_nanogram)?.saturating_sub(refund_nanogram),
-                    lost_nanogram,
-                )?;
-            }
-            (Part::Jetton { .. }, Back::Bounce)
-            | (
-                Part::Bounce { .. },
-                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-            ) => unreachable!("a return claims only a part of its own kind"),
-        }
+        let charged_nanogram = add_u64(*fee_nanogram, returned.value_nanogram)?;
+        *fee_nanogram =
+            add_u64(charged_nanogram.saturating_sub(orphan.refund_nanogram()), lost_nanogram)?;
         if part.returned_by.is_some() {
             excesses.push(orphan.txid.clone());
         } else {
@@ -294,6 +292,12 @@ impl Reader<'_> {
             Inbound::External => {
                 let movements = self.movements(tx)?;
                 self.send(tx, movements, returns, &mut reading)?;
+            }
+            // An earlier release recorded one.
+            Inbound::Internal { value_nanogram: 0, is_bounced: false, .. }
+                if tx.outbound.is_empty() =>
+            {
+                reading.retractions.push(self.retraction(&tx.txid));
             }
             Inbound::Internal { ref from, value_nanogram, is_bounced, ref body }
                 if tx.outbound.is_empty() && !tx.phases.is_bounced =>
@@ -369,6 +373,7 @@ impl Reader<'_> {
         let Inbound::Internal { ref from, is_bounced, ref body, .. } = tx.inbound else {
             return Ok(reading);
         };
+        let mut refused_query_id = None;
         match (is_bounced, read_body(body)) {
             (false, Body::InternalTransfer { amount, from: sender })
                 if amount > 0 && !tx.phases.is_aborted =>
@@ -394,19 +399,29 @@ impl Reader<'_> {
                 reading.records.push(record.build());
             }
             (true, Body::Bounced { op: INTERNAL_TRANSFER | BURN_NOTIFICATION, query_id }) => {
-                let orphan = Orphan {
-                    back: Back::RecipientBounce { query_id },
-                    lt: tx.lt,
-                    utime: tx.utime,
-                    height: self.tip,
-                    txid: tx.txid.clone(),
-                    from: from.to_hex(),
-                    value_nanogram: 0,
-                    fee_nanogram: 0,
-                };
-                self.receive(orphan, returns, &mut reading)?;
+                refused_query_id = Some(query_id);
+            }
+            // Not every wallet contract returns a transfer it could not carry out. A stranger can
+            // send it one that fails too, with the query id of the owner's.
+            (false, Body::Transfer { query_id, .. } | Body::Burn { query_id, .. })
+                if from == self.owner && tx.phases.is_aborted && !tx.phases.is_bounced =>
+            {
+                refused_query_id = Some(query_id);
             }
             (true | false, _) => {}
+        }
+        if let Some(query_id) = refused_query_id {
+            let orphan = Orphan {
+                back: Back::RecipientBounce { query_id },
+                lt: tx.lt,
+                utime: tx.utime,
+                height: self.tip,
+                txid: tx.txid.clone(),
+                from: from.to_hex(),
+                value_nanogram: 0,
+                fee_nanogram: 0,
+            };
+            self.receive(orphan, returns, &mut reading)?;
         }
         Ok(reading)
     }
@@ -749,7 +764,7 @@ mod tests {
     use std::slice::from_ref;
 
     use jelly_core::{CustomToken, TokenId};
-    use tonlib_core::cell::Cell;
+    use tonlib_core::cell::{Cell, CellBuilder};
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
     use tonlib_core::tlb_types::tep::jetton::{
@@ -758,8 +773,9 @@ mod tests {
     use tonlib_core::tlb_types::tlb::TLB as _;
 
     use super::*;
+    use crate::client::Position;
     use crate::fixtures::{address, rows};
-    use crate::tx::AccountTx;
+    use crate::tx::{AccountTx, Phases};
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
     const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
@@ -845,6 +861,36 @@ mod tests {
             record.direction,
             record.amount.base_units()
         );
+    }
+
+    #[test]
+    fn a_send_whose_only_message_was_skipped_is_a_failed_send_of_nothing() {
+        // Mainnet sends of Gram and of USDT that the wallet accepted. Neither was aborted, and the
+        // one action of each was skipped.
+        for (row, owner, txid, fee_nanogram) in [
+            (
+                include_str!("../tests/fixtures/skipped_gram.json"),
+                "UQD70btWHfH1rH9t0rp_QdNM5ZUt1eLG74KsvM4iXjmckRuf",
+                "df50dd7d73235dbae633cb52fc56b58d41d2cb5cbfc79ea0424f3ba457bb3d1f",
+                2_713_210,
+            ),
+            (
+                include_str!("../tests/fixtures/skipped_usdt.json"),
+                "UQCZtnMuh6LDmnglxhRDX9f4xJSZy8FZRJ4D8mhow9VpqlxW",
+                "f2210d1542f44d9c52193adf421a6aa8f2eca23959f08c74330eb7ecff023b0e",
+                2_255_794,
+            ),
+        ] {
+            let row: AccountTx = serde_json::from_str(row).unwrap();
+            let owner = address(owner);
+            let record = one(walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row)));
+            assert_eq!(record.txid.value(), txid);
+            assert_eq!(
+                (record.asset, record.direction, record.outcome),
+                (NATIVE, TxDirection::Outgoing, TxOutcome::Failed)
+            );
+            assert_eq!((record.amount, fee(&record)), (Amount::ZERO, fee_nanogram));
+        }
     }
 
     #[test]
@@ -1166,6 +1212,72 @@ mod tests {
         assert!(receipts.is_empty(), "excesses of the send pass for money received: {receipts:?}");
         // 955983 + 365000000 attached + 263425 forwarding - (352477256 back - 4 * 51868).
         assert_eq!(fee(&sent), 13_949_624);
+    }
+
+    fn received(lt: u64, from: &TonAddress, value_nanogram: u64, bounced: Option<Cell>) -> Tx {
+        let is_bounced = bounced.is_some();
+        let body = bounced.unwrap_or_default().to_arc();
+        Tx {
+            lt,
+            previous: Position { lt: 0, hash: [0; 32] },
+            utime: 1,
+            txid: format!("tx {lt}"),
+            fee_nanogram: 0,
+            inbound: Inbound::Internal { from: from.clone(), value_nanogram, is_bounced, body },
+            outbound: Vec::new(),
+            phases: Phases::default(),
+        }
+    }
+
+    #[test]
+    fn bug_a_message_that_carries_nothing_leaves_no_record() {
+        let owner = TonAddress::new(0, [1; 32].into());
+        let stranger = TonAddress::new(0, [2; 32].into());
+        let reader = reader(&owner, &[]);
+        let read = |value_nanogram| {
+            let tx = received(1, &stranger, value_nanogram, None);
+            reader.wallet_tx(&tx, &mut Returns::default()).unwrap()
+        };
+        let nothing = read(0);
+        assert!(nothing.records.is_empty(), "{nothing:?}");
+        // An earlier release recorded it.
+        assert_eq!(nothing.retractions[0].txid.value(), "tx 1");
+        assert_eq!(moved(&read(1).records, NATIVE), [(TxDirection::Incoming, 1)]);
+    }
+
+    #[test]
+    fn bug_a_transfer_returned_in_the_newer_bounce_format_fails_its_send() {
+        let owner = TonAddress::new(0, [1; 32].into());
+        let wallet = TonAddress::new(0, [2; 32].into());
+        let wallets = [JettonWallet { token: TokenId::UsdtJetton.into(), address: wallet.clone() }];
+        let reader = reader(&owner, &wallets);
+        let mut body = CellBuilder::new();
+        body.store_u32(32, TRANSFER).unwrap().store_u64(64, 7).unwrap();
+        body.store_coins(&5_000_000u32.into()).unwrap().store_address(&wallet).unwrap();
+        let body = body.build().unwrap();
+        let sent = Tx {
+            inbound: Inbound::External,
+            outbound: vec![Outbound {
+                to: wallet.clone(),
+                value_nanogram: 50_000_000,
+                fee_nanogram: 0,
+                is_bounceable: true,
+                body: body.clone().to_arc(),
+            }],
+            ..received(1, &owner, 0, None)
+        };
+        let mut bounce = CellBuilder::new();
+        bounce.store_u32(32, 0xffff_fffe).unwrap().store_child(body).unwrap();
+        let bounce = received(2, &wallet, 49_000_000, Some(bounce.build().unwrap()));
+        let mut returns = Returns::default();
+        let sent = one(reader.wallet_tx(&sent, &mut returns).unwrap().records);
+        assert_eq!((sent.outcome, sent.amount.base_units()), (TxOutcome::Success, 5_000_000));
+        let returned = reader.wallet_tx(&bounce, &mut returns).unwrap();
+        assert_eq!(returned.retractions[0].txid.value(), "tx 2", "it is no receipt of Gram");
+        let failed = one(returned.records);
+        assert_eq!(failed.txid.value(), "tx 1");
+        assert_eq!((failed.outcome, failed.amount.base_units()), (TxOutcome::Failed, 0));
+        assert_eq!(fee(&failed), 1_000_000);
     }
 
     #[test]

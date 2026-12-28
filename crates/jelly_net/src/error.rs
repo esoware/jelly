@@ -166,6 +166,32 @@ impl NetError {
         }
     }
 
+    /// An endpoint answered, so it can still answer something else.
+    pub fn has_answer(&self) -> bool {
+        let is_answer = |kind: FailureKind| {
+            !kind.is_unreachable()
+                && !matches!(kind, FailureKind::RateLimited | FailureKind::Unavailable)
+        };
+        match *self {
+            Self::AllFailed { ref attempts, .. } => {
+                attempts.iter().any(|attempt| is_answer(attempt.kind))
+            }
+            Self::Endpoint { kind, .. } => is_answer(kind),
+            Self::Protocol { .. }
+            | Self::TooLarge { .. }
+            | Self::Status { .. }
+            | Self::Rpc { .. }
+            | Self::PassedOver { .. } => true,
+            Self::Timeout { .. }
+            | Self::RateLimited { .. }
+            | Self::WrongNetwork { .. }
+            | Self::NoEndpoints { .. }
+            | Self::NoneReady { .. }
+            | Self::InvalidUrl { .. }
+            | Self::Config { .. } => false,
+        }
+    }
+
     pub const fn label(&self) -> Option<&EndpointLabel> {
         match self {
             Self::Endpoint { endpoint, .. }

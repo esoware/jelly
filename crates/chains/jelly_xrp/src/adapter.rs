@@ -28,7 +28,7 @@ pub struct XrpAdapter {
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    gate: Mutex<()>,
+    pass: Mutex<()>,
 }
 
 impl XrpAdapter {
@@ -42,7 +42,7 @@ impl XrpAdapter {
             states: States::new(cursors),
             clock,
             watch: RwLock::new(Arc::from([])),
-            gate: Mutex::new(()),
+            pass: Mutex::new(()),
         }
     }
 
@@ -59,7 +59,8 @@ impl XrpAdapter {
 #[async_trait]
 impl ChainAdapter for XrpAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
+        let _pass = self.pass.lock().await;
+        self.states.ensure_readable()?;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -68,7 +69,10 @@ impl ChainAdapter for XrpAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        if !admitted.is_empty() {
+            self.states.load(&admitted).await?;
+        }
+        self.states.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -78,7 +82,7 @@ impl ChainAdapter for XrpAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let _guard = self.gate.lock().await;
+        let _pass = self.pass.lock().await;
         let watched = self.watch_set();
         let running =
             sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
@@ -105,10 +109,9 @@ impl ChainAdapter for XrpAdapter {
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let _guard = self.gate.lock().await;
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
         let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
-        self.states.hold(source_id, payment);
+        self.states.hold(source_id, payment)?;
         Ok(tx)
     }
 
@@ -121,11 +124,10 @@ impl ChainAdapter for XrpAdapter {
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        let _guard = self.gate.lock().await;
-        self.states.mark_sent(tx).await.map_err(|error| {
+        let kind = self.states.mark_sent(tx).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;
-        match self.client.submit(&tx.raw).await.map_err(ChainError::unresolved)? {
+        match self.client.submit(&tx.raw, kind).await.map_err(ChainError::unresolved)? {
             Submission::Accepted => Ok(tx.txid.clone()),
             Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(
                 "the server did not accept the XRP submission",
@@ -141,7 +143,6 @@ impl ChainAdapter for XrpAdapter {
 #[async_trait]
 impl PendingTracker for XrpAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
         let payment = Payment::decode(&tx.payload)?;
         self.states.release_unsent(&payment);
         Ok(())

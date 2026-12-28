@@ -80,6 +80,11 @@ pub enum AddressError {
          address alone and keep the comment in the note."
     )]
     HasComment,
+    #[error(
+        "Jelly sends only to transparent Zcash addresses. Ask the recipient for one that starts \
+         with t1, t3, or tex1."
+    )]
+    Shielded,
 }
 
 /// Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use.

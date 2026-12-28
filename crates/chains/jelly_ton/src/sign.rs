@@ -56,7 +56,7 @@ pub(crate) fn sign(
     Ok(SignedTx { txid: TxId::new(CHAIN, txid), raw: RawTx::from_bytes(external.to_boc(true)?) })
 }
 
-/// Expects a validated `payment`.
+/// `payment` must have passed `Payment::validate_stored`.
 pub(crate) fn verify(payment: &Payment, signed: &SignedTx) -> Result<(), TonError> {
     verify_body(payment, signed, &message::body(payment)?)
 }
@@ -177,7 +177,7 @@ mod tests {
 
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
         let payment = payment(vector, Ed25519Key::try_from(key).unwrap().public_bytes());
-        payment.validate().is_ok().then_some(payment)
+        payment.validate_stored().is_ok().then_some(payment)
     }
 
     #[test]
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn signing_matches_the_reference_hash_for_every_payment_jelly_builds() {
+    fn signing_matches_the_reference_hash_for_every_payment_of_the_keys_own_wallet() {
         let mut signed_count = 0;
         for vector in vectors() {
             let key = ENTRY.import_key(&vector.seed, None).unwrap().material;
@@ -233,7 +233,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert_eq!(signed_count, 20, "the vectors that are payments Jelly builds");
+        assert_eq!(signed_count, 30, "the vectors that pay from the wallet of their key");
     }
 
     #[test]

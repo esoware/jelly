@@ -67,7 +67,9 @@ impl Payment {
     pub(crate) const fn cost_nanogram(&self) -> u64 {
         match self.transfer {
             Transfer::Native { .. } => self.fee_nanogram,
-            Transfer::Jetton { attached_nanogram, .. } => self.fee_nanogram + attached_nanogram,
+            Transfer::Jetton { attached_nanogram, .. } => {
+                self.fee_nanogram.saturating_add(attached_nanogram)
+            }
         }
     }
 
@@ -87,11 +89,10 @@ impl Payment {
     }
 
     pub(crate) fn validate(&self) -> Result<(), TonError> {
-        let wallet = ton_wallet(&self.pubkey, self.version);
+        self.validate_stored()?;
         let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
         let to = TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
-        if wallet.address != from.address
-            || from.address == to.address
+        if from.address == to.address
             || to.comment.is_some()
             || self.fee_nanogram == 0
             || self.fee_nanogram > MAX_FEE_NANOGRAM
@@ -107,17 +108,27 @@ impl Payment {
                     return Err(INVALID_PAYMENT);
                 }
             }
-            Transfer::Jetton { token, ref wallet, amount, attached_nanogram, .. } => {
-                if token.chain() != CHAIN
-                    || attached_nanogram != jetton::attached_nanogram(token)
-                    || amount.is_zero()
-                    || TonAddress::from_hex_str(wallet).is_err()
-                {
+            Transfer::Jetton { token, amount, attached_nanogram, .. } => {
+                if attached_nanogram != jetton::attached_nanogram(token) || amount.is_zero() {
                     return Err(INVALID_PAYMENT);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Another release can have signed the payment under other limits, so this holds it to none.
+    pub(crate) fn validate_stored(&self) -> Result<(), TonError> {
+        let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
+        TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
+        let has_wallet = match self.transfer {
+            Transfer::Native { .. } => true,
+            Transfer::Jetton { token, ref wallet, .. } => {
+                token.chain() == CHAIN && TonAddress::from_hex_str(wallet).is_ok()
+            }
+        };
+        let is_own = ton_wallet(&self.pubkey, self.version).address == from.address;
+        (has_wallet && is_own).then_some(()).ok_or(INVALID_PAYMENT)
     }
 
     pub(crate) fn encode(&self) -> TxPayload {
