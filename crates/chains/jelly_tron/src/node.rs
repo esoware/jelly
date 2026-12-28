@@ -70,8 +70,9 @@ fn classify_indexer(error: &NetError) -> Outcome {
 ///
 /// A broadcast tries `fallback` on the same endpoint only when `preferred` answers 404 or 405,
 /// since any other failure leaves the outcome unknown. An endpoint that refuses the bytes can still
-/// keep them and land them later, so they are refused only once every endpoint asked refuses them. A
-/// pin's word is enough, since it is there to keep other hosts from learning of the payment.
+/// keep them and land them later, so they are refused only once every endpoint asked refuses them.
+/// One that has seen them before can have refused them then, so the next is offered them too. A pin's
+/// word is enough, since it is there to keep other hosts from learning of the payment.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -317,6 +318,7 @@ impl TronNode for PooledNode {
         let is_pinned = self.is_pinned();
         let can_be_held = AtomicBool::new(false);
         let refusals = BestAnswer::default();
+        let repeats = BestAnswer::default();
         let sent = self
             .pool
             .broadcast_once_ranked(
@@ -334,10 +336,14 @@ impl TronNode for PooledNode {
                     if answer.is_busy() {
                         return Err(answer.turned_away());
                     }
-                    let Ok(BroadcastReply::Refused { rejection, can_be_held: is_held }) =
-                        BroadcastReply::read(&answer)
-                    else {
-                        return Ok(answer);
+                    let (rejection, is_held) = match BroadcastReply::read(&answer) {
+                        Ok(BroadcastReply::Refused { rejection, can_be_held }) => {
+                            (rejection, can_be_held)
+                        }
+                        Ok(BroadcastReply::Accepted { is_repeat: true, .. }) if !is_pinned => {
+                            return Err(repeats.set_aside(endpoint.label(), 0, answer));
+                        }
+                        Ok(BroadcastReply::Accepted { .. }) | Err(_) => return Ok(answer),
                     };
                     can_be_held.fetch_or(is_held, Ordering::Relaxed);
                     if rejection.retry == RetryPolicy::TryAnotherEndpoint {
@@ -350,9 +356,9 @@ impl TronNode for PooledNode {
                 },
             )
             .await;
-        let answered = match sent {
+        let answered = match repeats.settle(sent) {
             Err(error) if error.is_unsent() => refusals.settle(Err(error)),
-            sent => sent,
+            answered => answered,
         };
         let can_be_held = can_be_held.into_inner();
         answered.map(|answer| Answered { can_be_held, ..answer }).map_err(TronError::Net)
@@ -376,6 +382,8 @@ mod tests {
     const BUSY: &str = r#"{"result":false,"code":"SERVER_BUSY"}"#;
     /// java-tron's answer when no peer takes a transaction it has put in its pool.
     const UNRELAYED: &str = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
+    /// java-tron notes the ID of a transaction before it judges it, and answers this from then on.
+    const SEEN: &str = r#"{"result":false,"code":"DUP_TRANSACTION_ERROR"}"#;
     const THROWN: &str = r#"{"result":false,"code":"OTHER_ERROR"}"#;
     /// Stands for a connection that ended before the answer.
     const LOST: &str = "";
@@ -459,11 +467,19 @@ mod tests {
             (&[TAPOS, UNRELAYED], Offer::Unknown, &[1, 1]),
             (&[THROWN, TAPOS], Offer::Unknown, &[1, 1]),
             (&[UNRELAYED], Offer::Unknown, &[1]),
+            (&[SEEN, TAKEN], Offer::Taken, &[1, 1]),
+            (&[SEEN, SEEN], Offer::Taken, &[1, 1]),
+            (&[SEEN], Offer::Taken, &[1]),
+            (&[SEEN, TAPOS], Offer::Taken, &[1, 1]),
+            (&[TAPOS, SEEN], Offer::Taken, &[1, 1]),
+            (&[SEEN, LOST], Offer::Taken, &[1, 1]),
+            (&[SEEN, THROWN], Offer::Taken, &[1, 1]),
         ] {
             assert_eq!(offer(replies, false).await, (outcome, asked.to_vec()), "{replies:?}");
         }
         let pinned = offer(&[TAPOS, TAKEN], true).await;
         assert_eq!(pinned, (Offer::Refused, vec![1, 0]), "no other host learns of the payment");
+        assert_eq!(offer(&[SEEN, TAKEN], true).await, (Offer::Taken, vec![1, 0]));
     }
 
     #[tokio::test]
