@@ -11,7 +11,6 @@ use jelly_core::{
 };
 use jelly_store::{AddressRow, ChainStateRow, NewWallet, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword, remove_leftovers};
-use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
 use zeroize::Zeroizing;
@@ -188,7 +187,7 @@ impl WalletEngine {
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretString,
+        password: SecretText,
         words: PhraseLength,
         passphrase: PassphraseInput,
     ) -> Result<CreatedWallet, CoreError> {
@@ -199,7 +198,7 @@ impl WalletEngine {
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretString,
+        password: SecretText,
         phrase: SecretText,
         passphrase: PassphraseInput,
     ) -> Result<WalletRecord, CoreError> {
@@ -218,7 +217,7 @@ impl WalletEngine {
     pub async fn unlock_wallet(
         &self,
         wallet_id: i64,
-        password: SecretString,
+        password: SecretText,
         passphrase: Option<SecretText>,
     ) -> Result<(), CoreError> {
         let _transition = self.begin_opening().await?;
@@ -267,8 +266,8 @@ impl WalletEngine {
 
     pub async fn change_password(
         &self,
-        current: SecretString,
-        new: SecretString,
+        current: SecretText,
+        new: SecretText,
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         require_new_password(&new)?;
@@ -417,7 +416,7 @@ impl WalletEngine {
         &self,
         name: &str,
         color: WalletColor,
-        password: SecretString,
+        password: SecretText,
         source: SeedSource,
         passphrase: PassphraseInput,
     ) -> Result<CreatedWallet, CoreError> {
@@ -590,8 +589,8 @@ impl WalletEngine {
     }
 }
 
-fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
-    if password.expose_secret().is_empty() {
+fn require_new_password(password: &SecretText) -> Result<(), CoreError> {
+    if password.with_str(str::is_empty) {
         return Err(CoreError::invalid_input("Enter a password."));
     }
     Ok(())

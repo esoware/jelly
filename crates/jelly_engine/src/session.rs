@@ -4,11 +4,12 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
+use jelly_core::{
+    ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, SecretText, wire_enum,
+};
 use jelly_keypair::Seed;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
 use parking_lot::RwLock;
-use secrecy::SecretString;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
@@ -83,9 +84,9 @@ impl Moment {
 pub(crate) struct Session {
     wallet_id: i64,
     table: &'static ChainTable,
-    /// An `RwLock` lets reads proceed during a reauthentication, which needs only shared
-    /// access but can take hundreds of milliseconds. A write holds it exclusively and
-    /// blocks inline reads on their runtime worker.
+    /// A reauthentication holds it shared for the whole Argon2 run, hundreds of milliseconds, so
+    /// no write changes the password under the check. Reads go on meanwhile, until a write queues.
+    /// From then on they block their runtime worker until the write is done.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
     last_activity: RwLock<Moment>,
@@ -220,7 +221,7 @@ impl Session {
         .await
     }
 
-    pub(crate) async fn verify_password(&self, password: SecretString) -> Result<(), CoreError> {
+    pub(crate) async fn verify_password(&self, password: SecretText) -> Result<(), CoreError> {
         let password = VaultPassword::new(password);
         self.vault_reauth(move |vault| vault.verify_password(&password)).await
     }

@@ -21,7 +21,6 @@ use jelly_engine::{
 };
 use jelly_vault::{MasterKeyStore, test_util::MemoryKeyStore};
 use parking_lot::Mutex;
-use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::sync::{
     Mutex as AsyncMutex, Notify,
@@ -33,8 +32,8 @@ use tokio::time::sleep;
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 pub(crate) const OTHER_PASSWORD: &str = "trombone marmalade ninety";
 
-pub(crate) fn secret(value: &str) -> SecretString {
-    SecretString::from(value)
+pub(crate) fn secret(value: &str) -> SecretText {
+    SecretText::new(value.to_owned())
 }
 
 pub(crate) struct Harness<K = MemoryKeyStore> {

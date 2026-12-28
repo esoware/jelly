@@ -1,6 +1,5 @@
 use jelly_core::{ChainId, PhraseLength, SecretText, WalletColor};
 use jelly_engine::{LockState, PassphraseInput, WalletRecord};
-use secrecy::SecretString;
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
@@ -36,11 +35,10 @@ pub(crate) async fn create_seed_wallet(
     state: State<'_, AppState>,
     name: String,
     color: WalletColor,
-    password: String,
+    password: SecretText,
     words: PhraseLength,
     passphrase: PassphraseInput,
 ) -> Result<CreatedWallet, IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine
             .create_seed_wallet(&name, color, password, words, passphrase)
@@ -57,12 +55,10 @@ pub(crate) async fn import_seed_wallet(
     state: State<'_, AppState>,
     name: String,
     color: WalletColor,
-    password: String,
-    phrase: String,
+    password: SecretText,
+    phrase: SecretText,
     passphrase: PassphraseInput,
 ) -> Result<Option<ChainId>, IpcError> {
-    let password = SecretString::from(password);
-    let phrase = SecretText::new(phrase);
     with_engine(&state, async move |engine| {
         let second_reading = engine.second_reading(phrase.clone()).await?;
         engine.import_seed_wallet(&name, color, password, phrase, passphrase).await?;
@@ -77,11 +73,9 @@ pub(crate) async fn import_seed_wallet(
 pub(crate) async fn unlock_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
-    password: String,
-    passphrase: Option<String>,
+    password: SecretText,
+    passphrase: Option<SecretText>,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
-    let passphrase = passphrase.map(SecretText::new);
     with_engine(&state, async move |engine| {
         engine.unlock_wallet(wallet_id, password, passphrase).await
     })
@@ -102,11 +96,9 @@ pub(crate) async fn lock_wallet(state: State<'_, AppState>) -> Result<(), IpcErr
 #[specta::specta]
 pub(crate) async fn change_password(
     state: State<'_, AppState>,
-    current_password: String,
-    new_password: String,
+    current_password: SecretText,
+    new_password: SecretText,
 ) -> Result<(), IpcError> {
-    let current_password = SecretString::from(current_password);
-    let new_password = SecretString::from(new_password);
     with_engine(&state, async move |engine| {
         engine.change_password(current_password, new_password).await
     })

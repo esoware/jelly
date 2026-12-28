@@ -1,7 +1,6 @@
-use jelly_core::{ChainId, CoreError};
+use jelly_core::{ChainId, CoreError, SecretText};
 use jelly_mnemonic::Mnemonic;
 use jelly_vault::{BlobKind, SecretBlob, VaultPassword};
-use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 use crate::error::blocking;
@@ -12,7 +11,7 @@ const TARGET: &str = "jelly::engine::export";
 impl WalletEngine {
     pub async fn export_seed_phrase(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
         let phrase = blocking(move || {
@@ -25,7 +24,7 @@ impl WalletEngine {
 
     pub async fn export_seed_passphrase(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let blob = self.reauthed_export(password, BlobKind::SeedPassphrase).await?;
         let passphrase = blob.with_bytes(seed::passphrase_text)?;
@@ -35,7 +34,7 @@ impl WalletEngine {
 
     pub async fn export_seed_entropy_hex(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
         tracing::warn!(target: TARGET, "seed entropy exported");
@@ -45,7 +44,7 @@ impl WalletEngine {
     pub async fn export_account_seed(
         &self,
         chain: ChainId,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         session.verify_password(password).await?;
@@ -62,7 +61,7 @@ impl WalletEngine {
     pub async fn export_private_key(
         &self,
         address_id: i64,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
@@ -80,7 +79,7 @@ impl WalletEngine {
     /// The vault checks the password itself, so a caller can't skip it.
     async fn reauthed_export(
         &self,
-        password: SecretString,
+        password: SecretText,
         kind: BlobKind,
     ) -> Result<SecretBlob, CoreError> {
         let session = self.require_session().await?;

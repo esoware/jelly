@@ -13,7 +13,6 @@ use jelly_keypair::{
 use jelly_mnemonic::Mnemonic;
 use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, BlobKind, EntryId, SecretBlob, VaultError};
-use secrecy::SecretString;
 use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -175,7 +174,7 @@ impl WalletEngine {
     pub async fn delete_unlisted_key(
         &self,
         vault_entry: &str,
-        password: SecretString,
+        password: SecretText,
         confirmation: &str,
     ) -> Result<(), CoreError> {
         require_delete_confirmation(confirmation)?;
@@ -387,7 +386,7 @@ impl WalletEngine {
     pub async fn delete_key(
         &self,
         address_id: i64,
-        password: SecretString,
+        password: SecretText,
         confirmation: &str,
     ) -> Result<(), CoreError> {
         require_delete_confirmation(confirmation)?;

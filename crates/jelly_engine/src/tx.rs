@@ -3,11 +3,10 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
-    PendingTxId, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning,
-    TxWarningKind, UnsignedTx, random_bytes,
+    PendingTxId, SecretText, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord,
+    TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
 };
 use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
-use secrecy::SecretString;
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::sleep;
 
@@ -108,7 +107,7 @@ impl WalletEngine {
     pub async fn submit_tx(
         &self,
         id: PendingTxId,
-        password: SecretString,
+        password: SecretText,
         digest: PreviewDigest,
     ) -> Result<TxId, CoreError> {
         let (session, sending) = self.begin_send().await?;

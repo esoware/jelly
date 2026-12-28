@@ -1,6 +1,5 @@
 use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
 use jelly_engine::{AddressRecord, UnlistedKey};
-use secrecy::SecretString;
 use tauri::State;
 
 use crate::command::{open_explorer, with_engine};
@@ -57,10 +56,9 @@ pub(crate) async fn adopt_key(
 pub(crate) async fn delete_unlisted_key(
     state: State<'_, AppState>,
     vault_entry: String,
-    password: String,
+    password: SecretText,
     confirmation: String,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.delete_unlisted_key(&vault_entry, password, &confirmation).await
     })
@@ -130,13 +128,11 @@ pub(crate) async fn create_imported_address(
 pub(crate) async fn import_private_key(
     state: State<'_, AppState>,
     chain: ChainId,
-    input: String,
-    key_password: Option<String>,
+    input: SecretText,
+    key_password: Option<SecretText>,
     script: Option<ScriptKind>,
     label: Option<String>,
 ) -> Result<(), IpcError> {
-    let input = SecretText::new(input);
-    let key_password = key_password.map(SecretText::new);
     with_engine(&state, async move |engine| {
         engine.import_private_key(chain, input, key_password, script, label).await.map(|_| ())
     })
@@ -171,10 +167,9 @@ pub(crate) async fn delete_address(
 pub(crate) async fn delete_key(
     state: State<'_, AppState>,
     address_id: i64,
-    password: String,
+    password: SecretText,
     confirmation: String,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
     with_engine(&state, async move |engine| {
         engine.delete_key(address_id, password, &confirmation).await
     })
