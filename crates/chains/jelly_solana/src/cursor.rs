@@ -145,8 +145,20 @@ impl SignaturePage {
             has_reached_until: stop.is_some(),
             first_slot,
             limit: request.limit,
+            is_anchor_false: false,
         };
         Self { rows, end }
+    }
+
+    /// From an archive with the whole ledger, which doesn't know the request's `before`.
+    pub(crate) fn below_false_anchor(request: &PageRequest) -> Self {
+        let mut page = Self::new(Vec::new(), request, Some(0));
+        page.end.is_anchor_false = true;
+        page
+    }
+
+    pub(crate) const fn has_false_anchor(&self) -> bool {
+        self.end.is_anchor_false
     }
 
     /// From a node whose ledger doesn't hold the request's `before`, and so nothing below it.
@@ -164,6 +176,8 @@ struct PageEnd {
     first_slot: Option<u64>,
     /// The request's, which can be below the walk's page size.
     limit: u32,
+    /// The request's `before` is no transaction, so an earlier page made it up.
+    is_anchor_false: bool,
 }
 
 /// Allows for a node behind the one that reported the tip.
@@ -264,6 +278,12 @@ impl Position {
     /// A short page with rows proves nothing, since a node can list fewer than it was asked for. The
     /// empty one after it does.
     fn end_phase_if_short(&mut self, end: PageEnd) -> bool {
+        if end.is_anchor_false {
+            // Nothing says how much of what is above it was read.
+            self.before = None;
+            self.cursor.should_ask_archive = false;
+            return true;
+        }
         if end.row_count >= end.limit as usize {
             return false;
         }

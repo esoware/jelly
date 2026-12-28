@@ -413,12 +413,7 @@ impl SolanaClient {
                     SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot))
                 }
                 (None, Source::Any) => SignaturePage::unanchored(page),
-                (None, Source::Archive) => {
-                    return Err(SolanaError::EmptyAnswer {
-                        endpoint: answered.endpoint().clone(),
-                        method: Method::GetSignaturesForAddress,
-                    });
-                }
+                (None, Source::Archive) => SignaturePage::below_false_anchor(page),
             });
         }
         Ok(pages)
