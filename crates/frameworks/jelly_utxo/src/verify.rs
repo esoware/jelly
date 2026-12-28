@@ -50,6 +50,18 @@ pub(crate) fn is_signed(
     })
 }
 
+/// Whether another server can have a better copy, since the txid doesn't cover the witness that signs
+/// for one of `own_scripts`.
+pub(crate) fn is_signed_by_witness(
+    tx: &Transaction,
+    prevouts: &PrevoutMap,
+    own_scripts: &[&Script],
+) -> bool {
+    let spent = tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output));
+    let mut spent = spent.map(|txout| txout.script_pubkey.as_script());
+    spent.any(|script| own_scripts.contains(&script) && !script.is_p2pkh())
+}
+
 /// The sighash type of the signature, when the key that `spent` pays made it.
 fn signed_type(
     cache: &mut SighashCache<&Transaction>,
@@ -496,6 +508,27 @@ mod tests {
             bytes[10] ^= 1;
             readdressed[index].script_pubkey = ScriptBuf::from(bytes);
             assert!(!check(&readdressed, index), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_signature_in_a_witness_can_be_damaged() {
+        for (kind, expected) in [
+            (UtxoScript::P2tr, true),
+            (UtxoScript::P2wpkh, true),
+            (UtxoScript::P2shP2wpkh, true),
+            (UtxoScript::P2pkh, false),
+        ] {
+            let key = ours(kind);
+            let funding = tx_paying(&[(key.script_pubkey(), FUNDED_SAT), (theirs(), FUNDED_SAT)]);
+            let prevouts = PrevoutMap::index([&funding]);
+            let script = key.script_pubkey();
+            let is_by_witness = |vout| {
+                let tx = tx_spending(&funding, vout, &outputs());
+                is_signed_by_witness(&tx, &prevouts, &[&script])
+            };
+            assert_eq!(is_by_witness(0), expected, "{kind:?}");
+            assert!(!is_by_witness(1), "{kind:?}: a stranger signs for that one");
         }
     }
 }

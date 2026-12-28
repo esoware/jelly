@@ -835,7 +835,7 @@ async fn an_upgrade_corrects_the_records_of_addresses_first_synced_apart() {
             let scope = CursorScope::Address(id);
             let cursor = apart.cursors.load_scan(scope, params.scan_stream).await.unwrap().unwrap();
             let mut bytes = cursor.with_bytes(<[u8]>::to_vec);
-            bytes.truncate(bytes.len() - 4);
+            bytes.truncate(bytes.len() - 8);
             bytes[..4].copy_from_slice(&UNSHARED_VERSION.to_le_bytes());
             cursors.advance(scope, params.scan_stream, CursorBytes::new(bytes)).await.unwrap();
         }
@@ -1302,6 +1302,25 @@ async fn a_send_a_stranger_also_funds_is_recorded_whatever_the_stranger_signed()
 }
 
 /// Wallets wrote these before 2014 or so, and `secp256k1` verifies only a low S.
+fn high_s(with_type: &[u8]) -> Vec<u8> {
+    let (sighash_type, der) = with_type.split_last().expect("a sighash type");
+    let mut compact = Signature::from_der(der).expect("a DER signature").serialize_compact();
+    let negated = SecretKey::from_slice(&compact[32..]).expect("S is a scalar").negate();
+    compact[32..].copy_from_slice(&negated.secret_bytes());
+    let high = Signature::from_compact(&compact).expect("a high S still parses");
+    let mut signature = high.serialize_der().to_vec();
+    signature.push(*sighash_type);
+    signature
+}
+
+fn with_high_s_in_the_witness(tx: &Transaction) -> Transaction {
+    let mut raised = tx.clone();
+    let parts = raised.input[0].witness.to_vec();
+    let [signature, key] = parts.as_slice() else { panic!("{parts:?}") };
+    raised.input[0].witness = Witness::from_slice(&[high_s(signature), key.clone()]);
+    raised
+}
+
 fn with_high_s(tx: &Transaction) -> Transaction {
     let mut raised = tx.clone();
     let pushes: Vec<Vec<u8>> = tx.input[0]
@@ -1313,13 +1332,7 @@ fn with_high_s(tx: &Transaction) -> Transaction {
         })
         .collect();
     let [with_type, key] = pushes.as_slice() else { panic!("{pushes:?}") };
-    let (sighash_type, der) = with_type.split_last().expect("a sighash type");
-    let mut compact = Signature::from_der(der).expect("a DER signature").serialize_compact();
-    let negated = SecretKey::from_slice(&compact[32..]).expect("S is a scalar").negate();
-    compact[32..].copy_from_slice(&negated.secret_bytes());
-    let high = Signature::from_compact(&compact).expect("a high S still parses");
-    let mut signature = high.serialize_der().to_vec();
-    signature.push(*sighash_type);
+    let signature = high_s(with_type);
     let push = |bytes: Vec<u8>| PushBytesBuf::try_from(bytes).expect("short enough to push");
     raised.input[0].script_sig = ScriptBuf::builder()
         .push_slice(push(signature))
@@ -1356,6 +1369,39 @@ async fn an_old_mined_send_that_fails_the_check_keeps_its_record_and_its_change(
     assert_eq!(harness.calls(Method::GetTransaction), 0, "it is read once");
     let next = harness.request(wallet.theirs.address(), 50_000, "2");
     harness.adapter.build_tx(&next).await.expect("its change is confirmed");
+}
+
+/// Another server could have had a better witness, but this one never passes.
+#[tokio::test]
+async fn an_old_mined_send_with_an_odd_witness_is_read_again_only_a_few_times() {
+    for params in [BITCOIN, LITECOIN] {
+        let mut harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+        let outputs =
+            [(wallet.theirs.script_pubkey(), 50_000), (wallet.ours.script_pubkey(), 130_000)];
+        let odd = with_high_s_in_the_witness(&wallet.spending(&wallet.payment, 0, &outputs));
+        let ledger = Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .confirmed(&odd, MINED_LATER)
+            .unspent(&odd, 1, 130_000, MINED_LATER);
+        let mut downloads = Vec::new();
+        let mut seen = 0;
+        for _ in 0..6 {
+            ledger.serve(&harness);
+            harness.watch(&[wallet.address()]).await.unwrap();
+            harness.forget_calls();
+            assert!(harness.sync().await.unwrap().is_history_complete);
+            downloads.push(harness.calls(Method::GetTransaction) > 0);
+            let emitted = harness.drain();
+            seen += sightings(&emitted, &odd).0.len();
+            let balance = balances(&emitted).last().map(|(_, _, balance)| *balance);
+            assert_eq!(balance, Some(units(130_000)), "{}", params.chain);
+            harness = Harness::over(Setup::on(&params), Arc::clone(&harness.cursors));
+        }
+        assert_eq!(downloads, [true, true, true, false, false, false], "{}", params.chain);
+        assert_eq!(seen, 1, "{}: its record never changes", params.chain);
+    }
 }
 
 /// Everything the next pass reported about `tx`.

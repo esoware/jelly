@@ -10,7 +10,7 @@ use jelly_core::{
 };
 use jelly_electrum::{ElectrumClient, HistoryEntry, Tip, Unspent};
 
-use crate::cursor::{CursorPending, CursorUtxo, SyncCursor, Unlisted};
+use crate::cursor::{CursorPending, CursorUtxo, MAX_READS, SyncCursor, Unlisted};
 use crate::error::UtxoError;
 use crate::params::{BumpMethod, UtxoParams};
 use crate::prevout::PrevoutMap;
@@ -19,7 +19,7 @@ use crate::script::SpendableScript;
 use crate::unsettled::Unsettled;
 use crate::unspent::{Funding, RefusedUnspent, verified_unspents};
 use crate::utxo::Utxo;
-use crate::verify::{Commitment, is_signed};
+use crate::verify::{Commitment, is_signed, is_signed_by_witness};
 
 pub(crate) const CONFIRMATION_WATCH_DEPTH: u32 = 6;
 
@@ -543,7 +543,7 @@ impl Round {
 /// Outlives a pass cut short, so the next one fetches only what is missing. Each transaction
 /// was checked against its id, so any server may serve any of them.
 ///
-/// The id doesn't cover a witness, so a damaged one costs its transaction a pass.
+/// The id doesn't cover a witness, so one that fails the check is fetched again.
 #[derive(Debug, Default)]
 pub(crate) struct Fetched {
     txs: BTreeMap<Txid, Transaction>,
@@ -878,12 +878,32 @@ fn refreshed(
     let mut records = Vec::new();
     let mut remembered: Vec<CursorPending> = Vec::new();
     let mut read_history = Vec::with_capacity(history.len());
+    let mut reads_left: BTreeMap<Txid, u8> = BTreeMap::new();
     for item in history {
         let kept = known().find(|tx| tx.txid == item.txid);
-        let is_known = kept.is_some_and(|tx| tx.height == item.height);
-        if fetched.has_read(entry, item) || (is_known && read.damaged.contains(&item.txid)) {
+        let is_unsigned = unsigned.contains_key(&item.txid);
+        // A copy that fails the check is no news about what was read before.
+        let is_old = if is_unsigned {
+            entry.cursor.as_ref().is_some_and(|cursor| cursor.has_listed(item))
+        } else {
+            let is_waiting = item.height.is_none() && kept.is_some_and(|tx| tx.height.is_none());
+            is_waiting && read.damaged.contains(&item.txid)
+        };
+        if is_unsigned && item.height.is_some() {
+            let left = entry.cursor.as_ref().and_then(|cursor| cursor.reads_left(&item.txid));
+            let tx = funding.txs.get(&item.txid).filter(|_| round.txids.contains(&item.txid));
+            let left = match tx {
+                Some(tx) if is_signed_by_witness(tx, funding.prevouts, &funding.own_scripts) => {
+                    Some(left.unwrap_or(MAX_READS).saturating_sub(1))
+                }
+                Some(_) => None,
+                None => left,
+            };
+            reads_left.extend(left.map(|left| (item.txid, left)));
+        }
+        if is_old || fetched.has_read(entry, item) {
             remembered.extend(kept.cloned());
-        } else if item.height.is_none() && unsigned.contains_key(&item.txid) {
+        } else if is_unsigned && item.height.is_none() {
             // Counts as read, or the pass would ask for it again until its deadline.
         } else if round.txids.contains(&item.txid) {
             let tx = funding.txs[&item.txid];
@@ -904,7 +924,7 @@ fn refreshed(
                     .filter(|_| params.block_proof.is_some())
                     .map(block::Header::block_hash),
                 unlisted: None,
-                is_checked: params.can_check_signatures() && !unsigned.contains_key(&item.txid),
+                is_checked: params.can_check_signatures() && !is_unsigned,
             });
             records.push(record);
         } else {
@@ -945,6 +965,7 @@ fn refreshed(
     };
     let mut cursor = build(&coins, &read_history, remembered);
     cursor.trust(read.checked);
+    cursor.read_again(reads_left);
     cursor.note_listed(heights, tip_height, false);
     AddressPass {
         index,
@@ -1417,6 +1438,52 @@ mod tests {
         let unlisted =
             CursorPending { unlisted: Some(Unlisted { blocks: 0, tip_height: TIP }), ..kept };
         assert_eq!(cursor.pending(), [unlisted], "no server lists the send");
+    }
+
+    #[tokio::test]
+    async fn a_pass_reads_a_damaged_mined_send_once_however_many_rounds_it_takes() {
+        let chain = chain();
+        let older = tx_paying(&[(chain.ours.script_pubkey(), CHANGE_SAT)]);
+        let send = chain.spending(&chain.payment, 0, &[(chain.theirs.script_pubkey(), SENT_SAT)]);
+        let mut damaged = send.clone();
+        damaged.input[0].witness.clear();
+        let mined = |height| i32::try_from(height).expect("a height fits");
+        chain.fake.history(&[
+            (older.compute_txid(), mined(MINED_AT - 2)),
+            (chain.payment.compute_txid(), mined(MINED_AT - 1)),
+            (send.compute_txid(), mined(MINED_AT)),
+        ]);
+        chain.fake.unspent(&[]);
+        let client = chain.client().await;
+        let events = FakeEventSink::new();
+        let mut cursor: Option<SyncCursor> = None;
+        for expected in [Some(2), Some(1), None, None] {
+            // Another address changes who shares them, so a pass can have more than one round.
+            if let Some(cursor) = &mut cursor {
+                let others = [&older, &chain.payment].map(Transaction::compute_txid);
+                cursor.forget(&others.into());
+            }
+            let mut fetched = Fetched::default();
+            let watched = chain.watched(cursor.clone());
+            let mut snapshot = Snapshot::fetch(&client, &watched, TIP_NOW, &fetched).await.unwrap();
+            let mut rounds = 0;
+            loop {
+                let watched = chain.watched(cursor.clone());
+                let round = snapshot.next_round(&BITCOIN, &watched, &fetched, 1);
+                fetched.add([&older, &chain.payment, &damaged, &chain.funding].map(Clone::clone));
+                let outcome =
+                    reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
+                let [address] = <[AddressPass; 1]>::try_from(outcome.addresses).unwrap();
+                cursor = Some(address.cursor);
+                rounds += 1;
+                if outcome.is_caught_up {
+                    break;
+                }
+                assert!(rounds < 4, "it never ends");
+            }
+            assert!(rounds > 1);
+            assert_eq!(cursor.as_ref().unwrap().reads_left(&send.compute_txid()), expected);
+        }
     }
 
     #[tokio::test]

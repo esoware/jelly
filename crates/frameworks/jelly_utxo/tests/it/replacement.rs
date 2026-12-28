@@ -515,6 +515,47 @@ async fn bug_a_damaged_witness_never_makes_the_wallet_forget_a_pending_send() {
     }
 }
 
+/// The first server to list the mined replacement damaged its witness.
+#[tokio::test]
+async fn bug_a_damaged_witness_of_a_mined_replacement_never_leaves_the_original_pending() {
+    for is_restarted in [false, true] {
+        let sent = sent(&BITCOIN).await;
+        sent.listing(&sent.original).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        sent.harness.drain();
+        let outputs = [
+            (sent.wallet.theirs.script_pubkey(), PAYMENT_SAT),
+            (sent.wallet.ours.script_pubkey(), 395_000),
+        ];
+        let replacement = sent.wallet.spending(&sent.wallet.payment, 0, &outputs);
+        let mined = |tx: &Transaction| {
+            sent.ledger().confirmed(tx, TIP).unspent(tx, CHANGE_VOUT, 395_000, TIP)
+        };
+        mined(&without_signatures(&replacement)).serve(&sent.harness);
+        for _ in 0..2 {
+            sent.harness.sync().await.unwrap();
+            assert_eq!(outcomes_of(&sent.harness, sent.signed.txid.value()), []);
+        }
+
+        let restarted;
+        let harness = if is_restarted {
+            let cursors = Arc::clone(&sent.harness.cursors);
+            restarted = Harness::over(Setup::on(&BITCOIN), cursors);
+            restarted.watch(&[sent.wallet.address()]).await.unwrap();
+            &restarted
+        } else {
+            &sent.harness
+        };
+        mined(&replacement).serve(harness);
+        let mut ended = Vec::new();
+        for _ in 0..2 {
+            harness.sync().await.unwrap();
+            ended.extend(outcomes_of(harness, sent.signed.txid.value()));
+        }
+        assert_eq!(ended, [TxOutcome::Replaced], "restarted: {is_restarted}");
+    }
+}
+
 /// A txid doesn't commit to a witness, so any server can serve the real one with another.
 #[tokio::test]
 async fn bug_a_real_send_served_with_a_damaged_witness_cannot_be_replaced() {
