@@ -107,7 +107,16 @@ fn script_flavors_and_defaults_match_what_each_chain_supports() {
     assert_eq!(chains().spec(ChainId::Bitcoin).default_script, Some(ScriptKind::P2wpkh));
     assert_eq!(chains().spec(ChainId::Litecoin).default_script, Some(ScriptKind::P2wpkh));
     let ton = chains().spec(ChainId::Ton);
-    assert_eq!(ton.script_kinds, [ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonV3r2]);
+    assert_eq!(
+        ton.script_kinds,
+        [
+            ScriptKind::TonV5r1,
+            ScriptKind::TonV4r2,
+            ScriptKind::TonTelegram,
+            ScriptKind::TonV3r2,
+            ScriptKind::TonV3r1
+        ]
+    );
 }
 
 /// Zcash prices logical actions, not bytes.

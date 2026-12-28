@@ -106,6 +106,28 @@ async fn bug_a_version_found_before_the_probe_fails_is_still_found() {
 }
 
 #[tokio::test]
+async fn a_telegram_wallet_whose_key_was_changed_is_not_found_in_use() {
+    let address = ENTRY.address(&key(), Some(ScriptKind::TonTelegram)).unwrap();
+    let owner = TonAddress::from_base64_url(&address).unwrap();
+    let candidate = Address::assume_canonical(ChainId::Ton, address);
+    for (telegram_key, found) in [(None, vec![candidate.clone()]), (Some([9; 32]), vec![])] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        {
+            let mut state = node.state.lock();
+            state.sender = owner.clone();
+            state.version = ScriptKind::TonTelegram;
+            state.telegram_key = telegram_key;
+            // Nor for what else it holds.
+            state.used = vec![jetton_wallet_of(TokenId::UsdtJetton, &owner)];
+        }
+        let candidates = [candidate.clone()];
+        let used = adapter.script_probe().unwrap().used(&candidates).await.unwrap();
+        assert_eq!(used, found, "the key {telegram_key:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_search_finds_what_a_probe_does() {
     let node = Node::new();
     let adapter = node.adapter().await;

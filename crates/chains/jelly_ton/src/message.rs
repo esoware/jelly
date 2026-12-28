@@ -18,6 +18,8 @@ use crate::wallet::{Version, ton_wallet};
 const SEND_PAY_FEES_SEPARATELY: u8 = 1;
 const SEND_IGNORE_ERRORS: u8 = 2;
 const SEND_CARRY_ALL_BALANCE: u8 = 128;
+/// `SendOneMessageRequestE` in tg-wallet-contract's `messages.tolk`.
+const TELEGRAM_SEND_ONE: u32 = 0x6389_6e75;
 /// TEP-74 notifies the recipient only when a transfer forwards a nonzero amount.
 pub(crate) const FORWARD_NANOGRAM: u32 = 1;
 const COMMENT_HEAD_BYTES: usize = 123;
@@ -42,7 +44,7 @@ fn body_naming(
     let (message, mode) = internal_message(payment, account)?;
     let cell = match payment.version {
         Version::V5r1 => WalletExtMsgBodyV5 {
-            wallet_id: wallet.wallet_id,
+            wallet_id: wallet.id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             msgs_modes: vec![mode],
@@ -50,7 +52,7 @@ fn body_naming(
         }
         .to_cell()?,
         Version::V4r2 => WalletExtMsgBodyV4 {
-            subwallet_id: wallet.wallet_id,
+            subwallet_id: wallet.id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             opcode: 0,
@@ -58,8 +60,18 @@ fn body_naming(
             msgs: vec![message],
         }
         .to_cell()?,
-        Version::V3r2 => WalletExtMsgBodyV3 {
-            subwallet_id: wallet.wallet_id,
+        Version::Telegram => {
+            let mut body = CellBuilder::new();
+            body.store_u32(32, TELEGRAM_SEND_ONE)?
+                .store_i32(32, wallet.id)?
+                .store_u32(32, payment.valid_until)?
+                .store_u32(32, payment.seqno)?
+                .store_u8(8, mode)?
+                .store_reference(&message)?;
+            body.build()?
+        }
+        Version::V3r2 | Version::V3r1 => WalletExtMsgBodyV3 {
+            subwallet_id: wallet.id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,
             msgs_modes: vec![mode],

@@ -24,7 +24,11 @@ impl UtxoScript {
             ScriptKind::P2wpkh => Some(Self::P2wpkh),
             ScriptKind::P2shP2wpkh => Some(Self::P2shP2wpkh),
             ScriptKind::P2pkh => Some(Self::P2pkh),
-            ScriptKind::TonV5r1 | ScriptKind::TonV4r2 | ScriptKind::TonV3r2 => None,
+            ScriptKind::TonV5r1
+            | ScriptKind::TonV4r2
+            | ScriptKind::TonTelegram
+            | ScriptKind::TonV3r2
+            | ScriptKind::TonV3r1 => None,
         }
     }
 

@@ -58,16 +58,16 @@ export const commands = {
 	listMismatchedAddresses: () => typedError<AddressRecord[], IpcError>(__TAURI_INVOKE("list_mismatched_addresses")),
 	listUnlistedKeys: () => typedError<UnlistedKey[], IpcError>(__TAURI_INVOKE("list_unlisted_keys")),
 	/**  Lists an unlisted key's address on one of its chains. */
-	adoptKey: (vaultEntry: string, chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("adopt_key", { vaultEntry, chain, script, label })),
+	adoptKey: (vaultEntry: string, chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("adopt_key", { vaultEntry, chain, script, label })),
 	deleteUnlistedKey: (vaultEntry: string, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_unlisted_key", { vaultEntry, password, confirmation })),
 	openAddressExplorer: (chain: ChainId, address: string) => typedError<null, IpcError>(__TAURI_INVOKE("open_address_explorer", { chain, address })),
 	/**  Derives the lowest free index on the script's path, and answers with the new row's ID. */
-	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<number, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
-	addAddressAt: (chain: ChainId, path: DerivationPath, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address_at", { chain, path, script, label })),
+	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1" | null, label: string | null) => typedError<number, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
+	addAddressAt: (chain: ChainId, path: DerivationPath, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address_at", { chain, path, script, label })),
 	/**  The seed phrase can't restore the new key. */
-	createImportedAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("create_imported_address", { chain, script, label })),
+	createImportedAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("create_imported_address", { chain, script, label })),
 	/**  `key_password` is the keystore-v3 password. Every other format ignores it. */
-	importPrivateKey: (chain: ChainId, input: string, keyPassword: string | null, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("import_private_key", { chain, input, keyPassword, script, label })),
+	importPrivateKey: (chain: ChainId, input: string, keyPassword: string | null, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("import_private_key", { chain, input, keyPassword, script, label })),
 	setAddressLabel: (addressId: number, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_address_label", { addressId, label })),
 	/**  Refused for the last address on a standalone key, which only `delete_key` removes. */
 	deleteAddress: (addressId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId })),
@@ -680,7 +680,7 @@ export type RouteKind = "direct" | "proxy" |
 "unreadable";
 
 /**  A UTXO output script type, or the TON wallet contract that holds the key. */
-export type ScriptKind = "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2";
+export type ScriptKind = "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_telegram" | "ton_v3r2" | "ton_v3r1";
 
 export type SearchEnding = 
 /**  Nothing more is expected at any path. */

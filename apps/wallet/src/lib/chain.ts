@@ -235,7 +235,9 @@ export const SCRIPT_LABELS: Record<ScriptKind, string> = {
     p2pkh: "Legacy",
     ton_v5r1: "V5R1",
     ton_v4r2: "V4R2",
+    ton_telegram: "Telegram",
     ton_v3r2: "V3R2",
+    ton_v3r1: "V3R1",
 }
 
 export const MONERO_SEED_NOTE =
