@@ -26,6 +26,7 @@ import {
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
+    LOOKALIKE_LABEL,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
     isPendingSend,
@@ -48,6 +49,7 @@ import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { useSettled } from "@/ui/use-settled.ts"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
@@ -303,6 +305,7 @@ interface TxRowProps {
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
+    const name = row.party?.name ?? null
     const clock = formatClock(row.timestampUnixSecs)
     const timeText = isPendingSend(row) ? `${formatDay(row.timestampUnixSecs)} at ${clock}` : clock
     return (
@@ -332,6 +335,9 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}
+                        {row.lookalikeOf === null ? null : (
+                            <span className="text-danger">{LOOKALIKE_LABEL}</span>
+                        )}
                         {outcomeText === null ? (
                             <ConfirmationMark row={row} />
                         ) : (
@@ -347,7 +353,16 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                     {row.counterparty === null ? null : (
                         <span className="flex min-w-0 items-center gap-1">
                             {DIRECTION_PARTIES[row.direction]}
-                            <MiddleTruncate value={row.counterparty} />
+                            {name === null ? (
+                                <MiddleTruncate value={row.counterparty} />
+                            ) : (
+                                <TooltipText
+                                    content={row.counterparty}
+                                    render={<span className="min-w-0 truncate" />}
+                                >
+                                    {name}
+                                </TooltipText>
+                            )}
                         </span>
                     )}
                 </span>

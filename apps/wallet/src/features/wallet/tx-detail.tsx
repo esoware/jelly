@@ -18,11 +18,12 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { assetChain, assetSymbol, chainMeta, nativeAsset } from "@/lib/chain.ts"
-import { canBumpFee, canCancel, txTitle } from "@/lib/tx.ts"
+import { LOOKALIKE_LABEL, canBumpFee, canCancel, txTitle } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
+import { Callout } from "@/ui/callout.tsx"
 import {
     Dialog,
     DialogBody,
@@ -220,6 +221,11 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
                 </DialogDescription>
             </DialogHeader>
             <DialogBody hasFooter={false}>
+                {row.lookalikeOf === null ? null : (
+                    <Callout tone="danger" heading={LOOKALIKE_LABEL}>
+                        {`The sender is another address than ${row.lookalikeOf}, but both start and end alike. Scammers send such payments so that you copy the wrong address later. Do not send anything to it.`}
+                    </Callout>
+                )}
                 <TxFacts
                     row={row}
                     ownRows={ownRows}

@@ -24,6 +24,7 @@ import {
     isBalanceChange,
     isTakenBack,
     outcomeLabel,
+    partyName,
     txProgress,
 } from "@/lib/tx.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -57,15 +58,17 @@ function TxFact({ label, children }: TxFactProps) {
 interface TxCopyFactProps {
     label: string
     values: readonly string[]
+    name?: string | null | undefined
 }
 
-function TxCopyFact({ label, values }: TxCopyFactProps) {
+function TxCopyFact({ label, values, name = null }: TxCopyFactProps) {
     if (values.length === 0) {
         return null
     }
     return (
         <TxFact label={label}>
             <span className="flex min-w-0 flex-1 flex-col gap-1">
+                {name === null ? null : <span className="wrap-anywhere text-fg">{name}</span>}
                 {values.map((value) => (
                     <span key={value} className="flex min-w-0 items-start gap-1">
                         <span className="min-w-0 font-mono break-all select-text">{value}</span>
@@ -321,6 +324,11 @@ export function TxFacts({
     if (row.direction === "incoming" || (row.direction === "self" && receivers.length > 0)) {
         toAddresses = receivers
     }
+    function nameOf(addresses: readonly string[]): string | null {
+        return addresses.length === 1 && addresses[0] === row.counterparty
+            ? partyName(row.party)
+            : null
+    }
     const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
     const canBump = canBumpFee(row) && !isSuperseded
@@ -338,8 +346,8 @@ export function TxFacts({
             {row.replacedTxid === null ? null : (
                 <TxCopyFact label="Replaces" values={[row.replacedTxid]} />
             )}
-            <TxCopyFact label="From" values={fromAddresses} />
-            <TxCopyFact label="To" values={toAddresses} />
+            <TxCopyFact label="From" values={fromAddresses} name={nameOf(fromAddresses)} />
+            <TxCopyFact label="To" values={toAddresses} name={nameOf(toAddresses)} />
             {row.reference !== null && (hasDestinationTags || hasComments) ? (
                 <TxTextFact
                     label={hasDestinationTags ? "Destination tag" : "Comment"}

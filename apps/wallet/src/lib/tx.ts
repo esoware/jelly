@@ -1,4 +1,11 @@
-import type { Amount, ChainId, TxCall, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
+import type {
+    Amount,
+    ChainId,
+    KnownParty,
+    TxCall,
+    TxDirection,
+    TxEntry,
+} from "@/ipc/bindings.gen.ts"
 import { amountToBigInt, isZeroAmount, pow10 } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -62,6 +69,10 @@ export const DIRECTION_PARTIES: Record<TxDirection, string> = {
     incoming: "From",
     outgoing: "To",
     self: "Between",
+}
+
+export function partyName(party: KnownParty | null): string | null {
+    return party === null ? null : (party.name ?? "Your address")
 }
 
 export const TX_DIRECTIONS: readonly TxDirection[] = ["incoming", "outgoing", "self"]
@@ -154,6 +165,8 @@ export function shownDirection(row: TxEntry): TxDirection {
 }
 
 export const UNSEEN_LABEL = "Not seen on the network"
+
+export const LOOKALIKE_LABEL = "Lookalike address"
 
 export function isPendingSend(row: TxEntry): boolean {
     return (

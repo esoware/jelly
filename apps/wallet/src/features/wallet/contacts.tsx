@@ -12,6 +12,7 @@ import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactKeys, contactQueries } from "@/query/contact.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { txKeys } from "@/query/tx.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
@@ -216,6 +217,8 @@ function ContactTile({ contact, onEdit, onRemove }: ContactTileProps) {
     )
 }
 
+const CONTACT_CHANGE_KEYS = [contactKeys.root, txKeys.root]
+
 const NEW_DESCRIPTION = "Save an address you send to, then pick it from the recipient field."
 
 const DUPLICATE_ERROR = "This address is already in your address book."
@@ -316,7 +319,7 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
                       trimmedNote,
                   ),
         errorTitle: null,
-        invalidates: [contactKeys.root],
+        invalidates: CONTACT_CHANGE_KEYS,
         successToast: contact === null ? "Contact saved" : "Contact updated",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -455,7 +458,7 @@ function RemoveContactDialog({ contact, ...dialog }: RemoveContactDialogProps) {
     const remove = useIpcMutation<null>({
         mutationFn: () => ipc.deleteContact(contact.id),
         errorTitle: null,
-        invalidates: [contactKeys.root],
+        invalidates: CONTACT_CHANGE_KEYS,
         successToast: `Removed ${contact.name}`,
         onDone: () => {
             dialog.onOpenChange(false)

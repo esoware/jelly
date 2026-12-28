@@ -31,6 +31,7 @@ import { balancesByAddress } from "@/lib/portfolio.ts"
 import { addressKeys, addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { txKeys } from "@/query/tx.ts"
 import { useHasOwnMoneroSeed } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -450,7 +451,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     const setLabel = useIpcMutation<null, LabelChange>({
         mutationFn: (variables) => ipc.setAddressLabel(variables.addressId, variables.label),
         errorTitle: "Could not save the label",
-        invalidates: [addressKeys.root],
+        invalidates: [addressKeys.root, txKeys.root],
         optimistic: (client, variables) => {
             client.setQueryData(addressQueries.list(chain).queryKey, (current) =>
                 current?.map((row) =>
