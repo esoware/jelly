@@ -5,6 +5,7 @@ import {
     assetDecimals,
     assetKey,
     assetLabel,
+    canAssetCarryData,
     chainMeta,
     formatAssetAmount,
 } from "@/lib/chain.ts"
@@ -21,7 +22,21 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
     self: "Self transfer",
 }
 
+function isContractCall(row: TxEntry): boolean {
+    return (
+        canAssetCarryData(row.asset) &&
+        row.paysFor === null &&
+        row.direction === "outgoing" &&
+        row.outcome === "success" &&
+        row.confirmations > 0 &&
+        isZeroAmount(row.amount)
+    )
+}
+
 export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
+    if (isContractCall(row)) {
+        return "Contract call"
+    }
     const title = row.paysFor === null ? DIRECTION_TITLES[row.direction] : "Speed-up"
     return row.asset.kind === "token" || shouldNameNative ? `${title} ${symbol}` : title
 }
