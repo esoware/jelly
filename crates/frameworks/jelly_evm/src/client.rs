@@ -184,6 +184,18 @@ impl EvmClient {
             .collect()
     }
 
+    /// For a transaction in an old block, whose receipt one node can have pruned and another not.
+    pub(crate) async fn old_receipt(&self, txid: B256) -> Result<Receipt, EvmError> {
+        let call = RpcCall::new(Method::GetTransactionReceipt, &(txid,)).that_exists();
+        let answered = self.node.call(&call).await?;
+        let receipt: Receipt = answered.decode(Method::GetTransactionReceipt)?;
+        if receipt.transaction_hash == txid && receipt.landing().is_some() {
+            return Ok(receipt);
+        }
+        let detail = "it is not the mined receipt that was asked for";
+        Err(EvmError::answer(answered.endpoint(), Method::GetTransactionReceipt, detail))
+    }
+
     pub(crate) async fn recheck(
         &self,
         owners: &[Address],

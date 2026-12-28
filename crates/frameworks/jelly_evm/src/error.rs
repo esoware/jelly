@@ -4,7 +4,7 @@ use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
     KeyKind, Rejection,
 };
-use jelly_net::{NetError, Outcome, json_rpc_outcome};
+use jelly_net::{NetError, Outcome};
 
 use crate::broadcast::BroadcastRefusal;
 use crate::etherscan::HistoryRefusal;
@@ -281,13 +281,21 @@ impl From<EvmError> for ChainError {
 }
 
 /// For idempotent reads.
+///
+/// Every node runs a call the same way, so a revert is final. The requests themselves are known to
+/// be valid, so a refusal of one describes the host, which stays up for what it does serve.
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { code, ref message, .. } => {
             if code == GETH_REVERT_CODE || is_revert(message) {
                 Outcome::Fail
+            } else if matches!(
+                code,
+                INVALID_REQUEST_CODE | METHOD_NOT_FOUND_CODE | INVALID_PARAMS_CODE
+            ) {
+                Outcome::Skip
             } else {
-                json_rpc_outcome(code)
+                Outcome::Rotate
             }
         }
         NetError::Endpoint { .. }
@@ -306,32 +314,58 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// A window complaint or an oversized answer fails at once so the window shrinks, instead of
-/// costing a request per endpoint. OP Labs and `QuickNode` complain with HTTP 413.
-///
-/// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
-/// that follow. Hosts also word limits of their own as invalid params.
+/// `PublicNode` refuses every receipt with HTTP 403 and serves the balance reads that follow. Any
+/// other read refused that way counts against the host, or one whose key was revoked would stay
+/// first.
+pub(crate) fn classify_receipts(error: &NetError) -> Outcome {
+    if matches!(*error, NetError::Status { status: 403, .. }) {
+        return Outcome::Skip;
+    }
+    classify(error)
+}
+
+/// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
+/// stays up for the balance reads that follow.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
-    match *error {
-        NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
-        NetError::Rpc { ref message, .. } if is_log_refusal(message) => Outcome::Skip,
-        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => Outcome::Fail,
-        NetError::Rpc { code: INVALID_PARAMS_CODE, .. } | NetError::Status { status: 403, .. } => {
-            Outcome::Skip
-        }
+    let is_log_refusal = match error {
+        NetError::Rpc { message, .. } => is_log_refusal(message),
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
+        | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
-        | NetError::Rpc { .. }
         | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Config { .. } => classify(error),
+        | NetError::Config { .. } => false,
+    };
+    if is_log_refusal || is_window_complaint(error) {
+        return Outcome::Skip;
+    }
+    classify_receipts(error)
+}
+
+/// OP Labs and `QuickNode` complain with HTTP 413.
+pub(crate) fn is_window_complaint(error: &NetError) -> bool {
+    match error {
+        NetError::Rpc { message, .. } => is_range_complaint(message),
+        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => true,
+        NetError::Endpoint { .. }
+        | NetError::Timeout { .. }
+        | NetError::Protocol { .. }
+        | NetError::Status { .. }
+        | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
+        | NetError::WrongNetwork { .. }
+        | NetError::NoEndpoints { .. }
+        | NetError::NoneReady { .. }
+        | NetError::AllFailed { .. }
+        | NetError::InvalidUrl { .. }
+        | NetError::Config { .. } => false,
     }
 }
 
@@ -424,6 +458,8 @@ fn is_revert(message: &str) -> bool {
 
 const GETH_REVERT_CODE: i64 = 3;
 
+const INVALID_REQUEST_CODE: i64 = -32_600;
+const METHOD_NOT_FOUND_CODE: i64 = -32_601;
 const INVALID_PARAMS_CODE: i64 = -32_602;
 
 /// EIP-1474's `limit exceeded`.
@@ -486,11 +522,12 @@ mod tests {
     }
 
     #[test]
-    fn the_standard_codes_and_a_revert_stop_a_read_and_anything_else_rotates() {
-        for code in [-32700, -32600, -32601, -32602, 3] {
-            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
+    fn a_revert_stops_a_read_a_refused_request_skips_the_host_and_anything_else_rotates() {
+        assert_eq!(classify(&rpc(3, "whatever")), Outcome::Fail);
+        for code in [-32600, -32601, -32602] {
+            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Skip, "{code}");
         }
-        for code in [-32000, -32005, -32010, -32603, 0] {
+        for code in [-32700, -32000, -32005, -32010, -32603, 0] {
             assert_eq!(classify(&rpc(code, "internal error")), Outcome::Rotate, "{code}");
         }
         assert_eq!(classify(&rpc(-32000, "execution reverted")), Outcome::Fail);
@@ -498,16 +535,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_log_classifier_stops_the_walk_on_a_window_complaint() {
+    fn only_the_log_classifier_skips_a_host_for_a_window_complaint() {
         let error = rpc(-32005, "query returned more than 10000 results");
         assert_eq!(classify(&error), Outcome::Rotate);
-        assert_eq!(classify_logs(&error), Outcome::Fail);
+        assert_eq!(classify_logs(&error), Outcome::Skip);
+        assert!(is_window_complaint(&error));
     }
 
     #[test]
     fn an_answer_past_the_size_cap_narrows_a_log_window_and_rotates_any_other_read() {
         let oversized = || NetError::TooLarge { endpoint: endpoint(), max_bytes: 1024 };
-        assert_eq!(classify_logs(&oversized()), Outcome::Fail);
+        assert_eq!(classify_logs(&oversized()), Outcome::Skip);
+        assert!(is_window_complaint(&oversized()));
         assert!(EvmError::from_net(Method::GetLogs, oversized()).is_window_too_wide());
 
         assert_eq!(classify(&oversized()), Outcome::Rotate);
@@ -540,6 +579,7 @@ mod tests {
     fn a_host_without_the_history_a_log_query_needs_is_skipped() {
         let archive = NetError::Status { endpoint: endpoint(), status: 403 };
         assert_eq!(classify_logs(&archive), Outcome::Skip);
+        assert_eq!(classify_receipts(&archive), Outcome::Skip);
         assert_eq!(classify(&archive), Outcome::Rotate);
         assert_eq!(classify_logs(&rpc(-32000, "header not found")), Outcome::Skip);
         assert_eq!(classify_logs(&rpc(-32000, "rate limit exceeded")), Outcome::Rotate);
@@ -575,7 +615,8 @@ mod tests {
             EvmError::from_net(Method::GetLogs, refusal()).is_window_too_wide(),
             "the log walk halves its window only for this error"
         );
-        assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
+        assert_eq!(classify_logs(&refusal()), Outcome::Skip, "another host may serve it");
+        assert!(is_window_complaint(&refusal()));
     }
 
     /// How 48 Club's and Tenderly's public nodes word their own limits.

@@ -50,6 +50,7 @@ pub struct RpcCall {
     params: Box<RawValue>,
     least_height: u64,
     can_be_unknown: bool,
+    must_exist: bool,
     bar: Bar,
 }
 
@@ -57,7 +58,14 @@ impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("every parameter list this crate sends is json");
-        Self { method, params, least_height: 0, can_be_unknown: false, bar: Bar::None }
+        Self {
+            method,
+            params,
+            least_height: 0,
+            can_be_unknown: false,
+            must_exist: false,
+            bar: Bar::None,
+        }
     }
 
     /// The time of the block the node is at.
@@ -83,6 +91,12 @@ impl RpcCall {
     #[must_use]
     pub(crate) fn or_unknown(self) -> Self {
         Self { can_be_unknown: true, ..self }
+    }
+
+    /// For what some node must have, so one that answers null is passed over.
+    #[must_use]
+    pub(crate) fn that_exists(self) -> Self {
+        Self { must_exist: true, ..self }
     }
 
     pub const fn method(&self) -> Method {
@@ -127,6 +141,9 @@ impl RpcCall {
         if is_behind {
             let detail = "it has not reached the block this request needs";
             return Err(NetError::passed_over(endpoint, detail));
+        }
+        if self.must_exist && answer.get() == RawValue::NULL.get() {
+            return Err(NetError::set_aside(endpoint, "it no longer has what this request needs"));
         }
         Ok(answer)
     }
@@ -274,6 +291,7 @@ impl PooledNode {
     const fn classifier(method: Method) -> fn(&NetError) -> Outcome {
         match method {
             Method::GetLogs => error::classify_logs,
+            Method::GetTransactionReceipt => error::classify_receipts,
             Method::SendRawTransaction => error::classify_broadcast,
             Method::ChainId
             | Method::BlockNumber
@@ -282,7 +300,6 @@ impl PooledNode {
             | Method::Call
             | Method::EstimateGas
             | Method::FeeHistory
-            | Method::GetTransactionReceipt
             | Method::GetTransactionByHash => error::classify,
         }
     }
@@ -336,13 +353,17 @@ impl EvmNode for PooledNode {
         }
         let batch = JsonRpcBatch::new(&items);
         // A batch never holds a broadcast, so it fails over like an ordinary read.
-        let is_log_read = calls.iter().any(|call| call.method() == Method::GetLogs);
+        let asks_for = |method: Method| calls.iter().any(|call| call.method() == method);
+        let is_log_read = asks_for(Method::GetLogs);
         let (method, classify): (Method, fn(&NetError) -> Outcome) = if is_log_read {
             (Method::GetLogs, error::classify_logs)
+        } else if asks_for(Method::GetTransactionReceipt) {
+            (calls[0].method(), error::classify_receipts)
         } else {
             (calls[0].method(), classify_batch)
         };
         let best = BestAnswer::default();
+        let complained = Mutex::new(None);
         let answered = self
             .pool
             .call_ranked(
@@ -350,10 +371,16 @@ impl EvmNode for PooledNode {
                 classify,
                 |endpoint| self.standing(endpoint.label()),
                 |endpoint: Arc<HttpEndpoint>| {
-                    let (batch, best) = (&batch, &best);
+                    let (batch, best, complained) = (&batch, &best, &complained);
                     async move {
-                        let answers = endpoint.rpc_batch(batch, REQUEST_TIMEOUT).await?;
-                        let results = results_of(calls, endpoint.label(), answers)?;
+                        let answers = endpoint.rpc_batch(batch, REQUEST_TIMEOUT).await;
+                        let results = answers
+                            .and_then(|answers| results_of(calls, endpoint.label(), answers))
+                            .inspect_err(|error| {
+                                if is_log_read && error::is_window_complaint(error) {
+                                    *complained.lock() = Some(endpoint.label().clone());
+                                }
+                            })?;
                         let answered = Answered::new(endpoint.label().clone(), results);
                         match self.shortfall(calls, &answered) {
                             Some(rank) => Err(best.set_aside(endpoint.label(), rank, answered)),
@@ -363,7 +390,11 @@ impl EvmNode for PooledNode {
                 },
             )
             .await;
-        best.settle(answered).map_err(|error| EvmError::from_net(method, error))
+        // A narrower window helps once no host served this one and at least one found it too wide.
+        best.settle(answered).map_err(|error| match complained.into_inner() {
+            Some(endpoint) => EvmError::LogWindowTooWide { endpoint },
+            None => EvmError::from_net(method, error),
+        })
     }
 
     async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {

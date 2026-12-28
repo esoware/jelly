@@ -700,6 +700,40 @@ async fn a_recheck_no_node_answers_leaves_the_send_as_it_was() {
     assert!(harness.node.calls_to(Method::SendRawTransaction).is_empty());
 }
 
+/// Receipts come before the balances, and an endpoint can serve the one and refuse the other.
+#[tokio::test]
+async fn bug_a_receipt_no_endpoint_gives_does_not_keep_the_balances_from_being_reported() {
+    for has_landed in [false, true] {
+        let harness = Harness::sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.node.quiet(&sheet(5 * ETH));
+        known(&harness);
+        let landed = receipt_for(&txid, TIP);
+        let receipt = if has_landed { &landed } else { "null" };
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(receipt));
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
+        let pass = harness.sync().await;
+        assert!(pass.is_ok(), "landed {has_landed}: {pass:?}");
+        let events = harness.drain();
+        assert!(
+            events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(_))),
+            "landed {has_landed}: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| {
+                matches!(event, WalletEvent::TxDropped(_) | WalletEvent::TxDetected(_))
+            }),
+            "landed {has_landed}: nothing was learned of the send: {events:?}"
+        );
+        assert_eq!(harness.adapter.in_flight(), 1);
+    }
+}
+
 #[tokio::test]
 async fn a_balance_another_wallet_spent_at_a_held_nonce_is_judged_once_the_send_is_replaced() {
     let harness = Harness::sent().await;

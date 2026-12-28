@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SystemClock, TokenId,
-    Transport, TxDirection,
+    AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SignedTx, SystemClock,
+    TokenId, Transport, TxDirection, TxOutcome, TxRequest,
     test_util::{FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_evm::{EvmAdapter, EvmError, EvmParams, PooledNode};
@@ -15,8 +15,9 @@ use jelly_net::{
 use serde_json::Value;
 
 use crate::common::{
-    BASE, BLOCK_TIME, BSC, ETH, ETHEREUM, Harness, OWNER, PEER, SIGNER, Setup, TEST_KEY, TIP,
-    TIP_HEX, aggregate, detail, fixture, http_pool, key_material, quantity, request, watched, word,
+    BASE, BLOCK_TIME, BSC, ETH, ETHEREUM, Harness, OWNER, PEER, POLYGON, SIGNER, Setup, TEST_KEY,
+    TIP, TIP_HEX, aggregate, detail, fixture, http_pool, key_material, quantity, receipt_for,
+    request, watched, word,
 };
 
 #[test]
@@ -375,16 +376,7 @@ async fn endpoints_that_look_equally_old_are_not_all_asked_each_time() {
 #[tokio::test]
 async fn bug_a_broadcast_one_host_limits_goes_to_the_next() {
     for code in [-32_005, -32_097] {
-        let limited = LoopbackHttp::json_rpc(move |method, params| {
-            if method == "eth_sendRawTransaction" {
-                return Err((code, "limit exceeded"));
-            }
-            let answered = sending(TIP, method, &params.to_string());
-            let answered = answered.map_err(|message| (-32_000, message))?;
-            Ok(serde_json::from_str(&answered).expect("a result is json"))
-        })
-        .await
-        .expect("the loopback service starts");
+        let limited = refusing("eth_sendRawTransaction", code, "limit exceeded").await;
         let open = rpc_service(|method, params| sending(TIP, method, params)).await;
         let adapter = following(ETHEREUM, &[&limited, &open]).await;
         signer(&adapter).await;
@@ -421,6 +413,178 @@ async fn a_nonce_below_the_judged_one_is_asked_for_again_and_taken_when_all_agre
     }
 }
 
+async fn refusing(refused: &'static str, code: i64, message: &'static str) -> LoopbackHttp {
+    LoopbackHttp::json_rpc(move |method, params| {
+        if method == refused {
+            return Err((code, message));
+        }
+        let answered = sending(TIP, method, &params.to_string());
+        let answered = answered.map_err(|message| (-32_000, message))?;
+        Ok(serde_json::from_str(&answered).expect("a result is json"))
+    })
+    .await
+    .expect("the loopback service starts")
+}
+
+/// Answers any request that holds `refused` with an HTTP status alone.
+async fn refusing_by_status(
+    network: &'static EvmParams,
+    refused: &'static str,
+    status: &'static str,
+) -> LoopbackHttp {
+    LoopbackHttp::start(move |request| {
+        if request.body.contains(refused) {
+            return (status, String::new());
+        }
+        let respond = |call: &Value| {
+            let method = call["method"].as_str().expect("a named method");
+            let params = call["params"].to_string();
+            let answered = match method {
+                "eth_chainId" => quantity(u128::from(network.chain_id)),
+                _ => sending(TIP, method, &params).expect("a served method"),
+            };
+            let result: Value = serde_json::from_str(&answered).expect("a result is json");
+            serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
+        };
+        let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
+        let body: Value = asked
+            .as_array()
+            .map_or_else(|| respond(&asked), |calls| calls.iter().map(respond).collect());
+        ("200 OK", body.to_string())
+    })
+    .await
+    .expect("the loopback service starts")
+}
+
+#[tokio::test]
+async fn bug_a_host_without_a_method_does_not_stop_a_quote() {
+    for code in [-32_601, -32_600, -32_602] {
+        let lacking = refusing("eth_feeHistory", code, "the method does not exist").await;
+        let whole = rpc_service(|method, params| sending(TIP, method, params)).await;
+        let adapter = following(ETHEREUM, &[&lacking, &whole]).await;
+        let quote = adapter.quote_fee(&request(PEER, ETHEREUM.native(), ETH)).await;
+        assert!(quote.is_ok(), "{code}: the next host has the method: {quote:?}");
+        assert!(
+            asked(&whole).contains(&String::from("eth_feeHistory")),
+            "{code}: {:?}",
+            asked(&whole)
+        );
+    }
+}
+
+async fn sent_through(adapter: &EvmAdapter, nonce: Option<u64>) -> SignedTx {
+    signer(adapter).await;
+    let payment = TxRequest { nonce, ..request(PEER, ETHEREUM.native(), ETH) };
+    let unsigned = adapter.build_tx(&payment).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the payment signs");
+    adapter.broadcast(&signed).await.expect("the payment goes out");
+    signed
+}
+
+/// `PublicNode` does this with every receipt.
+#[tokio::test]
+async fn bug_a_host_that_refuses_receipts_keeps_its_rank_for_balances() {
+    let refusing = refusing_by_status(ETHEREUM, "eth_getTransactionReceipt", "403 Forbidden").await;
+    let other = rpc_service(|method, params| sending(TIP, method, params)).await;
+    let adapter = following(ETHEREUM, &[&refusing, &other]).await;
+    sent_through(&adapter, None).await;
+
+    pass(&adapter).await;
+    let elsewhere = asked(&other);
+    assert!(elsewhere.contains(&String::from("eth_getTransactionReceipt")), "{elsewhere:?}");
+    assert!(
+        !elsewhere.contains(&String::from("eth_call")),
+        "the balances come from the first host: {elsewhere:?}"
+    );
+}
+
+fn token_payment(token: TokenId, block: u64) -> Value {
+    let logs: Value = serde_json::from_str(&fixture("get_logs.json", "result")).expect("logs");
+    let mut paid = logs[0].clone();
+    paid["address"] = Value::String(token.contract().to_owned());
+    paid["blockNumber"] = Value::String(format!("{block:#x}"));
+    paid
+}
+
+/// `QuickNode`'s free plan serves five blocks of logs, and an endpoint the user adds is asked
+/// before the shipped ones.
+#[tokio::test]
+async fn bug_a_window_one_host_finds_too_wide_is_read_from_the_next() {
+    const PAID_AT: u64 = TIP - 400;
+    let narrow = refusing_by_status(POLYGON, "eth_getLogs", "413 Payload Too Large").await;
+    let wide = rpc_service(|method, params| match method {
+        "eth_getLogs" => {
+            let window = quoted_height(params, "fromBlock")..=quoted_height(params, "toBlock");
+            let paid = token_payment(TokenId::UsdcPolygon, PAID_AT);
+            Ok(if window.contains(&PAID_AT) { format!("[{paid}]") } else { String::from("[]") })
+        }
+        _ => synced(POLYGON, TIP, method, params),
+    })
+    .await;
+    let adapter = following(POLYGON, &[&narrow, &wide]).await;
+    let recorded = pass(&adapter).await.records();
+    assert!(
+        recorded.iter().any(|record| record.height == Some(PAID_AT)),
+        "the second host serves the whole window: {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_every_host_finds_too_wide_is_narrowed() {
+    let widest = |blocks: u64| {
+        rpc_service(move |method, params| match method {
+            "eth_getLogs" => {
+                let from = quoted_height(params, "fromBlock");
+                let is_too_wide = quoted_height(params, "toBlock") - from >= blocks;
+                if is_too_wide { Err("block range is too large") } else { Ok("[]".into()) }
+            }
+            _ => synced(BASE, TIP, method, params),
+        })
+    };
+    let (first, second) = (widest(2_500).await, widest(5_000).await);
+    let adapter = following(BASE, &[&first, &second]).await;
+    let events = FakeEventSink::new();
+    let deadline = SystemClock.deadline_in(Duration::from_secs(20));
+    let progress = adapter.sync(deadline, &events).await.expect("the pass completes");
+    assert_eq!(progress.synced_height, Some(TIP), "the second host serves half the width");
+}
+
+/// Reth's full node keeps a transaction for longer than its receipt.
+#[tokio::test]
+async fn a_receipt_one_host_pruned_is_asked_of_the_others() {
+    const MINED_AT: u64 = TIP - 20_000;
+    let txid_in = |params: &str| {
+        let [txid]: [String; 1] = serde_json::from_str(params).expect("one txid");
+        txid
+    };
+    let pruned = rpc_service(move |method, params| match method {
+        "eth_getTransactionByHash" => {
+            let txid = txid_in(params);
+            Ok(format!(r#"{{"hash":"{txid}","blockNumber":"{MINED_AT:#x}"}}"#))
+        }
+        "eth_getTransactionCount" => Ok(quantity(1)),
+        _ => sending(TIP, method, params),
+    })
+    .await;
+    let whole = rpc_service(move |method, params| match method {
+        "eth_getTransactionReceipt" => {
+            let landed = receipt_for(&txid_in(params), MINED_AT);
+            Ok(landed.replacen(r#""status":"0x1""#, r#""status":"0x0""#, 1))
+        }
+        _ => sending(TIP, method, params),
+    })
+    .await;
+    let cases: [(&[&LoopbackHttp], TxOutcome); 2] =
+        [(&[&pruned, &whole], TxOutcome::Failed), (&[&pruned], TxOutcome::Unknown)];
+    for (services, outcome) in cases {
+        let adapter = following(ETHEREUM, services).await;
+        let signed = sent_through(&adapter, Some(0)).await;
+        let records = pass(&adapter).await.records();
+        let sent = records.iter().find(|record| record.txid == signed.txid);
+        assert_eq!(sent.map(|record| record.outcome), Some(outcome), "{records:?}");
+    }
+}
+
 fn quoted_height(params: &str, bound: &str) -> u64 {
     let filter: Value = serde_json::from_str(params).expect("a log query");
     let text = filter[0][bound].as_str().expect("a bound").trim_start_matches("0x");
@@ -432,10 +596,7 @@ fn quoted_height(params: &str, bound: &str) -> u64 {
 #[tokio::test]
 async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorded() {
     const PAID_AT: u64 = TIP - 12;
-    let mut paid: Value = serde_json::from_str(&fixture("get_logs.json", "result")).unwrap();
-    let mut paid = paid[0].take();
-    paid["address"] = Value::String(TokenId::UsdcBase.contract().to_owned());
-    paid["blockNumber"] = Value::String(format!("{PAID_AT:#x}"));
+    let paid = token_payment(TokenId::UsdcBase, PAID_AT);
 
     let tip = Arc::new(AtomicU64::new(TIP));
     let (newest, reached) = (Arc::clone(&tip), Arc::clone(&tip));

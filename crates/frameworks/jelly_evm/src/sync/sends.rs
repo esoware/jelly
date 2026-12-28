@@ -192,21 +192,8 @@ pub(super) async fn poll_sends(
     }
     let in_flight = inputs.ledger.lock().watching();
     carried.taken_nonces.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
-    let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
-    let mut receipts = inputs.client.receipts(&txids).await?;
-    let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
-    if let Some(found) = &recheck {
-        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
-            if let Some(Place::Block(landing)) = found.place_of(entry.txid)
-                && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
-            {
-                *receipt = Some(Receipt::unstated(entry.txid, landing));
-            }
-        }
-    }
-
-    let polled: Vec<(InFlight, Option<Receipt>)> = in_flight.into_iter().zip(receipts).collect();
-
+    let polled = poll(inputs, &in_flight, tip).await;
+    let recheck = polled.as_ref().and_then(|(_, recheck)| recheck.as_ref());
     let Verdicts {
         spends,
         credits: new_credits,
@@ -219,7 +206,10 @@ pub(super) async fn poll_sends(
         retired,
         mut resends,
         unmined,
-    } = judge(inputs, watched, cursors, &polled, recheck.as_ref(), carried, tip);
+    } = match &polled {
+        Some((receipts, _)) => judge(inputs, watched, cursors, receipts, recheck, carried, tip),
+        None => unjudged(inputs, watched, &in_flight),
+    };
     credits.extend(new_credits);
     for mut record in recovered_income.into_iter().chain(records) {
         name_placeholder(cursors, watched, &mut record);
@@ -255,7 +245,7 @@ pub(super) async fn poll_sends(
         for (txid, landing) in landings {
             ledger.land(txid, landing);
         }
-        if let Some(found) = &recheck {
+        if let Some(found) = recheck {
             let step_blocks = blocks_in(UNMINED_STEP_SECS, inputs.params);
             for txid in unmined {
                 let marked = ledger.mark_unmined(txid, found.at_block, step_blocks);
@@ -291,6 +281,51 @@ pub(super) async fn poll_sends(
     }
     recovered_spends.extend(spends);
     Ok(Polled { spends: recovered_spends, credits })
+}
+
+type Receipts = Vec<(InFlight, Option<Receipt>)>;
+
+/// `None` when no endpoint gives the receipts, which must not cost the pass its balances.
+async fn poll(
+    inputs: &PassInputs<'_>,
+    in_flight: &[InFlight],
+    tip: u64,
+) -> Option<(Receipts, Option<Recheck>)> {
+    let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
+    let mut receipts = inputs
+        .client
+        .receipts(&txids)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                target: TARGET,
+                %error,
+                "the receipts of the pending sends could not be read; they stay as they are"
+            );
+        })
+        .ok()?;
+    let recheck = recheck(inputs, in_flight, &receipts, tip).await;
+    if let Some(found) = &recheck {
+        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
+            if let Some(Place::Block(landing)) = found.place_of(entry.txid)
+                && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
+            {
+                let found = inputs.client.old_receipt(entry.txid).await;
+                *receipt = Some(found.unwrap_or_else(|_| Receipt::unstated(entry.txid, landing)));
+            }
+        }
+    }
+    Some((in_flight.iter().copied().zip(receipts).collect(), recheck))
+}
+
+/// Defers the judgment of a balance that already counts one of the sends.
+fn unjudged(inputs: &PassInputs<'_>, watched: &[Watched], in_flight: &[InFlight]) -> Verdicts {
+    let ledger = inputs.ledger.lock();
+    let spends = in_flight.iter().filter_map(|entry| {
+        let address_id = address_of(watched, entry.from)?;
+        Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce, spent: None })
+    });
+    Verdicts { spends: spends.collect(), ..Verdicts::default() }
 }
 
 /// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
