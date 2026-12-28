@@ -122,6 +122,8 @@ pub(crate) struct ScanCursor {
     /// Payments from the wallet's other addresses that `native_balance` already counts and whose
     /// sends are still tracked.
     pub(crate) own_income: BTreeSet<B256>,
+    /// The log walk left out what Bor's native token contract logs beside the movements themselves.
+    pub(crate) counts_coin_once: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +155,8 @@ struct Wire {
     judged_txids: BTreeSet<B256>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     own_income: BTreeSet<B256>,
+    #[serde(default)]
+    counts_coin_once: bool,
 }
 
 impl ScanCursor {
@@ -172,6 +176,7 @@ impl ScanCursor {
             newest: self.newest.clone(),
             judged_txids: self.judged_txids.clone(),
             own_income: self.own_income.clone(),
+            counts_coin_once: self.counts_coin_once,
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -195,7 +200,17 @@ impl ScanCursor {
             newest: wire.newest,
             judged_txids: wire.judged_txids,
             own_income: wire.own_income,
+            counts_coin_once: wire.counts_coin_once,
         })
+    }
+
+    /// Walks the logs again when version 0.5.0 did, which counted that contract's own logs too.
+    pub(crate) const fn count_coin_once(&mut self) {
+        if !self.counts_coin_once && !self.is_indexed {
+            self.forward_to = None;
+            self.backfill_from = None;
+        }
+        self.counts_coin_once = true;
     }
 
     /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
@@ -497,6 +512,7 @@ mod tests {
             newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
             own_income: BTreeSet::from([B256::repeat_byte(3)]),
+            counts_coin_once: true,
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

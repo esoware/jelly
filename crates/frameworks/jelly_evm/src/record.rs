@@ -467,7 +467,7 @@ fn sender_fee(
 mod tests {
     use std::slice::from_ref;
 
-    use alloy::primitives::{Bytes, U256};
+    use alloy::primitives::{Bytes, U256, address};
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
@@ -741,6 +741,61 @@ mod tests {
             of_logs(&polygon_tokens(), None, &members, &logs, 100).is_empty(),
             "a network whose node writes no such log never reads one as its coin"
         );
+    }
+
+    /// The three `LogTransfer` logs of Polygon transaction `0x514f7908...`, a `transfer` of 1 POL
+    /// through `0x1010`. The contract names its token on Ethereum in the last one.
+    fn sent_through_the_contract(payer: Address, payee: Address) -> Vec<LogEntry> {
+        const ON_ETHEREUM: Address = address!("0x7D1AfA7B718fb893dB30A3aBc0Cfc608AaCfeBB0");
+        let contract = abi::BOR_NATIVE_TOKEN;
+        let mut logs = vec![
+            native_log(payer, contract, 1_000_000_000_000_000_000, 1),
+            native_log(contract, payee, 1_000_000_000_000_000_000, 2),
+            native_log(payer, payee, 1_000_000_000_000_000_000, 3),
+        ];
+        logs[2].topics[1] = ON_ETHEREUM.into_word();
+        for log in &mut logs {
+            log.transaction_hash = Some(B256::repeat_byte(9));
+        }
+        logs
+    }
+
+    #[test]
+    fn bug_coin_sent_through_the_native_token_contract_is_counted_once() {
+        let payer = address!("0xaA8f1bD14a1BA4128d1533201F3a7708b5Bff6D2");
+        let payee = address!("0xBb46f27BbAacf97Dc08542EB4b2452fA5156dD96");
+        for (owner, to, direction) in [
+            (payee, payee, TxDirection::Incoming),
+            (payer, payee, TxDirection::Outgoing),
+            (payer, payer, TxDirection::SelfTransfer),
+        ] {
+            let members = [Watched { address_id: 1, owner }];
+            let logs = sent_through_the_contract(payer, to);
+            let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!(record.direction, direction);
+            assert_eq!(
+                record.amount.base_units(),
+                1_000_000_000_000_000_000,
+                "{direction:?}: one POL moved"
+            );
+        }
+    }
+
+    /// How coin comes in from and goes out to the bridge.
+    #[test]
+    fn a_movement_between_the_owner_and_the_native_token_contract_alone_still_counts() {
+        let members = vec![watched(1, 1)];
+        let contract = abi::BOR_NATIVE_TOKEN;
+        for (from, to, direction) in [
+            (contract, address(1), TxDirection::Incoming),
+            (address(1), contract, TxDirection::Outgoing),
+        ] {
+            let logs = [native_log(from, to, 7_000, 3)];
+            let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!((record.direction, record.amount.base_units()), (direction, 7_000));
+        }
     }
 
     #[test]

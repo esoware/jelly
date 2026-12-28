@@ -124,7 +124,11 @@ pub(crate) async fn run(
     let stored = cursors.clone();
     let custom_tokens = inputs.tokens.custom_keys();
     for id in &ids {
-        cursors.entry(*id).or_default().cover(&custom_tokens);
+        let cursor = cursors.entry(*id).or_default();
+        cursor.cover(&custom_tokens);
+        if inputs.params.has_native_transfer_logs {
+            cursor.count_coin_once();
+        }
     }
     // Before any row goes out, because the store drops a native row that a token's row explains.
     // After a pass cut short, nothing else says the token was read.

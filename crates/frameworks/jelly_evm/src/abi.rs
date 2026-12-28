@@ -23,8 +23,9 @@ sol! {
 )]
 mod bor {
     alloy::sol! {
-        /// Bor's system contract at `0x1010`. It logs every native coin movement,
-        /// internal ones included, with itself as `token`.
+        /// Bor logs every native coin movement from its system contract at `0x1010`, internal ones
+        /// included, with that contract as `token`. The contract's own `transfer` logs the payment
+        /// once more, with POL's contract on Ethereum as `token`.
         interface IBorNativeToken {
             event LogTransfer(
                 address indexed token,
@@ -186,7 +187,8 @@ pub(crate) fn decode_weth9(contract: Address, topics: &[B256], data: &[u8]) -> O
 pub(crate) fn decode_native_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> {
     let log =
         bor::IBorNativeToken::LogTransfer::decode_raw_log(topics.iter().copied(), data).ok()?;
-    Some(Transfer { from: log.from, to: log.to, value: log.amount })
+    let is_movement = log.token == BOR_NATIVE_TOKEN;
+    is_movement.then_some(Transfer { from: log.from, to: log.to, value: log.amount })
 }
 
 #[cfg(test)]
