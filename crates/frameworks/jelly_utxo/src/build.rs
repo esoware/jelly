@@ -90,7 +90,7 @@ pub(crate) fn build_tx(
         params,
         tx,
         &selection.inputs,
-        &Intent {
+        Intent {
             sources: participants(&sources, &selection.inputs, selection.change.is_some()),
             to: request.to.to_owned(),
             donated: selection.donated,

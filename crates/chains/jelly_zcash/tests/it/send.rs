@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Deadline, FeeLevel, FeeSelection, SendAmount, TxPayload,
-    TxRequest, TxWarningKind,
+    TxRequest, TxWarningKind, UnsignedTx,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use zcash_primitives::transaction::{Transaction, TxVersion};
-use zcash_protocol::consensus::BranchId;
+use zcash_protocol::{TxId, consensus::BranchId};
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
@@ -296,7 +296,7 @@ async fn a_payment_to_a_unified_address_names_the_transparent_receiver_it_pays()
 }
 
 #[tokio::test]
-async fn signing_refuses_a_changed_preview_payload_or_key() {
+async fn signing_refuses_a_changed_preview_a_foreign_payload_or_another_key() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
@@ -311,10 +311,8 @@ async fn signing_refuses_a_changed_preview_payload_or_key() {
         &adapter.sign_tx(&unsigned, &[wrong_key]).unwrap_err(),
         "The signing key does not own these Zcash inputs.",
     );
-    let mut payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    payload["fee_zat"] = 900_000.into();
     altered = unsigned;
-    altered.payload = TxPayload::from_bytes(serde_json::to_vec(&payload).unwrap());
+    altered.payload = TxPayload::new("built by another adapter");
     assert_refused(
         &adapter.sign_tx(&altered, &[key()]).unwrap_err(),
         "The Zcash payment is not valid. Build it again.",
@@ -345,9 +343,8 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
     let adapter = node.adapter().await;
     assert_eq!(adapter.quote_fee(&request()).await.unwrap().fee.base_units(), 2_000);
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    assert_eq!(payload["target_height"], HEIGHT + 1);
-    assert_eq!(payload["expiry_height"], HEIGHT + 121);
+    let signed = signed_and_discarded(&adapter, &unsigned).await;
+    assert_eq!(u32::from(signed.expiry_height()), HEIGHT + 121, "120 blocks after the next");
     node.state.lock().backend_lead_blocks = 11;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
@@ -502,6 +499,12 @@ fn seed_coins(node: &Node, values_zat: &[u64]) {
     state.coins = Value::Array(coins);
 }
 
+async fn signed_and_discarded(adapter: &ZcashAdapter, unsigned: &UnsignedTx) -> Transaction {
+    let signed = adapter.sign_tx(unsigned, &[key()]).expect("the payment signs");
+    adapter.pending_tracker().expect("a tracker").discard(unsigned).await.expect("a discard");
+    Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).expect("a transaction")
+}
+
 fn paying(amount: SendAmount) -> TxRequest {
     TxRequest { amount, ..request() }
 }
@@ -552,9 +555,8 @@ async fn a_small_coin_becomes_worth_spending_in_the_block_the_fee_drops() {
         node.state.lock().height = height;
         let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
         assert_eq!(unsigned.preview.amount.base_units(), max_zat, "{height}");
-        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{height}");
-        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        let signed = signed_and_discarded(&adapter, &unsigned).await;
+        assert_eq!(signed.transparent_bundle().unwrap().vin().len(), inputs, "{height}");
     }
 }
 
@@ -590,12 +592,14 @@ async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
         (exactly(990_001), 990_001, 2, 10_000, 599),
     ] {
         let unsigned = adapter.build_tx(&paying(amount)).await.unwrap();
-        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-        assert_eq!(payload["amount_zat"], amount_zat, "{amount:?}");
-        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{amount:?}");
-        assert_eq!(payload["fee_zat"], fee_zat, "{amount:?}");
-        assert_eq!(payload["change_zat"], change_zat, "{amount:?}");
-        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        assert_eq!(unsigned.preview.fee.base_units(), fee_zat, "{amount:?}");
+        let signed = signed_and_discarded(&adapter, &unsigned).await;
+        let bundle = signed.transparent_bundle().unwrap();
+        assert_eq!(bundle.vin().len(), inputs, "{amount:?}");
+        let paid_zat: Vec<u64> =
+            bundle.vout().iter().map(|output| output.value().into_u64()).collect();
+        let change = (change_zat > 0).then_some(change_zat);
+        assert_eq!(paid_zat, Vec::from_iter([Some(amount_zat), change].into_iter().flatten()));
     }
     let refused = adapter.build_tx(&paying(exactly(993_000))).await.unwrap_err();
     assert!(
@@ -608,20 +612,25 @@ async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
     for (third_zat, inputs) in [(5_000, 2), (5_001, 3)] {
         seed_coins(&node, &[1_000_000, 6_000, third_zat]);
         let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
-        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{third_zat}");
-        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        let signed = signed_and_discarded(&adapter, &unsigned).await;
+        assert_eq!(signed.transparent_bundle().unwrap().vin().len(), inputs, "{third_zat}");
     }
 }
 
 /// The values of the coins the next payment of `amount_zat` spends.
-async fn spent(adapter: &ZcashAdapter, amount_zat: u128) -> Vec<u64> {
+async fn spent(node: &Node, adapter: &ZcashAdapter, amount_zat: u128) -> Vec<u64> {
     let unsigned = adapter.build_tx(&paying(exactly(amount_zat))).await.expect("a payment builds");
-    let payload: Value =
-        serde_json::from_slice(unsigned.payload.as_bytes()).expect("the payload is JSON");
-    adapter.pending_tracker().expect("a tracker").discard(&unsigned).await.expect("a discard");
-    let inputs = payload["inputs"].as_array().expect("the payment has inputs");
-    inputs.iter().filter_map(|input| input["value_zat"].as_u64()).collect()
+    let signed = signed_and_discarded(adapter, &unsigned).await;
+    let state = node.state.lock();
+    let coins = state.coins.as_array().expect("the node lists coins");
+    let value_of = |spent: &OutPoint| {
+        let txid = TxId::from_bytes(*spent.hash()).to_string();
+        let is_spent = |coin: &&Value| coin["txid"] == txid && coin["vout"] == spent.n();
+        let coin = coins.iter().find(is_spent).expect("the node lists the coin");
+        coin["value"].as_str().expect("a value").parse().expect("a number of zatoshis")
+    };
+    let bundle = signed.transparent_bundle().expect("the payment spends coins");
+    bundle.vin().iter().map(|input| value_of(input.prevout())).collect()
 }
 
 #[tokio::test]
@@ -631,8 +640,12 @@ async fn bug_settled_coins_are_spent_before_fresh_ones() {
     node.state.lock().coins[0]["confirmations"] = 60.into();
     node.state.lock().coins[1]["confirmations"] = 1.into();
     let adapter = node.adapter().await;
-    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
-    assert_eq!(spent(&adapter, 1_500_000).await, [1_000_000, 1_100_000], "the 600 adds nothing");
+    assert_eq!(spent(&node, &adapter, 500_000).await, [1_000_000]);
+    assert_eq!(
+        spent(&node, &adapter, 1_500_000).await,
+        [1_000_000, 1_100_000],
+        "the 600 adds nothing"
+    );
 }
 
 #[tokio::test]
@@ -652,8 +665,8 @@ async fn bug_unconfirmed_change_is_spent_last() {
         let change = json!({"txid":txid,"vout":1,"value":"498000","confirmations":0});
         state.coins.as_array_mut().unwrap().push(change);
     }
-    assert_eq!(spent(&adapter, 100_000).await, [200_000]);
-    assert_eq!(spent(&adapter, 300_000).await, [200_000, 498_000]);
+    assert_eq!(spent(&node, &adapter, 100_000).await, [200_000]);
+    assert_eq!(spent(&node, &adapter, 300_000).await, [200_000, 498_000]);
 }
 
 #[tokio::test]
@@ -662,7 +675,7 @@ async fn bug_a_payment_reads_only_the_transactions_of_the_coins_it_spends() {
     seed_coins(&node, &[1_000_000; 20]);
     node.state.lock().has_history_txs = false;
     let adapter = node.adapter().await;
-    assert_eq!(spent(&adapter, 1_500_000).await, [1_000_000, 1_000_000]);
+    assert_eq!(spent(&node, &adapter, 1_500_000).await, [1_000_000, 1_000_000]);
     assert_eq!(node.state.lock().single_reads, 2);
 }
 
@@ -688,7 +701,7 @@ async fn mining_rewards_a_sync_found_are_named_and_never_read_for_a_payment() {
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     node.state.lock().has_history_txs = false;
     node.state.lock().single_reads = 0;
-    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
+    assert_eq!(spent(&node, &adapter, 500_000).await, [1_000_000]);
     assert_eq!(node.state.lock().single_reads, 1);
 
     let refused = adapter.build_tx(&paying(exactly(3_000_000))).await.unwrap_err();
@@ -727,7 +740,7 @@ async fn mining_rewards_no_sync_has_found_yet_are_passed_over_a_page_at_a_time()
         state.coins[0]["confirmations"] = 201.into();
     }
     let adapter = node.adapter().await;
-    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
+    assert_eq!(spent(&node, &adapter, 500_000).await, [1_000_000]);
     let single_reads = node.state.lock().single_reads;
     assert!(single_reads <= 2, "{single_reads} of 90 rewards were read on their own");
 }

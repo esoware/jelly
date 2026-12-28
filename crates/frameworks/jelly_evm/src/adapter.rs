@@ -321,13 +321,17 @@ impl ChainAdapter for EvmAdapter {
         if !self.watch_set().iter().any(|entry| entry.owner == payload.intent().from) {
             return Err(EvmError::UnwatchedSigner.into());
         }
-        let envelope = sign::sign(&payload, key)?;
+        let envelope = sign::sign(payload, key)?;
         let signed = SignedTx {
             raw: RawTx::from_bytes(envelope.raw.to_vec()),
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
         let signed_unix_secs = self.clock.now_secs().ok();
-        self.ledger.lock().record_signed(Tracked::signed(payload, signed_unix_secs, envelope));
+        self.ledger.lock().record_signed(Tracked::signed(
+            payload.clone(),
+            signed_unix_secs,
+            envelope,
+        ));
         Ok(signed)
     }
 

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
     Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TokenFacts,
-    TokenReader, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TokenReader, TxPayload, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -110,7 +110,8 @@ impl ChainAdapter for TonAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
+        let tx =
+            UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
         self.states.hold(source_id, payment)?;
         Ok(tx)
     }
@@ -118,12 +119,12 @@ impl ChainAdapter for TonAdapter {
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         self.states.ensure_readable()?;
-        let payment = Payment::decode(&tx.payload)?;
+        let payment = Payment::of(tx)?;
         payment
             .ensure_unexpired(self.clock.as_ref())
-            .inspect_err(|_| self.states.release_unsent(&payment))?;
-        let signed = sign::sign(&payment, &tx.preview, key)?;
-        self.states.attach_signed(&payment, &signed)?;
+            .inspect_err(|_| self.states.release_unsent(payment))?;
+        let signed = sign::sign(payment, &tx.preview, key)?;
+        self.states.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
@@ -167,8 +168,7 @@ impl TokenReader for TonAdapter {
 #[async_trait]
 impl PendingTracker for TonAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let payment = Payment::decode(&tx.payload)?;
-        self.states.release_unsent(&payment);
+        self.states.release_unsent(Payment::of(tx)?);
         Ok(())
     }
 }

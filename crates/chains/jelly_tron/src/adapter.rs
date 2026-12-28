@@ -256,7 +256,7 @@ impl TokenReader for TronAdapter {
 #[async_trait]
 impl PendingTracker for TronAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        self.states.forget_unsent(&TronPayload::decode(&tx.payload)?.txid_hex());
+        self.states.forget_unsent(&TronPayload::of(tx)?.txid_hex());
         Ok(())
     }
 }

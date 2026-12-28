@@ -1,68 +1,22 @@
-use jelly_core::TxPayload;
+use jelly_core::UnsignedTx;
 use monero_wallet::send::SignableTransaction;
 
 use crate::error::MoneroError;
-use crate::frame::{ByteCount, Reader, write_text};
 use crate::subaddress::Subaddress;
 
-const MAGIC: &[u8; 8] = b"JLYXMRTX";
-
-// Little endian. Magic (8), the account's public spend key (32), the height the ring
-// was chosen against (8), the sending subaddress major (4) and minor (4), the endpoint
-// length (2) and its utf-8 bytes, then `SignableTransaction::write` for the rest.
-
-const HEADER_BYTES: usize = 58;
-
+/// No `Debug`, because the signable transaction carries the account's view key.
 pub(crate) struct UnsignedPayload {
     pub signable: SignableTransaction,
     pub public_spend: [u8; 32],
+    /// The height the rings were chosen against.
     pub build_height: u64,
     pub subaddress: Subaddress,
     pub endpoint: String,
 }
 
 impl UnsignedPayload {
-    /// The signable transaction carries the outgoing view key, so the frame is sized up
-    /// front.
-    pub(crate) fn encode(&self) -> Result<TxPayload, MoneroError> {
-        let mut counted = ByteCount::default();
-        self.signable.write(&mut counted).expect("counting bytes cannot fail");
-        let mut framed = Vec::with_capacity(HEADER_BYTES + self.endpoint.len() + counted.total());
-        framed.extend_from_slice(MAGIC);
-        framed.extend_from_slice(&self.public_spend);
-        framed.extend_from_slice(&self.build_height.to_le_bytes());
-        framed.extend_from_slice(&self.subaddress.major.to_le_bytes());
-        framed.extend_from_slice(&self.subaddress.minor.to_le_bytes());
-        write_text(
-            &mut framed,
-            &self.endpoint,
-            MoneroError::Internal {
-                context: "the ring endpoint does not fit in an unsigned transaction",
-            },
-        )?;
-        self.signable.write(&mut framed).expect("writing to a Vec cannot fail");
-        Ok(TxPayload::from_bytes(framed))
+    /// The one that `build_tx` made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, MoneroError> {
+        tx.payload.read().ok_or(MoneroError::Payload)
     }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, MoneroError> {
-        let mut reader = Reader::new(payload.as_bytes(), truncated);
-        if reader.take(MAGIC.len())? != MAGIC.as_slice() {
-            return Err(MoneroError::Payload { detail: "it lacks this build's header" });
-        }
-        let public_spend = reader.array32()?;
-        let build_height = reader.u64()?;
-        let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
-        let endpoint = reader.text(MoneroError::Payload { detail: "the endpoint is not text" })?;
-        let mut body = reader.into_rest();
-        let signable = SignableTransaction::read(&mut body)
-            .map_err(|_| MoneroError::Payload { detail: "the transaction does not decode" })?;
-        if !body.is_empty() {
-            return Err(MoneroError::Payload { detail: "it has trailing bytes" });
-        }
-        Ok(Self { signable, public_spend, build_height, subaddress, endpoint })
-    }
-}
-
-const fn truncated() -> MoneroError {
-    MoneroError::Payload { detail: "it is truncated" }
 }

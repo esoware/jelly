@@ -382,8 +382,8 @@ async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
     request.amount = SendAmount::Max;
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    assert_eq!(payload["expiry_height"], activation - 1);
+    let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    assert_eq!(u32::from(sent.expiry_height()), activation - 1);
     node.state.lock().height = activation;
     let refused = adapter.broadcast(&signed).await;
     assert!(matches!(refused, Err(ChainError::Expired)), "{refused:?}");

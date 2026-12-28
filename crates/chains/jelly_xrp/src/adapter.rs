@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TxPayload, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -104,7 +104,8 @@ impl ChainAdapter for XrpAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
+        let tx =
+            UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
         self.states.hold(source_id, payment)?;
         Ok(tx)
     }
@@ -112,8 +113,9 @@ impl ChainAdapter for XrpAdapter {
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         self.states.ensure_readable()?;
-        let (payment, signed) = sign::sign(tx, key)?;
-        self.states.attach_signed(&payment, &signed)?;
+        let payment = Payment::of(tx)?;
+        let signed = sign::sign(payment, &tx.preview, key)?;
+        self.states.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
@@ -151,8 +153,7 @@ impl ChainAdapter for XrpAdapter {
 #[async_trait]
 impl PendingTracker for XrpAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let payment = Payment::decode(&tx.payload)?;
-        self.states.release_unsent(&payment);
+        self.states.release_unsent(Payment::of(tx)?);
         Ok(())
     }
 }

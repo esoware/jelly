@@ -78,8 +78,8 @@ pub enum TronError {
     #[error("The value for {what} exceeds TRON's limit.")]
     Overflow { what: &'static str },
 
-    #[error("the unsigned transaction payload is not one this build produced: {detail}")]
-    Payload { detail: &'static str },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
     #[error("a tron transaction could not be decoded")]
     Protobuf(#[from] prost::DecodeError),
     #[error("the transaction is not one this build produced: {detail}")]
@@ -133,7 +133,7 @@ impl TronError {
             | Self::AmountTooLarge
             | Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::Protobuf(_)
             | Self::Foreign { .. }
             | Self::PreviewMismatch
@@ -177,7 +177,7 @@ impl From<TronError> for ChainError {
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),
 
-            error @ (TronError::Payload { .. }
+            error @ (TronError::Payload
             | TronError::Foreign { .. }
             | TronError::PreviewMismatch
             | TronError::WrongKeyKind { .. }

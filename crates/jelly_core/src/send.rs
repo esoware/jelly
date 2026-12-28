@@ -1,5 +1,7 @@
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -121,23 +123,24 @@ pub struct TxPreview {
     pub warnings: Vec<TxWarning>,
 }
 
-/// Opaque to everything but the adapter that produced it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct TxPayload(Vec<u8>);
+/// Opaque to everything but the adapter that produced it. Another chain of the same framework reads
+/// it too, so an adapter still checks the chain.
+#[derive(Clone)]
+pub struct TxPayload(Arc<dyn Any + Send + Sync>);
 
 impl TxPayload {
-    pub const fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+    pub fn new(plan: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(plan))
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+    pub fn read<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
     }
 }
 
 impl fmt::Debug for TxPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TxPayload({} bytes)", self.0.len())
+        f.write_str("TxPayload(..)")
     }
 }
 
@@ -162,7 +165,7 @@ impl fmt::Debug for RawTx {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct UnsignedTx {
     pub preview: TxPreview,
     pub payload: TxPayload,

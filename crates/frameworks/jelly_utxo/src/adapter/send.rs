@@ -151,12 +151,15 @@ pub(super) fn unsigned(
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;
-    Ok(UnsignedTx { preview, payload: TxPayload::from_bytes(built.payload.encode()) })
+    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload.clone()) })
 }
 
-pub(super) fn payload_of(params: &UtxoParams, tx: &UnsignedTx) -> Result<UtxoPayload, UtxoError> {
+pub(super) fn payload_of<'a>(
+    params: &UtxoParams,
+    tx: &'a UnsignedTx,
+) -> Result<&'a UtxoPayload, UtxoError> {
     params.check_chain(tx.chain())?;
-    UtxoPayload::decode(tx.payload.as_bytes())
+    UtxoPayload::of(tx)
 }
 
 /// `keys` follow the preview's sources, which have to match the payload's.

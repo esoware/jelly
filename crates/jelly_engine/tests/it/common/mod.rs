@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::pending;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -136,7 +136,7 @@ pub(crate) struct FakeState {
     /// Like a real signer that rebuilds the preview from the payload, `sign_tx` refuses
     /// any preview not built here.
     built_previews: Mutex<Vec<TxPreview>>,
-    discarded: Mutex<Vec<Vec<u8>>>,
+    discards: AtomicUsize,
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_hang_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
@@ -273,7 +273,7 @@ impl FakeState {
     }
 
     pub(crate) fn discards(&self) -> usize {
-        self.discarded.lock().len()
+        self.discards.load(Ordering::SeqCst)
     }
 }
 
@@ -439,7 +439,7 @@ impl ChainAdapter for FakeAdapter {
         self.state.last_from.lock().clone_from(&from);
         Ok(UnsignedTx {
             preview: self.preview(&request.to, from, amount),
-            payload: TxPayload::from_bytes(vec![1, 2, 3]),
+            payload: TxPayload::new("a fake plan"),
         })
     }
 
@@ -618,7 +618,7 @@ impl TxCancel for FakeAdapter {
         let to = from.first().expect("a build came before the cancel").clone();
         Ok(UnsignedTx {
             preview: self.preview(&to, from, Amount::ZERO),
-            payload: TxPayload::from_bytes(vec![7, 8, 9]),
+            payload: TxPayload::new("a fake plan"),
         })
     }
 }
@@ -642,16 +642,16 @@ impl FeeBump for FakeAdapter {
                 from,
                 Amount::from_base_units(10_000),
             ),
-            payload: TxPayload::from_bytes(vec![4, 5, 6]),
+            payload: TxPayload::new("a fake plan"),
         })
     }
 }
 
 #[async_trait]
 impl PendingTracker for FakeAdapter {
-    async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
+    async fn discard(&self, _tx: &UnsignedTx) -> Result<(), ChainError> {
         let _gate = self.state.gate.lock().await;
-        self.state.discarded.lock().push(tx.payload.as_bytes().to_vec());
+        self.state.discards.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }

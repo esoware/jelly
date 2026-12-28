@@ -7,7 +7,7 @@ use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
     AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, ScriptKind,
-    test_util::key_material_of,
+    UnsignedTx, test_util::key_material_of,
 };
 use jelly_electrum::{
     Method,
@@ -279,7 +279,7 @@ pub fn signed_by(
         pays_for: None,
     };
     let unlimited = UtxoParams { fee_ceiling: Amount::MAX, ..*params };
-    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, &intent)
+    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, intent)
         .expect("the inputs cover the outputs");
     let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
     let signed = sign_tx(params, &payload, &materials).expect("the keys own every input");
@@ -437,8 +437,8 @@ pub struct DecodedPayload {
     pub input_kinds: Vec<ScriptKind>,
 }
 
-pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
-    let payload = UtxoPayload::decode(bytes).expect("a payload this build made decodes");
+pub fn decode_payload(tx: &UnsignedTx) -> DecodedPayload {
+    let payload = UtxoPayload::of(tx).expect("a payment this crate built");
     let intent = payload.intent();
     DecodedPayload {
         tx: payload.unsigned_tx().clone(),

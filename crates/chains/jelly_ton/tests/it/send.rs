@@ -21,18 +21,11 @@ use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
 use super::common::{
     Node, RECIPIENT, SECRET, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
-    watched_as,
+    v5_message, watched_as,
 };
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
 const USDT_ATTACHED_NANOGRAM: u128 = 5_000_000;
-
-fn v5_message(raw: &[u8]) -> (Message, u8) {
-    let message = Message::from_boc(raw).expect("a signed message parses");
-    let body = WalletExtMsgBodyV5::from_cell(&message.body.value).expect("a V5R1 body parses");
-    let internal = Message::from_cell(&body.msgs[0]).expect("an internal message parses");
-    (internal, body.msgs_modes[0])
-}
 
 const fn bounce_flag(message: &Message) -> Option<bool> {
     if let CommonMsgInfo::Int(ref info) = message.info { Some(info.bounce) } else { None }
@@ -431,12 +424,12 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_the_gas_of_the_token_wall
 
     let other = Node::new();
     deploy_usdt(&other, 2_500_000);
-    let again = other.adapter().await.build_tx(&request).await.unwrap();
-    assert_ne!(
-        again.payload.as_bytes(),
-        tx.payload.as_bytes(),
-        "each transfer draws its own query id"
-    );
+    let adapter = other.adapter().await;
+    let again = adapter.build_tx(&request).await.unwrap();
+    let again = adapter.sign_tx(&again, &[key()]).unwrap();
+    let (again, _) = v5_message(again.raw.as_bytes());
+    let again = JettonTransferMessage::from_cell(&again.body.value).unwrap();
+    assert_ne!(again.query_id, transfer.query_id, "each transfer draws its own query id");
 }
 
 #[tokio::test]

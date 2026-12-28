@@ -132,11 +132,8 @@ pub enum EvmError {
         source: sol_types::Error,
     },
 
-    #[error("the unsigned transaction payload is not readable")]
-    Payload {
-        #[source]
-        source: serde_json::Error,
-    },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
 
     #[error("the history api refused the request: {0}")]
     HistoryRefused(HistoryRefusal),
@@ -265,7 +262,7 @@ impl EvmError {
             | Self::WouldFail
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::HistoryShape
             | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
@@ -327,7 +324,7 @@ impl From<EvmError> for ChainError {
             | EvmError::Signing(_)
             | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
 
-            error @ (EvmError::UnwatchedSigner | EvmError::Payload { .. }) => {
+            error @ (EvmError::UnwatchedSigner | EvmError::Payload) => {
                 Self::internal("evm adapter", error)
             }
         }

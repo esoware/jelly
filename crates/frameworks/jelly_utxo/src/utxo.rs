@@ -119,11 +119,6 @@ impl Utxo {
         weight::input_weight(self.script.kind())
     }
 
-    pub(crate) fn tx_out(&self) -> TxOut {
-        tx_out(self.value, self.script.script_pubkey().to_owned())
-            .expect("a coin holds one output's value")
-    }
-
     pub(crate) fn effective_milli(&self, rate: FeeRate) -> i128 {
         let cost_milli = i128::from(rate.sat_per_kwu()) * i128::from(self.input_weight().to_wu());
         milli(self.value) - cost_milli

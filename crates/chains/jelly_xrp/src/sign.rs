@@ -1,4 +1,4 @@
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
+use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use sha2::{Digest as _, Sha512};
 
@@ -62,9 +62,13 @@ fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> 
     bytes
 }
 
-pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, SignedTx), XrpError> {
-    let payment = Payment::decode(&tx.payload)?;
-    if tx.preview != preview::of(&payment) {
+/// `payment` must have passed `Payment::validate`.
+pub(crate) fn sign(
+    payment: &Payment,
+    approved: &TxPreview,
+    key: &KeyMaterial,
+) -> Result<SignedTx, XrpError> {
+    if *approved != preview::of(payment) {
         return Err(XrpError::Invalid("The XRP payment does not match its preview."));
     }
     let not_owner = XrpError::Invalid("The signing key does not belong to this XRP account.");
@@ -76,12 +80,12 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
     if pubkey_address(&pubkey) != payment.from {
         return Err(not_owner);
     }
-    let unsigned = serialize(&payment, &pubkey, None);
+    let unsigned = serialize(payment, &pubkey, None);
     let digest = sha512_half(SIGNING_PREFIX, &unsigned);
     let signature = signer.sign_prehash_der(&digest);
-    let bytes = serialize(&payment, &pubkey, Some(&signature));
+    let bytes = serialize(payment, &pubkey, Some(&signature));
     let txid = TxId::new(CHAIN, txid(&bytes));
-    Ok((payment, SignedTx { raw: RawTx::from_bytes(bytes), txid }))
+    Ok(SignedTx { raw: RawTx::from_bytes(bytes), txid })
 }
 
 #[cfg(test)]
@@ -121,8 +125,8 @@ mod tests {
         vectors.vectors
     }
 
-    fn unsigned(vector: &Vector) -> UnsignedTx {
-        let payment = Payment {
+    fn payment(vector: &Vector) -> Payment {
+        Payment {
             kind: vector.kind,
             from: vector.from.clone(),
             to: vector.to.clone(),
@@ -138,8 +142,7 @@ mod tests {
             },
             base_reserve_drops: 1_000_000,
             is_activation: false,
-        };
-        UnsignedTx { preview: preview::of(&payment), payload: payment.encode() }
+        }
     }
 
     fn key(vector: &Vector, kind: KeyKind) -> KeyMaterial {
@@ -149,7 +152,10 @@ mod tests {
     #[test]
     fn payments_and_account_deletions_match_xrpl_js_byte_for_byte() {
         for vector in vectors() {
-            let (_, signed) = sign(&unsigned(&vector), &key(&vector, KeyKind::Secp256k1)).unwrap();
+            let payment = payment(&vector);
+            payment.validate().unwrap();
+            let key = key(&vector, KeyKind::Secp256k1);
+            let signed = sign(&payment, &preview::of(&payment), &key).unwrap();
             assert_eq!(hex::encode_upper(signed.raw.as_bytes()), vector.blob);
             assert_eq!(signed.txid.value(), vector.hash);
         }
@@ -185,20 +191,22 @@ mod tests {
     #[test]
     fn signing_refuses_a_changed_preview_or_a_foreign_key() {
         for vector in vectors() {
-            let unsigned = unsigned(&vector);
-            let mut changed = unsigned.clone();
-            changed.preview.amount = Amount::from_base_units(20);
+            let payment = payment(&vector);
+            let approved = preview::of(&payment);
+            let mut changed = approved.clone();
+            changed.amount = Amount::from_base_units(20);
+            let own_key = key(&vector, KeyKind::Secp256k1);
             assert_refused(
-                &sign(&changed, &key(&vector, KeyKind::Secp256k1)).unwrap_err().into(),
+                &sign(&payment, &changed, &own_key).unwrap_err().into(),
                 "The XRP payment does not match its preview.",
             );
             let other_key = key_material_of(KeyKind::Secp256k1, vec![1; 32]);
             assert_refused(
-                &sign(&unsigned, &other_key).unwrap_err().into(),
+                &sign(&payment, &approved, &other_key).unwrap_err().into(),
                 "The signing key does not belong to this XRP account.",
             );
             assert_refused(
-                &sign(&unsigned, &key(&vector, KeyKind::Ed25519Seed)).unwrap_err().into(),
+                &sign(&payment, &approved, &key(&vector, KeyKind::Ed25519Seed)).unwrap_err().into(),
                 "The signing key does not belong to this XRP account.",
             );
         }

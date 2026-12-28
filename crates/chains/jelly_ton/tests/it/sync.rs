@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, CustomToken, Deadline, EndpointAttempt, FailureKind, ScanStream, ScriptKind,
-    SignedTx, Token, TokenId, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent, WatchedAddress,
+    SignedTx, Token, TokenId, TxDirection, TxId, TxOutcome, TxRecord, UnsignedTx, WalletEvent,
+    WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, assert_refused, balances, endpoint, records,
     },
@@ -18,12 +19,13 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use tonlib_core::cell::Cell;
+use tonlib_core::tlb_types::block::message::CommonMsgInfo;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
     ADDED_SEED, Ending, FakeJetton, Node, RECIPIENT, USDT_OWNER, USDT_SECRET, ZERO_HASH,
     address_param, history_watched, jetton_request, jetton_wallet_of, key, outbound, replay_usdt,
-    request, row, three_passes, watched, watched_as,
+    request, row, three_passes, v5_message, watched, watched_as,
 };
 
 fn balances_of(events: &FakeEventSink, token: impl Into<Token>) -> Vec<u128> {
@@ -52,6 +54,16 @@ fn gram_address_ids(events: &FakeEventSink) -> Vec<i64> {
         .filter(|(_, asset, _)| *asset == AssetId::Native(ChainId::Ton))
         .map(|(address_id, _, _)| address_id)
         .collect()
+}
+
+/// The contract that the signed transfer goes to.
+fn called(adapter: &TonAdapter, tx: &UnsignedTx) -> TonAddress {
+    let signed = adapter.sign_tx(tx, &[key()]).expect("the payment signs");
+    let (message, _) = v5_message(signed.raw.as_bytes());
+    let CommonMsgInfo::Int(info) = message.info else {
+        panic!("expected an internal message");
+    };
+    TonAddress::from_msg_address(info.dest).expect("a contract")
 }
 
 #[tokio::test]
@@ -692,8 +704,7 @@ async fn bug_a_jetton_wallet_one_node_made_up_is_neither_read_nor_paid_from() {
     node.state.lock().jettons.remove(0);
     let adapter = node.adapter().await;
     let tx = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
-    let payload: Value = serde_json::from_slice(tx.payload.as_bytes()).unwrap();
-    assert_eq!(payload["transfer"]["wallet"], own_wallet.to_hex());
+    assert_eq!(called(&adapter, &tx), own_wallet);
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
 
     // What Jelly 0.5.0 stored after it believed such a node.
@@ -777,8 +788,7 @@ async fn bug_a_wrong_wallet_for_an_added_jetton_lasts_one_pass() {
 
     // A payment asks again too.
     let tx = adapter.build_tx(&jetton_request(added(), 10)).await.unwrap();
-    let payload: Value = serde_json::from_slice(tx.payload.as_bytes()).unwrap();
-    assert_eq!(payload["transfer"]["wallet"], right.to_hex());
+    assert_eq!(called(&adapter, &tx), right);
     assert!(node.count(Method::RunGet) > lookups);
 }
 

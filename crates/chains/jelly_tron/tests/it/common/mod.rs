@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, CustomToken,
     Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRecord,
-    TxRequest, TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
+    TxRequest, TxWarningKind, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -504,10 +504,6 @@ pub(crate) fn transfer_row(
 
 pub(crate) fn detail<'a>(rows: &'a [TxDetail], label: &str) -> Option<&'a str> {
     rows.iter().find(|row| row.label == label).map(|row| row.value.as_str())
-}
-
-pub(crate) fn raw_data_hex(unsigned: &UnsignedTx) -> String {
-    hex::encode(unsigned.payload.as_bytes().strip_prefix(b"tronraw").expect("the tronraw tag"))
 }
 
 pub(crate) fn warned(preview: &TxPreview, kind: TxWarningKind) -> bool {

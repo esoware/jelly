@@ -31,7 +31,7 @@ use tonlib_core::wallet::ton_wallet::TonWallet;
 use tonlib_core::wallet::version_helper::VersionHelper;
 use tonlib_core::wallet::versioned::v3::WalletDataV3;
 use tonlib_core::wallet::versioned::v4::WalletDataV4;
-use tonlib_core::wallet::versioned::v5::WalletDataV5;
+use tonlib_core::wallet::versioned::v5::{WalletDataV5, WalletExtMsgBodyV5};
 use tonlib_core::wallet::wallet_version::WalletVersion;
 
 pub(crate) const SECRET: &str = "3570e35f54cfb843f2cfaf2b8cae7ceeb7b32225d7dbbd86f611056d74d9073e";
@@ -263,6 +263,13 @@ pub(crate) fn outbound(
         created_at: unix_secs,
     });
     Message::new(info, body).to_cell().map(Cell::to_arc)
+}
+
+pub(crate) fn v5_message(raw: &[u8]) -> (Message, u8) {
+    let message = Message::from_boc(raw).expect("a signed message parses");
+    let body = WalletExtMsgBodyV5::from_cell(&message.body.value).expect("a V5R1 body parses");
+    let internal = Message::from_cell(&body.msgs[0]).expect("an internal message parses");
+    (internal, body.msgs_modes[0])
 }
 
 pub(crate) fn transfer(owner: &TonAddress, units: u32) -> Result<ArcCell, TonCellError> {

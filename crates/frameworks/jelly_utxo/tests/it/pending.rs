@@ -1,7 +1,7 @@
 use jelly_core::{ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _};
 use jelly_utxo::test_util::claimed;
 
-use crate::common::{CHAINS, Setup, kind_of, synced, watched};
+use crate::common::{CHAINS, Setup, kind_of, payload, synced, watched};
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
@@ -23,7 +23,11 @@ async fn a_build_claims_its_coins_and_a_discard_releases_them() {
         tracker.discard(&unsigned).await.unwrap();
         assert!(claimed(&harness.adapter).is_empty());
         let again = harness.adapter.build_tx(&send).await.unwrap();
-        assert_eq!(again.payload, unsigned.payload, "the same request builds the same transaction");
+        assert_eq!(
+            payload(&again),
+            payload(&unsigned),
+            "the same request builds the same transaction"
+        );
     }
 }
 

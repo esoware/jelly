@@ -125,8 +125,8 @@ pub enum SolanaError {
     #[error("The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
 
-    #[error("the unsigned transaction payload is not a solana transaction: {detail}")]
-    Payload { detail: &'static str },
+    #[error("the unsigned transaction is not one this build made")]
+    Payload,
 
     #[error("solana signing needs an ed25519 seed, not {}", got.as_str())]
     WrongKeyKind { got: KeyKind },
@@ -222,7 +222,7 @@ impl SolanaError {
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::WrongKeyKind { .. }
             | Self::Signing(_)
             | Self::KeyNotOwner
@@ -267,7 +267,7 @@ impl SolanaError {
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Payload { .. }
+            | Self::Payload
             | Self::WrongKeyKind { .. }
             | Self::Signing(_)
             | Self::KeyNotOwner
@@ -369,7 +369,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),
 
-            error @ (SolanaError::Payload { .. }
+            error @ (SolanaError::Payload
             | SolanaError::WrongKeyKind { .. }
             | SolanaError::Signing(_)
             | SolanaError::KeyNotOwner

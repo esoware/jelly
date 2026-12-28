@@ -208,7 +208,7 @@ impl UtxoAdapter {
     fn sign(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, UtxoError> {
         self.ensure_readable()?;
         let payload = send::payload_of(&self.params, tx)?;
-        let Signed { raw, txid } = send::sign(&self.params, tx, &payload, keys)?;
+        let Signed { raw, txid } = send::sign(&self.params, tx, payload, keys)?;
         self.claims.sign(payload.unsigned_txid(), txid);
         Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
     }

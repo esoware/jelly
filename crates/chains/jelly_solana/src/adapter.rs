@@ -215,8 +215,8 @@ impl ChainAdapter for SolanaAdapter {
     /// Tracking starts here, the last point with both the signature and the payload in hand.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
-        let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
-        let signed = sign::sign(&payload, key)?;
+        let payload = SolanaPayload::of(tx)?;
+        let signed = sign::sign(payload, key)?;
         self.states.ensure_readable()?;
         let payer = payload.payer();
         let address_id = self
@@ -307,7 +307,7 @@ impl TokenReader for SolanaAdapter {
 impl PendingTracker for SolanaAdapter {
     /// Matched by message, because the caller has no signature.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
+        let payload = SolanaPayload::of(tx)?;
         self.states.forget_unsent(|held| held.is_signed_message(payload.message_bytes()));
         Ok(())
     }

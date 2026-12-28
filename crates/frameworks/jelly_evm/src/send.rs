@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, B256, Bytes};
 use jelly_core::{
-    Amount, AssetId, FeeQuote, LevelFee, RejectionKind, RetryPolicy, SignedTx, UnsignedTx,
+    Amount, AssetId, FeeQuote, LevelFee, RejectionKind, RetryPolicy, SignedTx, TxPayload,
+    UnsignedTx,
 };
 
 use crate::client::EvmClient;
@@ -166,7 +167,7 @@ pub(crate) fn build(
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
-    Ok((UnsignedTx { preview, payload: built.encode() }, built))
+    Ok((UnsignedTx { preview, payload: TxPayload::new(built.clone()) }, built))
 }
 
 fn check_funding(plan: &Plan) -> Result<(), EvmError> {
@@ -199,12 +200,15 @@ const fn insufficient(asset: AssetId, needed: u128, available: u128) -> EvmError
     }
 }
 
-pub(crate) fn payload_of(tx: &UnsignedTx, params: &EvmParams) -> Result<EvmPayload, EvmError> {
+pub(crate) fn payload_of<'a>(
+    tx: &'a UnsignedTx,
+    params: &EvmParams,
+) -> Result<&'a EvmPayload, EvmError> {
     let chain = tx.chain();
     if chain != params.chain {
         return Err(EvmError::ForeignChain { chain });
     }
-    let payload = EvmPayload::decode(tx.payload.as_bytes())?;
+    let payload = EvmPayload::of(tx)?;
     let chain_id = payload.tx().chain_id;
     if chain_id != params.chain_id {
         return Err(EvmError::ForeignChainId { chain_id });

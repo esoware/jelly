@@ -491,10 +491,9 @@ mod tests {
     fn a_dust_output_is_warned_about_with_the_chains_own_threshold() {
         let scene = litecoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut dusted = built.payload.psbt().clone();
         // Above Bitcoin's 294 and below Litecoin's 2940.
-        dusted.unsigned_tx.output[0].value = bitcoin::Amount::from_sat(1_000);
-        let payload = UtxoPayload::decode(&dusted.serialize()).unwrap();
+        let dust = bitcoin::Amount::from_sat(1_000);
+        let payload = built.payload.altered(|tx| tx.output[0].value = dust).unwrap();
         let rendered = preview(&scene.params, &payload, FLOOR_QUOTE).unwrap();
         let warning = rendered
             .warnings
@@ -646,9 +645,8 @@ mod tests {
         let scene = bitcoin_scene();
         let stranger = test_key(&scene.params, ScriptKind::P2wpkh, 9);
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
-        let mut redirected = built.payload.psbt().clone();
-        redirected.unsigned_tx.output[1].script_pubkey = stranger.script_pubkey();
-        let payload = UtxoPayload::decode(&redirected.serialize()).unwrap();
+        let elsewhere = stranger.script_pubkey();
+        let payload = built.payload.altered(|tx| tx.output[1].script_pubkey = elsewhere).unwrap();
         let outcome = preview(&scene.params, &payload, FLOOR_QUOTE);
         assert!(matches!(outcome, Err(UtxoError::Payload { .. })), "{outcome:?}");
     }

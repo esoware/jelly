@@ -128,7 +128,7 @@ fn sighash_of<A: Authorization>(
         .as_ref()
 }
 
-/// `payment` must have passed `Payment::decode`. `keys` is in source order.
+/// `payment` must have passed `Payment::validate`. `keys` is in source order.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,

@@ -16,10 +16,6 @@ impl<'a> Reader<'a> {
         self.bytes.is_empty()
     }
 
-    pub(crate) const fn into_rest(self) -> &'a [u8] {
-        self.bytes
-    }
-
     pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], MoneroError> {
         let (head, rest) = self.bytes.split_at_checked(length).ok_or_else(self.truncated)?;
         self.bytes = rest;

@@ -16,7 +16,7 @@ pub(crate) fn sign(
     if key.kind() != KeyKind::Secp256k1 {
         return Err(TronError::WrongKeyKind { got: key.kind() });
     }
-    let payload = TronPayload::decode(&unsigned.payload)?;
+    let payload = TronPayload::of(unsigned)?;
     let facts = payload.facts(tokens)?;
     matches_preview(unsigned, &facts)?;
 
@@ -92,7 +92,7 @@ mod tests {
             details: Vec::new(),
             warnings: Vec::new(),
         };
-        UnsignedTx { preview, payload: payload.encode() }
+        UnsignedTx { preview, payload: TxPayload::new(payload) }
     }
 
     #[test]
@@ -172,13 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_this_build_did_not_produce_is_refused_before_a_key_is_touched() {
+    fn a_payload_another_adapter_built_is_refused_before_a_key_is_touched() {
         let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
-        let raw_data = TronPayload::decode(&tx.payload).expect("a payload").raw_data().to_vec();
-        tx.payload = TxPayload::from_bytes(raw_data);
+        tx.payload = TxPayload::new("built by another adapter");
         // A zero key fails as `Signing` if read before the payload.
         let unusable = key_material(KeyKind::Secp256k1, 0);
-        let error = sign(&tx, &unusable).expect_err("an unframed payload");
-        assert!(matches!(error, TronError::Payload { .. }), "{error:?}");
+        let error = sign(&tx, &unusable).expect_err("a foreign payload");
+        assert!(matches!(error, TronError::Payload), "{error:?}");
     }
 }

@@ -110,7 +110,7 @@ pub(crate) fn build_replacement(
         params,
         tx,
         &inputs,
-        &Intent {
+        Intent {
             sources: participants(&request.sources, &inputs, priced.change.is_some()),
             to: request.to.to_owned(),
             donated: priced.donated,

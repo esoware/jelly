@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
+    Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxPayload, TxRequest,
+    UnsignedTx,
 };
 
 use crate::abi;
@@ -40,7 +41,7 @@ impl Plan {
         let facts = self.payload.facts(tokens)?;
         Ok(UnsignedTx {
             preview: preview::of(self, &facts, tokens),
-            payload: self.payload.encode(),
+            payload: TxPayload::new(self.payload.clone()),
         })
     }
 

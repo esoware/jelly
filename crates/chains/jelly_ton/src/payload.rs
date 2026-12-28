@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, Clock, Token, TxPayload};
+use jelly_core::{Amount, AssetId, Clock, Token, UnsignedTx};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -131,14 +131,8 @@ impl Payment {
         (has_wallet && is_own).then_some(()).ok_or(INVALID_PAYMENT)
     }
 
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, TonError> {
-        let payment: Self =
-            serde_json::from_slice(payload.as_bytes()).map_err(|_| INVALID_PAYMENT)?;
-        payment.validate()?;
-        Ok(payment)
+    /// The one that `build_tx` made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, TonError> {
+        tx.payload.read().ok_or(INVALID_PAYMENT)
     }
 }

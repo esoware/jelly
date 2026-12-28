@@ -1,4 +1,4 @@
-use jelly_core::TxPayload;
+use jelly_core::UnsignedTx;
 use serde::{Deserialize, Serialize};
 
 use crate::address::classic_account;
@@ -61,14 +61,8 @@ impl Payment {
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, XrpError> {
-        let payment: Self = serde_json::from_slice(payload.as_bytes())
-            .map_err(|_| XrpError::Invalid(INVALID_PAYMENT))?;
-        payment.validate()?;
-        Ok(payment)
+    /// The one that `build_tx` made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, XrpError> {
+        tx.payload.read().ok_or(XrpError::Invalid(INVALID_PAYMENT))
     }
 }

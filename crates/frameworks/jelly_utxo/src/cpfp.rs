@@ -216,7 +216,7 @@ pub(crate) fn build_child(
         params,
         tx,
         &inputs,
-        &Intent {
+        Intent {
             sources: participants(&request.sources, &inputs, true),
             to: to.address.to_owned(),
             donated: Amount::ZERO,

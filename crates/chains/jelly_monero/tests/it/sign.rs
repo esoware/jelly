@@ -1,7 +1,7 @@
 use std::slice::from_ref;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, ErrorCode, KeyKind, SendAmount, TxPayload, UnsignedTx,
+    Amount, ChainAdapter as _, ChainError, ErrorCode, KeyKind, SendAmount, TxPayload,
     test_util::{key_material, key_material_of},
 };
 use jelly_monero::{MoneroConfig, MoneroNode as _, test_util::key_images};
@@ -97,34 +97,13 @@ async fn a_key_from_another_wallet_or_of_another_kind_cannot_sign() {
 }
 
 #[tokio::test]
-async fn a_payload_from_elsewhere_is_refused() {
+async fn a_payload_another_adapter_built_is_refused() {
     let harness = Harness::new().await;
-    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-
-    let foreign = UnsignedTx {
-        preview: unsigned.preview.clone(),
-        payload: TxPayload::from_bytes(b"not ours at all".to_vec()),
-    };
+    let mut unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    unsigned.payload = TxPayload::new("built by another adapter");
     assert_refused_for(
-        &harness.adapter.sign_tx(&foreign, &[harness.spend_key()]).expect_err("foreign"),
-        "lacks this build's header",
-    );
-
-    let mut truncated = unsigned.payload.as_bytes().to_vec();
-    truncated.truncate(20);
-    let short =
-        UnsignedTx { preview: unsigned.preview.clone(), payload: TxPayload::from_bytes(truncated) };
-    assert_refused_for(
-        &harness.adapter.sign_tx(&short, &[harness.spend_key()]).expect_err("truncated"),
-        "truncated",
-    );
-
-    let mut trailing = unsigned.payload.as_bytes().to_vec();
-    trailing.push(0);
-    let extra = UnsignedTx { preview: unsigned.preview, payload: TxPayload::from_bytes(trailing) };
-    assert_refused_for(
-        &harness.adapter.sign_tx(&extra, &[harness.spend_key()]).expect_err("trailing"),
-        "trailing bytes",
+        &harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect_err("foreign"),
+        "not one this build made",
     );
 }
 

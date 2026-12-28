@@ -1,7 +1,7 @@
 use std::slice::from_ref;
 
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload, UnsignedTx,
+    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload,
     test_util::{key_material, key_material_of},
 };
 use solana_signer::Signer as _;
@@ -82,36 +82,11 @@ async fn a_seed_of_the_wrong_length_is_refused() {
     assert!(matches!(error, ChainError::Signing(_)), "{error}");
 }
 
-mod payloads {
-    use super::*;
-
-    fn tampered(unsigned: &UnsignedTx, edit: impl FnOnce(&mut Vec<u8>)) -> UnsignedTx {
-        let mut bytes = unsigned.payload.as_bytes().to_vec();
-        edit(&mut bytes);
-        UnsignedTx { preview: unsigned.preview.clone(), payload: TxPayload::from_bytes(bytes) }
-    }
-
-    #[tokio::test]
-    async fn a_payload_this_build_did_not_write_is_refused() {
-        let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-
-        let wrong_magic = tampered(&unsigned, |bytes| bytes[0] = b'X');
-        let error =
-            harness.adapter.sign_tx(&wrong_magic, &[owner_key()]).expect_err("another magic");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_message_wanting_more_than_one_signature_is_refused() {
-        let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        // The message follows the 20-byte fixed header and the two length-prefixed
-        // texts. The number of required signatures is the first byte of a legacy message.
-        let required_signatures = 20 + 1 + "native:solana".len() + 1 + PEER.len();
-        assert_eq!(unsigned.payload.as_bytes()[required_signatures], 1);
-        let forged = tampered(&unsigned, |bytes| bytes[required_signatures] = 2);
-        let error = harness.adapter.sign_tx(&forged, &[owner_key()]).expect_err("two signers");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
-    }
+#[tokio::test]
+async fn a_payload_another_adapter_built_is_refused() {
+    let harness = Harness::priced().await;
+    let mut unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+    unsigned.payload = TxPayload::new("built by another adapter");
+    let error = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect_err("a foreign payload");
+    assert!(matches!(error, ChainError::Signing(_)), "{error}");
 }

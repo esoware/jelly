@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, TxPayload};
+use jelly_core::{Amount, AssetId, UnsignedTx};
 
 use crate::abi;
 use crate::address;
@@ -6,8 +6,6 @@ use crate::config::TRX;
 use crate::error::TronError;
 use crate::raw::{self, DecodedBody, Header};
 use crate::token::TokenTable;
-
-const MAGIC: [u8; 7] = *b"tronraw";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TronPayload {
@@ -31,25 +29,9 @@ impl TronPayload {
         hex::encode(self.txid())
     }
 
-    pub(crate) fn encode(&self) -> TxPayload {
-        let mut encoded = Vec::with_capacity(MAGIC.len() + self.raw_data.len());
-        encoded.extend_from_slice(&MAGIC);
-        encoded.extend_from_slice(&self.raw_data);
-        TxPayload::from_bytes(encoded)
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, TronError> {
-        let bytes = payload.as_bytes();
-        let (magic, raw_data) = bytes
-            .split_at_checked(MAGIC.len())
-            .ok_or(TronError::Payload { detail: "fewer bytes than its own header" })?;
-        if magic != MAGIC {
-            return Err(TronError::Payload { detail: "a header this build does not write" });
-        }
-        if raw_data.is_empty() {
-            return Err(TronError::Payload { detail: "no transaction at all" });
-        }
-        Ok(Self { raw_data: raw_data.to_vec() })
+    /// The one that `build_tx` made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, TronError> {
+        tx.payload.read().ok_or(TronError::Payload)
     }
 
     pub(crate) fn facts(&self, tokens: &TokenTable) -> Result<Facts, TronError> {
@@ -117,35 +99,6 @@ mod tests {
             raw::transfer(&header(), &body(OWNER), &body(RECIPIENT), 1_000_000)
                 .expect("a transfer builds"),
         )
-    }
-
-    #[test]
-    fn a_payload_round_trips_and_keeps_its_id() {
-        let payload = native();
-        let encoded = payload.encode();
-        let back = TronPayload::decode(&encoded).expect("it decodes");
-        assert_eq!(back, payload);
-    }
-
-    #[test]
-    fn a_payload_this_build_did_not_write_is_refused_by_name() {
-        let raw = native().raw_data().to_vec();
-        let unframed = TxPayload::from_bytes(raw);
-        assert!(matches!(TronPayload::decode(&unframed), Err(TronError::Payload { .. })));
-
-        assert!(matches!(
-            TronPayload::decode(&TxPayload::from_bytes(Vec::new())),
-            Err(TronError::Payload { .. })
-        ));
-
-        let framed = MAGIC.to_vec();
-        assert!(
-            matches!(
-                TronPayload::decode(&TxPayload::from_bytes(framed)),
-                Err(TronError::Payload { .. })
-            ),
-            "a framed payload with no transaction is not a transaction"
-        );
     }
 
     fn varint(field: u8, value: u64) -> Vec<u8> {

@@ -1,5 +1,6 @@
 use jelly_core::{
-    Amount, FeeLevel, FeeQuote, FeeSelection, LevelFee, SendAmount, TxRequest, UnsignedTx,
+    Amount, FeeLevel, FeeQuote, FeeSelection, LevelFee, SendAmount, TxPayload, TxRequest,
+    UnsignedTx,
 };
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
@@ -360,7 +361,8 @@ pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, Solan
         payload = plan.payload();
     }
     sign::check_size(sign::signed_size(payload.message_bytes().len()))?;
-    Ok(UnsignedTx { preview: preview::of(&plan, &payload, remainder)?, payload: payload.encode() })
+    let preview = preview::of(&plan, &payload, remainder)?;
+    Ok(UnsignedTx { preview, payload: TxPayload::new(payload) })
 }
 
 #[cfg(test)]

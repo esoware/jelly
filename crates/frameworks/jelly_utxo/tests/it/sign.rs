@@ -100,14 +100,14 @@ async fn a_payload_from_another_chain_or_from_nowhere_is_refused() {
 
         let foreign = UnsignedTx {
             preview: TxPreview { chain: other.chain, ..unsigned.preview.clone() },
-            payload: TxPayload::from_bytes(unsigned.payload.as_bytes().to_vec()),
+            payload: unsigned.payload.clone(),
         };
         let error = harness.adapter.sign_tx(&foreign, &keys).expect_err("another chain's payload");
         assert!(matches!(error, ChainError::InvalidInput { .. }), "{}: {error}", params.chain);
 
         let nonsense = UnsignedTx {
             preview: unsigned.preview,
-            payload: TxPayload::from_bytes(b"not a payload".to_vec()),
+            payload: TxPayload::new("built by another adapter"),
         };
         let error = harness.adapter.sign_tx(&nonsense, &keys).expect_err("not a payload");
         assert!(matches!(error, ChainError::Signing(_)), "{}: {error}", params.chain);

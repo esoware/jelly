@@ -4,7 +4,7 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeSelection, SendAmount, TokenId,
     TxRequest, TxWarningKind, UnsignedTx,
 };
-use jelly_evm::Method;
+use jelly_evm::{Method, test_util::unsigned_tx};
 
 use crate::common::{
     self, Answer, BASE, BSC, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER, POLYGON,
@@ -800,9 +800,7 @@ async fn a_native_send_with_calldata_previews_only_the_coin_it_carries() {
     deposit.data = Some(String::from("0xd0e30db0"));
     let unsigned = build(&harness, &deposit).await.unwrap();
 
-    let document: serde_json::Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    let value_hex = document["tx"]["value"].as_str().unwrap();
-    let carried = u128::from_str_radix(value_hex.trim_start_matches("0x"), 16).unwrap();
+    let carried = u128::try_from(unsigned_tx(&unsigned).value).unwrap();
     assert_eq!(
         unsigned.preview.amount.base_units(),
         carried,

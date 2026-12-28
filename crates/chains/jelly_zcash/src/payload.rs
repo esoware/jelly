@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use jelly_core::{Amount, TxPayload};
+use jelly_core::{Amount, UnsignedTx};
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
@@ -190,15 +190,9 @@ impl Payment {
         (spent_zat == total_zat).then_some(()).ok_or(INVALID_PAYMENT)
     }
 
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
-    }
-
-    pub(crate) fn decode(payload: &TxPayload) -> Result<Self, ZcashError> {
-        let payment: Self =
-            serde_json::from_slice(payload.as_bytes()).map_err(|_| INVALID_PAYMENT)?;
-        payment.validate()?;
-        Ok(payment)
+    /// The one that `build_tx` made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, ZcashError> {
+        tx.payload.read().ok_or(INVALID_PAYMENT)
     }
 }
 

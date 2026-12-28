@@ -150,7 +150,7 @@ pub(crate) fn at(rate: FeeRate) -> FeeSelection {
 }
 
 pub(crate) fn payload(tx: &UnsignedTx) -> DecodedPayload {
-    decode_payload(tx.payload.as_bytes())
+    decode_payload(tx)
 }
 
 pub(crate) fn quoted_rate(quote: &FeeQuote) -> FeeRate {

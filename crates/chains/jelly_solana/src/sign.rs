@@ -148,4 +148,19 @@ mod tests {
         assert!(matches!(error, SolanaError::TransactionTooLarge { .. }), "{error:?}");
         assert_eq!(signed_size(100), 165);
     }
+
+    #[test]
+    fn a_message_that_wants_more_than_one_signature_is_refused() {
+        let key = seed_key(&[7; 32]);
+        let payer = Pubkey::from(Ed25519Key::try_from(&key).expect("a seed").public_bytes());
+        let instruction = transfer(&payer, &Pubkey::new_from_array([9; 32]), 1_000);
+        let mut message =
+            Message::new_with_blockhash(&[instruction], Some(&payer), &Hash::default());
+        message.header.num_required_signatures = 2;
+        let message = VersionedMessage::Legacy(message);
+        let payload =
+            SolanaPayload::new(message, payer, 150, NATIVE, 1_000, String::from("a recipient"));
+        let error = sign(&payload, &key).expect_err("two signers");
+        assert!(matches!(error, SolanaError::SignerCount { required: 2 }), "{error:?}");
+    }
 }

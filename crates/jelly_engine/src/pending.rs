@@ -231,7 +231,7 @@ mod tests {
     }
 
     fn unsigned() -> UnsignedTx {
-        UnsignedTx { preview: preview(), payload: TxPayload::from_bytes(vec![1]) }
+        UnsignedTx { preview: preview(), payload: TxPayload::new(1) }
     }
 
     const REVIEW: Duration = Duration::from_secs(12);
@@ -251,7 +251,7 @@ mod tests {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
         let warnings = vec![warning.clone()];
         let held = PendingTx::new(vec![row()], unsigned(), warnings, &adapter(), at(0), REVIEW);
-        assert_eq!(held.unsigned, unsigned());
+        assert_eq!(held.unsigned.preview, unsigned().preview);
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
         assert_eq!(view.preview.warnings, [warning]);

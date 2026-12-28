@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxRequest, UnsignedTx, WatchedAddress,
+    TxPayload, TxRequest, UnsignedTx, WatchedAddress,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -159,16 +159,17 @@ impl ChainAdapter for ZcashAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
+        let tx =
+            UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
         self.states.hold(&payment);
         Ok(tx)
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         self.states.ensure_readable()?;
-        let payment = Payment::decode(&tx.payload)?;
-        let signed = sign::sign(&payment, &tx.preview, keys)?;
-        self.states.attach_signed(&payment, &signed)?;
+        let payment = Payment::of(tx)?;
+        let signed = sign::sign(payment, &tx.preview, keys)?;
+        self.states.attach_signed(payment, &signed)?;
         Ok(signed)
     }
 
@@ -194,8 +195,7 @@ impl ChainAdapter for ZcashAdapter {
 impl PendingTracker for ZcashAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
-        let payment = Payment::decode(&tx.payload)?;
-        self.states.release_unsent(&payment);
+        self.states.release_unsent(Payment::of(tx)?);
         Ok(())
     }
 }

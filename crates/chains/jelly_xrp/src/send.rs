@@ -152,6 +152,7 @@ pub(crate) async fn resolve(
         base_reserve_drops: ledger.reserve_base,
         is_activation: recipient.is_none(),
     };
+    payment.validate()?;
     if let Some(recipient) = &recipient {
         check_recipient(client, &payment, recipient, &ledger).await?;
     }

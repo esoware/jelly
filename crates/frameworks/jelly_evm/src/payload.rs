@@ -1,7 +1,7 @@
 use alloy::consensus::TxEip1559;
 use alloy::eips::eip2930::AccessList;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
-use jelly_core::{Amount, AssetId, TxPayload};
+use jelly_core::{Amount, AssetId, UnsignedTx};
 use serde::{Deserialize, Serialize};
 
 use crate::abi;
@@ -13,8 +13,7 @@ use crate::units;
 
 /// Every consensus field lives in one [`TxEip1559`], so the preview, the signature
 /// hash, and the broadcast bytes can't disagree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EvmPayload {
     tx: TxEip1559,
     intent: Intent,
@@ -39,12 +38,9 @@ impl EvmPayload {
         Self { tx, intent }
     }
 
-    pub(crate) fn encode(&self) -> TxPayload {
-        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payload is json"))
-    }
-
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, EvmError> {
-        serde_json::from_slice(bytes).map_err(|source| EvmError::Payload { source })
+    /// The one that a build made.
+    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, EvmError> {
+        tx.payload.read().ok_or(EvmError::Payload)
     }
 
     pub(crate) const fn tx(&self) -> &TxEip1559 {
@@ -165,9 +161,6 @@ mod tests {
         assert_eq!(payload.intent().to, recipient, "and the preview shows the person");
         assert_eq!(payload.tx.value, U256::ZERO, "a token transfer attaches no coin");
         assert_eq!(payload.tx.input.len(), 4 + 32 + 32);
-
-        let decoded = EvmPayload::decode(payload.encode().as_bytes()).expect("decodes");
-        assert_eq!(decoded, payload);
     }
 
     #[test]

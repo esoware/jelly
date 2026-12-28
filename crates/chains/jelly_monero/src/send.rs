@@ -1,4 +1,4 @@
-use jelly_core::{Amount, SendAmount, TxRequest, UnsignedTx, random_bytes};
+use jelly_core::{Amount, SendAmount, TxPayload, TxRequest, UnsignedTx, random_bytes};
 use monero_address::MoneroAddress;
 use monero_interface::FeeRate;
 use monero_wallet::OutputWithDecoys;
@@ -88,14 +88,13 @@ pub(crate) async fn build(
     let built = assemble(rings, config, account, plan).await?;
     let distribution = rings.distribution;
     let preview = preview::of(plan, &built, distribution.height());
-    let payload = UnsignedPayload {
+    let payload = TxPayload::new(UnsignedPayload {
         signable: built.signable,
         public_spend: account.public_spend(),
         build_height: distribution.height(),
         subaddress: plan.subaddress,
         endpoint: distribution.endpoint().to_owned(),
-    }
-    .encode()?;
+    });
     Ok(UnsignedTx { preview, payload })
 }
 
