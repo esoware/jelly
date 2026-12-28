@@ -35,6 +35,7 @@ use tonlib_core::wallet::versioned::v5::{WalletDataV5, WalletExtMsgBodyV5};
 use tonlib_core::wallet::wallet_version::WalletVersion;
 
 pub(crate) const SECRET: &str = "3570e35f54cfb843f2cfaf2b8cae7ceeb7b32225d7dbbd86f611056d74d9073e";
+pub(crate) const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 pub(crate) const RECIPIENT: &str = "EQBe6DtCpJZe8M4t-crMXe93JlEYgSl30S5OUuMSLOfeQfBu";
 pub(crate) const HISTORY_PUBKEY: [u8; 32] = [
     0x51, 0xea, 0x5f, 0xaa, 0x86, 0x26, 0x52, 0x17, 0x2a, 0x96, 0x92, 0x54, 0xf0, 0x3f, 0x45, 0x7e,

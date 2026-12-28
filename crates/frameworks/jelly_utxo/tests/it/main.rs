@@ -20,6 +20,7 @@ mod send;
 mod sends;
 mod sign;
 mod sources;
+mod stored;
 mod sync;
 mod vectors;
 mod walk;

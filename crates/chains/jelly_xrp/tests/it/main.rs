@@ -5,4 +5,5 @@ mod entry;
 mod pending;
 mod search;
 mod send;
+mod stored;
 mod sync;

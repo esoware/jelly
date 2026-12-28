@@ -10,6 +10,7 @@ mod routing;
 mod search;
 mod send;
 mod sign;
+mod stored;
 mod sync;
 mod tokens;
 mod vectors;

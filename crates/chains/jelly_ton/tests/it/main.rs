@@ -5,5 +5,6 @@ mod live;
 mod pending;
 mod probe;
 mod send;
+mod stored;
 mod sync;
 mod tokens;
