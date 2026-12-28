@@ -104,7 +104,11 @@ impl Plan {
                     None => pair,
                 };
                 let fee_wei = self.expected_fee_wei_at(pair)?;
-                levels.push(LevelFee { level, fee: Amount::from_base_units(fee_wei) });
+                levels.push(LevelFee {
+                    level,
+                    fee: Amount::from_base_units(fee_wei),
+                    target_blocks: None,
+                });
             }
         }
         Ok(FeeQuote {

@@ -150,7 +150,11 @@ impl ChainAdapter for ZcashAdapter {
             max_amount: (request.amount == SendAmount::Max)
                 .then(|| Amount::from(payment.amount_zat)),
             levels: normal_fee_zat
-                .map(|zat| LevelFee { level: FeeLevel::Normal, fee: Amount::from(zat) })
+                .map(|zat| LevelFee {
+                    level: FeeLevel::Normal,
+                    fee: Amount::from(zat),
+                    target_blocks: None,
+                })
                 .into_iter()
                 .collect(),
         })

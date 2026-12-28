@@ -229,7 +229,11 @@ pub(crate) fn quote(
     };
     let levels = FeeLevel::ALL
         .into_iter()
-        .map(|level| LevelFee { level, fee: fee_at(ladder.rate(ladder.priority(level))) })
+        .map(|level| LevelFee {
+            level,
+            fee: fee_at(ladder.rate(ladder.priority(level))),
+            target_blocks: None,
+        })
         .collect();
     let custom = FeeSelection::Rate { rate: rate.per_weight().to_string() };
     FeeQuote { fee, custom: Some(custom), max_amount, levels }

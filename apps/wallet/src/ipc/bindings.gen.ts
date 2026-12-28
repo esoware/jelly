@@ -506,6 +506,11 @@ export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imp
 export type LevelFee = {
 	level: FeeLevel,
 	fee: Amount,
+	/**
+	 *  How soon the source of the price expects it to confirm. `None` when it doesn't say, or when
+	 *  the levels cost the same.
+	 */
+	targetBlocks: number | null,
 };
 
 export type LoadingChainsChanged = null;
