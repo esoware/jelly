@@ -22,7 +22,7 @@ use tokio::time::timeout;
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::{LogWatch, Walked, log_history};
-use self::sends::{Polled, TakenNonce, poll_sends};
+use self::sends::{Polled, poll_sends};
 use crate::client::{EvmClient, Tip};
 use crate::config::EvmConfig;
 use crate::cursor::{Placeholder, ScanCursor, WindowSize};
@@ -88,7 +88,8 @@ pub(crate) struct Carried {
     missing_balances_until: Option<Deadline>,
     /// The height no reported sheet of each address is older than.
     reported_since: HashMap<i64, u64>,
-    taken_nonces: HashMap<B256, TakenNonce>,
+    /// When this session has waited long enough for each send whose nonce counts as taken.
+    replaced_at: HashMap<B256, Deadline>,
     pub(crate) has_old_tip: bool,
     /// The log walk left blocks it can read at once.
     pub(crate) is_behind: bool,
@@ -106,7 +107,7 @@ impl Carried {
             outdated_until: HashMap::new(),
             missing_balances_until: None,
             reported_since: HashMap::new(),
-            taken_nonces: HashMap::new(),
+            replaced_at: HashMap::new(),
             has_old_tip: false,
             is_behind: false,
         }

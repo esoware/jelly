@@ -157,6 +157,34 @@ async fn bug_a_send_fails_only_once_a_second_endpoint_says_so() {
     }
 }
 
+#[tokio::test]
+async fn bug_a_send_only_one_endpoint_knows_to_have_failed_ends_an_hour_after_its_window() {
+    const REVERTED: &str =
+        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
+    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
+    const HOUR_AFTER_EXPIRY: i64 = 600 + 3_600;
+    for (secs, second, outcome) in [
+        (HOUR_AFTER_EXPIRY - 1, Answer::body("{}"), None),
+        (HOUR_AFTER_EXPIRY - 1, Answer::Transport, None),
+        (HOUR_AFTER_EXPIRY, Answer::body("{}"), Some(TxOutcome::Failed)),
+        (HOUR_AFTER_EXPIRY, Answer::Transport, Some(TxOutcome::Failed)),
+        (HOUR_AFTER_EXPIRY, Answer::body(LANDED), Some(TxOutcome::Success)),
+    ] {
+        let fake = sender()
+            .on(Route::TransactionInfoById, Answer::body(REVERTED))
+            .on(Route::TransactionInfoById, second.clone());
+        let harness = ready(&fake).await;
+        sent(&harness).await;
+        fake.always(Route::NowBlock, head_after(secs));
+        set_clock_after(&harness.clock, secs);
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let reported = records(&sink.drain()).first().map(|record| record.outcome);
+        assert_eq!(reported, outcome, "{second:?} after {secs} seconds");
+        assert_eq!(harness.adapter.in_flight(), usize::from(outcome.is_none()));
+    }
+}
+
 /// java-tron names both results of every contract call, and only a gateway in between can drop one.
 /// It has no name for a code newer than itself, and gives its number.
 #[tokio::test]

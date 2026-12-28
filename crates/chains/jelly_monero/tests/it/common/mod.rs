@@ -275,6 +275,7 @@ pub(crate) struct FakeNode {
     known_txids: Mutex<HashSet<[u8; 32]>>,
     /// What the ring node says it holds, whatever the network does.
     withheld_txids: Mutex<HashSet<[u8; 32]>>,
+    denied_txids: Mutex<HashSet<[u8; 32]>>,
     refusal: Mutex<Option<Rejection>>,
     ring_endpoints: Mutex<Vec<String>>,
     ring_requests: Mutex<Vec<Vec<u64>>>,
@@ -338,6 +339,7 @@ impl FakeNode {
             pool_requests: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
             withheld_txids: Mutex::new(HashSet::new()),
+            denied_txids: Mutex::new(HashSet::new()),
             refusal: Mutex::new(None),
             ring_endpoints: Mutex::new(Vec::new()),
             ring_requests: Mutex::new(Vec::new()),
@@ -469,6 +471,11 @@ impl FakeNode {
     pub(crate) fn withhold(&self, txid: [u8; 32]) {
         self.withheld_txids.lock().insert(txid);
         self.forget(&txid);
+    }
+
+    /// The ring node stops claiming it, whatever the network holds.
+    pub(crate) fn deny(&self, txid: [u8; 32]) {
+        self.denied_txids.lock().insert(txid);
     }
 
     pub(crate) fn refuse_with(&self, refusal: Option<Rejection>) {
@@ -699,7 +706,8 @@ impl MoneroNode for FakeNode {
         self.known_endpoints.lock().push(asked.map(str::to_owned));
         self.refuse_named(asked)?;
         let is_claimed = endpoint == ENDPOINT && self.withheld_txids.lock().contains(&txid);
-        let value = is_claimed || self.known_txids.lock().contains(&txid);
+        let is_denied = endpoint == ENDPOINT && self.denied_txids.lock().contains(&txid);
+        let value = !is_denied && (is_claimed || self.known_txids.lock().contains(&txid));
         Ok(Answered { value, endpoint })
     }
 

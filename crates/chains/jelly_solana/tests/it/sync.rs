@@ -1220,6 +1220,7 @@ mod pruned {
 }
 
 mod budget {
+    use std::collections::BTreeSet;
     use std::iter;
     use std::slice::from_ref;
     use std::sync::Arc;
@@ -1228,8 +1229,8 @@ mod budget {
 
     use async_trait::async_trait;
     use jelly_core::{
-        Clock as _,
-        test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+        Clock as _, CursorScope, CursorStore as _, ScanStream, WatchedAddress,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
     };
     use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaAdapter, SolanaError, SolanaNode};
     use solana_pubkey::Pubkey;
@@ -1305,6 +1306,105 @@ mod budget {
         .config(config)
         .build();
         (adapter, clock, cursors)
+    }
+
+    fn crowd(count: u8) -> Vec<WatchedAddress> {
+        let one =
+            |id: u8| watched(100 + i64::from(id), &Pubkey::new_from_array([id; 32]).to_string());
+        (1..=count).map(one).collect()
+    }
+
+    /// At the pace the pool keeps with one endpoint, 200 ms a call, and the engine's budget for a pass.
+    /// The endpoint refuses batches, so the balances of one address cost thirteen calls.
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_wallet_of_sixty_addresses_settles_payments_and_reads_histories_without_batches()
+    {
+        let node = FakeNode::new();
+        node.priced();
+        for entry in crowd(58) {
+            for token in common::SOLANA_TOKEN_IDS {
+                let account = token_account_address(entry.address.value(), token);
+                node.at(Method::GetAccountInfo, &account, Answer::ok(&common::missing_account()));
+            }
+        }
+        node.seed_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let pace = Duration::from_millis(200);
+        let (adapter, clock, _) =
+            adapter_over(Arc::clone(&node), SolanaConfig::default(), pace, |_| true);
+        let mut wallet = crowd(58);
+        wallet.extend([watched(9, PEER), watched(7, OWNER)]);
+        adapter.set_watch_set(&wallet).await.unwrap();
+        let unsigned = adapter.build_tx(&common::request(PEER, native(), 1_000)).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
+        node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
+        adapter.broadcast(&signed).await.unwrap();
+        let landed = common::statuses(&[Some((common::SLOT, "finalized", false))]);
+        node.always(Method::GetSignatureStatuses, Answer::ok(&landed));
+        node.forget_calls();
+
+        let events = FakeEventSink::new();
+        let mut shown = BTreeSet::new();
+        let mut recorded = BTreeSet::new();
+        for pass in 1..=6 {
+            let deadline = clock.deadline_in(Duration::from_secs(120));
+            let progress = adapter.sync(deadline, &events).await.expect("a pass");
+            let seen = events.drain();
+            shown.extend(balances(&seen).into_iter().map(|(address_id, ..)| address_id));
+            recorded.extend(records(&seen).into_iter().map(|record| record.txid));
+            if pass == 1 {
+                let calls = node.calls();
+                let first = |method| calls.iter().position(|call| call.method == method);
+                assert!(first(Method::GetSignatureStatuses) < first(Method::GetBalance));
+                assert!(recorded.contains(&signed.txid), "the payment settles");
+                assert_eq!(adapter.in_flight(), 0);
+                assert!(!progress.is_history_complete, "most addresses are still to be read");
+            }
+            assert!(node.count(Method::GetSignaturesForAddress) > 0, "pass {pass} lists none");
+            if progress.is_history_complete {
+                break;
+            }
+            clock.advance(Duration::from_secs(8));
+        }
+        assert_eq!(shown.len(), wallet.len(), "every balance");
+        let listed = node.first_params(Method::GetSignaturesForAddress);
+        for entry in &wallet {
+            assert!(listed.iter().any(|address| address == entry.address.value()), "{entry:?}");
+        }
+        assert_eq!(recorded.len(), 2, "the payment and the one history there is: {recorded:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_account_whose_balance_no_pass_has_read_yet_does_not_count_as_closed() {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let before = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
+        before.node.priced();
+        common::stock_usdc(&before.node, 50_000_000, false);
+        before.watch_owner().await.unwrap();
+        before.sync().await.unwrap();
+        let stored = async || {
+            let scan = cursors.load_scan(CursorScope::Address(7), ScanStream::SolanaSignatures);
+            let blob = scan.await.unwrap().expect("a stored scan");
+            blob.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap()
+        };
+        assert!(stored().await.contains(r#""open""#), "{}", stored().await);
+
+        let node = Arc::clone(&before.node);
+        node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
+        let clock = Arc::new(FakeClock::default());
+        let delay = Duration::from_millis(200);
+        let slow = SlowNode { inner: node, clock: Arc::clone(&clock), delay, is_slow: |_| true };
+        let store = Arc::<MemoryCursorStore>::clone(&cursors);
+        let adapter =
+            SolanaAdapter::builder(Arc::new(slow), store, Arc::<FakeClock>::clone(&clock)).build();
+        let mut wallet = crowd(20);
+        wallet.push(watched(7, OWNER));
+        adapter.set_watch_set(&wallet).await.unwrap();
+        let events = FakeEventSink::new();
+        adapter.sync(clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
+        let shown = balances(&events.drain());
+        assert!(shown.iter().all(|(address_id, ..)| *address_id != 7), "the pass ends before it");
+        assert!(stored().await.contains(r#""open""#), "{}", stored().await);
     }
 
     #[tokio::test(start_paused = true)]

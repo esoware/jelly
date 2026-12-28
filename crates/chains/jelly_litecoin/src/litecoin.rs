@@ -55,6 +55,9 @@ pub const SPEC: ChainSpec = ChainSpec {
 /// address is valid on both chains.
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    // An MWEB address isn't an output script, and Electrum's scripthash index can't see
+    // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
+    // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`.
     refusals: &[
         AddressRefusal {
             prefix: "ltcmweb",
@@ -127,9 +130,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
         prefix: "3",
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
-    // An MWEB address isn't an output script, and Electrum's scripthash index can't see
-    // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
-    // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`.
     // Litecoin Core's `-maxtxfee` default.
     fee_ceiling: Amount::from_base_units(10_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection

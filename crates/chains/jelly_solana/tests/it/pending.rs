@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use jelly_core::{
     Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
@@ -199,8 +200,17 @@ async fn bug_a_stored_send_that_never_expires_settles_and_frees_its_amount() {
     assert_eq!(harness.adapter.in_flight(), 1, "it can still land");
     harness.adapter.build_tx(&payment).await.expect_err("its amount is set aside");
 
-    harness.node.set_block_height(LATER);
+    harness.node.set_block_height(LATER).set_slot(common::SLOT + 1);
     harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 150)));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "a tip can be wrong, so it takes an hour as well");
+
+    harness.clock.advance(Duration::from_mins(65));
+    harness.node.set_slot(common::SLOT + 2);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "its window ends some blocks past this tip");
+    harness.node.set_block_height(LATER + 2_000).set_slot(common::SLOT + 3);
+    harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 2_150)));
     harness.sync().await.unwrap();
     let records = harness.records();
     assert!(records.iter().any(|record| record.outcome == TxOutcome::Failed), "{records:?}");
@@ -401,11 +411,9 @@ async fn an_abandoned_build_ages_out_of_the_pending_set() {
 }
 
 mod endpoints {
-    use std::slice;
-    use std::time::Duration;
-
     use async_trait::async_trait;
     use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode};
+    use std::slice;
 
     use super::*;
 

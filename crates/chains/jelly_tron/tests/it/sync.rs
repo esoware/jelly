@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -154,17 +155,19 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     assert_eq!(reported, vec![unread], "the walk goes on below its budget before it moves");
 }
 
-/// Every request takes a second.
+/// Every request takes some time.
 #[derive(Debug)]
 struct Slow {
     inner: Arc<FakeNode>,
     clock: Arc<FakeClock>,
+    wallet: Duration,
+    history: Duration,
 }
 
 #[async_trait]
 impl TronNode for Slow {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
-        self.clock.advance(Duration::from_secs(1));
+        self.clock.advance(if request.route().is_indexer() { self.history } else { self.wallet });
         self.inner.call(request).await
     }
 
@@ -177,12 +180,12 @@ impl TronNode for Slow {
     }
 }
 
-fn twenty_addresses() -> Vec<WatchedAddress> {
+fn addresses(count: u8) -> Vec<WatchedAddress> {
     let one = |id: u8| {
         let key = key_material_of(KeyKind::Secp256k1, vec![id; 32]);
         watched(id.into(), &ENTRY.address(&key, None).expect("a key has an address"))
     };
-    (1..=20).map(one).collect()
+    (1..=count).map(one).collect()
 }
 
 #[tokio::test]
@@ -191,19 +194,24 @@ async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() 
     fake.always(Route::Account, account(OWNER, 7));
     let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
-        Arc::new(Slow { inner: Arc::clone(&fake), clock: Arc::clone(&clock) }),
+        Arc::new(Slow {
+            inner: Arc::clone(&fake),
+            clock: Arc::clone(&clock),
+            wallet: Duration::from_secs(1),
+            history: Duration::from_secs(4),
+        }),
         Arc::new(MemoryCursorStore::new()),
         Arc::<FakeClock>::clone(&clock),
         &[],
     );
-    let crowd = twenty_addresses();
+    let crowd = addresses(20);
     adapter.set_watch_set(&crowd).await.unwrap();
     let mut histories = Vec::new();
     for pass in 1..=4 {
         fake.forget_calls();
         let sink = FakeEventSink::new();
         // The head, TRX and two tokens of twenty addresses, and the three lists of five.
-        let deadline = clock.deadline_in(Duration::from_secs(1 + 20 * 3 + 5 * 3));
+        let deadline = clock.deadline_in(Duration::from_secs(1 + 20 * 3 + 5 * 3 * 4));
         let progress = adapter.sync(deadline, &sink).await.unwrap();
         assert_eq!(progress.is_history_complete, pass == 4, "pass {pass}");
         let mut shown: Vec<i64> = balances(&sink.drain())
@@ -224,6 +232,64 @@ async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() 
         );
     }
     assert_eq!(histories.len(), 60);
+}
+
+/// At the pace of the shipped endpoints and the engine's budget for a pass, balances alone take up a
+/// pass from 200 addresses on, and from fewer with added tokens or slower answers.
+#[tokio::test]
+async fn bug_a_wallet_with_too_many_addresses_for_one_pass_still_reads_its_histories() {
+    let fake = sender()
+        .on(Route::Account, account(RECIPIENT, 7))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85304800}"#));
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::new(Slow {
+            inner: Arc::clone(&fake),
+            clock: Arc::clone(&clock),
+            wallet: Duration::from_millis(200),
+            history: Duration::from_millis(200),
+        }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    let mut crowd = addresses(240);
+    crowd.push(watched(1_000, OWNER));
+    adapter.set_watch_set(&crowd).await.unwrap();
+    let mut payment = request(TRX, RECIPIENT, 1_000_000);
+    payment.from_address_ids = vec![1_000];
+    let unsigned = adapter.build_tx(&payment).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    fake.forget_calls();
+
+    let mut shown = BTreeSet::new();
+    let sink = FakeEventSink::new();
+    // Three passes go once around, and the end of one can cut an address's lists short.
+    for pass in 1..=6 {
+        adapter.sync(clock.deadline_in(Duration::from_secs(120)), &sink).await.unwrap();
+        let events = sink.drain();
+        shown.extend(balances(&events).into_iter().map(|(address_id, ..)| address_id));
+        if pass == 3 {
+            assert_eq!(shown.len(), crowd.len(), "every balance within three passes");
+        }
+        if pass == 1 {
+            let landed = records(&events).iter().any(|record| record.txid == signed.txid);
+            assert!(landed, "a payment is followed up before anything else");
+        }
+        assert!(fake.count(Route::NativeHistory) > 0, "pass {pass} reads histories");
+    }
+    let calls = fake.calls();
+    for entry in &crowd {
+        let is_read = |route| {
+            calls
+                .iter()
+                .any(|call| call.route == route && call.path.contains(entry.address.value()))
+        };
+        for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
+            assert!(is_read(route), "{route} of address {}", entry.id);
+        }
+    }
 }
 
 #[tokio::test]
@@ -452,7 +518,7 @@ async fn contract_calls_nobody_answers_are_not_tried_for_every_address() {
     fake.always(Route::Account, account(OWNER, 7));
     fake.always(Route::ConstantContract, Answer::Transport);
     let harness = Harness::new(&fake);
-    harness.adapter.set_watch_set(&twenty_addresses()).await.unwrap();
+    harness.adapter.set_watch_set(&addresses(20)).await.unwrap();
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
     assert_eq!(balances(&sink.drain()).len(), 20, "every address still reports its TRX");

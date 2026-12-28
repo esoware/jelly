@@ -186,6 +186,10 @@ impl SignatureStatus {
     pub(crate) fn is_settled(&self) -> bool {
         self.confirmation_status.is_some_and(Commitment::is_settled)
     }
+
+    pub(crate) fn is_final(&self) -> bool {
+        self.confirmation_status == Some(Commitment::Finalized)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

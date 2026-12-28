@@ -33,7 +33,8 @@ pub(crate) struct InFlight {
     pub subaddress: Subaddress,
     /// The ring node's URL, which can carry credentials.
     pub endpoint: String,
-    /// When a node other than the ring node first read it.
+    /// When a node other than the ring node may have read it. The budget for giving up covers
+    /// every offer while resends go on, so of those only the first is noted.
     pub offered_at_height: Option<u64>,
 }
 
@@ -81,19 +82,17 @@ impl InFlight {
     /// A node that is behind denies a send mined past its tip, so the scan must have passed
     /// every block it could be in.
     ///
-    /// A pool holds what a reorganization returned to it for longer than what was sent to it.
+    /// A pool holds what a reorganization returned to it for longer than what was sent to it, and
+    /// an offer to another node starts its time in a pool again.
     fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
+        let is_offer_over = self
+            .offered_at_height
+            .is_none_or(|offered| tip.saturating_sub(offered) >= MEMPOOL_BLOCKS);
         self.age_at(tip) >= budget_blocks
+            && is_offer_over
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
             && !state.has_orphaned_spend(&self.txid)
-    }
-
-    /// Whether every pool has dropped it since another node had the chance to relay it. Without
-    /// that chance, a ring node that withheld it could still have it mined.
-    fn was_offered_long_ago(&self, tip_height: u64) -> bool {
-        self.offered_at_height
-            .is_some_and(|offered| tip_height.saturating_sub(offered) >= MEMPOOL_BLOCKS)
     }
 
     pub(crate) fn has_landed(&self, state: &ScanState) -> bool {
@@ -159,7 +158,6 @@ async fn report_sent(pass: &Pass<'_>, send: &InFlight) {
 
 /// The terminal sends must be durable before `settled_through` moves past them.
 pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
-    let mut has_offered = false;
     let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
     for send in waiting_sends {
         // A guard in the match scrutinee would live through the arms, which lock the
@@ -205,7 +203,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
             }
         };
         if is_known {
-            has_offered |= doubt_ring_node(pass, &send).await;
+            doubt_ring_node(pass, &send).await?;
             continue;
         }
         let should_resend = {
@@ -229,7 +227,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
         state.sends().terminal().to_vec()
     };
     let has_pruned = pass.state.lock().prune_rings();
-    if has_acknowledged || has_pruned || has_offered || !terminal.is_empty() {
+    if has_acknowledged || has_pruned || !terminal.is_empty() {
         pass.blobs.write_sends(pass.state).await?;
     }
     for send in &terminal {
@@ -247,21 +245,21 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
 /// Asks another node once a block, and offers it the bytes it lacks.
 ///
 /// A ring node can keep a send to itself, or be stuck on a fork that mined it, and claim it for as
-/// long as it's asked. Returns whether another node read the bytes for the first time.
-async fn doubt_ring_node(pass: &Pass<'_>, send: &InFlight) -> bool {
+/// long as it's asked.
+async fn doubt_ring_node(pass: &Pass<'_>, send: &InFlight) -> Result<(), MoneroError> {
     let tip = {
         let mut state = pass.state.lock();
         let tip = state.tip_height();
         if send.age_at(tip) < SECOND_OPINION_BLOCKS
             || !state.sends_mut().claim_resend(send.txid, tip)
         {
-            return false;
+            return Ok(());
         }
         tip
     };
     let other = NodeChoice::AnyBut(&send.endpoint);
     let endpoint = match pass.node.is_known(other, send.txid).await {
-        Ok(Answered { value: true, .. }) => return false,
+        Ok(Answered { value: true, .. }) => return Ok(()),
         Ok(Answered { value: false, endpoint }) => endpoint,
         Err(error) => {
             tracing::debug!(
@@ -269,32 +267,55 @@ async fn doubt_ring_node(pass: &Pass<'_>, send: &InFlight) -> bool {
                 %error,
                 "no other node could say whether it holds a monero send"
             );
-            return false;
+            return Ok(());
         }
     };
+    let has_no_offer = send.offered_at_height.is_none();
+    let is_past_resends = send.age_at(tip) > pass.config.resend_blocks();
     {
         let mut state = pass.state.lock();
-        if send.is_dead(&state, pass.config.abandon_after_blocks) && send.was_offered_long_ago(tip)
-        {
+        // A ring node that withheld a send no other one was offered could still have it mined.
+        if !has_no_offer && send.is_dead(&state, pass.config.abandon_after_blocks) {
             state.retire_failed(&send.txid);
-            return false;
+            return Ok(());
+        }
+        if !has_no_offer && is_past_resends && !state.sends().is_offer_open(&send.txid) {
+            return Ok(());
         }
     }
-    if send.age_at(tip) > pass.config.resend_blocks() && send.offered_at_height.is_some() {
-        return false;
+    let Some(transaction) = stored_transaction(send) else { return Ok(()) };
+    if has_no_offer || is_past_resends {
+        store_offer(pass, &send.txid, Some(tip)).await?;
     }
-    let Some(transaction) = stored_transaction(send) else { return false };
     match pass.node.broadcast(Some(&endpoint), &transaction).await {
-        Ok(_) => pass.state.lock().sends_mut().note_offer(&send.txid, tip),
+        Ok(_) => pass.state.lock().sends_mut().close_offer(&send.txid),
         Err(error) => {
             tracing::debug!(
                 target: TARGET,
                 %error,
                 "another node did not answer when it was offered a monero send"
             );
-            false
+            if error.is_unsent() {
+                store_offer(pass, &send.txid, send.offered_at_height).await?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Must finish before the bytes leave. After a crash or a lost answer, nothing else says that a
+/// pool may hold them.
+async fn store_offer(
+    pass: &Pass<'_>,
+    txid: &[u8; 32],
+    offered_at_height: Option<u64>,
+) -> Result<(), MoneroError> {
+    let before = pass.state.lock().sends_mut().open_offer(txid, offered_at_height);
+    let stored = pass.blobs.write_sends(pass.state).await;
+    if stored.is_err() {
+        pass.state.lock().sends_mut().open_offer(txid, before);
+    }
+    stored
 }
 
 fn stored_transaction(send: &InFlight) -> Option<Transaction> {

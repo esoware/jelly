@@ -14,7 +14,7 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, Round, Snapshot, WatchedScript};
+use crate::pass::{self, AddressPass, Blame, Failed, Fetched, Round, Snapshot, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -72,7 +72,7 @@ impl UtxoAdapter {
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
-            let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
+            let mut round = snapshot.next_round(params, &scripts, fetched, ROUND_TXS);
             if !self.fetch_round(&mut snapshot, &mut scripts, &mut round, fetched, deadline).await?
             {
                 self.is_behind.store(!is_late, Ordering::Release);
@@ -80,19 +80,25 @@ impl UtxoAdapter {
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
             let unread = fetched.unread(&round);
-            if !unread.is_empty() {
+            let withheld = round.withheld(&unread);
+            if !withheld.is_empty() {
                 self.client.demote(&snapshot.server);
-                snapshot.refuse_listing(&unread, &mut scripts);
-                round.leave_out(&unread);
+                snapshot.refuse_listing(&withheld, &mut scripts);
             }
+            round.leave_out(&unread);
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
-            for txid in &outcome.unsigned {
+            for Failed { txid, servers, blame } in &outcome.failed {
                 tracing::warn!(
                     target: TARGET,
                     chain = params.chain.as_str(),
                     %txid,
                     "a transaction the server listed spends the wallet's coins without its signature"
                 );
+                match blame {
+                    Blame::Servers => servers.iter().for_each(|server| self.client.demote(server)),
+                    Blame::Unclear => servers.iter().for_each(|server| self.client.suspect(server)),
+                    Blame::Nobody => {}
+                }
             }
 
             let progress = outcome.progress(params);
@@ -125,7 +131,7 @@ impl UtxoAdapter {
                 // Both at once, or a build could read a spent coin whose claim is already gone.
                 let mut published = self.state.write();
                 *published = state;
-                self.claims.retain_live(&live);
+                self.claims.retain_live(&live, |txid| snapshot.is_unsigned(txid));
             }
             if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up, Ordering::Release);

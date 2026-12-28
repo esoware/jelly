@@ -701,6 +701,81 @@ async fn a_replaced_send_still_ends_when_it_grows_old_during_the_wait() {
     assert_eq!(harness.adapter.in_flight(), 0, "a node would have found it when the wait began");
 }
 
+/// `blocks` pass while the wallet is closed, and its clock moves by `by`.
+async fn reopened_after(harness: Harness, blocks: u64, by: Duration) -> Harness {
+    harness.clock.advance(by);
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + blocks))));
+    let harness = harness.carrying(&[]);
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.expect("the signer is watched");
+    harness.sync().await.expect("the pass syncs");
+    harness
+}
+
+const DAY: Duration = Duration::from_hours(24);
+
+const BLOCKS_A_DAY: u64 = 86_400_000 / ETHEREUM.block_millis;
+
+#[tokio::test]
+async fn bug_a_replaced_send_ends_for_someone_who_opens_the_wallet_only_briefly() {
+    let harness = sent_and_replaced().await;
+    harness.clock.advance(Duration::from_hours(1));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "a node may only be behind");
+
+    let harness = reopened_after(harness, BLOCKS_A_DAY, DAY).await;
+    let records = harness.records();
+    assert!(records.iter().any(|record| record.outcome == TxOutcome::Replaced), "{records:?}");
+    assert_eq!(harness.adapter.in_flight(), 0, "its nonce was already spent a day ago");
+}
+
+#[tokio::test]
+async fn a_clock_that_jumps_does_not_shorten_the_wait_for_a_replaced_send() {
+    let harness = sent_and_replaced().await;
+    harness.sync().await.unwrap();
+    let harness = reopened_after(harness, 24, DAY).await;
+    assert_eq!(harness.adapter.in_flight(), 1, "the chain moved on by less than five minutes");
+    let harness = reopened_after(harness, 25, Duration::ZERO).await;
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_stored_wait_for_a_replaced_send_ends_when_it_is_disproved() {
+    for is_mined in [true, false] {
+        let harness = sent_and_replaced().await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.sync().await.unwrap();
+        if is_mined {
+            let landed = Answer::ok(&receipt_for(&txid, TIP + 20));
+            harness.node.always(Method::GetTransactionReceipt, landed);
+        } else {
+            harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+        }
+        let harness = reopened_after(harness, 25, Duration::from_mins(5)).await;
+
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        let harness = reopened_after(harness, 50, Duration::from_mins(5)).await;
+        assert_eq!(harness.adapter.in_flight(), 1, "mined: {is_mined}, so the wait starts again");
+        let harness = reopened_after(harness, 75, Duration::from_mins(5)).await;
+        assert_eq!(harness.adapter.in_flight(), 0, "mined: {is_mined}");
+    }
+}
+
+/// The first pass can have asked a node that was behind, and by the next one the nodes forgot.
+#[tokio::test]
+async fn a_send_no_node_would_find_any_more_is_not_called_replaced_by_a_stored_wait() {
+    let harness = sent_and_replaced().await;
+    harness.sync().await.unwrap();
+    let harness = reopened_after(harness, 14 * BLOCKS_A_DAY, 14 * DAY).await;
+    settle(&harness).await;
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.outcome != TxOutcome::Replaced),
+        "a user told that it moved nothing pays again: {records:?}"
+    );
+    assert_eq!(harness.adapter.in_flight(), 1);
+}
+
 /// Two passes far enough apart to settle a send whose nonce another transaction took.
 async fn settle(harness: &Harness) {
     harness.sync().await.expect("the pass syncs");

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bitcoin::{OutPoint, Txid};
 use jelly_core::{Amount, TxDirection};
 
-use crate::cursor::CursorPending;
+use crate::cursor::{CursorPending, Unlisted};
 use crate::utxo::sum;
 
 /// The wallet's pending and lately mined transactions, whichever servers list them.
@@ -27,8 +27,9 @@ impl Unsettled {
         for tx in txs {
             let known = self.txs.entry(tx.txid).or_insert_with(|| tx.clone());
             known.fee = known.fee.or(tx.fee);
-            known.unlisted_since =
-                known.unlisted_since.zip(tx.unlisted_since).map(|(a, b)| a.max(b));
+            let both = known.unlisted.zip(tx.unlisted);
+            known.unlisted = both.map(|(a, b)| if a.blocks < b.blocks { a } else { b });
+            known.is_checked |= tx.is_checked;
             // An address that only gets the change records a send as incoming.
             if known.direction == TxDirection::Incoming {
                 known.direction = tx.direction;
@@ -49,20 +50,32 @@ impl Unsettled {
     pub(crate) fn strangers(&self) -> BTreeSet<Txid> {
         self.txs
             .values()
-            .filter(|tx| tx.direction == TxDirection::Incoming && tx.height.is_none())
+            .filter(|tx| tx.is_from_strangers() && tx.height.is_none())
             .map(|tx| tx.txid)
             .collect()
     }
 
-    pub(crate) fn strangers_unlisted_for(
-        &self,
-        blocks: u32,
-        tip_height: u32,
-    ) -> impl Iterator<Item = Txid> {
-        self.strangers().into_iter().filter(move |txid| {
-            let since = self.txs[txid].unlisted_since;
-            since.is_some_and(|since| tip_height.saturating_sub(since) >= blocks)
-        })
+    fn unlisted_for(&self, blocks: u32) -> impl Iterator<Item = &CursorPending> {
+        let is_long = move |unlisted: Unlisted| unlisted.blocks >= blocks;
+        self.txs.values().filter(move |tx| tx.unlisted.is_some_and(is_long))
+    }
+
+    pub(crate) fn strangers_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
+        let strangers = self.strangers();
+        self.unlisted_for(blocks).map(|tx| tx.txid).filter(move |txid| strangers.contains(txid))
+    }
+
+    /// What spends the wallet's coins, though nothing says that the wallet signed it.
+    pub(crate) fn unchecked_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
+        let unlisted = self.unlisted_for(blocks);
+        unlisted.filter(|tx| !tx.is_checked && !tx.is_from_strangers()).map(|tx| tx.txid)
+    }
+
+    /// Leaves out what strangers sent, even if checked. An address the user adds can turn out to
+    /// have paid for one, and nobody looked for its signature.
+    pub(crate) fn signed(&self) -> BTreeSet<Txid> {
+        let signed = self.txs.values().filter(|tx| tx.is_checked && !tx.is_from_strangers());
+        signed.map(|tx| tx.txid).collect()
     }
 
     pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
@@ -179,7 +192,8 @@ mod tests {
             fee: Some(units(10_u64.pow(u32::try_from(seed).unwrap()))),
             height: None,
             block: None,
-            unlisted_since: None,
+            unlisted: None,
+            is_checked: false,
         }
     }
 

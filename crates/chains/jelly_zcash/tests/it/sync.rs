@@ -1,14 +1,17 @@
 use std::collections::BTreeSet;
 use std::mem::take;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline,
     EndpointAttempt, FailureKind, ScriptKind, TxDirection, TxId, TxOutcome, WalletEvent,
+    WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
+        records,
     },
 };
 use jelly_keypair::Secp256k1Key;
@@ -21,8 +24,8 @@ use tokio::time::{sleep, timeout};
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey, request,
-    transaction, watched,
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, key, pay_to_owner_pubkey,
+    request, transaction, watched,
 };
 
 fn seed_rewards(node: &Node, count: u64) {
@@ -338,6 +341,222 @@ async fn bug_repeated_passes_keep_reading_every_address_of_a_wallet_with_twenty(
         "expected five more passes to refresh every balance, but those of addresses {unread:?} \
          were never read again: {outcomes:?}"
     );
+}
+
+fn crowd_address(id: u8) -> WatchedAddress {
+    let key = Secp256k1Key::from_secret_bytes(&[id; 32]).expect("a small scalar").key_material();
+    let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).expect("the key has an address");
+    WatchedAddressBuilder::new(id.into(), CHAIN, &address).build()
+}
+
+/// Watches the owner last of `count` addresses, with a payment of its own in flight.
+async fn paying_crowd(node: &Arc<Node>, adapter: &ZcashAdapter, count: u8) -> TxId {
+    let signed = {
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.expect("the payment builds");
+        let signed = adapter.sign_tx(&unsigned, &[key()]).expect("the payment signs");
+        adapter.broadcast(&signed).await.expect("the endpoint takes it");
+        signed
+    };
+    let mut addresses: Vec<WatchedAddress> = (2..=count).map(crowd_address).collect();
+    for entry in &addresses {
+        let address = entry.address.value().to_owned();
+        node.state.lock().address_history.insert(address, Vec::new());
+    }
+    addresses.push(watched());
+    adapter.set_watch_set(&addresses).await.expect("the addresses are watchable");
+    signed.txid
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_wallet_with_many_addresses_still_reads_its_histories_and_settles_its_payment() {
+    for count in [40, 65, 130] {
+        let node = Node::new();
+        let adapter = paced(&node);
+        let txid = paying_crowd(&node, &adapter, count).await;
+        // Long past the expiry of the payment, which no block holds.
+        node.state.lock().height += 500;
+        let sink = FakeEventSink::new();
+        let first = timed_pass(&node, &adapter, &sink).await.unwrap();
+        assert!(!first.is_history_complete, "{count}: one pass can't reach every address");
+        let events = sink.drain();
+        let ended = records(&events).into_iter().find(|record| record.txid == txid);
+        let outcome = ended.map(|record| record.outcome);
+        assert_eq!(outcome, Some(TxOutcome::Failed), "{count}: the first pass follows it up");
+        adapter.quote_fee(&request()).await.expect("its coins are free");
+
+        let mut shown: BTreeSet<i64> =
+            balances(&events).into_iter().map(|(address_id, ..)| address_id).collect();
+        let mut passes = 1;
+        while !timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete {
+            passes += 1;
+            assert!(passes < 20, "{count}: twenty passes leave a history unread");
+        }
+        shown.extend(balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id));
+        assert_eq!(shown.len(), usize::from(count), "every balance shows");
+
+        // From here on a pass only finds what is new, but can't reach every address.
+        let mut complete_count = 0;
+        for _ in 0..10 {
+            node.state.lock().height += 2;
+            let progress = timed_pass(&node, &adapter, &sink).await.unwrap();
+            if progress.is_history_complete {
+                complete_count += 1;
+                assert!(progress.synced_height < progress.tip_height, "{count}: {progress:?}");
+            }
+        }
+        assert!(complete_count >= 8, "{count}: complete after {complete_count} of 10 passes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_payment_settles_in_a_pass_that_barely_holds_its_reads() {
+    for (count, reads) in [(1, 6), (3, 8)] {
+        let node = Node::new();
+        let adapter = paced(&node);
+        let txid = paying_crowd(&node, &adapter, count).await;
+        node.state.lock().height += 500;
+        let sink = FakeEventSink::new();
+        let deadline = node.clock.deadline_in(READ_PACE * reads);
+        adapter.sync(deadline, &sink).await.unwrap();
+        let ended = sink.records().into_iter().find(|record| record.txid == txid);
+        let outcome = ended.map(|record| record.outcome);
+        assert_eq!(outcome, Some(TxOutcome::Failed), "{count} addresses, {reads} reads");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_of_a_few_reads_still_gets_to_every_history() {
+    for reads in [4, 5, 6, 9, 14] {
+        let node = Node::new();
+        let adapter = paced(&node);
+        let addresses: Vec<WatchedAddress> = (2..=11).map(crowd_address).collect();
+        for entry in &addresses {
+            receive_at(&node, entry);
+        }
+        adapter.set_watch_set(&addresses).await.unwrap();
+        let sink = FakeEventSink::new();
+        for _ in 0..60 {
+            let deadline = node.clock.deadline_in(READ_PACE * reads);
+            adapter.sync(deadline, &sink).await.unwrap();
+        }
+        let events = sink.drain();
+        let shown: BTreeSet<i64> =
+            balances(&events).into_iter().map(|(address_id, ..)| address_id).collect();
+        let listed: BTreeSet<i64> =
+            records(&events).into_iter().map(|record| record.address_id).collect();
+        assert_eq!((shown.len(), listed.len()), (10, 10), "passes of {reads} reads");
+    }
+}
+
+/// Mined below the tip, so the history has a page to read.
+fn receive_at(node: &Node, entry: &WatchedAddress) {
+    let address = entry.address.value().to_owned();
+    let point = OutPoint::new(*node.funding.txid().as_ref(), 0);
+    let paid = transaction(point, &address, 10_000);
+    let txid = paid.txid().to_string();
+    let mut state = node.state.lock();
+    state.transactions.insert(txid.clone(), document(&paid, Some(HEIGHT - 20)));
+    state.address_history.insert(address, vec![txid]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_wallet_that_grew_by_sixty_addresses_still_reads_its_histories() {
+    let node = Node::new();
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
+    let mut addresses = vec![watched()];
+    addresses.extend((2..=61).map(crowd_address));
+    for entry in &addresses[1..] {
+        let address = entry.address.value().to_owned();
+        node.state.lock().address_history.insert(address, Vec::new());
+    }
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let mut passes = 1;
+    while !timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete {
+        passes += 1;
+        assert!(passes < 12, "twelve passes leave a history unread");
+    }
+}
+
+/// Paced like [`PacedNode`], but for one address, whose reads take most of a minute and can go
+/// without an answer.
+#[derive(Debug)]
+struct UnevenNode {
+    node: Arc<Node>,
+    slow: String,
+    is_silent: bool,
+    slow_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ZcashNode for UnevenNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let is_slow = matches!(route, Route::History { address, .. } | Route::HistoryTxs { address, .. }
+            if address == self.slow);
+        self.slow_reads.fetch_add(usize::from(is_slow), Ordering::Relaxed);
+        // In steps, so a read that is cut off still moves the clock.
+        for _ in 0..if is_slow { 45 } else { READ_PACE.as_secs() } {
+            sleep(Duration::from_secs(1)).await;
+            self.node.clock.advance(Duration::from_secs(1));
+        }
+        if is_slow && self.is_silent {
+            return Err(NetError::NoneReady { chain: CHAIN, operation: "Zcash read" }.into());
+        }
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_one_slow_or_silent_address_starves_no_other() {
+    const COUNT: u8 = 12;
+    let other = crowd_address(6).address.value().to_owned();
+    for slow in [OWNER, &other] {
+        for is_silent in [false, true] {
+            let node = Node::new();
+            let slow_reads = Arc::new(AtomicUsize::new(0));
+            let uneven = UnevenNode {
+                node: Arc::clone(&node),
+                slow: slow.to_owned(),
+                is_silent,
+                slow_reads: Arc::clone(&slow_reads),
+            };
+            let adapter = adapter_through(&node, uneven);
+            let txid = paying_crowd(&node, &adapter, COUNT).await;
+            for id in 2..=COUNT {
+                receive_at(&node, &crowd_address(id));
+            }
+            node.state.lock().height += 500;
+            let sink = FakeEventSink::new();
+            let mut read_count = 0;
+            for _ in 0..12 {
+                slow_reads.store(0, Ordering::Relaxed);
+                let _ = timed_pass(&node, &adapter, &sink).await;
+                read_count = slow_reads.load(Ordering::Relaxed);
+            }
+            assert!(!is_silent || read_count <= 1, "{slow} is asked twice in a pass");
+            let events = sink.drain();
+            let is_settled = records(&events)
+                .iter()
+                .any(|record| record.txid == txid && record.outcome == TxOutcome::Failed);
+            assert!(is_settled || slow == OWNER, "the payment beside {slow}, silent: {is_silent}");
+            let shown: BTreeSet<i64> =
+                balances(&events).into_iter().map(|(address_id, ..)| address_id).collect();
+            let listed: BTreeSet<i64> =
+                records(&events).into_iter().map(|record| record.address_id).collect();
+            for id in 2..=COUNT {
+                let address = crowd_address(id).address.value().to_owned();
+                let is_read = shown.contains(&id.into()) && listed.contains(&id.into());
+                assert!(is_read || address == slow, "{address} beside {slow}, silent: {is_silent}");
+            }
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

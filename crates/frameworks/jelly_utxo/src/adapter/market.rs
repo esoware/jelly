@@ -22,7 +22,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const OUTAGE_LIMIT: Duration = Duration::from_secs(600);
 
 /// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
-const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
+pub(super) const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FeeContext {
@@ -74,21 +74,6 @@ impl FeeContext {
             FeeSelection::Evm { .. } | FeeSelection::Solana { .. } | FeeSelection::Total { .. } => {
                 Err(UtxoError::ForeignFeeSelection { chain: params.chain })
             }
-        }
-    }
-
-    pub(super) fn bump_rate_of(
-        &self,
-        params: &UtxoParams,
-        selection: &FeeSelection,
-        floor: FeeRate,
-    ) -> Result<FeeRate, UtxoError> {
-        match *selection {
-            FeeSelection::Level { level } => Ok(self.level(level).max(floor)),
-            FeeSelection::Rate { .. }
-            | FeeSelection::Evm { .. }
-            | FeeSelection::Solana { .. }
-            | FeeSelection::Total { .. } => self.rate_of(params, selection),
         }
     }
 }

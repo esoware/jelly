@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink, TxId,
@@ -15,7 +15,7 @@ use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
-use crate::rpc::{SignatureRow, TransactionRow};
+use crate::rpc::{SignatureRow, SignatureStatus, TransactionRow};
 use crate::state::{States, TokenAccountSeen, Walked};
 use crate::token::SolanaToken;
 use crate::watched::Watched;
@@ -40,6 +40,10 @@ const STALLED_AFTER_MILLIS: u64 = 60_000;
 pub(crate) struct PassMemory {
     /// The last tip's slot, and when it was first read.
     tip_slot: Option<(u64, u64)>,
+    /// The address to start reading balances at.
+    next_balance_id: Option<i64>,
+    /// As last read, since a history is walked under the token accounts its owner holds.
+    holdings: HashMap<i64, Holdings>,
     /// Where to start listing.
     first_listed: Option<String>,
     read_through: BTreeSet<String>,
@@ -80,19 +84,30 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
-    let tip = inputs.client.tip(memory.least_slot(inputs.clock)).await?;
+    let least_slot = memory.least_slot(inputs.clock);
+    let tip = inputs.client.tip(least_slot).await?;
     memory.accept(tip, inputs.clock);
     inputs.states.set_block_height(tip.block_height);
-    inputs.states.cap_expiries(tip.block_height);
-
-    let holdings = emit_balances(inputs, watched, tip, events).await?;
-    events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
-
-    if !deadline.is_expired(inputs.clock) {
-        follow_up(inputs, tip, events).await?;
+    if let Ok(now_secs) = inputs.clock.now_secs() {
+        inputs.states.date_sends(tip.block_height, now_secs);
+        // The pool settles for a lower one when no endpoint is past the last.
+        if tip.slot >= least_slot {
+            inputs.states.cap_expiries(tip.block_height, now_secs);
+        }
     }
+
+    // Before the balances, which can take several passes. Its failure still leaves them readable.
+    let followed_up = if deadline.is_expired(inputs.clock) {
+        Ok(())
+    } else {
+        follow_up(inputs, tip, events).await
+    };
+    emit_balances(inputs, memory, watched, tip, deadline, events).await?;
+    events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
+    followed_up?;
+
     if deadline.is_expired(inputs.clock)
-        || !walk(inputs, memory, watched, &holdings, tip, deadline, events).await?
+        || !walk(inputs, memory, watched, tip, deadline, events).await?
     {
         return Ok(ChainSyncProgress::at_tip(CHAIN, tip.slot, false));
     }
@@ -106,15 +121,31 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
 }
 
 /// Reports each batch as it arrives, so one refused later doesn't cost the balances before it.
+///
+/// Stops at half of the pass, since an endpoint that refuses batches takes thirteen calls an address,
+/// and goes on from there in the next.
 async fn emit_balances(
     inputs: &PassInputs<'_>,
+    memory: &mut PassMemory,
     watched: &[Watched],
     tip: Tip,
+    deadline: Deadline,
     events: &dyn EventSink,
-) -> Result<Vec<Holdings>, SolanaError> {
+) -> Result<(), SolanaError> {
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
-    let mut holdings_by_owner = Vec::with_capacity(watched.len());
-    for entries in watched.chunks(inputs.client.owners_per_batch(inputs.tokens)) {
+    let until = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
+    memory.holdings.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
+    let start = watched.iter().position(|entry| Some(entry.address_id) == memory.next_balance_id);
+    let (left_out, reached) = watched.split_at(start.unwrap_or_default());
+    let order: Vec<&Watched> = reached.iter().chain(left_out).collect();
+    let batch_size = inputs.client.owners_per_batch(inputs.tokens);
+    for (index, entries) in order.chunks(batch_size).enumerate() {
+        if index > 0 && until.is_expired(inputs.clock) {
+            break;
+        }
+        // Before it reads, so a batch that fails on every pass can't hold up the ones after it.
+        let next = order.get((index + 1) * batch_size).unwrap_or(&order[0]);
+        memory.next_balance_id = Some(next.address_id);
         let owners: Vec<Pubkey> = entries.iter().map(|entry| entry.owner).collect();
         let mut read = inputs.client.holdings(&owners, inputs.tokens, least_slot).await?;
         for (entry, holdings) in entries.iter().zip(&mut read) {
@@ -122,7 +153,7 @@ async fn emit_balances(
             holdings.others =
                 inputs.client.other_holdings(&entry.owner, others, least_slot).await?;
         }
-        for (entry, holdings) in entries.iter().zip(&read) {
+        for (entry, holdings) in entries.iter().zip(read) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
                 asset: NATIVE,
@@ -135,10 +166,10 @@ async fn emit_balances(
                     balance: Amount::from(holdings.total(holding)),
                 }));
             }
+            memory.holdings.insert(entry.address_id, holdings);
         }
-        holdings_by_owner.extend(read);
     }
-    Ok(holdings_by_owner)
+    Ok(())
 }
 
 async fn follow_up(
@@ -162,14 +193,31 @@ async fn follow_up(
     }
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
+    let now_secs = inputs.clock.now_secs().ok();
+    // Nobody else may ever answer. By then one endpoint's finalized word is enough, since a payment
+    // the others don't know can't land anymore either.
+    let is_long_closed = |entry: &Tracked| {
+        tip.block_height > entry.expiry_height
+            && now_secs.is_some_and(|now_secs| entry.is_long_closed(now_secs))
+    };
     let readings = inputs.client.statuses(&signatures, least_slot).await?;
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
         let verdict = pending::verdict(&reading, tip, entry.expiry_height);
         let verdict = match verdict {
-            Verdict::Expired => judge_expired(inputs, entry, &reading.endpoint).await,
+            Verdict::Expired => {
+                let first = Some(&reading.endpoint);
+                match judge_expired(inputs, entry, least_slot, first).await {
+                    None if is_long_closed(entry) => {
+                        judge_expired(inputs, entry, least_slot, None).await
+                    }
+                    judged => judged,
+                }
+            }
             Verdict::Landed { is_failed: true, is_settled: true, .. } => {
-                confirm_failure(inputs, entry, least_slot, &reading.endpoint).await
+                let second = confirm_failure(inputs, entry, least_slot, &reading.endpoint).await;
+                let is_final = status.is_some_and(SignatureStatus::is_final);
+                second.or_else(|| (is_final && is_long_closed(entry)).then_some(verdict))
             }
             Verdict::Landed { .. } | Verdict::InFlight => Some(verdict),
         };
@@ -188,8 +236,8 @@ async fn follow_up(
     Ok(())
 }
 
-/// `None` keeps the send followed. A user told that a payment failed pays again, so it takes a second
-/// endpoint to say so.
+/// `None` when no second endpoint can say. A user told that a payment failed pays again, so it takes
+/// one to say so.
 async fn confirm_failure(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
@@ -210,11 +258,13 @@ async fn confirm_failure(
     Some(pending::landed(&status))
 }
 
-/// Like [`confirm_failure`], for a send without a status past its window.
+/// Like [`confirm_failure`], for a send without a status past its window, and without `first` by the
+/// word of any one endpoint.
 async fn judge_expired(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
-    first: &EndpointLabel,
+    least_slot: u64,
+    first: Option<&EndpointLabel>,
 ) -> Option<Verdict> {
     let log = |error: &SolanaError| {
         tracing::debug!(
@@ -224,7 +274,7 @@ async fn judge_expired(
             "no endpoint listed the payer's signatures for a send past its window"
         );
     };
-    let tip = inputs.client.finalized_tip(first).await.inspect_err(log).ok()?;
+    let tip = inputs.client.finalized_tip(least_slot, first).await.inspect_err(log).ok()?;
     let through_slot = tip.slot_past(entry.expiry_height)?;
     let listing = inputs.client.listing(entry, tip, through_slot, Source::Any, first).await;
     let verdict = listing.inspect_err(log).ok().and_then(|listing| listing.verdict(entry));
@@ -337,10 +387,12 @@ impl Target<'_> {
 fn targets<'a>(
     inputs: &PassInputs<'_>,
     watched: &'a [Watched],
-    holdings: &[Holdings],
+    known: &HashMap<i64, Holdings>,
 ) -> Vec<Target<'a>> {
     let mut targets = Vec::new();
-    for (entry, holdings) in watched.iter().zip(holdings) {
+    for entry in watched {
+        // Not held and not read yet look alike, and an account that isn't held counts as closed.
+        let Some(holdings) = known.get(&entry.address_id) else { continue };
         for (token, account) in entry.accounts(inputs.tokens) {
             let is_held = token.is_none_or(|token| {
                 holdings
@@ -372,7 +424,6 @@ async fn walk(
     inputs: &PassInputs<'_>,
     memory: &mut PassMemory,
     watched: &[Watched],
-    holdings: &[Holdings],
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
@@ -380,7 +431,7 @@ async fn walk(
     for entry in watched {
         inputs.states.set_carried(entry.address_id, inputs.tokens);
     }
-    let mut targets = targets(inputs, watched, holdings);
+    let mut targets = targets(inputs, watched, &memory.holdings);
     let first = memory.first_listed.as_ref();
     let start = targets.iter().position(|target| Some(&target.account) == first);
     targets.rotate_left(start.unwrap_or_default());
@@ -440,7 +491,8 @@ async fn walk(
         }
         inputs.states.set_scan(address_id, target.walked(), cursor);
     }
-    let mut is_read_through = read_through.len() == targets.len();
+    let mut is_read_through =
+        read_through.len() == targets.len() && memory.holdings.len() == watched.len();
     memory.read_through = read_through;
     // An account the owner no longer holds shows only in what its transactions name.
     for Named { address_id, token, other } in named {

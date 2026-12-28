@@ -227,13 +227,27 @@ impl States {
         self.block_height.store(block_height, Ordering::Relaxed);
     }
 
+    pub(crate) fn date_sends(&self, block_height: u64, now_secs: i64) {
+        for state in self.addresses.lock().values_mut() {
+            for held in &mut state.pending {
+                let before = held.closes_secs;
+                held.date(block_height, now_secs);
+                state.is_sends_dirty |= held.is_sent && held.closes_secs != before;
+            }
+        }
+    }
+
     /// No blockhash outlives the tip by more, so a later expiry was made up by the node that gave it.
-    pub(crate) fn cap_expiries(&self, block_height: u64) {
+    /// Only for a send whose window is long closed, since the tip can come from a node that stopped,
+    /// and a send under a lowered expiry is called dead while it can still land.
+    pub(crate) fn cap_expiries(&self, block_height: u64, now_secs: i64) {
         let latest = block_height.saturating_add(BLOCKHASH_BLOCKS + TIP_LAG_BLOCKS);
         for state in self.addresses.lock().values_mut() {
-            for held in state.pending.iter_mut().filter(|held| held.expiry_height > latest) {
-                held.expiry_height = latest;
-                state.is_sends_dirty |= held.is_sent;
+            for held in &mut state.pending {
+                if held.expiry_height > latest && held.is_long_closed(now_secs) {
+                    held.expiry_height = latest;
+                    state.is_sends_dirty |= held.is_sent;
+                }
             }
         }
     }
@@ -1057,6 +1071,41 @@ mod tests {
         states.track(Tracked { raw: encoded, is_sent: true, ..tracked("sent", 7) });
         states.forget_unsent(|held| held.is_signed_message(b"the message"));
         assert_eq!(states.pending_count(), 1, "a sent transaction stays");
+    }
+
+    /// As 0.5.0 stored it.
+    #[tokio::test]
+    async fn a_send_stored_without_a_time_counts_from_when_it_was_first_seen_closed() {
+        const NOW: i64 = 1_800_000_000;
+        let stored =
+            serde_json::to_string(&Tracked { is_sent: true, ..tracked("old", 7) }).unwrap();
+        assert!(!stored.contains("closesSecs"), "{stored}");
+        let read = || serde_json::from_str::<Tracked>(&stored).expect("it still reads");
+        let expiry_height = read().expiry_height;
+        for (block_height, closes_secs) in [(expiry_height, NOW + 300), (expiry_height + 1, NOW)] {
+            let store = Arc::new(MemoryCursorStore::new());
+            let open = async || {
+                let cursors = Arc::<MemoryCursorStore>::clone(&store);
+                let states = States::new(cursors, Vec::new());
+                states.load(&[7]).await.unwrap();
+                states
+            };
+            let states = open().await;
+            states.track(read());
+            states.date_sends(block_height, NOW);
+            states.persist_dirty().await.unwrap();
+
+            let states = open().await;
+            states.date_sends(expiry_height + 9_000, NOW + 100);
+            let [held] = states.pending().try_into().expect("one send");
+            assert_eq!(held.closes_secs, Some(closes_secs), "a restart does not start it over");
+            assert!(!held.is_long_closed(closes_secs + 3_599));
+            assert!(held.is_long_closed(closes_secs + 3_600));
+
+            states.date_sends(expiry_height + 9_000, NOW - 86_400);
+            let [held] = states.pending().try_into().expect("one send");
+            assert_eq!(held.closes_secs, Some(NOW - 86_400 + 300), "the clock was set back a day");
+        }
     }
 
     #[tokio::test]

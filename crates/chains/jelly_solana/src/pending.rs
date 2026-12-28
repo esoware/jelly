@@ -19,6 +19,11 @@ const MAX_SLOTS_PER_BLOCK: u64 = 2;
 /// For a stretch that skipped more.
 const SKIPPED_SLOTS: u64 = 1_500;
 
+/// Far longer than mainnet takes for the blocks of a window, about a minute.
+const WINDOW_SECS: i64 = 300;
+
+const LONG_CLOSED_SECS: i64 = 3_600;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tracked {
@@ -29,6 +34,10 @@ pub(crate) struct Tracked {
     pub(crate) amount: u64,
     pub(crate) recipient: String,
     pub(crate) expiry_height: u64,
+    /// The Unix time by which its window is closed, whatever an endpoint says. Set by the first pass
+    /// that follows it, and missing in a send 0.5.0 stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closes_secs: Option<i64>,
     /// The fee and any rent deposit. Zero in a send an older build stored.
     #[serde(default)]
     pub(crate) charge_lamports: u64,
@@ -44,6 +53,22 @@ pub(crate) struct Tracked {
 impl Tracked {
     pub(crate) fn raw_bytes(&self) -> Option<Vec<u8>> {
         BASE64.decode(&self.raw).ok()
+    }
+
+    pub(crate) fn date(&mut self, block_height: u64, now_secs: i64) {
+        let latest = now_secs.saturating_add(WINDOW_SECS);
+        self.closes_secs = Some(match self.closes_secs {
+            // Later only if the local clock was set back since.
+            Some(closes_secs) => closes_secs.min(latest),
+            None if block_height > self.expiry_height => now_secs,
+            None => latest,
+        });
+    }
+
+    /// For an hour by the local clock.
+    pub(crate) fn is_long_closed(&self, now_secs: i64) -> bool {
+        self.closes_secs
+            .is_some_and(|closes_secs| now_secs.saturating_sub(closes_secs) >= LONG_CLOSED_SECS)
     }
 
     fn amount(&self) -> Amount {

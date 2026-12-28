@@ -1,8 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend, SendStage,
     TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
 use serde_json::Value;
+use tokio::time::timeout;
 
 use crate::client::{AccountRoot, HistoryPage, Ledger, TxLookup, Verdict, XrpClient};
 use crate::config::{CHAIN, XRP};
@@ -34,56 +38,114 @@ pub(crate) async fn run(
     states.ensure_readable()?;
     let ledger = client.newest_ledger(clock).await?;
     let tip = u64::from(ledger.seq);
+    let budget = deadline.remaining(clock);
+    let quarter = clock.deadline_in(budget / 4);
+    let half = clock.deadline_in(budget / 2);
+    let three_quarters = clock.deadline_in(budget / 4 * 3);
     let mut cursors = states.cursors(watched).await?;
-    let first = watched.iter().position(|entry| states.is_next(entry.address_id)).unwrap_or(0);
+    let mut pass = Pass { client, states, ledger, clock, deadline: half, events };
     let mut failure = None;
-    let mut accounts = Vec::with_capacity(watched.len());
-    // Every balance first, since a history can take many passes.
-    for index in (first..watched.len()).chain(0..first) {
-        let entry = &watched[index];
-        if deadline.is_expired(clock) {
-            states.begin_next_at(entry.address_id);
+    let mut read_count = 0;
+    let mut done = BTreeSet::new();
+    let is_shared = watched.len() > 1;
+    // Payments in flight first, since they hold money. None starts after a quarter of the pass or
+    // goes on after three, so a slow address can't use up every pass. A lone address needs no share.
+    for index in
+        (0..watched.len()).filter(|index| is_shared && states.is_held(watched[*index].address_id))
+    {
+        if quarter.is_expired(clock) {
             break;
         }
-        let account = match client.account(&entry.address, &ledger).await {
-            Ok(account) => account,
+        done.insert(index);
+        let entry = &watched[index];
+        let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
+        let reading = async {
+            let account = pass.account(entry).await?;
+            pass.sync_address(entry, cursor, account).await
+        };
+        match timeout(three_quarters.remaining(clock), reading).await {
+            Ok(Ok(is_read)) => read_count += usize::from(is_read),
+            Ok(Err(error)) if is_answer(&error) => {
+                failure.get_or_insert(error);
+            }
+            Ok(Err(error @ XrpError::Net(_))) => {
+                failure.get_or_insert(error);
+                break;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => break,
+        }
+    }
+    pass.deadline = deadline;
+    // Then the balances until half of the pass, since a history can take many passes. Both loops
+    // move on before a read, so an address that ends the pass isn't the first of the next one.
+    let mut accounts = BTreeMap::new();
+    for index in from_next(watched, &states.next_balance).filter(|index| !done.contains(index)) {
+        if deadline.is_expired(clock) || (half.is_expired(clock) && !accounts.is_empty()) {
+            break;
+        }
+        move_past(watched, index, &states.next_balance);
+        let account = match pass.account(&watched[index]).await {
+            Ok(account) => Some(account),
             Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
-                continue;
+                None
+            }
+            Err(error @ XrpError::Net(_)) if !accounts.is_empty() => {
+                failure.get_or_insert(error);
+                accounts.insert(index, None);
+                break;
             }
             Err(error) => return Err(error),
         };
-        let balance_drops =
-            account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
-        if states.admit_balance(entry.address_id, &ledger, clock.now_secs()?) {
-            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: XRP,
-                balance: Amount::from(balance_drops),
-            }));
-        }
-        accounts.push((index, account));
+        accounts.insert(index, account);
     }
-    let pass = Pass { client, states, ledger, clock, deadline, events };
-    let mut read_count = 0;
-    for (index, account) in accounts {
+    let mut is_first = true;
+    for index in from_next(watched, &states.next_history).filter(|index| !done.contains(index)) {
         if deadline.is_expired(clock) {
             break;
         }
+        move_past(watched, index, &states.next_history);
         let entry = &watched[index];
-        // Moved on before the read, so an address that uses up a pass can't starve the others.
-        states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
         let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
-        match pass.sync_address(entry, cursor, account).await {
+        let had_its_chance = is_first && accounts.contains_key(&index);
+        let account = match accounts.remove(&index) {
+            Some(Some(account)) => Ok(account),
+            Some(None) => continue,
+            None => pass.account(entry).await,
+        };
+        let read = match account {
+            Ok(account) => pass.sync_address(entry, cursor, account).await,
+            Err(error) => Err(error),
+        };
+        match read {
+            Ok(false) if deadline.is_expired(clock) && !had_its_chance => {
+                // It started too late to get far, and could in every pass.
+                states.next_history.store(entry.address_id, Ordering::Relaxed);
+                if is_first {
+                    states.next_balance.store(entry.address_id, Ordering::Relaxed);
+                }
+            }
             Ok(is_read) => read_count += usize::from(is_read),
             Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
+        is_first = false;
     }
     let is_complete = read_count == watched.len();
     failure.map_or_else(|| Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete)), Err)
+}
+
+fn from_next(watched: &[Watched], next: &AtomicI64) -> impl Iterator<Item = usize> + use<> {
+    let next = next.load(Ordering::Relaxed);
+    let first = watched.iter().position(|entry| entry.address_id == next).unwrap_or(0);
+    (first..watched.len()).chain(0..first)
+}
+
+fn move_past(watched: &[Watched], index: usize, next: &AtomicI64) {
+    next.store(watched[(index + 1) % watched.len()].address_id, Ordering::Relaxed);
 }
 
 /// The server answered, so it can still answer something else.
@@ -106,6 +168,22 @@ fn is_answer(error: &XrpError) -> bool {
 }
 
 impl Pass<'_> {
+    /// `None` for an account the ledger doesn't have, whose balance is zero.
+    async fn account(&self, entry: &Watched) -> Result<Option<AccountRoot>, XrpError> {
+        let Self { client, states, ref ledger, clock, events, .. } = *self;
+        let account = client.account(&entry.address, ledger).await?;
+        let balance_drops =
+            account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
+        if states.admit_balance(entry.address_id, ledger, clock.now_secs()?) {
+            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+                address_id: entry.address_id,
+                asset: XRP,
+                balance: Amount::from(balance_drops),
+            }));
+        }
+        Ok(account)
+    }
+
     async fn sync_address(
         &self,
         entry: &Watched,

@@ -319,7 +319,9 @@ impl RingMaker<'_> {
                 .map(|coin| Draw::new(&distribution, coin))
                 .collect::<Result<Vec<_>, _>>()
         })
-        .await??;
+        .await?
+        // Its counts gave no ring, or one far older than the chain should give.
+        .inspect_err(|_| self.node.distrust(endpoint))?;
 
         // The node has seen a ring once it's asked for it, whether or not its answer arrives.
         self.keep(drawn.iter().map(|draw| (draw.coin.key_image, draw.ring.clone())).collect())
@@ -390,6 +392,7 @@ mod tests {
         place: u64,
         real: [Point; 2],
         asked: AtomicUsize,
+        distrusted: AtomicUsize,
     }
 
     #[async_trait]
@@ -415,7 +418,7 @@ mod tests {
         }
 
         fn distrust(&self, _endpoint: &str) {
-            unreachable!("a ring asks for members only")
+            self.distrusted.fetch_add(1, Ordering::Relaxed);
         }
 
         async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -545,6 +548,7 @@ mod tests {
             place: coin.place.index,
             real: real_member(&coin.output),
             asked: AtomicUsize::new(0),
+            distrusted: AtomicUsize::new(0),
         };
         let counts = vec![OUTPUTS; 3_000];
         let distribution = Arc::new(Distribution::new(counts, 2_999, "https://node.invalid"));
@@ -574,6 +578,7 @@ mod tests {
         }
         assert!(kept < RINGS, "four rings of five are too old");
         assert_eq!(node.asked.load(Ordering::Relaxed), kept, "the node sees no refused ring");
+        assert_eq!(node.distrusted.load(Ordering::Relaxed), RINGS - kept, "for each refused one");
     }
 
     #[test]

@@ -63,11 +63,12 @@ pub(super) struct UtxoClient {
     pool: Arc<Pool<ElectrumClient>>,
     clock: Arc<dyn Clock>,
     demoted: Mutex<HashMap<EndpointLabel, Deadline>>,
+    suspect: Mutex<Option<Deadline>>,
 }
 
 impl UtxoClient {
     pub(super) fn new(pool: Arc<Pool<ElectrumClient>>, clock: Arc<dyn Clock>) -> Self {
-        Self { pool, clock, demoted: Mutex::default() }
+        Self { pool, clock, demoted: Mutex::default(), suspect: Mutex::default() }
     }
 
     /// Asks every other server first for a while. Its answers came in time, so its health says
@@ -75,6 +76,16 @@ impl UtxoClient {
     pub(super) fn demote(&self, server: &EndpointLabel) {
         let until = self.clock.deadline_in(DEMOTED_FOR);
         self.demoted.lock().insert(server.clone(), until);
+    }
+
+    /// For what an honest server can do too. Only one at a time, or it could push back every server
+    /// in turn.
+    pub(super) fn suspect(&self, server: &EndpointLabel) {
+        let mut suspect = self.suspect.lock();
+        if suspect.is_none_or(|until| until.is_expired(self.clock.as_ref())) {
+            *suspect = Some(self.clock.deadline_in(DEMOTED_FOR));
+            self.demote(server);
+        }
     }
 
     fn standing(&self, endpoint: &Endpoint) -> Standing {
@@ -253,7 +264,7 @@ impl UtxoClient {
                 let missing = fetched.lock().lacking(txids);
                 let fetch = async |batch: &[Txid]| -> Result<(), ElectrumError> {
                     let served = client.txs(batch).await?;
-                    fetched.lock().add(served.into_iter().flatten());
+                    fetched.lock().add(client.label(), served.into_iter().flatten());
                     Ok(())
                 };
                 for pair in missing.chunks(2 * MAX_BATCH) {

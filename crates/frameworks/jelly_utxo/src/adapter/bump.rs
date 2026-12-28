@@ -4,14 +4,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Script, Txid};
-use jelly_core::{
-    Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxDirection, TxId, UnsignedTx,
-};
+use jelly_core::{Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, UnsignedTx};
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
-use crate::adapter::market::FeeContext;
+use crate::adapter::market::{FeeContext, MAX_MARKET_RATE};
 use crate::adapter::replacing::Replacing;
 use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
@@ -20,7 +18,7 @@ use crate::cpfp::{Unconfirmed, Waiting, shortfall};
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::original::Original;
-use crate::params::{BumpMethod, UtxoParams};
+use crate::params::{BumpMethod, FeeMarket, UtxoParams};
 use crate::pass::Decoded;
 use crate::preview::conflict_warning;
 use crate::unsettled::Unsettled;
@@ -36,25 +34,60 @@ enum Bumping {
 }
 
 struct ResolvedBump {
+    txid: Txid,
     bumping: Bumping,
     /// What a replacement waits for. A child pays for its own.
     ancestors: Option<Vec<Unconfirmed>>,
     coins: Vec<Utxo>,
     fee_context: FeeContext,
     tip_height: u32,
-    /// The least a fee level pays. A custom rate can be as low as the node takes.
-    level_floor: FeeRate,
+    /// The least that outbids all it evicts. A custom rate can be as low as the node takes.
+    floor: FeeRate,
+    /// The original's rate and a useful step more, for a child zero.
+    stepped: FeeRate,
     evicted: usize,
     unsettled: Unsettled,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BumpRate {
+    paid: FeeRate,
+    /// What the user chose. `paid` can be far more, to outbid what the bump evicts.
+    chosen: FeeRate,
+}
+
 impl ResolvedBump {
-    fn build(&self, params: &UtxoParams, rate: FeeRate) -> Result<(BuiltTx, Waiting), UtxoError> {
+    /// A recipient who works with a server can claim any fee for what spends the original, so past
+    /// the most a market asks for, the user has to say so.
+    fn at_level(&self, params: &UtxoParams, level_rate: FeeRate) -> Result<BumpRate, UtxoError> {
+        let floor = self.floor.max(self.stepped);
+        if matches!(params.fee_market, FeeMarket::Auction(_)) && floor > MAX_MARKET_RATE {
+            let unit = params.fee_rate_unit;
+            return Err(UtxoError::AboveFeeLevels { txid: self.txid, floor, unit });
+        }
+        let chosen = level_rate.max(self.stepped);
+        Ok(BumpRate { paid: chosen.max(self.floor), chosen })
+    }
+
+    fn rate_of(&self, params: &UtxoParams, fee: &FeeSelection) -> Result<BumpRate, UtxoError> {
+        let rate = self.fee_context.rate_of(params, fee)?;
+        if matches!(fee, FeeSelection::Level { .. }) {
+            self.at_level(params, rate)
+        } else {
+            Ok(BumpRate { paid: rate, chosen: rate })
+        }
+    }
+
+    fn build(
+        &self,
+        params: &UtxoParams,
+        BumpRate { paid: rate, chosen }: BumpRate,
+    ) -> Result<(BuiltTx, Waiting), UtxoError> {
         let Self { ref fee_context, ref coins, tip_height, .. } = *self;
         match self.bumping {
             Bumping::Replace(ref replacing) => {
                 let ancestors = self.ancestors.as_deref();
-                let lift = ancestors.map_or(Amount::ZERO, |known| shortfall(known, rate));
+                let lift = ancestors.map_or(Amount::ZERO, |known| shortfall(known, chosen));
                 let build =
                     |lift| replacing.build(params, fee_context, coins, tip_height, rate, lift);
                 let (built, lift) = match build(lift) {
@@ -64,7 +97,7 @@ impl ResolvedBump {
                     }
                     built => (built?, lift),
                 };
-                let waiting = Waiting::of(&built.payload, ancestors, rate, lift);
+                let waiting = Waiting::of(&built.payload, ancestors, chosen, lift);
                 Ok((built, waiting))
             }
             Bumping::Child(ref child) => {
@@ -84,8 +117,7 @@ fn is_descendant_signed(
     taken: &[OutPoint],
 ) -> bool {
     let Some(Decoded { tx, prevouts }) = decoded else {
-        // A cursor holds no signature, but the pass that stored a send had checked the wallet's.
-        return remembered.direction != TxDirection::Incoming;
+        return remembered.is_checked && !remembered.is_from_strangers();
     };
     let scripts: Option<Vec<&Script>> = taken
         .iter()
@@ -110,6 +142,7 @@ impl UtxoAdapter {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let original = self.pending_original(txid).await?;
+        let txid = original.txid();
         let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
                 let unsettled = self.unsettled();
@@ -154,12 +187,14 @@ impl UtxoAdapter {
         }
         let tip_height = send::tip_height(&self.client, tip).await?;
         Ok(ResolvedBump {
+            txid,
             bumping,
             ancestors,
             coins,
             fee_context,
             tip_height,
-            level_floor: floor.max(stepped),
+            floor,
+            stepped,
             evicted,
             unsettled,
         })
@@ -167,15 +202,16 @@ impl UtxoAdapter {
 
     async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
-        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
+        let rate = resolved.rate_of(&self.params, fee)?;
         let (built, _) = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            let (built, _) = resolved.build(&self.params, level_rate.max(resolved.level_floor))?;
+            let (built, _) =
+                resolved.build(&self.params, resolved.at_level(&self.params, level_rate)?)?;
             Ok(built.payload.fee())
         });
         Ok(FeeQuote {
             fee: built.payload.fee(),
-            custom: Some(quote::custom(rate)),
+            custom: Some(quote::custom(rate.paid)),
             max_amount: None,
             levels,
         })
@@ -185,7 +221,7 @@ impl UtxoAdapter {
         let mut resolved = self.resolve_bump(txid).await?;
         resolved.tip_height =
             send::lock_height(&self.params, &self.client, resolved.tip_height).await;
-        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
+        let rate = resolved.rate_of(&self.params, fee)?;
         let (built, waiting) = resolved.build(&self.params, rate)?;
         let payload = &built.payload;
         let mut unsigned =

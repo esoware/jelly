@@ -56,6 +56,11 @@ pub enum UtxoError {
         old.format_sat_per_vb()
     )]
     RateNotIncreased { txid: Txid, old: FeeRate, unit: &'static str },
+    #[error(
+        "Replacing transaction {txid} now takes a fee rate of {} {unit}, more than Jelly pays at a fee level. Enter a custom fee rate to go on.",
+        floor.format_sat_per_vb()
+    )]
+    AboveFeeLevels { txid: Txid, floor: FeeRate, unit: &'static str },
     #[error("The transaction has no output for the saved recipient.")]
     RecipientNotFound,
     #[error("Transaction {txid} has no change output, so no second transaction can pay for it.")]
@@ -198,6 +203,7 @@ impl UtxoError {
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
+            | Self::AboveFeeLevels { .. }
             | Self::RecipientNotFound
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
@@ -246,6 +252,7 @@ impl UtxoError {
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
+            | Self::AboveFeeLevels { .. }
             | Self::RecipientNotFound
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
@@ -313,6 +320,7 @@ impl UtxoError {
             | Self::Held { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
+            | Self::AboveFeeLevels { .. }
             | Self::RecipientNotFound
             | Self::NoChange { .. }
             | Self::ChangeSpent { .. }
