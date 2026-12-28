@@ -41,3 +41,26 @@ fn an_electrum_prefix_names_a_flavor_the_chain_then_resolves() {
     assert_eq!(legacy.named_script, Some(ScriptKind::P2pkh));
     ENTRY.address(&legacy.material, legacy.named_script).unwrap();
 }
+
+/// From libdogecoin's `test/address_tests.c`.
+#[test]
+fn keys_libdogecoin_exported_give_their_published_addresses() {
+    for (key, address) in [
+        (
+            "QWgNKvA5LPD1HpopRFghjz6jPipHRAUrLjqTt7paxYX8cTbu5eRs",
+            "D7AM5jDQ7xRRK7bMCZ87e4BsFxHxCdDbXd",
+        ),
+        (
+            "QNvtKnf9Qi7jCRiPNsHhvibNo6P5rSHR1zsg3MvaZVomB2J3VnAG",
+            "DCm7oSg95sxwn3sWxYUDHgKKbB2mDmuR3B",
+        ),
+        (
+            "QUcBMYx22178giKAWQxJV6qyRT5PMiRuTCW4JkKA7FNeWpj3PwZF",
+            "D91jVi3CVGhRmyt83fhMdL4UJWtDuiTZET",
+        ),
+    ] {
+        let imported = ENTRY.import_key(key, None).unwrap();
+        assert_eq!(ENTRY.address(&imported.material, None).unwrap(), address, "{key}");
+        assert_eq!(ENTRY.recognize_key(key), Some(NAME), "{key}");
+    }
+}

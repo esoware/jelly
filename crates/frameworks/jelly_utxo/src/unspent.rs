@@ -234,6 +234,34 @@ mod tests {
         );
     }
 
+    /// From Electron Cash's `test_transaction.py`.
+    #[test]
+    fn a_listed_output_with_a_non_minimal_push_does_not_pay_the_address() {
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let script_of = |text: String| ScriptBuf::from(hex::decode(text).unwrap());
+        let ours = SpendableScript::new(script_of(format!("76a914{hash}88ac"))).unwrap();
+        let paying = tx_paying(&[(script_of(format!("76a94c14{hash}88ac")), RECEIVED_SAT)]);
+        let txid = paying.compute_txid();
+        let listed = Unspent {
+            outpoint: OutPoint { txid, vout: 0 },
+            value: bitcoin::Amount::from_sat(RECEIVED_SAT),
+            height: Some(MINED_AT),
+        };
+        let txs = BTreeMap::from([(txid, paying)]);
+        let (no_hogex, prevouts) = (BTreeSet::new(), PrevoutMap::default());
+        let funding = Funding {
+            params: &BITCOIN,
+            txs: &txs,
+            hogexes: &no_hogex,
+            prevouts: &prevouts,
+            own_scripts: vec![ours.script_pubkey()],
+            unsigned: &SIGNED,
+        };
+        let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
+        assert!(kept.is_empty());
+        assert_eq!(refused[0].refusal, UnspentRefusal::WrongScript);
+    }
+
     #[test]
     fn an_outpoint_listed_twice_is_counted_once() {
         let received = received();

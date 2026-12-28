@@ -8,12 +8,12 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     BumpMethod, RecommendedFees, UtxoParams,
-    test_util::{BLOCK_UNIX_SECONDS, TIP, kwu, units},
+    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, kwu, units},
 };
 
 use crate::common::{
-    AUCTIONED, BITCOIN, FakeFeeApi, Harness, Setup, Wallet, drain, every_level_at,
-    fee_rate_vectors, number, quoted_rate, synced, text,
+    AUCTIONED, BITCOIN, CHANGE_VOUT, FakeFeeApi, Harness, Ledger, Setup, Wallet, at, decode, drain,
+    every_level_at, fee_rate_vectors, number, quoted_rate, synced, text,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -406,5 +406,51 @@ async fn the_recorded_answers_produce_the_recorded_rates() {
         harness.serve(Method::FeeHistogram, &serde_json::to_string(&buckets).unwrap());
         let quote = quote_over(&harness, &wallet).await.unwrap();
         assert_eq!(quoted_rate(&quote), expected("/histogram"), "{}", params.chain);
+    }
+}
+
+/// `u64::MAX` per thousand weight units is the highest rate that parses.
+const HIGHEST_RATE: &str = "73786976294838206.46";
+
+#[tokio::test]
+async fn an_extreme_rate_is_refused_and_never_overflows() {
+    assert_eq!(FeeRate::parse_sat_per_vb(HIGHEST_RATE).unwrap(), kwu(u64::MAX));
+    let rates = [kwu(u64::MAX), kwu(u64::MAX / 561), kwu(u64::MAX / 200)];
+    for params in AUCTIONED {
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        let to = wallet.theirs.address();
+        for rate in rates.map(at) {
+            for request in
+                [payment(&wallet, &params, rate.clone()), drain(&params, to, rate.clone())]
+            {
+                if let Ok(quote) = harness.adapter.quote_fee(&request).await {
+                    assert!(quote.fee > units(FUNDING_SAT), "{quote:?}");
+                }
+                harness.adapter.build_tx(&request).await.unwrap_err();
+            }
+        }
+
+        let sent = harness
+            .adapter
+            .build_tx(&payment(&wallet, &params, FeeSelection::NORMAL))
+            .await
+            .unwrap();
+        let signed = harness.adapter.sign_tx(&sent, &[wallet.ours.material()]).unwrap();
+        let tx = decode(signed.raw.as_bytes());
+        let change = tx.output[CHANGE_VOUT as usize].value.to_sat();
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .mempool(&tx)
+            .unconfirmed(&tx, CHANGE_VOUT, change)
+            .serve(&harness);
+        harness.sync().await.unwrap();
+        let bump = harness.adapter.fee_bump().expect("both chains bump");
+        bump.quote_bump(&signed.txid, &at(kwu(25_000))).await.expect("a sane rate is fine");
+        for rate in rates.map(at) {
+            bump.quote_bump(&signed.txid, &rate).await.unwrap_err();
+            bump.build_bump(&signed.txid, &rate).await.unwrap_err();
+        }
     }
 }

@@ -544,9 +544,10 @@ mod tests {
     #[test]
     fn a_coin_with_no_positive_effective_value_is_not_a_candidate() {
         let scene = bitcoin_scene();
-        let coins = vec![confirmed(&scene.ours, 1, 500)];
-        assert!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted).is_empty());
-        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 1);
+        // A P2WPKH input costs 680 at ten per virtual byte.
+        let coins = scene.coins(&[300, 680, 681]);
+        assert_eq!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted), coins[2..]);
+        assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 3);
     }
 
     #[test]

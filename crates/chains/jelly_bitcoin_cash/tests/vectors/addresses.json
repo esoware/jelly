@@ -106,6 +106,10 @@
         {
             "address": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
             "why": "litecoin base58"
+        },
+        {
+            "address": "pqx578nanz2h2estzmkr53zqdg6qt8xyqvh683mrz0",
+            "why": "an eCash address without its prefix, which only the checksum tells apart"
         }
     ],
     "uris": {
@@ -117,6 +121,10 @@
             {
                 "uri": "BITCOINCASH:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6",
                 "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+            },
+            {
+                "uri": "pqx578nanz2h2estzmkr53zqdg6qt8xyqvwhn6qeyc",
+                "address": "bitcoincash:pqx578nanz2h2estzmkr53zqdg6qt8xyqvwhn6qeyc"
             }
         ],
         "unsupported": [

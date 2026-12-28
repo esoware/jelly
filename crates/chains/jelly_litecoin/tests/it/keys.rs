@@ -36,3 +36,26 @@ fn electrum_3_version_byte_offsets_name_the_address_type() {
         assert_eq!(ENTRY.recognize_key(&prefixed), None);
     }
 }
+
+/// From `Test_keyImport` in Electrum-LTC's `electrum_ltc/tests/test_bitcoin.py`.
+#[test]
+fn keys_electrum_ltc_exported_with_a_prefix_give_their_published_addresses() {
+    for (key, script, address) in [
+        (
+            "p2wpkh:T53nQpon8i8fuQHkEejzyQMYA8Gc813w2XeKcvKfkBG9jCjWvCGN",
+            ScriptKind::P2wpkh,
+            "ltc1qpakeeg4d9ydyjxd8paqrw4xy9htsg532z7uhvl",
+        ),
+        (
+            "p2wpkh-p2sh:T92pim7wXVVfNRryK5Dnn8hvxBFZHWpf17XjcfNiq5QjD7Qkyitu",
+            ScriptKind::P2shP2wpkh,
+            "MJKHzgmuQEqsGEogVgC1v8VfVV5GVjm822",
+        ),
+    ] {
+        let imported = ENTRY.import_key(key, None).unwrap();
+        assert_eq!(imported.named_script, Some(script), "{key}");
+        assert_eq!(ENTRY.address(&imported.material, Some(script)).unwrap(), address, "{key}");
+    }
+    let uncompressed = "p2wpkh-p2sh:6udGRabU4ykVSyC14CYs5JdKtHTa7hcpaXaerM9xDQayw9V3r76";
+    ENTRY.import_key(uncompressed, None).unwrap_err();
+}

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
-use bitcoin::{ScriptBuf, Transaction, TxOut, WScriptHash, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, WScriptHash, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeQuote, FeeRate, FeeSelection, ScriptKind,
-    SignedTx, TxId, TxOutcome, TxWarning, TxWarningKind, UnsignedTx, WalletEvent,
+    SignedTx, TxDirection, TxId, TxOutcome, TxWarning, TxWarningKind, UnsignedTx, WalletEvent,
     test_util::{balances, records},
 };
 use jelly_electrum::{
@@ -544,6 +544,132 @@ async fn a_replacement_reuses_the_original_inputs_and_stays_replaceable() {
     assert!(change_after < change_before, "{change_after} is not below {change_before}");
 }
 
+/// BIP-125 rule 2 limits only the inputs a replacement adds.
+#[tokio::test]
+async fn an_original_that_spends_an_unconfirmed_coin_can_be_replaced() {
+    let sent = sent(&BITCOIN).await;
+    sent.listing(&sent.original).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, RATE);
+    let second = sent.sign(&sent.harness.adapter.build_tx(&request).await.unwrap());
+    let second = decode(second.raw.as_bytes());
+    let change = OutPoint { txid: sent.original.compute_txid(), vout: CHANGE_VOUT };
+    assert_eq!(second.input[0].previous_output, change);
+    sent.ledger()
+        .mempool(&sent.original)
+        .mempool(&second)
+        .unconfirmed(&second, CHANGE_VOUT, change_of(&second))
+        .serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+
+    let replacement = payload(&sent.bump_of(&second).await.unwrap());
+    assert_eq!(replacement.tx.input.len(), 1);
+    assert_eq!(replacement.tx.input[0].previous_output, change);
+    assert_eq!(replacement.tx.output[0], second.output[0]);
+}
+
+#[tokio::test]
+async fn a_transfer_of_everything_to_oneself_shrinks_and_stays_a_transfer() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    let ours = wallet.ours.address();
+    let everything = drain(&BITCOIN, ours, FeeSelection::Rate { rate: RATE.to_owned() });
+    let unsigned = harness.adapter.build_tx(&everything).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let original = decode(signed.raw.as_bytes());
+    let listing = |tx: &Transaction| {
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .mempool(tx)
+            .unconfirmed(tx, 0, tx.output[0].value.to_sat())
+    };
+    listing(&original).serve(&harness);
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+    let unsigned = bump.build_bump(&signed.txid, &at(HIGHER)).await.unwrap();
+    assert_eq!(unsigned.preview.to, ours);
+    let replacement = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let replacement = decode(replacement.raw.as_bytes());
+    assert_eq!(replacement.output.len(), 1);
+    assert!(replacement.output[0].value < original.output[0].value);
+
+    listing(&replacement).serve(&harness);
+    harness.sync().await.unwrap();
+    let recorded: Vec<(String, TxDirection, TxOutcome)> = harness
+        .records()
+        .into_iter()
+        .map(|record| (record.txid.value().to_owned(), record.direction, record.outcome))
+        .collect();
+    let transfer = TxDirection::SelfTransfer;
+    assert_eq!(
+        recorded,
+        [
+            (replacement.compute_txid().to_string(), transfer, TxOutcome::Success),
+            (signed.txid.value().to_owned(), transfer, TxOutcome::Replaced),
+        ]
+    );
+}
+
+/// The fee and the virtual size a node counts.
+fn priced(tx: &Transaction, spent: u64) -> (u64, u64) {
+    let paid: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
+    (spent - paid, tx.weight().to_vbytes_ceil())
+}
+
+/// BIP-125 rules 3 and 4, and Bitcoin Core's own rule that the rate has to rise.
+#[tokio::test]
+async fn a_signed_replacement_of_every_kind_meets_the_nodes_rules() {
+    for (params, kind) in REPLACEABLE {
+        let scale = scale_of(&params);
+        let coin = FUNDING_SAT * scale;
+        for has_change in [true, false] {
+            let (harness, wallet) = synced(Setup::on(&params), kind, &[coin]).await;
+            harness.serve(Method::EstimateFee, "0.00001");
+            let rate = scaled(&params, LOWER).format_sat_per_vb();
+            let to = wallet.theirs.address();
+            let request = if has_change {
+                harness.request(to, PAYMENT_SAT * scale, &rate)
+            } else {
+                drain(&params, to, FeeSelection::Rate { rate })
+            };
+            let sign = |unsigned: &UnsignedTx| {
+                let signed = harness.adapter.sign_tx(unsigned, &[wallet.ours.material()]).unwrap();
+                decode(signed.raw.as_bytes())
+            };
+            let original = sign(&harness.adapter.build_tx(&request).await.unwrap());
+            let elsewhere = tx_paying(&[(wallet.theirs.script_pubkey(), coin + 5_000)]);
+            let more = tx_spending(&elsewhere, 0, &[(wallet.ours.script_pubkey(), coin)]);
+            Ledger::new()
+                .known(&wallet.funding)
+                .known(&elsewhere)
+                .confirmed(&wallet.payment, MINED_AT)
+                .mempool(&original)
+                .confirmed(&more, MINED_LATER)
+                .unspent(&more, 0, coin, MINED_LATER)
+                .serve(&harness);
+            harness.sync().await.unwrap();
+
+            let bump = harness.adapter.fee_bump().expect("both chains replace");
+            let txid = TxId::new(params.chain, original.compute_txid().to_string());
+            let lowest = quoted_rate(&bump.quote_bump(&txid, &FeeSelection::NORMAL).await.unwrap());
+            let (old_fee, old_vsize) = priced(&original, coin);
+            for rate in [lowest, FeeRate::from_sat_per_kwu(lowest.sat_per_kwu() * 10)] {
+                let unsigned = bump.build_bump(&txid, &at(rate)).await.unwrap();
+                let replacement = sign(&unsigned);
+                harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+                let inputs = u64::try_from(replacement.input.len()).unwrap();
+                assert_eq!(inputs, if has_change { 1 } else { 2 }, "{kind:?}");
+                let (fee, vsize) = priced(&replacement, coin * inputs);
+                let step = params.incremental_relay_fee.sat_per_kwu() * 4;
+                assert!(fee * 1000 >= old_fee * 1000 + vsize * step, "{kind:?}: {fee}");
+                assert!(fee * old_vsize > old_fee * vsize, "{kind:?}: {fee} over {vsize}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_replacement_takes_over_the_claim_its_original_holds() {
     let sent = sent(&BITCOIN).await;
@@ -893,7 +1019,7 @@ async fn a_pass_keeps_the_claim_on_a_coin_a_pending_replacement_added() {
     let elsewhere =
         tx_paying(&[(stranger.script_pubkey(), 900_000), (stranger.script_pubkey(), 1)]);
     let extra = tx_spending(&elsewhere, 0, &[(wallet.ours.script_pubkey(), 200_000)]);
-    let added = bitcoin::OutPoint { txid: extra.compute_txid(), vout: 0 };
+    let added = OutPoint { txid: extra.compute_txid(), vout: 0 };
     let ledger = Ledger::new()
         .known(&wallet.funding)
         .known(&elsewhere)
@@ -1239,8 +1365,7 @@ async fn bump_of_a_send_also_funded_by(
 ) -> Result<UnsignedTx, ChainError> {
     let funding = tx_paying(&[(script, 50_000)]);
     let shared = tx_spending_each(
-        &[&sent.wallet.payment, &funding]
-            .map(|tx| bitcoin::OutPoint { txid: tx.compute_txid(), vout: 0 }),
+        &[&sent.wallet.payment, &funding].map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 }),
         &[
             (sent.wallet.theirs.script_pubkey(), PAYMENT_SAT),
             (sent.wallet.ours.script_pubkey(), 449_000),
