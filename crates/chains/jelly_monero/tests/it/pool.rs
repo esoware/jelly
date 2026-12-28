@@ -214,3 +214,66 @@ async fn bug_a_send_of_another_device_keeps_its_row_for_as_long_as_it_holds_its_
         assert_eq!(gone.is_empty(), is_held, "after {blocks} blocks, the row says why");
     }
 }
+
+/// A copy of the wallet that saw both of its coins leave in a sweep, which a reorganization then
+/// took out for good: from the returned block on, another transaction has one of them.
+async fn displaced_elsewhere() -> (Harness, MoneroAdapter, SignedTx, u64) {
+    let harness = Harness::new().await;
+    let copy = wallet_of(&harness, harness.account.clone()).await;
+    sync(&harness, &copy).await;
+    let (_, sweep) = harness.send(None).await;
+    let mined = harness.tip + 1;
+    let chain = base_chain(harness.height).landed(mined, 1, &sweep);
+    serve(&harness, chain.run(mined + 1, 1, 1));
+    sync(&harness, &copy).await;
+    harness.node.forget(&pruned(&sweep).0);
+    (harness, copy, sweep, mined)
+}
+
+/// The chain with the other transaction, and `blocks` on top of it.
+fn displacing(harness: &Harness, mined: u64, blocks: u64) -> ChainBuilder {
+    let spent = harness.own_key_images()[0];
+    let chain = base_chain(harness.height).spending(mined, 1, [0xee; 32], &[spent], 900);
+    chain.run(mined + 1, blocks, 2)
+}
+
+#[tokio::test]
+async fn bug_a_send_of_another_device_that_can_never_be_mined_again_lets_go_of_its_coins() {
+    let (harness, copy, sweep, mined) = displaced_elsewhere().await;
+    let coin = Amount::from(harness.recorded.output_amount);
+    // The deepest reorganization on mainnet took 18 blocks.
+    for blocks in [3, 19] {
+        serve(&harness, displacing(&harness, mined, blocks));
+        assert!(retracted(&sync(&harness, &copy).await).is_empty(), "after {blocks} blocks");
+        assert_eq!(coins_in_use(&copy), coin, "after {blocks} blocks");
+    }
+    serve(&harness, displacing(&harness, mined, 20));
+    let gone = retracted(&sync(&harness, &copy).await);
+    assert_eq!(gone, [TxRetraction { address_id: PRIMARY_ID, txid: sweep.txid }]);
+    assert_eq!(coins_in_use(&copy), Amount::ZERO, "the other coin is free");
+    assert_eq!(account_balance(&copy, 0).spendable(), coin);
+    assert!(retracted(&sync(&harness, &copy).await).is_empty(), "the row goes once");
+}
+
+#[tokio::test]
+async fn one_node_alone_does_not_free_the_coins_of_a_send_of_another_device() {
+    let (harness, copy, sweep, mined) = displaced_elsewhere().await;
+    let coin = Amount::from(harness.recorded.output_amount);
+    let still_mined = |blocks| {
+        let chain = base_chain(harness.height).landed(mined, 1, &sweep);
+        chain.run(mined + 1, blocks, 1).finish()
+    };
+    serve(&harness, displacing(&harness, mined, 200));
+    for (case, elsewhere) in [
+        ("the other node has the send in a block", still_mined(200)),
+        ("the other node is behind", displacing(&harness, mined, 3).finish()),
+    ] {
+        harness.node.serve_elsewhere(elsewhere);
+        assert!(retracted(&sync(&harness, &copy).await).is_empty(), "{case}");
+        assert_eq!(coins_in_use(&copy), coin, "{case}");
+    }
+
+    harness.node.leave_no_other_node();
+    assert_eq!(retracted(&sync(&harness, &copy).await).len(), 1, "a user may run just one node");
+    assert_eq!(coins_in_use(&copy), Amount::ZERO);
+}

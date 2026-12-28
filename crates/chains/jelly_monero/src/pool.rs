@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use jelly_core::{TxId, TxRetraction, WalletEvent};
+use jelly_net::NetError;
 use monero_interface::ScannableBlock;
 use monero_wallet::block::{Block, BlockHeader};
 use monero_wallet::transaction::{Input, Pruned, Timelock, Transaction, TransactionPrefix};
@@ -9,9 +10,10 @@ use tokio::task::spawn_blocking;
 
 use crate::account::MoneroAccount;
 use crate::error::MoneroError;
-use crate::node::{Answered, height_index};
+use crate::node::{Answered, NodeChoice, height_index};
 use crate::params::{CHAIN, MAX_ASKED_TRANSACTIONS, MAX_HARDFORK_VERSION};
 use crate::record::{Scanned, record_unmined};
+use crate::state::BlockRef;
 use crate::sync::{Carried, Pass, scan_block};
 use crate::window::WindowScanner;
 
@@ -49,7 +51,8 @@ pub(crate) async fn read_pool(
     }
     let Answered { value, endpoint } = pass.node.pool_txids().await?;
     let pooled: BTreeSet<[u8; 32]> = value.into_iter().collect();
-    let gone = pass.state.lock().settle_unmined(&pooled);
+    let mut gone = give_up_displaced(pass, &endpoint).await;
+    gone.extend(pass.state.lock().settle_unmined(&pooled));
     for (txid, address_id) in gone {
         let retraction = TxRetraction { address_id, txid: TxId::new(CHAIN, hex::encode(txid)) };
         pass.events.emit(WalletEvent::TxRetracted(retraction)).await;
@@ -75,6 +78,40 @@ pub(crate) async fn read_pool(
         }
     }
     Ok(())
+}
+
+/// Frees the coins of transactions that can't be mined again, and returns their rows.
+///
+/// One node can make up the block that rules a transaction out, or be stuck on a branch with it, so
+/// a second one has to have that block too.
+async fn give_up_displaced(pass: &Pass<'_>, endpoint: &str) -> Vec<([u8; 32], i64)> {
+    let displaced = pass.state.lock().displaced_unmined();
+    let mut gone = Vec::new();
+    for (txid, block) in displaced {
+        if has_block(pass, NodeChoice::Only(endpoint), block).await
+            && has_block(pass, NodeChoice::AnyBut(endpoint), block).await
+        {
+            let address_ids = pass.state.lock().give_up_unmined(&txid);
+            gone.extend(address_ids.into_iter().map(|address_id| (txid, address_id)));
+        }
+    }
+    gone
+}
+
+async fn has_block(pass: &Pass<'_>, choice: NodeChoice<'_>, block: BlockRef) -> bool {
+    match pass.node.block_hashes(choice, block.height..=block.height).await {
+        Ok(hashes) => hashes == [block.hash],
+        // A user may run just one node.
+        Err(MoneroError::Net(NetError::NoEndpoints { .. })) => true,
+        Err(error) => {
+            tracing::debug!(
+                target: TARGET,
+                %error,
+                "no node could confirm the block that rules a monero transaction out"
+            );
+            false
+        }
+    }
 }
 
 /// Leaves out what doesn't scan.
