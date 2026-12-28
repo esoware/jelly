@@ -94,7 +94,7 @@ fn bug_a_tex_address_keeps_its_own_spelling() {
 }
 
 #[test]
-fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_are_read() {
+fn only_transparent_mainnet_addresses_and_requests_jelly_can_honor_are_read() {
     let invalid = AddressError::Invalid { chain: CHAIN };
     let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
     let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
@@ -122,6 +122,9 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         format!("zcash:{OWNER}?amount=1.25&label=Payment"),
         format!("ZCASH:{OWNER}?message=Thanks"),
         format!("zcash:?address={OWNER}&amount=1.25"),
+        // ZIP 321 has a wallet ignore a parameter it doesn't know.
+        format!("zcash:{OWNER}?amount=1&other=x"),
+        format!("zcash:{OWNER}?order=42&memos=x"),
         format!("  {OWNER}\n"),
     ] {
         assert_eq!(ENTRY.validate_address(&uri).unwrap().value(), OWNER, "{uri}");
@@ -131,7 +134,11 @@ fn only_transparent_mainnet_addresses_and_requests_without_unknown_parameters_ar
         "memo.1=AAAA",
         "memo%2E1=AAAA",
         "address.1=unused",
+        "address.0=unused",
+        "amount.1=1",
         "req-memo=AAAA",
+        "req-unknown=x",
+        "req%2Dunknown=x",
         "address=duplicate",
     ] {
         assert_eq!(
