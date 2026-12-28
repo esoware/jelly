@@ -17,7 +17,9 @@ use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
-use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
+use crate::preview::{
+    PreviewQuote, conflict_warning, contested_warning, given_up_warning, preview,
+};
 use crate::script::SpendableScript;
 use crate::sign::sign_tx;
 use crate::unsettled::Unsettled;
@@ -58,12 +60,19 @@ impl Plan {
     pub(super) fn contested_warnings(
         &self,
         params: &UtxoParams,
-        conflicts: &BTreeSet<Txid>,
+        conflicts: BTreeSet<Txid>,
     ) -> Vec<TxWarning> {
-        if self.is_send_max() && conflicts.is_empty() && !self.holdings.contested.is_empty() {
-            return vec![contested_warning(params, Utxo::total(&self.holdings.contested))];
-        }
-        conflicts.iter().copied().map(conflict_warning).collect()
+        let Holdings { ref contested, ref unsettled, .. } = self.holdings;
+        let (given_up, live): (BTreeSet<Txid>, BTreeSet<Txid>) =
+            conflicts.into_iter().partition(|txid| unsettled.is_given_up(txid));
+        let mut warnings: Vec<TxWarning> =
+            if self.is_send_max() && live.is_empty() && !contested.is_empty() {
+                vec![contested_warning(params, Utxo::total(contested))]
+            } else {
+                live.into_iter().map(conflict_warning).collect()
+            };
+        warnings.extend(given_up_warning(&given_up));
+        warnings
     }
 
     pub(super) fn to_script(&self) -> &Script {

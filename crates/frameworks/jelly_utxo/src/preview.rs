@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use bitcoin::{Script, Txid};
 use jelly_core::{
     Amount, AssetId, FeeRate, ScriptKind, TxDetail, TxPreview, TxWarning, TxWarningKind,
@@ -250,6 +252,23 @@ pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
             "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one payment can go through."
         ),
     )
+}
+
+/// One line for all of them, or those a hostile server made up could bury the warning about a real
+/// payment.
+pub(crate) fn given_up_warning(given_up: &BTreeSet<Txid>) -> Option<TxWarning> {
+    let first = given_up.first()?;
+    let message = if given_up.len() == 1 {
+        format!(
+            "No server shows transaction {first} any more, but it needs a coin this payment spends. Only one payment can go through."
+        )
+    } else {
+        format!(
+            "No server shows {} earlier transactions any more, but they need coins this payment spends. If it goes through, they cannot.",
+            given_up.len()
+        )
+    };
+    Some(TxWarning::new(TxWarningKind::Replacement, message))
 }
 
 pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarning {

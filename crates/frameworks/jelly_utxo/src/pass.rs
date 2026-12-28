@@ -538,8 +538,7 @@ pub(crate) struct Round {
     /// Those of `txids` in a block.
     mined: BTreeSet<Txid>,
     /// Those of `txids` that were remembered without a check of who signed them, and that no server
-    /// has listed for a while. One that no server returns either is forgotten, since nothing tells
-    /// it from a forged one then.
+    /// has listed for a while. One that no server returns either is given up.
     doubted: BTreeSet<Txid>,
     payers: Option<HashSet<Txid>>,
 }
@@ -814,7 +813,7 @@ pub(crate) fn reconcile(
         heights: &heights,
     };
     let checked = &(&round.doubted & &round.txids) - &snapshot.unsigned.keys().copied().collect();
-    let forgotten = &round.doubted - &checked;
+    let given_up = &round.doubted - &checked;
     let gone = snapshot.gone(watched, &heights);
     let settled = settled_pending(watched, &gone, &heights, round, &funding);
     let read = Read {
@@ -825,7 +824,7 @@ pub(crate) fn reconcile(
         settled: &settled,
         damaged: &snapshot.damaged,
         checked: &checked,
-        forgotten: &forgotten,
+        given_up: &given_up,
         heights: &heights,
     };
     let tip = u64::from(snapshot.tip.height);
@@ -888,8 +887,8 @@ fn restored(
         .collect();
     let mut cursor = cursor.clone();
     cursor.settle(read.settled);
-    cursor.settle(read.forgotten);
     cursor.trust(read.checked);
+    cursor.give_up(read.given_up);
     cursor.disown(read.funding.unsigned);
     cursor.note_listed(read.heights, read.tip_height, is_refused);
     AddressPass {
@@ -926,7 +925,7 @@ struct Read<'a> {
     damaged: &'a BTreeSet<Txid>,
     /// Of [`Round::doubted`], what the wallet signed after all, and the rest.
     checked: &'a BTreeSet<Txid>,
-    forgotten: &'a BTreeSet<Txid>,
+    given_up: &'a BTreeSet<Txid>,
     heights: &'a HashMap<Txid, Option<u32>>,
 }
 
@@ -1001,6 +1000,7 @@ fn refreshed(
                     .map(block::Header::block_hash),
                 unlisted: None,
                 is_checked: params.can_check_signatures() && !is_unsigned,
+                is_given_up: false,
             });
             records.push(record);
         } else {
@@ -1019,9 +1019,7 @@ fn refreshed(
     // keeps its record, but it can't come back as pending.
     remembered.retain(|tx| {
         let depth = confirmations(tx.height.map(u64::from), u64::from(tip_height));
-        depth < CONFIRMATION_WATCH_DEPTH
-            && !unsigned.contains_key(&tx.txid)
-            && !read.forgotten.contains(&tx.txid)
+        depth < CONFIRMATION_WATCH_DEPTH && !unsigned.contains_key(&tx.txid)
     });
     let dropped = entry
         .cursor
@@ -1041,6 +1039,7 @@ fn refreshed(
     };
     let mut cursor = build(&coins, &read_history, remembered);
     cursor.trust(read.checked);
+    cursor.give_up(read.given_up);
     cursor.read_again(reads_left);
     cursor.note_listed(heights, tip_height, false);
     AddressPass {
@@ -1340,6 +1339,7 @@ mod tests {
             block: None,
             unlisted: None,
             is_checked: false,
+            is_given_up: false,
         };
         let sent = [&original, &later].map(|tx| pending(tx, TxDirection::Outgoing)).to_vec();
         let received = vec![pending(&later, TxDirection::Incoming)];
@@ -1518,6 +1518,7 @@ mod tests {
             block: None,
             unlisted: None,
             is_checked: false,
+            is_given_up: false,
         };
         let kept = remembered(send, 1_000);
         let pending =
