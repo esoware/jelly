@@ -60,6 +60,13 @@ impl Connection {
         self.socket.is_live()
     }
 
+    /// Whether the server still reads this socket. An error is an answer too.
+    pub(crate) async fn is_answering(&self) -> bool {
+        let answer: Result<Box<RawValue>, ElectrumError> =
+            self.socket.call(Method::Ping, &[(); 0]).await;
+        matches!(answer, Ok(_) | Err(ElectrumError::Rpc { .. }))
+    }
+
     /// The protocol has no plain tip read, so this also subscribes the socket to header
     /// pushes.
     pub(crate) async fn tip(&self) -> Result<Tip, ElectrumError> {

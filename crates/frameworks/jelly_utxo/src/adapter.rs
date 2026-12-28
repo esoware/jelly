@@ -181,7 +181,8 @@ impl UtxoAdapter {
         let sources = self.sources(&request.from_address_ids)?;
         let fee_context = self.fee_context().await;
         let rate = fee_context.rate_of(&self.params, &request.fee)?;
-        let plan = self.plan(sources, request).await?;
+        let mut plan = self.plan(sources, request).await?;
+        plan.tip_height = send::lock_height(&self.params, &self.client, plan.tip_height).await;
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
         let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
         let conflicts = plan.unsettled().conflicts(owner, &outpoints);

@@ -640,3 +640,24 @@ async fn the_preview_describes_the_payload_in_the_chains_own_unit() {
         );
     }
 }
+
+#[tokio::test]
+async fn bug_a_payment_is_final_for_a_server_one_block_behind_the_last_pass() {
+    for params in [BITCOIN, LITECOIN, BITCOIN_CASH] {
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
+        let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
+        for (reported, expected) in
+            [(Some(TIP - 1), TIP - 1), (Some(TIP + 3), TIP), (Some(TIP), TIP), (None, TIP)]
+        {
+            match reported {
+                Some(height) => harness.chain.tip(height, BLOCK_UNIX_SECONDS),
+                None => harness.serve(Method::HeadersSubscribe, "null"),
+            }
+            let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+            let lock_time = payload(&unsigned).tx.lock_time.to_consensus_u32();
+            let expected = if params.has_height_locktime { expected } else { 0 };
+            assert_eq!(lock_time, expected, "{} {reported:?}", params.chain);
+            harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        }
+    }
+}

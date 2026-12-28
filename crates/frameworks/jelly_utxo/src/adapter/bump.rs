@@ -182,7 +182,9 @@ impl UtxoAdapter {
     }
 
     async fn prepare_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, UtxoError> {
-        let resolved = self.resolve_bump(txid).await?;
+        let mut resolved = self.resolve_bump(txid).await?;
+        resolved.tip_height =
+            send::lock_height(&self.params, &self.client, resolved.tip_height).await;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
         let (built, waiting) = resolved.build(&self.params, rate)?;
         let payload = &built.payload;

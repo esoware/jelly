@@ -18,8 +18,8 @@ use jelly_electrum::{
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        MINED_AT, TIP, claim_owner, claimed, signed_by, test_key, tx_paying, tx_spending,
-        tx_spending_each, units,
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, claim_owner, claimed, signed_by, test_key, tx_paying,
+        tx_spending, tx_spending_each, units,
     },
 };
 
@@ -1683,4 +1683,12 @@ async fn bug_a_replacement_built_again_keeps_its_change_spendable() {
         let spent = payload(&next).tx.input[0].previous_output.txid;
         assert_eq!(spent, replacement.compute_txid());
     }
+}
+
+#[tokio::test]
+async fn bug_a_replacement_is_final_for_a_server_one_block_behind_the_last_pass() {
+    let sent = sent(&BITCOIN).await;
+    sent.harness.chain.tip(TIP - 1, BLOCK_UNIX_SECONDS);
+    let replacement = sent.bump(HIGHER).await.unwrap();
+    assert_eq!(payload(&replacement).tx.lock_time.to_consensus_u32(), TIP - 1);
 }

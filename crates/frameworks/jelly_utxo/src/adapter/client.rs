@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
-use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, is_too_young_to_lag};
+use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, RejectionKind, is_too_young_to_lag};
 use jelly_electrum::{
-    ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, Tip,
+    ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, Tip,
     classify_broadcast,
 };
 use jelly_net::{Endpoint, NetError, Pool, Standing};
@@ -138,19 +138,36 @@ impl UtxoClient {
         .await
     }
 
-    /// One attempt only, since a failed send leaves its outcome unknown.
+    /// One attempt only, since a failed send leaves its outcome unknown. A server that hasn't seen
+    /// the newest block refuses its locktime and keeps nothing, so that doesn't count as one.
     pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<Txid, UtxoError> {
-        self.pool
+        let behind: Mutex<Vec<ElectrumError>> = Mutex::default();
+        let sent = self
+            .pool
             .broadcast_once_ranked(
                 "broadcast",
                 classify_broadcast,
                 |endpoint| self.standing(endpoint),
                 async |client: Arc<ElectrumClient>| {
-                    client.broadcast(tx).await.map_err(NetError::from)
+                    let error = match client.broadcast(tx).await {
+                        Ok(txid) => return Ok(txid),
+                        Err(error) => error,
+                    };
+                    let kind = error.rejection().map(|rejection| rejection.kind);
+                    let mut behind = behind.lock();
+                    if kind != Some(RejectionKind::NotYetFinal) || behind.len() + 1 == MAX_REFUSALS
+                    {
+                        return Err(error.into());
+                    }
+                    behind.push(error);
+                    Err(NetError::set_aside(client.label(), "it has not seen the newest block"))
                 },
             )
-            .await
-            .map_err(UtxoError::from_net)
+            .await;
+        sent.map_err(|error| match behind.into_inner().pop() {
+            Some(refusal) if error.is_unsent() => UtxoError::Electrum(refusal),
+            _ => UtxoError::from_net(error),
+        })
     }
 
     /// The subscription waits outside the pool, so the per-attempt timeout can't cut it

@@ -107,6 +107,7 @@ impl FakeElectrum {
         let standing_answers = HashMap::from([
             (Method::ServerVersion, Answer::Result(DEFAULT_SERVER_VERSION.to_owned())),
             (Method::ServerFeatures, Answer::Result("{}".to_owned())),
+            (Method::Ping, Answer::Result("null".to_owned())),
             (Method::BlockHeader, Answer::Result(format!("\"{}\"", bitcoin_genesis_header()))),
         ]);
         Self {

@@ -23,6 +23,9 @@ const TARGET: &str = "jelly::electrum::client";
 
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Leaves half of [`RECONNECT_TIMEOUT`] to dial the same server again.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
 const _: () = assert!(
     RECONNECT_TIMEOUT.as_millis()
         < TimeoutPolicy::for_transport(Transport::ElectrumSsl).per_attempt.as_millis(),
@@ -156,13 +159,24 @@ impl ElectrumClient {
     ///
     /// Any failed reconnect counts as `Connect`, so the pool knows the transaction never went out.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
-        let connection = timeout(RECONNECT_TIMEOUT, self.connection())
+        let connection = timeout(RECONNECT_TIMEOUT, self.answering_connection())
             .await
             .unwrap_or_else(|_| Err(NetError::timed_out(self.label(), RECONNECT_TIMEOUT).into()))
             .map_err(|error| {
                 ElectrumError::Net(NetError::endpoint(self.label(), FailureKind::Connect, error))
             })?;
         connection.broadcast(tx).await
+    }
+
+    /// A network that went away closes no socket, and a transaction written into a dead one may or
+    /// may not have been sent. A ping proves nothing was.
+    async fn answering_connection(&self) -> Result<Arc<Connection>, ElectrumError> {
+        let connection = self.connection().await?;
+        if timeout(PING_TIMEOUT, connection.is_answering()).await.unwrap_or(false) {
+            return Ok(connection);
+        }
+        self.discard(&connection).await;
+        self.connection().await
     }
 
     /// Holds the lock across the dial so concurrent callers share one reconnect.
