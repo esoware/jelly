@@ -271,7 +271,7 @@ export function DestinationTagField({
         <Field
             label="Destination tag"
             error={error}
-            hint="Use the tag supplied by the recipient. Leave blank if none is required or the X-address already includes it."
+            hint="Use the tag supplied by the recipient. Leave blank if none is required."
         >
             <Input
                 inputMode="numeric"
@@ -325,7 +325,7 @@ export function CommentField({ chain, value, onValueChange }: CommentFieldProps)
     return (
         <Field
             label="Comment"
-            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it. Comments are public."
+            hint="Use the comment supplied by the recipient. Leave blank if none is required. Comments are public."
         >
             <Input
                 autoComplete="off"
@@ -356,6 +356,7 @@ interface AmountFieldProps {
     isLocked: boolean
     balance: bigint | null
     isFeeUncovered: boolean
+    linkAmount: Amount | null
     error: string | undefined
 }
 
@@ -372,6 +373,7 @@ export function AmountField({
     isLocked,
     balance,
     isFeeUncovered,
+    linkAmount,
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
@@ -439,6 +441,12 @@ export function AmountField({
                     </span>
                     {balanceNote === null ? null : (
                         <span className="block text-warn">{balanceNote}</span>
+                    )}
+                    {linkAmount === null || linkAmount === typedAmount ? null : (
+                        <span className="block text-warn">
+                            {"The payment link asks for "}
+                            <CryptoAmount amount={linkAmount} asset={asset} />.
+                        </span>
                     )}
                     {entry === "fiat" && isPriceStale ? (
                         <span className="block text-warn">

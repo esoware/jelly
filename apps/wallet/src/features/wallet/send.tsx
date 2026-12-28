@@ -10,6 +10,8 @@ import {
     quoteOf,
     useFeeQuote,
 } from "@/features/wallet/fee.tsx"
+import { hasLinkParts, linkedAsset } from "@/features/wallet/payment-link.ts"
+import type { PaymentLink } from "@/features/wallet/payment-link.ts"
 import {
     AccountDeletionField,
     AdvancedFields,
@@ -35,16 +37,18 @@ import type {
     AssetId,
     ChainId,
     FeeSelection,
+    PaymentRequest,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
-import { assetLabel, chainMeta } from "@/lib/chain.ts"
+import { ZERO_AMOUNT, addAmounts, formatAmount } from "@/lib/amount.ts"
+import { assetDecimals, assetLabel, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { addressBalance, holdsAsset } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
+import { tokenQueries } from "@/query/token.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useFiatCurrency, usePrice } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -83,8 +87,12 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const balances = useQuery(moneyQueries.balances())
     const settings = useSuspenseQuery(settingQueries.all())
 
+    const tokens = useSuspenseQuery(tokenQueries.all()).data
+
+    const [link, setLink] = useState<PaymentLink | null>(null)
     const canChooseEntry = settings.data.isPriceFeedEnabled
-    const entry: AmountEntry = canChooseEntry ? settings.data.amountEntry : "units"
+    const savedEntry: AmountEntry = canChooseEntry ? settings.data.amountEntry : "units"
+    const entry: AmountEntry = link?.isInUnits === true ? "units" : savedEntry
 
     const [chosenFromIds, setChosenFromIds] = useState<readonly number[] | null>(null)
     const [chosenAsset, setChosenAsset] = useState<AssetId | null>(null)
@@ -154,9 +162,104 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const trimmedTo = to.trim()
     const deferredTo = useDeferredValue(trimmedTo)
     const validation = useQuery(addressQueries.validate(chain, deferredTo))
-    const canonicalTo = validation.data?.address ?? null
-    const recipientError = validation.isError ? describeFailure(validation.error) : null
-    const isRecipientChecked = canonicalTo !== null && deferredTo === trimmedTo
+    const request = validation.data ?? null
+    const isRecipientChecked = request !== null && deferredTo === trimmedTo
+    const isReadingRecipient =
+        trimmedTo !== "" && (deferredTo !== trimmedTo || validation.isFetching)
+
+    function pickSources(wanted: AssetId): readonly number[] | null {
+        return fromIds.some((id) => holdsAsset(balanceRows, id, wanted))
+            ? chosenFromIds
+            : sourceIdsFor(wanted)
+    }
+
+    function changeAsset(next: AssetId, nextFromIds: readonly number[] | null): void {
+        setChosenAsset(next)
+        if (nextFromIds !== chosenFromIds) {
+            setChosenFromIds(nextFromIds)
+            setNonce("")
+        }
+        setAmountInput(emptyAmount(savedEntry))
+        setData("")
+        setFee(withEstimatedGas(fee))
+    }
+
+    function leaveLink(): void {
+        if (link === null) {
+            return
+        }
+        setLink(null)
+        if (link.earlierChoice !== null) {
+            const { asset: earlierAsset, fromIds: earlierFromIds } = link.earlierChoice
+            changeAsset(
+                earlierAsset,
+                chosenFromIds === link.fromIds ? earlierFromIds : chosenFromIds,
+            )
+        } else if (link.amountInput !== null && link.amountInput === amountInput) {
+            setAmountInput(emptyAmount(savedEntry))
+        }
+    }
+
+    function changeRecipient(next: string, nextTag: string, nextComment: string): void {
+        leaveLink()
+        setTo(next)
+        setDestinationTag(nextTag)
+        setComment(nextComment)
+        setFee(withEstimatedGas(fee))
+    }
+
+    function followLink(linked: PaymentRequest, wanted: AssetId): void {
+        const isSwitching = !isSameAsset(wanted, asset)
+        const nextFromIds = isSwitching ? pickSources(wanted) : chosenFromIds
+        if (isSwitching) {
+            changeAsset(wanted, nextFromIds)
+        }
+        const isAmountFree =
+            !shouldDeleteAccount &&
+            (isSwitching || (amountInput.kind === "typed" && amountInput.text === ""))
+        const filledInput: AmountInput | null =
+            linked.amount !== null && isAmountFree
+                ? {
+                      kind: "typed",
+                      entry: "units",
+                      text: formatAmount(linked.amount, assetDecimals(wanted), {
+                          shouldGroup: false,
+                      }),
+                  }
+                : null
+        if (filledInput !== null) {
+            setAmountInput(filledInput)
+        }
+        setTo(linked.address)
+        if (linked.destinationTag !== null) {
+            setDestinationTag(String(linked.destinationTag))
+        }
+        if (linked.comment !== null) {
+            setComment(linked.comment)
+        }
+        setLink({
+            earlierChoice: isSwitching ? { asset, fromIds: chosenFromIds } : null,
+            fromIds: nextFromIds,
+            amount: linked.amount,
+            amountInput: filledInput,
+            isInUnits: filledInput !== null,
+            expiresAtUnixSecs: linked.expiresAtUnixSecs,
+        })
+    }
+
+    const isRecipientSettled = useSettled(trimmedTo, QUOTE_DELAY_MS) === trimmedTo
+    const openLink =
+        isRecipientChecked && request.address !== trimmedTo && hasLinkParts(request)
+            ? request
+            : null
+    const wantedAsset = openLink === null ? null : linkedAsset(openLink, chain, tokens)
+    if (openLink !== null && wantedAsset?.isOk === true && isRecipientSettled) {
+        followLink(openLink, wantedAsset.value ?? asset)
+    }
+    const linkError = wantedAsset?.isOk === false ? wantedAsset.error : null
+    const recipientError = validation.isError ? describeFailure(validation.error) : linkError
+    const canonicalTo = openLink === null ? (request?.address ?? null) : null
+    const expiresAtUnixSecs = link?.expiresAtUnixSecs ?? null
 
     const quoteBuilt =
         canonicalTo === null
@@ -175,6 +278,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                       shouldDeleteAccount,
                       destinationTag: quotedTag,
                       comment: quotedComment,
+                      expiresAtUnixSecs,
                       nonce: quotedNonce,
                       data: quotedData,
                   },
@@ -197,6 +301,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
             shouldDeleteAccount,
             destinationTag,
             comment,
+            expiresAtUnixSecs,
             nonce,
             data,
         },
@@ -210,7 +315,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
         onSubmitted: onSent,
     })
 
-    const isReady = addresses.isSuccess && sourceAddresses.length > 0
+    const isReady = addresses.isSuccess && sourceAddresses.length > 0 && openLink === null
 
     return (
         <DialogTransition step={flow.isReviewing ? 1 : 0} isLocked={flow.isSubmitting}>
@@ -219,7 +324,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
             ) : (
                 <DialogForm
                     onSubmit={() => {
-                        if (isReady && !flow.isBusy) {
+                        if (isReady && !isReadingRecipient && !flow.isBusy) {
                             setShouldShowErrors(!sendBuilt.isOk)
                             if (sendBuilt.isOk) {
                                 flow.start(sendBuilt.request)
@@ -254,14 +359,16 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 }}
                                 asset={asset}
                                 onAssetChange={(next) => {
-                                    setChosenAsset(next)
-                                    if (!fromIds.some((id) => holdsAsset(balanceRows, id, next))) {
-                                        setChosenFromIds(sourceIdsFor(next))
-                                        setNonce("")
+                                    changeAsset(next, pickSources(next))
+                                    if (link !== null) {
+                                        setLink({
+                                            ...link,
+                                            earlierChoice: null,
+                                            amount: null,
+                                            amountInput: null,
+                                            isInUnits: false,
+                                        })
                                     }
-                                    setAmountInput(emptyAmount(entry))
-                                    setData("")
-                                    setFee(withEstimatedGas(fee))
                                 }}
                                 balanceFor={balanceFor}
                                 totalFor={totalFor}
@@ -271,21 +378,17 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 chain={chain}
                                 value={to}
                                 onValueChange={(next) => {
-                                    setTo(next)
-                                    setDestinationTag("")
-                                    setComment("")
-                                    setFee(withEstimatedGas(fee))
+                                    changeRecipient(next, "", "")
                                 }}
-                                onContactPick={(contact) => {
-                                    const reference = contact.reference ?? ""
-                                    setTo(contact.address)
-                                    setDestinationTag(
-                                        chainMeta(chain).hasDestinationTags ? reference : "",
+                                onContactPick={({ address, reference }) => {
+                                    const { hasDestinationTags, hasComments } = chainMeta(chain)
+                                    changeRecipient(
+                                        address,
+                                        hasDestinationTags ? (reference ?? "") : "",
+                                        hasComments ? (reference ?? "") : "",
                                     )
-                                    setComment(chainMeta(chain).hasComments ? reference : "")
-                                    setFee(withEstimatedGas(fee))
                                 }}
-                                isChecked={isRecipientChecked}
+                                isChecked={isRecipientChecked && openLink === null}
                                 error={recipientError ?? formErrors.to}
                             />
 
@@ -321,6 +424,9 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                     setAmountInput(
                                         withEntry(displayedInput, parsedAmount, asset, next),
                                     )
+                                    if (link !== null) {
+                                        setLink({ ...link, isInUnits: false })
+                                    }
                                     saveEntry.mutate(next)
                                 }}
                                 input={displayedInput}
@@ -339,6 +445,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 isLocked={shouldDeleteAccount}
                                 balance={totalFor(asset)}
                                 isFeeUncovered={asset.kind === "native" && isUnderfunded(feeQuote)}
+                                linkAmount={link?.amount ?? null}
                                 error={formErrors.amount}
                             />
 

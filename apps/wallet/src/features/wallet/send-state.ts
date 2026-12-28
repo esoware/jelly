@@ -95,6 +95,7 @@ interface SendFormValues {
     shouldDeleteAccount: boolean
     destinationTag: string
     comment: string
+    expiresAtUnixSecs: number | null
     nonce: string
     data: string
 }
@@ -180,7 +181,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
             fromAddressIds: sources.map((row) => row.id),
             destinationTag,
             comment: chainFacts.hasComments && values.comment !== "" ? values.comment : null,
-            expiresAtUnixSecs: null,
+            expiresAtUnixSecs: values.expiresAtUnixSecs,
             shouldDeleteAccount: values.shouldDeleteAccount,
             to,
             asset: values.asset,
