@@ -18,6 +18,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use crate::broadcast::BroadcastReply;
 use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
+use crate::pending::BLOCKHASH_BLOCKS;
 use crate::rpc::{
     BlockhashInfo, Commitment, CommitmentQuery, Contextual, PrioritizationFee, RawAccount,
     SignatureRow, SignatureStatus, Simulation, TransactionRow,
@@ -29,6 +30,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// Agave reports its local ledger's first slot while its long-term storage fails, so an archive
 /// can pass for a pruned node for a while.
 const PRUNED_RECHECK: Duration = Duration::from_secs(600);
+
+/// The tip can move on between two reads, and two nodes behind one name don't share it.
+const EXPIRY_SLACK_BLOCKS: u64 = 20;
 
 #[derive(Debug)]
 pub struct RpcCall {
@@ -42,6 +46,10 @@ impl RpcCall {
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
         Self { method, params, least_expiry_height: 0 }
+    }
+
+    pub(crate) fn block_height(commitment: Commitment) -> Self {
+        Self::new(Method::GetBlockHeight, &(CommitmentQuery { commitment },))
     }
 
     /// A node behind the network hands out a blockhash that is already dead at `block_height`.
@@ -105,6 +113,9 @@ impl Answered {
 
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
+///
+/// An endpoint whose blockhash doesn't last 150 blocks from its own block height isn't believed. A
+/// batch that asks for a blockhash has to ask for the block height too.
 ///
 /// A refused `getFirstAvailableBlock` answers `null`, in a batch too. So does a signature page
 /// whose `before` the endpoint's ledger doesn't hold.
@@ -177,12 +188,19 @@ impl PooledNode {
     async fn one(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
         let method = call.method();
         let request = self.document(call)?;
+        let height_request = (method == Method::GetLatestBlockhash)
+            .then(|| self.document(&RpcCall::block_height(Commitment::Confirmed)))
+            .transpose()?;
         self.pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
-                let request = request.clone();
+                let (request, height_request) = (request.clone(), height_request.clone());
                 async move {
                     let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
                     let result = usable(endpoint.label(), call, answer)?;
+                    if let Some(height_request) = height_request {
+                        let block_height = endpoint.rpc(&height_request, REQUEST_TIMEOUT).await?;
+                        check_expiry(endpoint.label(), &result, block_height)?;
+                    }
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -344,6 +362,25 @@ fn usable(
     Ok(result)
 }
 
+/// One set too high keeps a dead send's coins aside for good, and one too low calls a send dead that
+/// can still land.
+fn check_expiry(
+    endpoint: &EndpointLabel,
+    blockhash: &RawValue,
+    block_height: u64,
+) -> Result<(), NetError> {
+    let read: Contextual<BlockhashInfo> = serde_json::from_str(blockhash.get())
+        .map_err(|source| SolanaError::unreadable(endpoint, Method::GetLatestBlockhash, &source))?;
+    let expiry_height = block_height.saturating_add(BLOCKHASH_BLOCKS);
+    if read.value.last_valid_block_height.abs_diff(expiry_height) > EXPIRY_SLACK_BLOCKS {
+        return Err(NetError::passed_over(
+            endpoint,
+            "its newest blockhash does not last 150 blocks from its block height",
+        ));
+    }
+    Ok(())
+}
+
 fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
     fn reads<T: DeserializeOwned>(result: &RawValue) -> serde_json::Result<()> {
         serde_json::from_str::<T>(result.get()).map(drop)
@@ -396,7 +433,19 @@ async fn answer_on(
         .iter()
         .zip(answers)
         .map(|(call, answer)| usable(endpoint.label(), call, answer))
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
+    let answer_to = |method| {
+        let index = calls.iter().position(|call| call.method() == method)?;
+        Some(&results[index])
+    };
+    if let Some(blockhash) = answer_to(Method::GetLatestBlockhash) {
+        let height = answer_to(Method::GetBlockHeight)
+            .expect("a batch asks for a blockhash and the block height together");
+        let block_height = serde_json::from_str(height.get()).map_err(|source| {
+            SolanaError::unreadable(endpoint.label(), Method::GetBlockHeight, &source)
+        })?;
+        check_expiry(endpoint.label(), blockhash, block_height)?;
+    }
     Ok(Answered::new(endpoint.label().clone(), results))
 }
 
@@ -686,6 +735,7 @@ mod tests {
                         "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
                         "lastValidBlockHeight": expiry_height,
                     } }),
+                    "getBlockHeight" => json!(expiry_height - 150),
                     "getBalance" => json!({ "context": { "slot": 1 }, "value": 0 }),
                     _ => json!({ "context": { "slot": 1 }, "value": null }),
                 })
@@ -711,6 +761,47 @@ mod tests {
             );
             let reads = read(&[behind.url()]).await;
             assert!(reads.is_err(), "a payment on a dead blockhash can never land: {reads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_blockhash_that_does_not_last_150_blocks_is_asked_of_the_next_endpoint() {
+        const BLOCK_HEIGHT: u64 = 1_000;
+        let handing_out = |expiry_height: u64| {
+            answering(move |method, _| {
+                Ok(match method {
+                    "getLatestBlockhash" => json!({ "context": { "slot": 1 }, "value": {
+                        "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
+                        "lastValidBlockHeight": expiry_height,
+                    } }),
+                    "getBlockHeight" => json!(BLOCK_HEIGHT),
+                    "getBalance" => json!({ "context": { "slot": 1 }, "value": 0 }),
+                    _ => json!({ "context": { "slot": 1 }, "value": null }),
+                })
+            })
+        };
+        let route = Route::native(OWNER, OWNER);
+        for (given, used) in [
+            (1_150, 1_150),
+            (1_151, 1_151),
+            (1_149, 1_149),
+            (1_001, 1_150),
+            (1_100, 1_150),
+            (1_200, 1_150),
+            (4_000_000_000, 1_150),
+        ] {
+            for is_batching in [true, false] {
+                let first = handing_out(given).await;
+                let second = handing_out(BLOCK_HEIGHT + 150).await;
+                let node = node(&[first.url(), second.url()]);
+                node.is_batching.store(is_batching, Ordering::SeqCst);
+                let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+                let reads = client.build_reads(&route, 0, &[]).await.expect("one is right");
+                assert_eq!(
+                    reads.blockhash.last_valid_block_height, used,
+                    "{given}, batching: {is_batching}"
+                );
+            }
         }
     }
 

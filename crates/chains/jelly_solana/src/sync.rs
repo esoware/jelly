@@ -47,6 +47,7 @@ pub(crate) async fn run(
     inputs.states.persist_dirty().await?;
     let tip = inputs.client.tip().await?;
     inputs.states.set_block_height(tip.block_height);
+    inputs.states.cap_expiries(tip.block_height);
 
     let holdings = emit_balances(inputs, watched, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));

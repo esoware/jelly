@@ -118,8 +118,7 @@ impl SolanaClient {
 
     pub(crate) async fn tip(&self) -> Result<Tip, SolanaError> {
         let query = (CommitmentQuery { commitment: READ_COMMITMENT },);
-        let calls =
-            [RpcCall::new(Method::GetSlot, &query), RpcCall::new(Method::GetBlockHeight, &query)];
+        let calls = [RpcCall::new(Method::GetSlot, &query), RpcCall::block_height(READ_COMMITMENT)];
         let answered = self.node.batch(&calls).await?;
         Ok(Tip {
             slot: answered.decode_at(0, Method::GetSlot)?,
@@ -208,6 +207,7 @@ impl SolanaClient {
             let signatures: Vec<&str> = sends.iter().map(|send| send.signature.as_str()).collect();
             calls.push(statuses_call(&signatures));
         }
+        calls.push(RpcCall::block_height(READ_COMMITMENT));
         let answered = self.node.batch(&calls).await?;
 
         let blockhash: Contextual<BlockhashInfo> =
@@ -389,7 +389,7 @@ impl SolanaClient {
         let query = (CommitmentQuery { commitment: HISTORY_COMMITMENT },);
         let mut calls = vec![
             RpcCall::new(Method::GetSlot, &query),
-            RpcCall::new(Method::GetBlockHeight, &query),
+            RpcCall::block_height(HISTORY_COMMITMENT),
             signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None),
         ];
         let answered = match source {
@@ -420,13 +420,7 @@ impl SolanaClient {
     ) -> Result<Vec<StatusReading>, SolanaError> {
         let mut found = Vec::with_capacity(signatures.len());
         for group in signatures.chunks(MAX_STATUS_SIGNATURES) {
-            let calls = [
-                RpcCall::new(
-                    Method::GetBlockHeight,
-                    &(CommitmentQuery { commitment: READ_COMMITMENT },),
-                ),
-                statuses_call(group),
-            ];
+            let calls = [RpcCall::block_height(READ_COMMITMENT), statuses_call(group)];
             let answered = self.node.batch_from_one(&calls).await?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
             let statuses = statuses_at(&answered, 1, group.len())?;

@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cursor::SignatureCursor;
 use crate::error::SolanaError;
-use crate::pending::Tracked;
+use crate::pending::{BLOCKHASH_BLOCKS, Tracked};
 use crate::token::SolanaToken;
 
 const TARGET: &str = "jelly::solana::state";
@@ -26,6 +26,10 @@ const SENDS_SLOT: ReservationSlot = ReservationSlot::SolanaSends;
 const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
+
+/// Far more than an honest node trails by. A right expiry lowered under one would call a send dead
+/// that can still land.
+const TIP_LAG_BLOCKS: u64 = 1_500;
 
 /// Stored in the scan blob, so the names are a disk format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +174,17 @@ impl States {
 
     pub(crate) fn set_block_height(&self, block_height: u64) {
         self.block_height.store(block_height, Ordering::Relaxed);
+    }
+
+    /// No blockhash outlives the tip by more, so a later expiry was made up by the node that gave it.
+    pub(crate) fn cap_expiries(&self, block_height: u64) {
+        let latest = block_height.saturating_add(BLOCKHASH_BLOCKS + TIP_LAG_BLOCKS);
+        for state in self.addresses.lock().values_mut() {
+            for held in state.pending.iter_mut().filter(|held| held.expiry_height > latest) {
+                held.expiry_height = latest;
+                state.is_sends_dirty |= held.is_sent;
+            }
+        }
     }
 
     /// The network runs one signature once, so a second payment in the same bytes is never made.

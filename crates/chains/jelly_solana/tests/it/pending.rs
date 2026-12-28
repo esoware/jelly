@@ -175,15 +175,62 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
 }
 
+/// 0.5.0 stored whatever expiry the node gave.
+#[tokio::test]
+async fn bug_a_stored_send_that_never_expires_settles_and_frees_its_amount() {
+    const HALF: u64 = common::BALANCE_LAMPORTS / 2;
+    const LATER: u64 = common::BLOCK_HEIGHT + 2_000;
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let original = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
+    original.node.priced();
+    original.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(4_000_000_000)));
+    original.watch_owner().await.unwrap();
+    let payment = request(PEER, native(), HALF);
+    sent(&original, &payment).await;
+
+    let harness = Harness::over(SolanaConfig::default(), cursors);
+    harness.node.priced();
+    harness.watch_owner().await.unwrap();
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "it can still land");
+    harness.adapter.build_tx(&payment).await.expect_err("its amount is set aside");
+
+    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(LATER)));
+    harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 150)));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(records.iter().any(|record| record.outcome == TxOutcome::Failed), "{records:?}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+    harness.adapter.build_tx(&payment).await.expect("its amount is free");
+}
+
+#[tokio::test]
+async fn a_tip_far_behind_shortens_no_send() {
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::BLOCK_HEIGHT - 1_000)));
+    harness.sync().await.unwrap();
+    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT)));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
+    assert!(harness.records().is_empty());
+}
+
+fn blockhash(expiry_height: u64) -> serde_json::Value {
+    common::contextual(&json!({
+        "blockhash": common::BLOCKHASH,
+        "lastValidBlockHeight": expiry_height,
+    }))
+}
+
 #[tokio::test]
 async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_silence() {
     let harness = Harness::priced().await;
     harness.node.always(
         Method::GetLatestBlockhash,
-        Answer::ok(&common::contextual(&json!({
-            "blockhash": common::BLOCKHASH,
-            "lastValidBlockHeight": common::BLOCK_HEIGHT - 1_000_000,
-        }))),
+        Answer::ok(&blockhash(common::BLOCK_HEIGHT - 1_000_000)),
     );
     in_flight(&harness).await;
 

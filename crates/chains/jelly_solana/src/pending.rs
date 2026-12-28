@@ -8,7 +8,8 @@ use crate::config::{NATIVE, SolanaConfig};
 use crate::rpc::{ListedSend, SignatureStatus};
 use crate::sign;
 
-const BLOCKHASH_BLOCKS: u64 = 150;
+/// Agave's `MAX_PROCESSING_AGE`.
+pub(crate) const BLOCKHASH_BLOCKS: u64 = 150;
 
 /// Far past what mainnet needs, since it skips about one slot in twenty.
 const MAX_SLOTS_PER_BLOCK: u64 = 2;

@@ -72,7 +72,7 @@ mod native_transfers {
         harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![3, 2, 1],
+            vec![4, 2, 1],
             "the build reads, the optional reads, and one simulation"
         );
 
@@ -80,7 +80,7 @@ mod native_transfers {
         harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![3, 2],
+            vec![4, 2],
             "the measurement and the rent figures are already known"
         );
     }
