@@ -13,6 +13,7 @@ use crate::http::{CONNECT_TIMEOUT, HttpClient, HttpConnector, HttpEndpoint};
 use crate::pool::Pool;
 use crate::registry::{ChainEntries, EndpointRegistry};
 use crate::runtime::NetRuntime;
+use crate::shuffle::shuffle_defaults;
 use crate::ws::{WsClient, WsConnector};
 
 const TARGET: &str = "jelly::net::network";
@@ -128,10 +129,11 @@ impl Network {
         K: Connect<C> + 'static,
     {
         let transport = spec.primary_transport();
-        let endpoints = self.registry().enabled(spec.chain, transport)?;
+        let mut endpoints = self.registry().enabled(spec.chain, transport)?;
         if endpoints.is_empty() {
             return Err(BuildError::NoEndpoints { chain: spec.chain, transport });
         }
+        shuffle_defaults(transport, &mut endpoints);
         Ok(Arc::new(self.runtime.pool(spec.chain, transport, Arc::new(connector), endpoints)))
     }
 

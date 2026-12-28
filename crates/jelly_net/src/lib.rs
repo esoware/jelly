@@ -17,6 +17,7 @@ mod public_dns;
 mod registry;
 mod retry_after;
 mod runtime;
+mod shuffle;
 mod spki;
 #[cfg(feature = "test-util")]
 pub mod test_util;
