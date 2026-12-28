@@ -24,13 +24,16 @@ impl PrevoutMap {
         Self { known }
     }
 
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.known.extend(other.known.iter().map(|(outpoint, txout)| (*outpoint, txout.clone())));
+    }
+
     pub(crate) fn spent_by(&self, tx: &Transaction) -> Self {
         let spent = tx.input.iter().map(|txin| txin.previous_output);
         let known = spent.filter_map(|outpoint| Some((outpoint, self.get(outpoint)?.clone())));
         Self { known: known.collect() }
     }
 
-    #[cfg(test)]
     pub(crate) fn of(spent: impl IntoIterator<Item = (OutPoint, TxOut)>) -> Self {
         Self { known: spent.into_iter().collect() }
     }

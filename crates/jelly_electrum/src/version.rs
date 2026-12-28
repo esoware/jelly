@@ -59,30 +59,16 @@ pub(crate) struct ServerVersion {
 
 impl ServerVersion {
     pub(crate) async fn negotiate(socket: &RpcSocket) -> Result<Self, ElectrumError> {
-        let endpoint = socket.label();
-        let offered = [ProtocolVersion::MINIMUM.to_string(), ProtocolVersion::MAXIMUM.to_string()];
+        let supported = ProtocolVersion::MINIMUM..=ProtocolVersion::MAXIMUM;
+        let offered = [supported.start().to_string(), supported.end().to_string()];
         let (software, reported): (String, String) =
             socket.call(Method::ServerVersion, &(CLIENT_NAME, offered)).await?;
-        let Some(protocol) = ProtocolVersion::parse(&reported) else {
-            return Err(ElectrumError::UnreadableVersion {
-                endpoint: endpoint.clone(),
+        let protocol = ProtocolVersion::parse(&reported)
+            .filter(|protocol| supported.contains(protocol))
+            .ok_or_else(|| ElectrumError::UnsupportedVersion {
+                endpoint: socket.label().clone(),
                 found: reported,
-            });
-        };
-        if protocol < ProtocolVersion::MINIMUM {
-            return Err(ElectrumError::VersionTooOld {
-                endpoint: endpoint.clone(),
-                found: protocol,
-                minimum: ProtocolVersion::MINIMUM,
-            });
-        }
-        if protocol > ProtocolVersion::MAXIMUM {
-            return Err(ElectrumError::VersionTooNew {
-                endpoint: endpoint.clone(),
-                found: protocol,
-                maximum: ProtocolVersion::MAXIMUM,
-            });
-        }
+            })?;
         Ok(Self { software, protocol })
     }
 }

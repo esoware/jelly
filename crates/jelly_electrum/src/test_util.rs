@@ -6,15 +6,16 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::constants::genesis_block;
-use bitcoin::{BlockHash, Network, Script, block};
+use bitcoin::hashes::{Hash as _, sha256d};
+use bitcoin::{BlockHash, CompactTarget, Network, Script, TxMerkleNode, Txid, block};
 use jelly_core::EndpointLabel;
-use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, WsSockets};
+use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, Sockets};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 use tokio::task::JoinSet;
 
-use crate::chain::ElectrumChain;
+use crate::chain::{BlockProof, ElectrumChain};
 use crate::client::ElectrumClient;
 use crate::error::ElectrumError;
 use crate::frame::{LineReader, encode_line};
@@ -30,7 +31,12 @@ pub fn bitcoin_genesis() -> BlockHash {
 }
 
 pub fn bitcoin_chain() -> ElectrumChain {
-    ElectrumChain { genesis: bitcoin_genesis(), checkpoint: None, is_merge_mined: false }
+    ElectrumChain {
+        genesis: bitcoin_genesis(),
+        checkpoint: None,
+        is_merge_mined: false,
+        block_proof: None,
+    }
 }
 
 pub fn bitcoin_genesis_header() -> String {
@@ -61,13 +67,164 @@ fn foreign_header() -> block::Header {
     header
 }
 
+/// A key of [`Answer::Keyed`].
+pub const ANYTHING_ELSE: &str = "*";
+
+/// Half of all hashes meet it.
+pub const EASIEST_TARGET: u32 = 0x207f_ffff;
+
+/// Bitcoin's block zero and what a test mines after it, with real roots and enough work for
+/// [`EASIEST_TARGET`].
+#[derive(Debug, Clone)]
+pub struct FakeBlocks {
+    blocks: BTreeMap<u32, (block::Header, Vec<Txid>)>,
+}
+
+impl Default for FakeBlocks {
+    fn default() -> Self {
+        let genesis = genesis_block(Network::Bitcoin);
+        let coinbase = genesis.txdata[0].compute_txid();
+        Self { blocks: BTreeMap::from([(0, (genesis.header, vec![coinbase]))]) }
+    }
+}
+
+impl FakeBlocks {
+    /// Blocks up to `height` that hold one transaction no test asks for.
+    pub fn up_to(height: u32) -> Self {
+        let filler = |height: u32| Txid::from_raw_hash(sha256d::Hash::hash(&height.to_le_bytes()));
+        (1..=height).fold(Self::default(), |blocks, height| {
+            blocks.mined(height, 1_600_000_000 + height, &[filler(height)])
+        })
+    }
+
+    #[must_use]
+    pub fn mined(mut self, height: u32, unix_seconds: u32, txids: &[Txid]) -> Self {
+        let parent = self.blocks.get(&(height - 1));
+        let leaves: Vec<sha256d::Hash> = txids.iter().map(|txid| txid.to_raw_hash()).collect();
+        let mut header = block::Header {
+            version: block::Version::TWO,
+            prev_blockhash: parent
+                .map_or_else(BlockHash::all_zeros, |(parent, _)| parent.block_hash()),
+            merkle_root: TxMerkleNode::from_raw_hash(rows(&leaves).pop().expect("a root")[0]),
+            time: unix_seconds,
+            bits: CompactTarget::from_consensus(EASIEST_TARGET),
+            nonce: 0,
+        };
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        self.blocks.insert(height, (header, txids.to_vec()));
+        self
+    }
+
+    /// Puts any header in place of a mined one.
+    #[must_use]
+    pub fn forging(mut self, height: u32, change: impl FnOnce(&mut block::Header)) -> Self {
+        change(&mut self.blocks.get_mut(&height).expect("a mined block").0);
+        self
+    }
+
+    pub fn header(&self, height: u32) -> block::Header {
+        self.blocks[&height].0
+    }
+
+    fn hashes_up_to(&self, height: u32) -> Vec<sha256d::Hash> {
+        (0..=height).map(|height| self.header(height).block_hash().to_raw_hash()).collect()
+    }
+
+    /// Vouches for the blocks up to `height`.
+    pub fn proof(&self, height: u32) -> BlockProof {
+        BlockProof {
+            height,
+            root: rows(&self.hashes_up_to(height)).pop().expect("a root")[0],
+            max_target: CompactTarget::from_consensus(EASIEST_TARGET),
+            has_short_txs: true,
+        }
+    }
+
+    /// Answers with these blocks, and with proofs of those up to `proven` when the server is to
+    /// know `cp_height`.
+    pub fn serve(&self, fake: &FakeElectrum, proven: Option<u32>) {
+        let refusal = |message: &str| format!(r#"null,"error":{{"code":1,"message":"{message}"}}"#);
+        let mut headers = BTreeMap::from([(ANYTHING_ELSE.to_owned(), refusal("invalid height"))]);
+        let mut merkles = BTreeMap::from([(ANYTHING_ELSE.to_owned(), refusal("not in the block"))]);
+        for (height, (header, txids)) in &self.blocks {
+            let header_hex = serialize_hex(header);
+            headers.insert(format!("[{height}]"), format!("\"{header_hex}\""));
+            if let Some(proven) = proven.filter(|proven| height <= proven) {
+                let (branch, root) = branch_of(&self.hashes_up_to(proven), *height);
+                let answer =
+                    format!(r#"{{"header":"{header_hex}","branch":{branch},"root":"{root}"}}"#);
+                headers.insert(format!("[{height},{proven}]"), answer);
+            }
+            let leaves: Vec<sha256d::Hash> = txids.iter().map(|txid| txid.to_raw_hash()).collect();
+            for (position, txid) in (0..).zip(txids) {
+                let (merkle, _) = branch_of(&leaves, position);
+                let answer =
+                    format!(r#"{{"block_height":{height},"pos":{position},"merkle":{merkle}}}"#);
+                merkles.insert(format!(r#"["{txid}",{height}]"#), answer);
+            }
+        }
+        fake.always(Method::BlockHeader, Answer::Keyed(headers));
+        fake.always(Method::GetMerkle, Answer::Keyed(merkles));
+    }
+
+    /// What a server says of the first transaction of a block.
+    pub fn first_of(&self, height: u32) -> String {
+        let (_, txids) = &self.blocks[&height];
+        let leaves: Vec<sha256d::Hash> = txids.iter().map(|txid| txid.to_raw_hash()).collect();
+        let (merkle, _) = branch_of(&leaves, 0);
+        format!(r#"{{"tx_hash":"{}","merkle":{merkle}}}"#, txids[0])
+    }
+}
+
+/// From the leaves up to the root.
+fn rows(leaves: &[sha256d::Hash]) -> Vec<Vec<sha256d::Hash>> {
+    let mut rows = vec![leaves.to_vec()];
+    while rows[rows.len() - 1].len() > 1 {
+        let next = rows[rows.len() - 1]
+            .chunks(2)
+            .map(|pair| {
+                let right = pair.get(1).unwrap_or(&pair[0]);
+                sha256d::Hash::hash(
+                    &[pair[0].as_byte_array().as_slice(), right.as_byte_array()].concat(),
+                )
+            })
+            .collect();
+        rows.push(next);
+    }
+    rows
+}
+
+fn branch_of(leaves: &[sha256d::Hash], position: u32) -> (String, sha256d::Hash) {
+    let rows = rows(leaves);
+    let mut index = position as usize;
+    let mut branch = Vec::new();
+    for row in &rows[..rows.len() - 1] {
+        branch.push(format!("\"{}\"", row.get(index ^ 1).unwrap_or(&row[index])));
+        index /= 2;
+    }
+    (format!("[{}]", branch.join(",")), rows[rows.len() - 1][0])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Result(String),
     Each(Vec<String>),
+    /// By all the parameters as they are sent, or else by the first alone, or [`ANYTHING_ELSE`].
     Keyed(BTreeMap<String, String>),
-    Error { code: i64, message: String },
+    Error {
+        code: i64,
+        message: String,
+    },
+    /// One error with a null id for the whole line, as Fulcrum sends to a batch past its limits.
+    Unnamed {
+        code: i64,
+        message: String,
+    },
+    /// Held back until the next request comes in.
     Deferred(String),
+    DeferredEach(Vec<String>),
     Silence,
     HangUp,
 }
@@ -106,7 +263,7 @@ impl FakeElectrum {
     pub fn new() -> Self {
         let standing_answers = HashMap::from([
             (Method::ServerVersion, Answer::Result(DEFAULT_SERVER_VERSION.to_owned())),
-            (Method::ServerFeatures, Answer::Result("{}".to_owned())),
+            (Method::Ping, Answer::Result("null".to_owned())),
             (Method::BlockHeader, Answer::Result(format!("\"{}\"", bitcoin_genesis_header()))),
         ]);
         Self {
@@ -144,10 +301,6 @@ impl FakeElectrum {
     pub fn serves_bitcoin(&self) {
         let header = bitcoin_genesis_header();
         self.on(Method::BlockHeader, Answer::Result(format!("\"{header}\"")));
-        self.always(
-            Method::ServerFeatures,
-            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, bitcoin_genesis())),
-        );
     }
 
     pub fn push_notification(&self, method: Method, params: &str) {
@@ -191,7 +344,7 @@ impl FakeElectrum {
         FakeConnector { fake: self.clone(), chain }
     }
 
-    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn WsSockets> {
+    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn Sockets> {
         Box::new(FakeSockets { fake: self.clone(), endpoint })
     }
 
@@ -240,7 +393,10 @@ impl FakeElectrum {
         for request in &requests {
             ids.push(request.get("id").and_then(Value::as_u64).expect("every request has an id"));
             let params = request.get("params").expect("every request has params");
-            keys.push(params.get(0).and_then(Value::as_str).map(str::to_owned));
+            let first = params
+                .get(0)
+                .map(|key| key.as_str().map_or_else(|| key.to_string(), str::to_owned));
+            keys.push([Some(params.to_string()), first, Some(ANYTHING_ELSE.to_owned())]);
             let name = request.get("method").and_then(Value::as_str).expect("a method name");
             let parsed = Method::parse(name).expect("the client sends only methods it knows");
             self.record(parsed, &params.to_string());
@@ -251,7 +407,10 @@ impl FakeElectrum {
         if answer == Answer::HangUp {
             return Reply::HangUp;
         }
-        let is_deferred = matches!(answer, Answer::Deferred(_));
+        if let Answer::Unnamed { code, ref message } = answer {
+            return Reply::Now(failure(None, code, message));
+        }
+        let is_deferred = matches!(answer, Answer::Deferred(_) | Answer::DeferredEach(_));
         let Some(elements) = elements(&ids, &keys, &answer) else {
             return Reply::Nothing;
         };
@@ -298,7 +457,7 @@ struct FakeSockets {
 }
 
 #[async_trait]
-impl WsSockets for FakeSockets {
+impl Sockets for FakeSockets {
     fn label(&self) -> &EndpointLabel {
         &self.endpoint
     }
@@ -315,26 +474,30 @@ enum Reply {
     Nothing,
 }
 
-fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec<(u64, String)>> {
+fn elements(
+    ids: &[u64],
+    keys: &[[Option<String>; 3]],
+    answer: &Answer,
+) -> Option<Vec<(u64, String)>> {
     match *answer {
-        Answer::Silence | Answer::HangUp => None,
+        Answer::Silence | Answer::HangUp | Answer::Unnamed { .. } => None,
         Answer::Result(ref json) | Answer::Deferred(ref json) => {
             Some(ids.iter().map(|id| (*id, success(*id, json))).collect())
         }
-        Answer::Each(ref list) => {
+        Answer::Each(ref list) | Answer::DeferredEach(ref list) => {
             Some(ids.iter().zip(list.iter()).map(|(id, json)| (*id, success(*id, json))).collect())
         }
         Answer::Keyed(ref by_key) => Some(
             ids.iter()
                 .zip(keys)
-                .filter_map(|(id, key)| {
-                    let json = by_key.get(key.as_ref()?)?;
+                .filter_map(|(id, keys)| {
+                    let json = keys.iter().flatten().find_map(|key| by_key.get(key))?;
                     Some((*id, success(*id, json)))
                 })
                 .collect(),
         ),
         Answer::Error { code, ref message } => {
-            Some(ids.iter().map(|id| (*id, failure(*id, code, message))).collect())
+            Some(ids.iter().map(|id| (*id, failure(Some(*id), code, message))).collect())
         }
     }
 }
@@ -348,7 +511,7 @@ fn within_max_send(elements: Vec<(u64, String)>, max_send_bytes: usize) -> Vec<S
             if sent_bytes <= max_send_bytes {
                 return text;
             }
-            failure(id, -32600, &format!("response too large (over {max_send_bytes} bytes"))
+            failure(Some(id), -32600, &format!("response too large (over {max_send_bytes} bytes"))
         })
         .collect()
 }
@@ -357,7 +520,8 @@ fn success(id: u64, json: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{json}}}"#)
 }
 
-fn failure(id: u64, code: i64, message: &str) -> String {
+fn failure(id: Option<u64>, code: i64, message: &str) -> String {
+    let id = id.map_or_else(|| "null".to_owned(), |id| id.to_string());
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{}}}}}"#,
         serde_json::to_string(message).expect("a string serializes")

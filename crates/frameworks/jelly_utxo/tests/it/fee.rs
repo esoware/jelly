@@ -182,7 +182,7 @@ fn warnings_of(tx: &UnsignedTx) -> Vec<&str> {
     tx.preview.warnings.iter().map(|warning| warning.message.as_str()).collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
     for params in AUCTIONED {
         let setup = Setup::with_fees(&params, Arc::new(FakeFeeApi::silent()));
@@ -244,7 +244,7 @@ async fn bug_a_good_fee_reading_outlives_an_outage_of_some_minutes() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_flat_market_needs_no_reading() {
     for params in [BITCOIN_CASH, DOGECOIN] {
         let (harness, wallet) =

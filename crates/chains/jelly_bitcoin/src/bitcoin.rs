@@ -6,8 +6,8 @@ use jelly_core::{
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock,
-    UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
+    AddressRefusal, Auction, Base58Versions, BlockProof, BumpMethod, DustRule, FeeMarket,
+    KnownBlock, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -92,6 +92,19 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
+    // 13 public servers gave this root on 2026-12-28, running Fulcrum, ElectrumX, and Blockstream's
+    // electrs. The blocks Electrum ships the hashes of are under it.
+    block_proof: Some(BlockProof {
+        height: 975_000,
+        root: [
+            0xe6, 0x35, 0x39, 0x05, 0xd4, 0x7d, 0x84, 0x47, 0xa4, 0x63, 0xb8, 0x41, 0x3e, 0x57,
+            0x76, 0x89, 0x6c, 0x0c, 0x09, 0xc5, 0x53, 0xc6, 0x19, 0xfc, 0x9c, 0xc1, 0xa4, 0x03,
+            0x3b, 0x34, 0x5a, 0x87,
+        ],
+        // 64 times as easy as the next block.
+        max_target: 0x1779_6b00,
+        has_short_txs: true,
+    }),
     scan_stream: ScanStream::BitcoinElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25),
