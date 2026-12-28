@@ -7,6 +7,7 @@ use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::payload::{EvmPayload, Intent};
 use crate::rpc::{Landing, Receipt};
+use crate::sent_set::TakenNonce;
 use crate::sign::Envelope;
 
 const TARGET: &str = "jelly::evm::ledger";
@@ -26,6 +27,7 @@ pub(crate) enum State {
 pub(crate) struct Tracked {
     pub(crate) payload: EvmPayload,
     pub(crate) signed_unix_secs: Option<i64>,
+    pub(crate) taken_nonce: Option<TakenNonce>,
     /// A height at which its nonce was still free.
     pub(crate) unmined_height: Option<u64>,
     pub(crate) state: State,
@@ -39,6 +41,7 @@ impl Tracked {
         Self {
             payload,
             signed_unix_secs: None,
+            taken_nonce: None,
             unmined_height: None,
             state: State::Held { since_millis: now_millis },
             landing: None,
@@ -406,6 +409,12 @@ impl Ledger {
 
     pub(crate) fn entry(&self, txid: B256) -> Option<&Tracked> {
         self.entries.iter().find(|entry| entry.txid() == Some(txid))
+    }
+
+    pub(crate) fn note_taken_nonce(&mut self, txid: B256, taken: Option<TakenNonce>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.txid() == Some(txid)) {
+            entry.taken_nonce = taken;
+        }
     }
 
     pub(crate) fn land(&mut self, txid: B256, landing: Option<Landing>) {
