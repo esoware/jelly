@@ -65,12 +65,13 @@ interface WalletFormState {
     confirm: string
     passphrasePolicy: PassphrasePolicy
     passphrase: string
+    confirmPassphrase: string
     words: PhraseLength
     phrase: string
 }
 
 type WalletFormErrors = Partial<
-    Record<"name" | "password" | "confirm" | "passphrase" | "phrase", string>
+    Record<"name" | "password" | "confirm" | "passphrase" | "confirmPassphrase" | "phrase", string>
 >
 
 const EMPTY_WALLET_FORM: WalletFormState = {
@@ -80,6 +81,7 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirm: "",
     passphrasePolicy: "none",
     passphrase: "",
+    confirmPassphrase: "",
     words: "twelve",
     phrase: "",
 }
@@ -108,6 +110,9 @@ function validateWalletForm(form: WalletFormState, flow: SetupFlow): WalletFormE
     if (form.passphrasePolicy !== "none" && form.passphrase === "") {
         errors.passphrase = "Enter a passphrase or choose no passphrase."
     }
+    if (form.passphrasePolicy !== "none" && form.confirmPassphrase !== form.passphrase) {
+        errors.confirmPassphrase = "The passphrases do not match."
+    }
 
     if (flow === "restore") {
         const count = phraseWords(form.phrase).length
@@ -135,9 +140,9 @@ const PASSPHRASE_POLICY_LABELS: Record<PassphrasePolicy, string> = {
 }
 
 const PASSPHRASE_HINTS: Record<PassphrasePolicy, string> = {
-    none: "The seed phrase alone restores the wallet.",
-    stored: "Save the passphrase in this wallet. Back it up separately for recovery.",
-    prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds.",
+    none: "The seed phrase alone restores the wallet. A passphrase is an optional addition to it, not your password.",
+    stored: "Save the passphrase in this wallet. Back it up separately for recovery. Without it, the seed phrase opens a different wallet.",
+    prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds. Without it, the seed phrase opens a different wallet.",
 }
 
 interface WalletFieldsProps {
@@ -226,32 +231,40 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 </Field>
             </div>
 
-            <div className="grid grid-cols-2 items-start gap-3">
-                <Field label="Passphrase" hint={PASSPHRASE_HINTS[form.passphrasePolicy]}>
-                    <Select
-                        value={form.passphrasePolicy}
-                        onValueChange={(policy) => {
-                            onChange({
-                                passphrasePolicy: policy,
-                                passphrase: policy === "none" ? "" : form.passphrase,
-                            })
-                        }}
-                    >
-                        <SelectTrigger className="w-full">
-                            {PASSPHRASE_POLICY_LABELS[form.passphrasePolicy]}
-                        </SelectTrigger>
-                        <SelectPopup>
-                            {PASSPHRASE_POLICIES.map((policy) => (
-                                <SelectItem key={policy} value={policy}>
-                                    {PASSPHRASE_POLICY_LABELS[policy]}
-                                </SelectItem>
-                            ))}
-                        </SelectPopup>
-                    </Select>
-                </Field>
+            <Field label="Passphrase" hint={PASSPHRASE_HINTS[form.passphrasePolicy]}>
+                <Select
+                    value={form.passphrasePolicy}
+                    onValueChange={(policy) => {
+                        onChange({
+                            passphrasePolicy: policy,
+                            ...(policy === "none" ? { passphrase: "", confirmPassphrase: "" } : {}),
+                        })
+                    }}
+                >
+                    <SelectTrigger className="w-full">
+                        {PASSPHRASE_POLICY_LABELS[form.passphrasePolicy]}
+                    </SelectTrigger>
+                    <SelectPopup>
+                        {PASSPHRASE_POLICIES.map((policy) => (
+                            <SelectItem key={policy} value={policy}>
+                                {PASSPHRASE_POLICY_LABELS[policy]}
+                            </SelectItem>
+                        ))}
+                    </SelectPopup>
+                </Select>
+            </Field>
 
-                {form.passphrasePolicy === "none" ? null : (
-                    <Field label="Enter passphrase" error={errors.passphrase}>
+            {form.passphrasePolicy === "none" ? null : (
+                <div className="grid grid-cols-2 items-start gap-3">
+                    <Field
+                        label="Enter passphrase"
+                        error={errors.passphrase}
+                        hint={
+                            form.passphrase === form.passphrase.trim()
+                                ? undefined
+                                : "The space at the start or end is part of this passphrase."
+                        }
+                    >
                         <PasswordInput
                             autoComplete="off"
                             value={form.passphrase}
@@ -260,8 +273,17 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                             }}
                         />
                     </Field>
-                )}
-            </div>
+                    <Field label="Confirm passphrase" error={errors.confirmPassphrase}>
+                        <PasswordInput
+                            autoComplete="off"
+                            value={form.confirmPassphrase}
+                            onChange={(e) => {
+                                onChange({ confirmPassphrase: e.target.value })
+                            }}
+                        />
+                    </Field>
+                </div>
+            )}
         </>
     )
 }
