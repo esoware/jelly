@@ -40,6 +40,7 @@ import {
     directionSign,
     hasNotRun,
     isAmountUnknown,
+    isTakenBack,
     outcomeLabel,
     shownAmount,
     shownDirection,
@@ -352,6 +353,11 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
             )}
             {row.detection === "balance_delta" ? (
                 <TxFact label="Detail">Only the balance change was seen.</TxFact>
+            ) : null}
+            {isTakenBack(row) ? (
+                <TxFact label="Detail">
+                    The sender replaced this payment, or it expired before it was confirmed.
+                </TxFact>
             ) : null}
 
             {explorer === null && !canBump && !isCancellable ? null : (

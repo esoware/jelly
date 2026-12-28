@@ -104,13 +104,17 @@ export function outcomeLabel(row: TxEntry): string | null {
             return "Failed"
         }
         case "replaced": {
-            return "Replaced"
+            return isTakenBack(row) ? "Not received" : "Replaced"
         }
         case "success":
         case "unknown": {
             return null
         }
     }
+}
+
+export function isTakenBack(row: TxEntry): boolean {
+    return row.outcome === "replaced" && row.direction === "incoming"
 }
 
 export function hasNotRun(row: TxEntry): boolean {
