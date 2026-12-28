@@ -152,23 +152,44 @@ impl Orphan {
         self.value_nanogram.saturating_sub(self.fee_nanogram)
     }
 
-    fn is_return_of(&self, part: &Await) -> bool {
+    /// What this returns of `part`, if it is one of its returns.
+    fn returned_of(&self, part: &Await) -> Option<Returned> {
+        let is_first = part.returned_by.is_none();
         match (self.back, &part.part) {
-            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. }) => query_id == *sent,
-            (
-                Back::JettonBounce { query_id } | Back::RecipientBounce { query_id },
-                Part::Jetton { query_id: sent, .. },
-            ) => part.returned_by.is_none() && query_id == *sent,
-            (Back::Bounce, Part::Bounce { to, value_nanogram: sent }) => {
-                part.returned_by.is_none() && *to == self.from && *sent >= self.value_nanogram
+            (Back::Excess { query_id }, Part::Jetton { query_id: sent, .. })
+                if query_id == *sent =>
+            {
+                Some(Returned { amount: Amount::ZERO, value_nanogram: 0 })
             }
             (
-                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-                Part::Bounce { .. },
-            )
-            | (Back::Bounce, Part::Jetton { .. }) => false,
+                Back::JettonBounce { query_id } | Back::RecipientBounce { query_id },
+                Part::Jetton { query_id: sent, amount },
+            ) if is_first && query_id == *sent => {
+                Some(Returned { amount: *amount, value_nanogram: 0 })
+            }
+            (Back::Bounce, Part::Bounce { to, value_nanogram })
+                if is_first && *to == self.from && *value_nanogram >= self.value_nanogram =>
+            {
+                Some(Returned {
+                    amount: Amount::from(*value_nanogram),
+                    value_nanogram: *value_nanogram,
+                })
+            }
+            (
+                Back::Excess { .. }
+                | Back::JettonBounce { .. }
+                | Back::RecipientBounce { .. }
+                | Back::Bounce,
+                Part::Jetton { .. } | Part::Bounce { .. },
+            ) => None,
         }
     }
+}
+
+struct Returned {
+    amount: Amount,
+    /// The Gram among it. What doesn't come back of it is a cost.
+    value_nanogram: u64,
 }
 
 impl Sent {
@@ -181,7 +202,7 @@ impl Sent {
         };
         is_within_fee
             && orphan.utime <= self.utime.saturating_add(RETURN_WINDOW_SECONDS)
-            && self.awaits.iter().any(|part| orphan.is_return_of(part))
+            && self.awaits.iter().any(|part| orphan.returned_of(part).is_some())
     }
 
     fn has_absorbed(&self, txid: &str) -> bool {
@@ -191,40 +212,16 @@ impl Sent {
 
     fn absorb(&mut self, orphan: &Orphan) -> Result<(), TonError> {
         let Self { awaits, amount, fee_nanogram, outcome, excesses, .. } = self;
-        let part = awaits
+        let (part, returned) = awaits
             .iter_mut()
-            .filter(|part| orphan.is_return_of(part))
-            .min_by_key(|part| part.returned_by.is_some())
+            .filter_map(|part| orphan.returned_of(part).map(|returned| (part, returned)))
+            .min_by_key(|(part, _)| part.returned_by.is_some())
             .expect("a send absorbs only a return it claims");
-        let refund_nanogram = orphan.refund_nanogram();
+        *amount = amount.saturating_sub(returned.amount);
         let lost_nanogram = orphan.fee_nanogram.saturating_sub(orphan.value_nanogram);
-        match (&part.part, orphan.back) {
-            (Part::Jetton { .. }, Back::Excess { .. }) => {
-                *fee_nanogram =
-                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
-            }
-            (Part::Jetton { amount: returned, .. }, Back::JettonBounce { .. }) => {
-                *amount = amount.saturating_sub(*returned);
-                *fee_nanogram =
-                    add_u64(fee_nanogram.saturating_sub(refund_nanogram), lost_nanogram)?;
-            }
-            (Part::Jetton { amount: returned, .. }, Back::RecipientBounce { .. }) => {
-                *amount = amount.saturating_sub(*returned);
-            }
-            (Part::Bounce { value_nanogram, .. }, Back::Bounce) => {
-                *amount = amount.saturating_sub(Amount::from(*value_nanogram));
-                // The part of the bounced value that didn't come back is a cost.
-                *fee_nanogram = add_u64(
-                    add_u64(*fee_nanogram, *value_nanogram)?.saturating_sub(refund_nanogram),
-                    lost_nanogram,
-                )?;
-            }
-            (Part::Jetton { .. }, Back::Bounce)
-            | (
-                Part::Bounce { .. },
-                Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-            ) => unreachable!("a return claims only a part of its own kind"),
-        }
+        let charged_nanogram = add_u64(*fee_nanogram, returned.value_nanogram)?;
+        *fee_nanogram =
+            add_u64(charged_nanogram.saturating_sub(orphan.refund_nanogram()), lost_nanogram)?;
         if part.returned_by.is_some() {
             excesses.push(orphan.txid.clone());
         } else {
