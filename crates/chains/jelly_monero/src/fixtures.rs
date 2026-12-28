@@ -29,13 +29,16 @@ pub(crate) fn in_flight(txid: [u8; 32], key_images: Vec<[u8; 32]>) -> InFlight {
     }
 }
 
-pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {
-    let recorded = recorded();
+pub(crate) fn recorded_account() -> MoneroAccount {
     let spend: [u8; 32] =
-        hex::decode(&recorded.spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-    let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
+        hex::decode(recorded().spend_key).expect("hex").try_into().expect("a 32-byte spend key");
+    MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend))
+}
+
+pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {
+    let account = recorded_account();
     Scanner::new(account.view_pair().clone())
-        .scan(recorded_block(&recorded))
+        .scan(recorded_block(&recorded()))
         .expect("the block scans")
         .ignore_additional_timelock()
         .into_iter()

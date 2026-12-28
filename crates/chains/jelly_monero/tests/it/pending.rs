@@ -668,3 +668,30 @@ async fn bug_a_send_is_not_given_up_before_the_blocks_it_could_be_in_are_scanned
         in_flight(&harness.adapter)
     );
 }
+
+#[tokio::test]
+async fn a_displaced_sweep_gives_back_only_the_coin_nothing_else_spent() {
+    let harness = Harness::new().await;
+    let (_, sweep) = harness.send(None).await;
+    let spent = harness.own_key_images()[0];
+    assert!(key_images(&sweep).contains(&spent), "the sweep spends both coins");
+    let landed = harness.tip + 1;
+    harness
+        .node
+        .serve(base_chain(harness.height).spending(landed, 1, [0xee; 32], &[spent], 900).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+    assert_eq!(terminal_record(&events, &sweep).outcome, TxOutcome::Failed);
+
+    let one_coin = Amount::from(harness.recorded.output_amount);
+    let held = || {
+        let balance = account_balance(&harness.adapter, 0);
+        (balance.total(), balance.spendable())
+    };
+    assert_eq!(held(), (one_coin, one_coin));
+
+    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
+    subaddresses.register_window(9, 9).await.unwrap();
+    harness.sync().await;
+    assert_eq!(held(), (one_coin, one_coin), "and after reading the chain again");
+}

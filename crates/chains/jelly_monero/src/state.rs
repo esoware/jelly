@@ -851,6 +851,7 @@ fn has_spend(outputs: &[OwnedOutput], txid: [u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::{decode_scan, encode_scan};
     use crate::fixtures::{PUBLIC_SPEND, in_flight, recorded_outputs};
 
     fn state() -> ScanState {
@@ -1026,6 +1027,91 @@ mod tests {
         assert!(!is_unlocked_at(100, 108));
         assert!(is_unlocked_at(100, 109));
         assert!(is_unlocked_at(100, 110));
+    }
+
+    /// The time lock is the varint after the amount.
+    fn time_locked(height: u64, additional: Timelock) -> OwnedOutput {
+        let first = recorded_outputs().swap_remove(0);
+        let mut bytes = Vec::new();
+        first.output().write(&mut bytes).expect("writing to a Vec cannot fail");
+        bytes.splice(152..153, additional.serialize());
+        let output = WalletOutput::read(&mut bytes.as_slice()).expect("the output decodes");
+        assert_eq!(output.additional_timelock(), additional);
+        OwnedOutput::new(output, height, 0, first.key_image(), None)
+    }
+
+    #[test]
+    fn a_time_locked_and_a_mined_output_unlock_when_the_chain_says_so() {
+        const TIP: u64 = 3_000_000;
+        const NOW: u64 = 1_800_000_000;
+        // monerod's `v2_coinbase_tx_7f88a52a.bin`.
+        const MINED: u64 = 3_000_000;
+        let old = TIP - 1_000;
+        let block = |height: u64| Timelock::Block(usize::try_from(height).expect("a height"));
+        for (height, additional, tip, now_secs, is_spendable) in [
+            (old, Timelock::None, TIP, NOW, true),
+            (old, block(TIP), TIP, NOW, true),
+            (old, block(TIP + 1), TIP, NOW, true),
+            (old, block(TIP + 2), TIP, NOW, false),
+            (old, Timelock::Time(NOW - 1), TIP, NOW, true),
+            (old, Timelock::Time(NOW + 3_600), TIP, NOW, false),
+            (old, Timelock::Time(NOW - 1), TIP, 0, false),
+            (old, block(1), old + 8, NOW, false),
+            (old, block(1), old + 9, NOW, true),
+            (MINED, block(MINED + 60), MINED + 58, NOW, false),
+            (MINED, block(MINED + 60), MINED + 59, NOW, true),
+        ] {
+            let mut state = state();
+            let owned = time_locked(height, additional);
+            let amount = Amount::from(owned.amount());
+            state.record_output(owned);
+            let balance = state.account_balance(0, tip, now_secs);
+            let case = format!("{additional:?} at height {height} and tip {tip}");
+            assert_eq!(balance.total(), amount, "{case}");
+            assert_eq!(balance.locked().is_zero(), is_spendable, "{case}");
+            assert_eq!(
+                state.spendable_outputs(0, tip, now_secs).len(),
+                usize::from(is_spendable),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_output_under_a_spent_key_adds_nothing() {
+        let first = || recorded_outputs().swap_remove(0);
+        let amount = first().amount();
+        for (is_twin_first, twin_amount) in
+            [(false, amount * 1_000), (false, amount), (true, amount * 1_000)]
+        {
+            let mut state = state();
+            let twin = twin(&first(), twin_amount);
+            let image = twin.key_image();
+            let (before, after) = if is_twin_first { (twin, first()) } else { (first(), twin) };
+            state.record_output(before);
+            state.mark_spent(&image, [7; 32], 200);
+            assert_eq!(state.record_output(after), Recorded::Burnt);
+
+            let blob = encode_scan(&state).expect("it serializes");
+            let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
+            for state in [&state, &restored] {
+                let balance = state.account_balance(0, 1_000, 0);
+                assert_eq!(balance.total(), Amount::ZERO, "{twin_amount}");
+                assert!(state.spendable_outputs(0, 1_000, 0).is_empty(), "{twin_amount}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_equal_twin_of_an_unspent_output_counts_once() {
+        let mut state = state();
+        let first = recorded_outputs().swap_remove(0);
+        let amount = first.amount();
+        let second = twin(&first, amount);
+        state.record_output(first);
+        assert_eq!(state.record_output(second), Recorded::Burnt);
+        assert_eq!(state.account_balance(0, 1_000, 0).total(), Amount::from(amount));
+        assert_eq!(state.spendable_outputs(0, 1_000, 0).len(), 1);
     }
 
     #[test]

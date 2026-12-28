@@ -219,7 +219,143 @@ async fn reuse(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::RangeInclusive;
+
+    use async_trait::async_trait;
+    use monero_interface::ScannableBlock;
+    use monero_wallet::transaction::Transaction;
+
     use super::*;
+    use crate::broadcast::BroadcastReply;
+    use crate::fee::FeeLadder;
+    use crate::fixtures::recorded_outputs;
+    use crate::node::BlockSource;
+
+    /// Holds one real output and makes up the rest.
+    #[derive(Debug)]
+    struct RingNode {
+        place: u64,
+        real: [Point; 2],
+    }
+
+    #[async_trait]
+    impl MoneroNode for RingNode {
+        async fn tip_height(&self) -> Result<u64, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn blocks(
+            &self,
+            _range: RangeInclusive<u64>,
+        ) -> Result<Vec<ScannableBlock>, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn blocks_from(
+            &self,
+            _source: BlockSource<'_>,
+            _range: RangeInclusive<u64>,
+        ) -> Result<Vec<ScannableBlock>, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn distribution(&self, _height: u64) -> Result<Distribution, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn ring_members(
+            &self,
+            _endpoint: &str,
+            indexes: &[u64],
+        ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
+            let decoy = Point::biased_hash([1; 32]);
+            let member = |&index| if index == self.place { self.real } else { [decoy; 2] };
+            Ok(indexes.iter().map(member).map(Some).collect())
+        }
+
+        async fn broadcast(
+            &self,
+            _endpoint: Option<&str>,
+            _transaction: &Transaction,
+        ) -> Result<BroadcastReply, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        async fn is_known(
+            &self,
+            _endpoint: Option<&str>,
+            _txid: [u8; 32],
+        ) -> Result<bool, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+    }
+
+    /// The decoys of `count` rings, each drawn anew.
+    async fn decoys_drawn(cumulative_outputs: Vec<u64>, count: usize) -> Vec<u64> {
+        let owned = recorded_outputs().swap_remove(0);
+        let output = owned.output().clone();
+        let place = output.index_on_blockchain();
+        let node = RingNode { place, real: [output.key(), output.commitment().commit()] };
+        let height = cumulative_outputs.len() as u64 - 1;
+        let distribution = Distribution::new(cumulative_outputs, height, "https://node.invalid");
+        let mut decoys = Vec::new();
+        for _ in 0..count {
+            let candidate =
+                Candidate { output: output.clone(), key_image: owned.key_image(), ring: None };
+            let mut chosen = BTreeMap::new();
+            select_rings(&node, &distribution, &[candidate], &mut chosen)
+                .await
+                .expect("a ring is drawn");
+            let ring = chosen.remove(&owned.key_image()).expect("the ring is kept");
+            assert_eq!(ring.len(), usize::from(RING_LEN));
+            decoys.extend(ring.into_iter().filter(|&position| position != place));
+        }
+        decoys
+    }
+
+    /// wallet2's `gamma` test wants a median from 1.3 to 1.4 days over 100,000 picks. Over
+    /// 3,000 the median strays from 1.35 by 0.09, so this takes five times that each way.
+    #[tokio::test]
+    async fn decoys_are_as_old_as_wallet2_picks_them() {
+        const BLOCKS: u64 = 300_000;
+        const BLOCKS_A_DAY: u64 = 720;
+        let newest = BLOCKS - 10;
+        let mut ages: Vec<u64> = decoys_drawn((1..=BLOCKS).collect(), 200)
+            .await
+            .into_iter()
+            .map(|position| newest.checked_sub(position).expect("no decoy is still locked"))
+            .collect();
+        ages.sort_unstable();
+        let median = ages[ages.len() / 2];
+        assert!(
+            (BLOCKS_A_DAY * 9 / 10..=BLOCKS_A_DAY * 19 / 10).contains(&median),
+            "a median decoy is {median} blocks old"
+        );
+    }
+
+    #[tokio::test]
+    async fn decoys_come_from_the_block_that_just_unlocked_and_from_none_after_it() {
+        const BLOCKS: u64 = 300_000;
+        const CROWD: u64 = 1_000_000;
+        let height = BLOCKS - 1;
+        let unlocked = height - 9;
+        let cumulative = (0..BLOCKS)
+            .map(|block| {
+                block
+                    + 1
+                    + CROWD * u64::from(block >= unlocked)
+                    + CROWD * u64::from(block > unlocked)
+            })
+            .collect::<Vec<_>>();
+        let (first, past) = (unlocked, unlocked + 1 + CROWD);
+        let decoys = decoys_drawn(cumulative, 100).await;
+        assert!(decoys.iter().all(|&position| position < past), "a decoy is still locked");
+        assert!(decoys.iter().any(|&position| position >= first), "none is as new as it may be");
+    }
 
     #[test]
     fn a_distribution_never_prints_the_url_it_came_from() {

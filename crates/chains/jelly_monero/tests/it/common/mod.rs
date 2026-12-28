@@ -39,8 +39,12 @@ use zeroize::Zeroizing;
 
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
 
-const DISTRIBUTION_BLOCKS: u64 = 8_000;
-const OUTPUTS_PER_BLOCK: u64 = 4;
+/// The recorded block's outputs are the first two on its chain.
+const FIRST_RINGCT_BLOCK: u64 = 5;
+
+/// Keeps the chain under the ten thousand outputs from which a ring's median is judged. The
+/// chain is too young for that.
+const OUTPUTS_PER_BLOCK: u64 = 3;
 
 /// Decoy selection draws output ages with a median of about a day and a half and
 /// rejects any older than the chain, so a shorter chain can't fill a ring.
@@ -63,8 +67,19 @@ pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
     MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
 }
 
+/// Account `a` of `vectors/monero_seed.json`.
+const STRANGER_SPEND: &str = "8d8c8eeca38ac3b46aa293fd519b3860e96b5f873c12a95e3e1cdeda0bac4903";
+const STRANGER_VIEW: &str = "99c57d1f0f997bc8ca98559a0ccc3fada3899756e63d1516dba58b7e468cfc05";
+
 pub(crate) fn stranger() -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&[0x42; 32]))
+    MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(STRANGER_SPEND)))
+}
+
+pub(crate) fn paid_to_stranger(
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    scanned_with(&stranger(), STRANGER_VIEW, block, subaddresses)
 }
 
 pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
@@ -80,13 +95,22 @@ pub(crate) fn owned_in(
     block: ScannableBlock,
     subaddresses: &[SubaddressIndex],
 ) -> Vec<WalletOutput> {
-    let spend = CompressedPoint::from(account(recorded).public_spend())
+    scanned_with(&account(recorded), &recorded.view_key, block, subaddresses)
+}
+
+fn scanned_with(
+    account: &MoneroAccount,
+    view_key: &str,
+    block: ScannableBlock,
+    subaddresses: &[SubaddressIndex],
+) -> Vec<WalletOutput> {
+    let spend = CompressedPoint::from(account.public_spend())
         .decompress()
-        .expect("the fixture's public spend key is a curve point");
+        .expect("a public spend key is a curve point");
     let view = Zeroizing::new(
-        Scalar::read(&mut bytes32(&recorded.view_key).as_slice()).expect("a reduced view key"),
+        Scalar::read(&mut bytes32(view_key).as_slice()).expect("a reduced view key"),
     );
-    let view_pair = ViewPair::new(spend, view).expect("the fixture's keys are a usable view pair");
+    let view_pair = ViewPair::new(spend, view).expect("the keys are a usable view pair");
     let mut scanner = Scanner::new(view_pair);
     for &index in subaddresses {
         scanner.register_subaddress(index);
@@ -203,7 +227,7 @@ impl ChainBuilder {
         self.blocks.push(ScannableBlock {
             block,
             transactions: bodies,
-            output_index_for_first_ringct_output: Some(0),
+            output_index_for_first_ringct_output: Some(first_output_of(height)),
         });
         self
     }
@@ -211,12 +235,20 @@ impl ChainBuilder {
     pub(crate) fn finish(self) -> Vec<ScannableBlock> {
         self.blocks
     }
+
+    pub(crate) fn blocks(&self) -> &[ScannableBlock] {
+        &self.blocks
+    }
+}
+
+const fn first_output_of(height: u64) -> u64 {
+    height.saturating_sub(FIRST_RINGCT_BLOCK) * OUTPUTS_PER_BLOCK
 }
 
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
     blocks: Mutex<BTreeMap<u64, ScannableBlock>>,
-    distribution: Mutex<Vec<u64>>,
+    outputs_through: Mutex<OutputsThrough>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
@@ -239,6 +271,9 @@ pub(crate) struct FakeNode {
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// The outputs on the chain up to and including a block.
+type OutputsThrough = Box<dyn Fn(u64) -> u64 + Send + Sync>;
+
 type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
 
 type BlocksPredicate = Box<dyn Fn(&RangeInclusive<u64>) -> bool + Send + Sync>;
@@ -260,12 +295,10 @@ impl fmt::Debug for FakeNode {
 
 impl FakeNode {
     pub(crate) fn new(tip: u64) -> Self {
-        let distribution =
-            (0..DISTRIBUTION_BLOCKS).map(|index| (index + 1) * OUTPUTS_PER_BLOCK).collect();
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
-            distribution: Mutex::new(distribution),
+            outputs_through: Mutex::new(Box::new(|block| first_output_of(block + 1))),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
@@ -367,8 +400,8 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64) {
-        *self.distribution.lock() = (0..DISTRIBUTION_BLOCKS).map(outputs_through).collect();
+    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
+        *self.outputs_through.lock() = Box::new(outputs_through);
     }
 
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
@@ -448,7 +481,9 @@ impl MoneroNode for FakeNode {
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Distribution::new(self.distribution.lock().clone(), height, ENDPOINT))
+        let outputs_through = self.outputs_through.lock();
+        let cumulative = (FIRST_RINGCT_BLOCK..=height).map(&*outputs_through).collect();
+        Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
 
     async fn ring_members(

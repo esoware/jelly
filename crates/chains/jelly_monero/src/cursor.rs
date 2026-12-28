@@ -71,7 +71,7 @@ const SENDER_BYTES: usize = 40;
 const RING_FIXED_BYTES: usize = 33;
 
 /// Carries every output's key offset, so it's sized up front.
-fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
+pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     let mut size = SCAN_HEADER_BYTES + 4 + state.recent_blocks().count() * BLOCK_REF_BYTES + 4;
     for owned in state.outputs() {
         let mut counted = ByteCount::default();
@@ -224,7 +224,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
     Ok(encoded)
 }
 
-fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
+pub(crate) fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
     let mut reader = Reader::new(blob, ends_early);
     if reader.take(SCAN_MAGIC.len())? != SCAN_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero scan state" });
@@ -516,6 +516,8 @@ const fn ends_early() -> MoneroError {
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, recorded_outputs};
 
@@ -599,6 +601,105 @@ mod tests {
             Err(other) => panic!("{case}: expected a refusal, got {other:?}"),
             Ok(_) => panic!("{case}: expected a refusal, got a decoded blob"),
         }
+    }
+
+    #[derive(Deserialize)]
+    struct ReleasedBlobs {
+        scan: String,
+        sends: String,
+    }
+
+    /// The library calls `WalletOutput::write` no format of the Monero protocol, so an upgrade
+    /// could change it.
+    #[test]
+    fn the_blobs_release_0_5_0_wrote_hold_what_it_put_in_them() {
+        let released: ReleasedBlobs =
+            serde_json::from_str(include_str!("../tests/fixtures/released_blobs.json"))
+                .expect("the fixture parses");
+        let scan = hex::decode(released.scan).expect("hex");
+        let state = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
+        assert_eq!(
+            (state.restore_height(), state.next_height(), state.tip_height()),
+            (2, 301, 300)
+        );
+        assert_eq!((state.lookahead(), state.settled_through()), ((10, 200), 4));
+        assert_eq!(
+            state.recent_blocks().copied().collect::<Vec<_>>(),
+            [(299, 0xa1), (300, 0xa2)].map(|(height, byte)| BlockRef { height, hash: [byte; 32] })
+        );
+        let held: Vec<_> = state
+            .outputs()
+            .iter()
+            .map(|owned| {
+                let output = owned.output();
+                (
+                    owned.amount(),
+                    owned.height(),
+                    output.index_on_blockchain(),
+                    hex::encode(<[u8; 32]>::from(output.key_offset())),
+                    hex::encode(owned.key_image()),
+                    owned.reported_to(),
+                    owned.spend(),
+                )
+            })
+            .collect();
+        let spend = Spend { txid: [0xbb; 32], height: 200, is_orphaned: false };
+        let kept = "fe51a1dcc83e81db686160e0abbb5b28677c8457acc9cab72ecced97d6386a38";
+        assert_eq!(
+            held,
+            [
+                (
+                    10_000,
+                    5,
+                    0,
+                    "f1d21a76ea0bb228fbc5f0dece0597a8ffb59de7a04b29f70b7c0310446ea905".to_owned(),
+                    "da3ba1e62f49409f85b6edef45443ba46ae860d8a93ed698f8edddef25dcfa0d".to_owned(),
+                    Some(7),
+                    Some(spend),
+                ),
+                (
+                    10_000,
+                    5,
+                    1,
+                    "c5189738c1cb40e68d464f1a1848a85f6ab2c09652a31849213dc0fefd212806".to_owned(),
+                    kept.to_owned(),
+                    Some(7),
+                    None,
+                ),
+            ]
+        );
+
+        let sends = hex::decode(released.sends).expect("hex");
+        let sends = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
+        let image = <[u8; 32]>::try_from(hex::decode(kept).expect("hex")).expect("a key image");
+        let in_flight: Vec<_> = sends.in_flight().cloned().collect();
+        assert_eq!(
+            in_flight,
+            [InFlight {
+                txid: [0xcd; 32],
+                key_images: vec![image],
+                raw: vec![9; 64],
+                sent_at_height: 290,
+                amount_piconero: 12_345,
+                recipient: "4AAA".to_owned(),
+                subaddress: Subaddress::new(0, 2),
+                endpoint: "https://user:secret@node.invalid:18081".to_owned(),
+            }]
+        );
+        assert_eq!(
+            sends.terminal(),
+            [TerminalSend {
+                txid: [0xc2; 32],
+                subaddress: Subaddress::new(0, 4),
+                amount_piconero: 600,
+                recipient: "4BBB".to_owned(),
+                checkpoint: 6,
+                is_failed: true,
+            }]
+        );
+        assert_eq!(sends.sent_from(&[0xc1; 32]), Some(Subaddress::new(0, 3)));
+        let ring: Vec<u64> = (0..16).map(|member| member * 1_000 + 7).collect();
+        assert_eq!(*sends.rings(), BTreeMap::from([(image, ring)]));
     }
 
     #[test]

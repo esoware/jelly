@@ -2,7 +2,7 @@ use jelly_core::{
     AddressError, ChainId, KeyError, KeyKind, KeyMaterial,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{PathTemplate, wif_encode};
+use jelly_keypair::{PathTemplate, Seed, wif_encode};
 use jelly_monero::{ENTRY, MoneroKeys, SPEC};
 use zeroize::Zeroizing;
 
@@ -11,12 +11,39 @@ use crate::common::hd_account;
 const CHAIN: ChainId = ChainId::Monero;
 const MONERO: &str = "44cWztNFdAqNnycvZbUoj44vsbAEmKnx9aNgkjHdjtMsBrSeKiY8J4s2raH7EMawA2Fwo9utaRTV7Aw8EcTMNMxhH4YtKdH";
 
+/// monero's `tests/functional_tests/integrated_address.py`.
+const INTEGRATED: &str = "4CMe2PUhs4J4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfSbLRB61BQVATzerHGj";
+
 #[test]
 fn the_default_path_puts_the_index_in_the_account() {
     assert_eq!(
         PathTemplate::parse(SPEC.default_path).path_at(1).unwrap().to_string(),
         "44'/128'/1'"
     );
+}
+
+/// From trezor-firmware's `tests/device_tests/monero/test_getaddress.py`.
+///
+/// The seed is that of the phrase it loads, `alcohol woman abuse ... aisle`.
+#[test]
+fn the_seed_phrase_opens_the_accounts_a_trezor_opens() {
+    const SEED: &str = "1ebf38d0b1fc10ac12059141276c1b8b7a410ba43d04bbe9f3a371d884a304400b6a39fda34e5b282a3717663fb337954df3dadf802a4cba3d008d5e2988f70a";
+    let seed: [u8; Seed::LEN] = hex::decode(SEED).unwrap().try_into().unwrap();
+    let seed = Seed::from_boxed(Box::new(seed));
+    for (index, address) in [
+        "4Ahp23WfMrMFK3wYL2hLWQFGt87ZTeRkufS6JoQZu6MEFDokAQeGWmu9MA3GFq1yVLSJQbKJqVAn9F9DLYGpRzRAEXqAXKM",
+        "44iAazhoAkv5a5RqLNVyh82a1n3ceNggmN4Ho7bUBJ14WkEVR8uFTe9f7v5rNnJ2kEbVXxfXiRzsD5Jtc6NvBi4D6WNHPie",
+        "47ejhmbZ4wHUhXaqA4b7PN667oPMkokf4ZkNdWrMSPy9TNaLVr7vLqVUQHh2MnmaAEiyrvLsX8xUf99q3j1iAeMV8YvSFcH",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = PathTemplate::parse(SPEC.default_path)
+            .path_at(u32::try_from(index).unwrap())
+            .unwrap();
+        let account = seed.key_material_at(SPEC.key_kind, &path).unwrap();
+        assert_eq!(ENTRY.address(&account, None).unwrap(), address, "account {index}");
+    }
 }
 
 /// The scanner watches only the wallet's own account, so recognizing a pasted key would
@@ -80,12 +107,52 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
         format!("monero:{MONERO}?tx_payment_id=0123456789abcdef"),
         format!("monero:{MONERO}?tx_amount=1&tx_payment_id=0123456789abcdef"),
         format!("monero:{MONERO}?tx_payment%5Fid=0123456789abcdef"),
+        format!("monero:{MONERO}?tx_payment_id="),
+        format!("monero:{MONERO}?tx_payment_id={}", "0".repeat(64)),
+        format!("monero:{INTEGRATED}?tx_payment_id=1234567890123456"),
         String::from("monero:?tx_amount=1"),
+        String::from("monero:"),
     ] {
         assert_eq!(ENTRY.validate_address(&value), Err(unsupported), "{value}");
     }
-    for value in ["", "   ", "not an address", &format!("bitcoin:{MONERO}")] {
+    for value in [
+        "",
+        "   ",
+        "not an address",
+        &format!("bitcoin:{MONERO}"),
+        "monero:44444",
+        "monero:tx_amount=10",
+        &format!("monero:{MONERO}&"),
+        &format!("monero:{MONERO}&amount=1"),
+        &format!("monero:{MONERO}&tx_amount=10"),
+    ] {
         ENTRY.validate_address(value).unwrap_err();
+    }
+}
+
+/// Addresses from monero's `tests/functional_tests/validate_address.py`.
+#[test]
+fn an_address_of_another_network_and_a_mistyped_one_are_refused_by_name() {
+    for value in [
+        "9ujeXrjzf7bfeK3KZdCqnYaMwZVFuXemPU8Ubw335rj2FN1CdMiWNyFV3ksEfMFvRp9L9qum5UxkP5rN9aLcPxbH1au4WAB",
+        "53teqCAESLxeJ1REzGMAat1ZeHvuajvDiXqboEocPaDRRmqWoVPzy46GLo866qRFjbNhfkNckyhST3WEvBviDwpUDd7DSzB",
+        "BdKg9udkvckC5T58a8Nmtb6BNsgRAxs7uA2D49sWNNX5HPW5Us6Wxu8QMXrnSx3xPBQQ2iu9kwEcRGAoiz6EPmcZKbF62GS",
+        "7A1Hr63MfgUa8pkWxueD5xBqhQczkusYiCMYMnJGcGmuQxa7aDBxN1G7iCuLCNB3VPeb2TW7U9FdxB27xKkWKfJ8VhUZthF",
+        "5K8mwfjumVseCcQEjNbf59Um6R9NfVUNkHTLhhPCmNvgDLVS88YW5tScnm83rw9mfgYtchtDDTW5jEfMhygi27j1QYphX38hg6m4VMtN29",
+    ] {
+        let wrong_network = Err(AddressError::WrongNetwork { chain: CHAIN });
+        assert_eq!(ENTRY.validate_address(value), wrong_network, "{value}");
+        assert_eq!(ENTRY.validate_address(&format!("monero:{value}")), wrong_network, "{value}");
+    }
+    for value in [
+        "42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWD9",
+        "42ey",
+        "a",
+        "@",
+    ] {
+        let mistyped = Err(AddressError::Checksum { chain: CHAIN });
+        assert_eq!(ENTRY.validate_address(value), mistyped, "{value}");
+        assert_eq!(ENTRY.validate_address(&format!("monero:{value}")), mistyped, "{value}");
     }
 }
 

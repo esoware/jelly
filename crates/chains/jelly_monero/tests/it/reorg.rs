@@ -9,10 +9,11 @@ use jelly_monero::{
     test_util::{account_balance, key_images},
 };
 use monero_interface::ScannableBlock;
+use monero_wallet::WalletOutput;
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, Harness, PRIMARY_ID, balances_announced, base_chain, config,
-    recorded, recorded_block, reopen,
+    owned_in, recorded, recorded_block, reopen, rings_in,
 };
 
 /// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
@@ -318,4 +319,82 @@ async fn bug_a_send_whose_block_was_reorganized_away_still_holds_its_coins() {
         "expected the next payment to leave the coin of a send that is back in the mempool, but \
          both spend it, so the network keeps only one of them"
     );
+}
+
+#[tokio::test]
+async fn a_reorganization_of_eighteen_blocks_is_followed_without_a_rescan() {
+    let shipped = MoneroConfig::default().reorg_overlap_blocks;
+    let harness = Harness::with(MoneroConfig { reorg_overlap_blocks: shipped, ..config() }).await;
+    let held = account_balance(&harness.adapter, 0).total();
+
+    // Mainnet replaced 18 blocks at height 3499659 in September 2025.
+    let (blocks, tip) = diverging(harness.height, CHAIN_BLOCKS - 18, 1, 9);
+    harness.node.serve(blocks);
+    harness.node.set_tip(tip);
+    let before = harness.node.blocks_served();
+    let (progress, events) = harness.sync().await;
+    assert_eq!(progress.synced_height, Some(tip));
+    assert!(events.iter().all(|event| !matches!(event, WalletEvent::TxDropped(_))), "{events:?}");
+    assert_eq!(account_balance(&harness.adapter, 0).total(), held);
+    let read = harness.node.blocks_served() - before;
+    assert!(read < 500, "following 18 replaced blocks read {read} blocks");
+}
+
+#[tokio::test]
+async fn a_transaction_mined_again_in_another_block_moves_with_it() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let paid = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let first = harness.tip + 1;
+    // Ten blocks on top unlock what it paid.
+    let chain = |landed: u64, salt: u8| {
+        base_chain(harness.height)
+            .run(first, landed - first, salt)
+            .landed(landed, salt, &paid)
+            .run(landed + 1, 10, salt)
+            .finish()
+    };
+    let register = |blocks: &[ScannableBlock], landed: u64| {
+        let block = blocks.iter().find(|block| block.block.number() as u64 == landed).unwrap();
+        let outputs = owned_in(&harness.recorded, block.clone(), &[]);
+        for output in &outputs {
+            harness.node.register_real(output);
+        }
+        outputs.iter().map(WalletOutput::index_on_blockchain).collect::<Vec<_>>()
+    };
+
+    let blocks = chain(first, 1);
+    let old_places = register(&blocks, first);
+    harness.node.serve(blocks);
+    harness.node.set_tip(first + 10);
+    harness.sync().await;
+    let held = account_balance(&harness.adapter, 0);
+    let sweep = async || {
+        harness.clock.advance(Duration::from_secs(601));
+        let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
+        rings_in(&harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap())
+    };
+    let before = sweep().await;
+    let holds = |rings: &[Vec<u64>], place: u64| rings.iter().any(|ring| ring.contains(&place));
+    assert!(old_places.iter().any(|&place| holds(&before, place)), "a coin of {first} is spent");
+
+    let second = first + 1;
+    let blocks = chain(second, 9);
+    let new_places = register(&blocks, second);
+    assert_ne!(old_places, new_places);
+    harness.node.serve(blocks);
+    harness.node.set_tip(second + 10);
+    let (_, events) = harness.sync().await;
+    let heights: Vec<_> = records(&events)
+        .into_iter()
+        .filter(|record| record.txid == paid.txid)
+        .map(|record| record.height)
+        .collect();
+    assert_eq!(heights, [Some(second)], "history names the new block once");
+    let moved = account_balance(&harness.adapter, 0);
+    assert_eq!((moved.total(), moved.spendable()), (held.total(), held.spendable()));
+
+    let after = sweep().await;
+    assert_eq!(after.len(), before.len());
+    assert!(new_places.iter().any(|&place| holds(&after, place)), "the ring holds the new place");
 }

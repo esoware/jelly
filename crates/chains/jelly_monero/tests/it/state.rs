@@ -1,10 +1,17 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{Amount, ChainAdapter as _, Clock as _, CursorBytes, test_util::FakeEventSink};
+use jelly_core::{
+    Amount, ChainAdapter as _, Clock as _, CursorBytes, SendAmount, TxDirection, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
+};
 use jelly_monero::{MoneroConfig, test_util::account_balance};
+use monero_address::SubaddressIndex;
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, Harness, config, recorded_block, reopen, replace_scan, stored_scan,
+    CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, base_chain, config, fixture_adapter,
+    owned_in, payment, recorded_block, reopen, replace_scan, stored_scan, stranger, watched,
 };
 
 #[tokio::test]
@@ -136,4 +143,73 @@ async fn bug_a_coin_spent_in_blocks_a_raised_birthday_skips_is_not_counted() {
         "expected the coin spent in block {spent} not to count, since the wallet never read that \
          block, but it holds {total:?} of coins worth {one_output:?} each"
     );
+}
+
+type History =
+    BTreeMap<(String, i64), (TxDirection, Amount, Option<Amount>, Option<u64>, Option<i64>)>;
+
+/// The store keeps one row per address and transaction, with the last record's values.
+fn history(events: &[WalletEvent]) -> History {
+    records(events)
+        .into_iter()
+        .map(|record| {
+            let row =
+                (record.direction, record.amount, record.fee, record.height, record.timestamp);
+            ((record.txid.value().to_owned(), record.address_id), row)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rescan_and_a_fresh_restore_report_the_history_the_wallet_saw() {
+    const SUBADDRESS_ID: i64 = 8;
+    let harness = Harness::unsynced(config()).await;
+    let subaddress = harness.account.address(0, 1);
+    let watches =
+        [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(SUBADDRESS_ID, 0, 1, &subaddress)];
+    harness.adapter.set_watch_set(&watches).await.unwrap();
+    let (_, mut events) = harness.sync().await;
+
+    let to_stranger = payment(&stranger().address(0, 0), 1_000);
+    let mut sweep = payment(&subaddress, 0);
+    sweep.amount = SendAmount::Max;
+    let mut chain = base_chain(harness.height);
+    let mut height = harness.tip;
+    for request in [to_stranger, sweep] {
+        harness.clock.advance(Duration::from_secs(601));
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+        harness.adapter.broadcast(&signed).await.unwrap();
+        height += 1;
+        chain = chain.landed(height, 1, &signed);
+        let mined = chain.blocks().last().expect("the block just mined").clone();
+        let index = SubaddressIndex::new(0, 1).expect("a subaddress");
+        for output in owned_in(&harness.recorded, mined, &[index]) {
+            harness.node.register_real(&output);
+        }
+        chain = chain.run(height + 1, 10, 1);
+        height += 10;
+        harness.node.serve(chain.blocks().to_vec());
+        harness.node.set_tip(height);
+        events.extend(harness.sync().await.1);
+    }
+    let live = history(&events);
+    assert_eq!(live.len(), 4, "a receipt, a send, and both ends of a sweep: {live:?}");
+
+    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
+    subaddresses.register_window(9, 9).await.unwrap();
+    let (_, rescanned) = harness.sync().await;
+    assert_eq!(history(&rescanned), live, "after a rescan");
+
+    let restored = fixture_adapter(
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&harness.clock),
+        config(),
+    )
+    .await;
+    restored.set_watch_set(&watches).await.unwrap();
+    let events = FakeEventSink::new();
+    restored.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+    assert_eq!(history(&events.drain()), live, "after a restore from the seed");
 }

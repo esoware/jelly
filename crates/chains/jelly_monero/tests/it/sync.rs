@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_event_count,
     balances_announced, base_chain, config, fixture_adapter, payment, recorded, recorded_block,
-    recorded_height, stored_scan, watched,
+    recorded_height, stored_scan, unowned_point, watched,
 };
 
 #[tokio::test]
@@ -484,4 +484,36 @@ async fn bug_blocks_too_heavy_for_one_request_are_asked_for_in_smaller_ones() {
          passes asked for the same hundred and the scan never moved",
         harness.node.block_calls()
     );
+}
+
+#[tokio::test]
+async fn a_broken_or_repeated_field_in_extra_neither_loses_nor_doubles_a_payment() {
+    const KEY_TAG: u8 = 1;
+    const UNKNOWN_TAG: u8 = 0x77;
+    let recorded = recorded();
+    let total = Amount::from(recorded.output_amount * 2);
+    let extra = recorded_block(&recorded).transactions[0].prefix().extra.clone();
+    let (own_key, rest) = extra.split_at(33);
+    assert_eq!(own_key[0], KEY_TAG, "the recorded extra starts with its transaction key");
+    let mut wrong_key = vec![KEY_TAG];
+    wrong_key.extend_from_slice(&unowned_point(0xcc, 1).compress().to_bytes());
+    for (case, extra) in [
+        ("an unknown tag after the key", [own_key, &[UNKNOWN_TAG, 0xff, 0xff, 0xff]].concat()),
+        ("the same key twice", [own_key, own_key, rest].concat()),
+        ("a wrong key before the right one", [&wrong_key, own_key, rest].concat()),
+    ] {
+        let harness = Harness::unsynced(config()).await;
+        let mut block = recorded_block(&recorded);
+        block.transactions[0].prefix_mut().extra = extra;
+        harness.node.serve(
+            ChainBuilder::default()
+                .recorded(block)
+                .run(harness.height + 1, CHAIN_BLOCKS, 1)
+                .finish(),
+        );
+        let (_, events) = harness.sync().await;
+        assert_eq!(account_balance(&harness.adapter, 0).total(), total, "{case}");
+        let amounts: Vec<Amount> = records(&events).iter().map(|record| record.amount).collect();
+        assert_eq!(amounts, [total], "{case}");
+    }
 }

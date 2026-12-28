@@ -473,11 +473,13 @@ fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {
 #[cfg(test)]
 mod tests {
     use monero_wallet::block::{Block, BlockHeader};
+    use monero_wallet::ringct::{RctProofs, RctPrunable};
     use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
 
     use super::*;
-    use crate::fixtures::account;
+    use crate::fixtures::{account, recorded_account};
     use crate::params::MAX_HARDFORK_VERSION;
+    use crate::test_util::{recorded, recorded_block};
 
     #[test]
     fn progress_reports_the_synced_height_no_higher_than_the_tip() {
@@ -538,5 +540,32 @@ mod tests {
             matches!(refused, Err(MoneroError::ProtocolTooNew { version, height: 1 }) if version == next),
             "the next one is refused by name"
         );
+    }
+
+    /// wallet2 once believed the `RingCT` data of a miner transaction, which let a miner fake a
+    /// deposit of any size.
+    #[test]
+    fn a_miner_transaction_pays_what_it_shows_in_the_clear() {
+        let recorded = recorded();
+        let mut block = recorded_block(&recorded);
+        let paying = block.transactions.remove(0);
+        let Transaction::V2 { mut prefix, proofs: Some(proofs) } = paying else {
+            panic!("the recorded transaction is a RingCT one");
+        };
+        for output in &mut prefix.outputs {
+            output.amount = Some(1);
+        }
+        prefix.inputs = vec![Input::Gen(block.block.number())];
+        let prunable = RctPrunable::MlsagBorromean { mlsags: Vec::new(), borromean: Vec::new() };
+        let miner =
+            Transaction::V2 { prefix, proofs: Some(RctProofs { base: proofs.base, prunable }) };
+        block.block = Block::new(block.block.header, miner, Vec::new()).expect("a block");
+
+        let account = recorded_account();
+        let (_, scanned) = scan_blocks(scanner_for(&account, (1, 1)), &account, vec![block])
+            .expect("the block scans");
+        let amounts: Vec<u64> = scanned[0].outputs.iter().map(OwnedOutput::amount).collect();
+        assert!(recorded.output_amount > 1, "the RingCT data holds more");
+        assert_eq!(amounts, [1, 1]);
     }
 }

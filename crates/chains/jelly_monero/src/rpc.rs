@@ -206,6 +206,25 @@ mod tests {
         );
     }
 
+    /// The four tiers of each case in monero's `wallet_fee_cases_from_pdf`, in
+    /// `tests/unit_tests/scaling_2021.cpp`.
+    #[test]
+    fn the_fee_tiers_of_the_2021_scaling_paper_are_taken() {
+        for fees in [
+            [20_000, 80_000, 320_000, 4_000_000],
+            [20_000, 80_000, 320_000, 1_300_000],
+            [890, 3_600, 68_000, 850_000],
+            [800, 3_200, 64_000, 800_000],
+            [800, 3_200, 64_000, 260_000],
+        ] {
+            let body = json!({"status": "OK", "fees": fees, "quantization_mask": 10_000});
+            let ladder = estimate(&body.to_string()).ladder(&endpoint()).expect("a ladder");
+            assert_eq!(ladder.rates().map(|rate| rate.per_weight())[..], fees[..3]);
+        }
+        let rate = FeeRate::new(890, 10_000).expect("a rate");
+        assert_eq!(estimate_fee(rate, 1).base_units(), 1_370_000);
+    }
+
     #[test]
     fn the_pool_weight_is_read_off_the_pool_statistics() {
         let answer: PoolStatsAnswer = serde_json::from_str(

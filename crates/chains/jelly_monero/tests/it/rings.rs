@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
 use std::future::ready;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainAdapter as _, Clock as _, SignedTx, test_util::FakeEventSink};
+use jelly_core::{
+    ChainAdapter as _, Clock as _, FeeLevel, FeeSelection, SignedTx, test_util::FakeEventSink,
+};
 use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
 
@@ -153,4 +156,22 @@ async fn bug_failed_requests_never_narrow_a_recheck_to_the_block_of_the_coin() {
         rechecks.iter().all(|&count| count == config().batch_blocks),
         "after ten failed requests the node was asked for {rechecks:?} blocks around the coin"
     );
+}
+
+#[tokio::test]
+async fn a_rebuild_with_one_more_input_keeps_the_ring_of_the_first() {
+    let harness = Harness::new().await;
+    let mut offered = Vec::new();
+    // At the slow rate one coin of 10,000 covers 1,000 and its fee.
+    for (amount, inputs) in [(1_000, 1), (12_000, 2), (12_500, 2)] {
+        let mut request = harness.request(Some(amount));
+        request.fee = FeeSelection::Level { level: FeeLevel::Slow };
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+        let rings: BTreeSet<Vec<u64>> = rings_in(&signed).into_iter().collect();
+        assert_eq!(rings.len(), inputs, "for {amount}");
+        offered.push(rings);
+    }
+    assert!(offered[1].is_superset(&offered[0]), "the first coin keeps its ring: {offered:?}");
+    assert_eq!(offered[2], offered[1], "both rings are kept from then on");
 }

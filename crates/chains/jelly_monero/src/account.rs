@@ -114,8 +114,13 @@ mod tests {
     use crate::fixtures::{SPEND_KEY, account};
 
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct AddressVectors {
+        accounts: Vec<Published>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Published {
         spend_key: String,
         primary: String,
         rows: Vec<Row>,
@@ -133,17 +138,21 @@ mod tests {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        let spend: [u8; 32] =
-            hex::decode(&vectors.spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-        let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
-        let primary = account.view_pair().legacy_address(Network::Mainnet).to_string();
-        assert_eq!(primary, vectors.primary);
-        assert_eq!(account.address(0, 0), primary);
-        for row in &vectors.rows {
-            let index = SubaddressIndex::new(row.major, row.minor).expect("a subaddress index");
-            let scanned = account.view_pair().subaddress(Network::Mainnet, index).to_string();
-            assert_eq!(scanned, row.address, "({}, {})", row.major, row.minor);
-            assert_eq!(account.address(row.major, row.minor), scanned);
+        for published in &vectors.accounts {
+            let spend: [u8; 32] = hex::decode(&published.spend_key)
+                .expect("hex")
+                .try_into()
+                .expect("a 32-byte spend key");
+            let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
+            let primary = account.view_pair().legacy_address(Network::Mainnet).to_string();
+            assert_eq!(primary, published.primary);
+            assert_eq!(account.address(0, 0), primary);
+            for row in &published.rows {
+                let index = SubaddressIndex::new(row.major, row.minor).expect("a subaddress index");
+                let scanned = account.view_pair().subaddress(Network::Mainnet, index).to_string();
+                assert_eq!(scanned, row.address, "({}, {})", row.major, row.minor);
+                assert_eq!(account.address(row.major, row.minor), scanned);
+            }
         }
     }
 
