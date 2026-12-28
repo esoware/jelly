@@ -101,7 +101,9 @@ pub trait FeeBump: Send + Sync + fmt::Debug {
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError>;
 }
 
-/// Replaces an unconfirmed transaction with one that moves nothing.
+/// Replaces an unconfirmed transaction with one that pays nobody else.
+///
+/// It moves nothing, or everything the original spends back to the wallet.
 ///
 /// The rules of [`FeeBump`] apply.
 #[async_trait]
