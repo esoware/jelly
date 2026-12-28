@@ -52,6 +52,10 @@ export function hasCode(error: unknown, code: IpcErrorCode): boolean {
     return error instanceof IpcError && error.code === code
 }
 
+export function hasLostVault(error: unknown): boolean {
+    return hasCode(error, "vault_missing") || hasCode(error, "vault_unreadable")
+}
+
 type IpcResult<T> = { status: "ok"; data: T } | { status: "error"; error: unknown }
 
 const sessionLostListeners = new Set<() => void>()
@@ -127,6 +131,7 @@ export const ipc = {
     exportSeedPassphrase: unwrapped(commands.exportSeedPassphrase),
     exportSeedEntropyHex: unwrapped(commands.exportSeedEntropyHex),
     exportAccountSeed: unwrapped(commands.exportAccountSeed),
+    exportAccountViewKey: unwrapped(commands.exportAccountViewKey),
     exportPrivateKey: unwrapped(commands.exportPrivateKey),
     setSecretScreen: unwrapped(commands.setSecretScreen),
     quoteFees: unwrapped(commands.quoteFees),
@@ -151,12 +156,14 @@ export const ipc = {
     setChainEnabled: unwrapped(commands.setChainEnabled),
     setPollInterval: unwrapped(commands.setPollInterval),
     setRestoreHeight: unwrapped(commands.setRestoreHeight),
+    setRestoreDate: unwrapped(commands.setRestoreDate),
     listEndpoints: unwrapped(commands.listEndpoints),
     addEndpoint: unwrapped(commands.addEndpoint),
     deleteEndpointOverride: unwrapped(commands.deleteEndpointOverride),
     setEndpointEnabled: unwrapped(commands.setEndpointEnabled),
     setEndpointPinned: unwrapped(commands.setEndpointPinned),
     probeEndpoint: unwrapped(commands.probeEndpoint),
+    trustEndpointKey: unwrapped(commands.trustEndpointKey),
     getSettings: unwrapped(commands.getSettings),
     setEtherscanApiKey: unwrapped(commands.setEtherscanApiKey),
     setTrongridApiKey: unwrapped(commands.setTrongridApiKey),
@@ -174,6 +181,7 @@ export const ipc = {
     openDownloadPage: unwrapped(commands.openDownloadPage),
     getStartupStatus: unwrapped(commands.getStartupStatus),
     repairProxy: unwrapped(commands.repairProxy),
+    getSystemRoute: unwrapped(commands.getSystemRoute),
     getWindowBackdrop: unwrapped(commands.getWindowBackdrop),
     getWindowControls: unwrapped(commands.getWindowControls),
     listChainMetadata: unwrapped(commands.listChainMetadata),

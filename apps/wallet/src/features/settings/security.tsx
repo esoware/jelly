@@ -200,11 +200,14 @@ function AutoLockForm() {
 }
 
 interface SecretExport {
-    id: "phrase" | "passphrase" | "entropy" | "monero"
+    id: "phrase" | "passphrase" | "entropy" | "monero" | "monero-view-key"
     label: string
     icon: IconName
     title: string
+    description?: string | undefined
     warning: string
+    warningHeading?: string | undefined
+    moneroNote?: string | undefined
     isWordGrid: boolean
     fetchSecret: (password: string) => Promise<string>
 }
@@ -247,8 +250,23 @@ const EXPORTS: readonly SecretExport[] = [
         title: "Export Monero seed",
         warning:
             "These 25 words restore your Monero account and all its subaddresses in the official wallet or Feather. Anyone with them can spend your Monero.",
+        moneroNote: "Enter this height with the words, or the other wallet scans the whole chain.",
         isWordGrid: true,
         fetchSecret: (password) => ipc.exportAccountSeed("monero", password),
+    },
+    {
+        id: "monero-view-key",
+        label: "Monero view key...",
+        icon: "reveal",
+        title: "Export Monero view key",
+        description: "Give this only to someone who may see your whole Monero history.",
+        warningHeading: "This shows all your Monero payments",
+        warning:
+            "Whoever has this key sees every past and future payment to your Monero account, on every subaddress. It cannot spend. A balance built from it ignores what you spend, so it reads too high after your first payment.",
+        moneroNote:
+            "A view-only wallet also needs your address at subaddress 0/0. Enter this height, or it scans the whole chain.",
+        isWordGrid: false,
+        fetchSecret: (password) => ipc.exportAccountViewKey("monero", password),
     },
 ]
 
@@ -256,15 +274,14 @@ const FIRST_MONERO_HEIGHT = 1_600_000
 
 interface MoneroRestoreHeightProps {
     height: number
+    note: string
 }
 
-function MoneroRestoreHeight({ height }: MoneroRestoreHeightProps) {
+function MoneroRestoreHeight({ height, note }: MoneroRestoreHeightProps) {
     return (
         <>
             <DetailList items={[{ label: "Restore height", value: String(height) }]} />
-            <p className="text-caption text-fg-muted">
-                Enter this height with the words, or the other wallet scans the whole chain.
-            </p>
+            <p className="text-caption text-fg-muted">{note}</p>
         </>
     )
 }
@@ -282,7 +299,8 @@ function ExportSecrets() {
             <SectionHeader level="subsection" title="Export secrets" />
 
             <Callout tone="danger" heading="Keep your keys private">
-                Anyone with an export can spend your funds.
+                Anyone with an export can spend your funds. Only the Monero view key cannot spend,
+                but it shows every payment to your Monero account.
             </Callout>
 
             <div className="flex flex-wrap gap-2">
@@ -306,18 +324,50 @@ function ExportSecrets() {
                     key={exportDialog.key}
                     {...exportDialog.props}
                     title={exportDialog.payload.title}
+                    description={exportDialog.payload.description}
                     warning={exportDialog.payload.warning}
+                    warningHeading={exportDialog.payload.warningHeading}
                     isWordGrid={exportDialog.payload.isWordGrid}
                     details={
-                        exportDialog.payload.id === "monero" ? (
+                        exportDialog.payload.moneroNote === undefined ? null : (
                             <MoneroRestoreHeight
+                                note={exportDialog.payload.moneroNote}
                                 height={wallet?.restoreHeights.monero ?? FIRST_MONERO_HEIGHT}
                             />
-                        ) : null
+                        )
                     }
                     fetchSecret={exportDialog.payload.fetchSecret}
                 />
             )}
+        </div>
+    )
+}
+
+function SaveContacts() {
+    const save = useIpcMutation<string>({
+        mutationFn: ipc.saveContactsFile,
+        errorTitle: "Could not save the file",
+        successToast: (name) => `Saved ${name}`,
+    })
+
+    return (
+        <div className="space-y-3 pt-3">
+            <SectionHeader
+                level="subsection"
+                title="Contacts and labels"
+                description="Save this wallet's contacts and address labels to a file. It holds no keys, and Jelly cannot read it back in."
+            />
+            <Button
+                variant="secondary"
+                size="sm"
+                isLoading={save.isPending}
+                onClick={() => {
+                    save.mutate()
+                }}
+            >
+                <Icon name="contacts" />
+                Save to a file
+            </Button>
         </div>
     )
 }
@@ -334,7 +384,12 @@ export function SecurityView() {
             <div className="space-y-3">
                 <ChangePasswordForm />
                 <AutoLockForm />
+                <Callout heading="Copied files are not a backup">
+                    A copy of Jelly&apos;s files does not open on another computer. Export the seed
+                    phrase and each standalone key instead.
+                </Callout>
                 <ExportSecrets />
+                <SaveContacts />
             </div>
         </>
     )

@@ -21,6 +21,7 @@ import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
     currentPrices,
+    judgePrices,
     recordStartupStatus,
     resetPrices,
     setPriceHistory,
@@ -38,6 +39,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(moneyQueries.balances()),
         client.query(moneyQueries.totals()),
         client.query(chainQueries.loading()),
+        client.query(chainQueries.stale()),
         ...allChains().map((chain) => client.query(endpointQueries.list(chain))),
     ])
 
@@ -55,6 +57,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
 }
 
 const INVALIDATE_DEBOUNCE_MS = 250
+const JUDGE_PRICES_MS = 60_000
 const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.lockState().queryKey),
     hashKey(walletQueries.all().queryKey),
@@ -224,8 +227,13 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         scheduleInvalidation(chainQueries.loading().queryKey)
     })
 
+    subscribe(events.staleChainsChanged, () => {
+        scheduleInvalidation(chainQueries.stale().queryKey)
+    })
+
     subscribe(events.startupChanged, recordStartupStatus)
 
+    setInterval(judgePrices, JUDGE_PRICES_MS)
     subscribe(events.pricesChanged, setPrices)
     subscribe(events.priceHistoryChanged, setPriceHistory)
 

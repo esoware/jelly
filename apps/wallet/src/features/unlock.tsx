@@ -3,11 +3,13 @@ import { Navigate, useNavigate, useSearch } from "@tanstack/react-router"
 import { useState } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
-import { hasCode, ipc } from "@/ipc/client.ts"
+import { hasCode, hasLostVault, ipc } from "@/ipc/client.ts"
+import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
+import { appQueries } from "@/query/app.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries } from "@/query/setting.ts"
-import { walletQueries } from "@/query/wallet.ts"
+import { walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -15,7 +17,9 @@ import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
-import { DeleteWalletDialog } from "@/widgets/dialogs.tsx"
+import { ConnectionDialog } from "@/widgets/connection.tsx"
+import { MonoWithCopy } from "@/widgets/copyable.tsx"
+import { DeleteWalletDialog, ForgetWalletDialog } from "@/widgets/dialogs.tsx"
 import { WalletAvatar, walletBadges } from "@/widgets/logos.tsx"
 import { Splash } from "@/widgets/splash.tsx"
 
@@ -23,6 +27,53 @@ const UNLOCK_FAILURE_TITLE = "Could not unlock the wallet"
 
 const FORGOTTEN_PASSWORD_HINT =
     "Forgot it? Choose Add wallet and restore from your seed phrase. Delete this one once the new one shows your funds."
+
+const RECOVERED_NAME = /^Recovered wallet \d+$/u
+
+interface VaultTrouble {
+    heading: string
+    message: string
+}
+
+const RESTORE_ADVICE =
+    "If not, choose Add wallet and restore from your seed phrase. Standalone keys come back only from an export you made earlier."
+
+const VAULT_TROUBLES = new Map<IpcError["code"], VaultTrouble>([
+    [
+        "vault_missing",
+        {
+            heading: "Key file missing",
+            message: `The file with this wallet's keys is not in Jelly's folder, so no password opens the wallet. If you have a copy of the file, put it back and try again. ${RESTORE_ADVICE}`,
+        },
+    ],
+    [
+        "vault_unreadable",
+        {
+            heading: "Key file damaged",
+            message: `Jelly cannot read the file with this wallet's keys, so no password opens the wallet. Do not delete the file. If you have an older copy of it, keep the damaged one elsewhere, put the copy in its place, and try again. ${RESTORE_ADVICE}`,
+        },
+    ],
+    [
+        "vault_too_new",
+        {
+            heading: "Saved by a newer Jelly",
+            message:
+                "A newer version of Jelly saved this wallet, and this version cannot read it. Its keys are unchanged. Update Jelly to open it.",
+        },
+    ],
+    [
+        "master_key_missing",
+        {
+            heading: "Keychain entry missing",
+            message: `Opening this wallet takes an entry in this computer's keychain, and it is not there. No password can replace it. The wallet's own file is unchanged. If it comes from another computer or user account, open it there. ${RESTORE_ADVICE} Delete this one only once the new one shows your funds.`,
+        },
+    ],
+])
+
+interface ForgetTarget {
+    wallet: WalletRecord
+    isFileDamaged: boolean
+}
 
 interface UnlockWallet {
     walletId: number
@@ -42,12 +93,17 @@ export function UnlockView() {
     const [chosenId, setChosenId] = useState(preselectedId)
     const [password, setPassword] = useState("")
     const [passphrase, setPassphrase] = useState("")
+    const dataDir = useQuery(appQueries.dataDir())
     const deleteDialog = useDialogPayload<WalletRecord>()
+    const forgetDialog = useDialogPayload<ForgetTarget>()
+    const [isConnectionOpen, setIsConnectionOpen] = useState(false)
 
     const unlock = useIpcMutation<null, UnlockWallet>({
         mutationFn: (variables) =>
             ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
         errorTitle: null,
+        invalidates: [walletKeys.root],
+        shouldRefreshOnError: true,
     })
 
     if (wallets.isPending || settings.isPending) {
@@ -88,14 +144,24 @@ export function UnlockView() {
     const isPassphraseRequired = selected.passphrasePolicy === "prompt"
     const isWrongPassword = hasCode(unlock.error, "wrong_password")
     const passwordError = isWrongPassword ? describeFailure(unlock.error) : null
+    const vaultTrouble = unlock.error === null ? undefined : VAULT_TROUBLES.get(unlock.error.code)
     const formError =
-        unlock.error === null || isWrongPassword ? null : describeFailure(unlock.error)
+        unlock.error === null || isWrongPassword || vaultTrouble !== undefined
+            ? null
+            : describeFailure(unlock.error)
     const isBlocked = unlock.isPending || password.length === 0
 
     function clearFailure(): void {
         if (unlock.isError) {
             unlock.reset()
         }
+    }
+
+    function startOver(): void {
+        setChosenId(null)
+        setPassword("")
+        setPassphrase("")
+        unlock.reset()
     }
 
     return (
@@ -144,6 +210,14 @@ export function UnlockView() {
                     </Field>
                 ) : null}
 
+                {RECOVERED_NAME.test(selected.name) ? (
+                    <Callout heading="Recovered wallet">
+                        Jelly found the file with this wallet&apos;s keys, but not the rest of its
+                        entry. It opens with the password it always had. After you unlock it, add
+                        its addresses again on each chain you use, and rename it in Settings.
+                    </Callout>
+                ) : null}
+
                 <Field
                     label="Password"
                     error={passwordError}
@@ -163,7 +237,7 @@ export function UnlockView() {
                 {isPassphraseRequired ? (
                     <Field
                         label="Passphrase"
-                        hint="Enter the passphrase you used to create this wallet."
+                        hint="Enter the passphrase you used to create this wallet. Leave blank if there is none."
                     >
                         <PasswordInput
                             autoComplete="off"
@@ -181,6 +255,41 @@ export function UnlockView() {
                         {formError}
                     </Callout>
                 )}
+
+                {vaultTrouble === undefined ? null : (
+                    <Callout tone="danger" heading={vaultTrouble.heading}>
+                        {vaultTrouble.message}
+                    </Callout>
+                )}
+
+                {hasLostVault(unlock.error) ? (
+                    <>
+                        {dataDir.data === undefined ? null : (
+                            <div className="space-y-1">
+                                <p className="text-caption text-fg-muted">
+                                    {`Jelly's folder, with the key files in "vaults"`}
+                                </p>
+                                <MonoWithCopy
+                                    value={dataDir.data}
+                                    className="text-caption text-fg-faint"
+                                />
+                            </div>
+                        )}
+                        <Button
+                            variant="secondary"
+                            size="sm"
+                            className="w-full"
+                            onClick={() => {
+                                forgetDialog.show({
+                                    wallet: selected,
+                                    isFileDamaged: hasCode(unlock.error, "vault_unreadable"),
+                                })
+                            }}
+                        >
+                            Remove from the list...
+                        </Button>
+                    </>
+                ) : null}
 
                 <Button
                     type="submit"
@@ -214,18 +323,35 @@ export function UnlockView() {
                         Add wallet
                     </Button>
                 </div>
+
+                <div className="flex justify-center">
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                            setIsConnectionOpen(true)
+                        }}
+                    >
+                        <Icon name="settings" />
+                        Network settings
+                    </Button>
+                </div>
             </form>
+            <ConnectionDialog open={isConnectionOpen} onOpenChange={setIsConnectionOpen} />
             {deleteDialog.payload === null ? null : (
                 <DeleteWalletDialog
                     key={deleteDialog.key}
                     {...deleteDialog.props}
                     wallet={deleteDialog.payload}
-                    onDeleted={() => {
-                        setChosenId(null)
-                        setPassword("")
-                        setPassphrase("")
-                        unlock.reset()
-                    }}
+                    onDeleted={startOver}
+                />
+            )}
+            {forgetDialog.payload === null ? null : (
+                <ForgetWalletDialog
+                    key={forgetDialog.key}
+                    {...forgetDialog.props}
+                    {...forgetDialog.payload}
+                    onForgotten={startOver}
                 />
             )}
         </div>

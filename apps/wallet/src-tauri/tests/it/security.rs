@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 
 use crate::common::{manifest_dir, tauri_conf};
 
-const SECRET_COMMANDS: [&str; 6] = [
+const SECRET_COMMANDS: [&str; 7] = [
     "export_seed_phrase",
     "export_seed_passphrase",
     "export_seed_entropy_hex",
     "export_account_seed",
+    "export_account_view_key",
     "export_private_key",
     "set_secret_screen",
 ];

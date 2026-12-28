@@ -55,6 +55,7 @@ jelly_commands! {
         export_seed_passphrase,
         export_seed_entropy_hex,
         export_account_seed,
+        export_account_view_key,
         export_private_key,
         set_secret_screen,
     ],
@@ -85,6 +86,7 @@ jelly_commands! {
         set_chain_enabled,
         set_poll_interval,
         set_restore_height,
+        set_restore_date,
     ],
     endpoint: [
         list_endpoints,
