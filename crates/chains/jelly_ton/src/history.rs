@@ -13,14 +13,18 @@
 
 use std::mem::take;
 
-use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction};
+use jelly_core::{
+    Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction, clean_reference,
+};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
 use crate::address::non_bounceable;
 use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::jetton::{BURN, BURN_NOTIFICATION, Body, INTERNAL_TRANSFER, TRANSFER, read_body};
+use crate::jetton::{
+    BURN, BURN_NOTIFICATION, Body, INTERNAL_TRANSFER, TRANSFER, read_body, read_comment,
+};
 use crate::message::FORWARD_NANOGRAM;
 use crate::tx::{Inbound, Outbound, Tx};
 
@@ -85,6 +89,9 @@ struct Sent {
     amount: Amount,
     fee_nanogram: u64,
     counterparty: Option<String>,
+    /// The comment it carries, empty for none.
+    #[serde(default)]
+    reference: Option<String>,
     awaits: Vec<Await>,
     /// Those past the first of each part. Every contract on a jetton's way can return what it
     /// didn't spend, under one query id.
@@ -241,6 +248,8 @@ struct Movement {
     fee_nanogram: u64,
     /// `None` for a burn, which pays nobody.
     targets: Vec<Option<TonAddress>>,
+    /// One for each target.
+    comments: Vec<Option<String>>,
     awaits: Vec<Await>,
 }
 
@@ -251,6 +260,13 @@ impl Movement {
             _ => None,
         }
     }
+
+    fn comment(&self) -> Option<String> {
+        match self.comments.as_slice() {
+            [comment] => comment.clone(),
+            _ => None,
+        }
+    }
 }
 
 struct Withdrawal {
@@ -258,6 +274,7 @@ struct Withdrawal {
     query_id: u64,
     amount: u128,
     target: Option<TonAddress>,
+    comment: Option<String>,
 }
 
 fn add_u64(left: u64, right: u64) -> Result<u64, TonError> {
@@ -375,7 +392,7 @@ impl Reader<'_> {
         };
         let mut refused_query_id = None;
         match (is_bounced, read_body(body)) {
-            (false, Body::InternalTransfer { amount, from: sender })
+            (false, Body::InternalTransfer { amount, from: sender, comment })
                 if amount > 0 && !tx.phases.is_aborted =>
             {
                 let direction = if sender == *self.owner {
@@ -394,6 +411,9 @@ impl Reader<'_> {
                 // A mint names no sender.
                 if sender != TonAddress::NULL {
                     record = record.counterparty(non_bounceable(&sender));
+                }
+                if let Some(comment) = comment {
+                    record = record.reference(&comment);
                 }
                 reading.records.push(record.build());
             }
@@ -533,6 +553,7 @@ impl Reader<'_> {
                 amount: Amount::from_base_units(movement.amount),
                 fee_nanogram: movement.fee_nanogram,
                 counterparty: target.as_ref().map(non_bounceable),
+                reference: movement.comment(),
                 awaits: if is_failed { Vec::new() } else { movement.awaits },
                 excesses: Vec::new(),
             };
@@ -581,12 +602,15 @@ impl Reader<'_> {
             Some((_, movement)) => {
                 let target = movement.target();
                 let left = u128::from(left_nanogram);
-                let (direction, amount, counterparty) = if movement.amount >= left {
-                    (TxDirection::Outgoing, movement.amount - left, target)
+                let (direction, amount, counterparty, comment) = if movement.amount >= left {
+                    (TxDirection::Outgoing, movement.amount - left, target, movement.comment())
                 } else {
-                    (TxDirection::Incoming, left - movement.amount, Some(relayer))
+                    (TxDirection::Incoming, left - movement.amount, Some(relayer), None)
                 };
-                self.gram(tx, direction, amount, movement.fee_nanogram, counterparty)
+                let mut record =
+                    self.gram(tx, direction, amount, movement.fee_nanogram, counterparty);
+                record.reference = comment.as_deref().map(clean_reference);
+                record
             }
             None if left_nanogram > 0 => {
                 self.gram(tx, TxDirection::Incoming, u128::from(left_nanogram), 0, Some(relayer))
@@ -599,11 +623,11 @@ impl Reader<'_> {
     }
 
     fn withdrawal(&self, message: &Outbound) -> Option<Withdrawal> {
-        let (query_id, amount, target) = match read_body(&message.body) {
-            Body::Transfer { query_id, amount, destination } => {
-                (query_id, amount, Some(destination))
+        let (query_id, amount, target, comment) = match read_body(&message.body) {
+            Body::Transfer { query_id, amount, destination, comment } => {
+                (query_id, amount, Some(destination), comment)
             }
-            Body::Burn { query_id, amount } => (query_id, amount, None),
+            Body::Burn { query_id, amount } => (query_id, amount, None, Some(String::new())),
             Body::InternalTransfer { .. }
             | Body::Notification { .. }
             | Body::Excesses { .. }
@@ -611,14 +635,16 @@ impl Reader<'_> {
             | Body::Other => return None,
         };
         let token = self.token_at(&message.to).filter(|_| amount > 0)?;
-        Some(Withdrawal { token, query_id, amount, target })
+        Some(Withdrawal { token, query_id, amount, target, comment })
     }
 
     fn movements(&self, tx: &Tx) -> Result<Vec<(AssetId, Movement)>, TonError> {
         let mut native = Movement::default();
         let mut jettons: Vec<(Token, Movement)> = Vec::new();
         for message in &tx.outbound {
-            if let Some(Withdrawal { token, query_id, amount, target }) = self.withdrawal(message) {
+            if let Some(Withdrawal { token, query_id, amount, target, comment }) =
+                self.withdrawal(message)
+            {
                 let index =
                     jettons.iter().position(|(known, _)| *known == token).unwrap_or_else(|| {
                         jettons.push((token, Movement::default()));
@@ -631,6 +657,7 @@ impl Reader<'_> {
                     add_u64(message.value_nanogram, message.fee_nanogram)?,
                 )?;
                 movement.targets.push(target);
+                movement.comments.push(comment);
                 movement.awaits.push(Await {
                     part: Part::Jetton { query_id, amount: Amount::from_base_units(amount) },
                     returned_by: None,
@@ -639,6 +666,7 @@ impl Reader<'_> {
                 native.amount += u128::from(message.value_nanogram);
                 native.fee_nanogram = add_u64(native.fee_nanogram, message.fee_nanogram)?;
                 native.targets.push(Some(message.to.clone()));
+                native.comments.push(read_comment(&mut message.body.parser()));
                 if message.is_bounceable {
                     native.awaits.push(Await {
                         part: Part::Bounce {
@@ -676,6 +704,9 @@ impl Reader<'_> {
         .confirmed_near(sent.height, Some(i64::from(sent.utime)), self.tip);
         if let Some(counterparty) = &sent.counterparty {
             record = record.counterparty(counterparty);
+        }
+        if let Some(reference) = &sent.reference {
+            record = record.reference(reference);
         }
         record.build()
     }
@@ -717,16 +748,20 @@ impl Reader<'_> {
             record.outcome = TxOutcome::Failed;
             return Ok(record);
         }
-        let (direction, amount_nanogram, counterparty) = if outgoing_nanogram > incoming_nanogram {
-            let payee = match tx.outbound.as_slice() {
-                [only] => Some(&only.to),
-                _ => None,
-            };
-            (TxDirection::Outgoing, outgoing_nanogram - incoming_nanogram, payee)
-        } else {
-            (TxDirection::Incoming, incoming_nanogram - outgoing_nanogram, payer)
+        let is_outgoing = outgoing_nanogram > incoming_nanogram;
+        let (counterparty, body) = match (is_outgoing, tx.outbound.as_slice(), &tx.inbound) {
+            (true, [only], _) => (Some(&only.to), Some(&only.body)),
+            (true, _, _) => (None, None),
+            (false, _, Inbound::Internal { body, .. }) => (payer, Some(body)),
+            (false, _, Inbound::External | Inbound::None) => (payer, None),
         };
-        Ok(self.gram(tx, direction, u128::from(amount_nanogram), fee_nanogram, counterparty))
+        let direction = if is_outgoing { TxDirection::Outgoing } else { TxDirection::Incoming };
+        let amount_nanogram = u128::from(outgoing_nanogram.abs_diff(incoming_nanogram));
+        let mut record = self.gram(tx, direction, amount_nanogram, fee_nanogram, counterparty);
+        if let Some(comment) = body.and_then(|body| read_comment(&mut body.parser())) {
+            record.reference = Some(clean_reference(&comment));
+        }
+        Ok(record)
     }
 
     fn gram(
@@ -771,6 +806,7 @@ mod tests {
     use super::*;
     use crate::client::Position;
     use crate::fixtures::{address, rows};
+    use crate::message::comment_body;
     use crate::tx::{AccountTx, Phases};
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
@@ -1305,5 +1341,58 @@ mod tests {
         assert_eq!((record.asset, record.direction), (NATIVE, TxDirection::Incoming));
         assert_eq!((record.amount.base_units(), fee(&record)), (30_000_000, 460_336));
         assert_eq!(record.counterparty, Some(non_bounceable(&relayer)));
+    }
+
+    /// The first of the two USDT payments was sent with "test comment".
+    #[test]
+    fn a_payment_carries_its_comment_or_says_that_it_has_none() {
+        let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
+        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
+        let reader = reader(&owner, &wallets);
+        let references = |records: &[TxRecord]| -> Vec<Option<String>> {
+            records.iter().map(|record| record.reference.clone()).collect()
+        };
+        let text = |text: &str| Some(text.to_owned());
+        let rows_of_owner = rows(include_str!("../tests/fixtures/usdt_owner.json"));
+        let sent = walk(&reader, &mut Returns::default(), &rows_of_owner);
+        let sent: Vec<TxRecord> = sent.into_iter().filter(|record| record.asset == USDT).collect();
+        assert_eq!(references(&sent), [text("test comment"), text("")]);
+
+        // The jetton wallet of the recipient reads what that payment sent it.
+        let rows_of_wallet = rows(include_str!("../tests/fixtures/usdt_wallet.json"));
+        let mut payment = rows_of_wallet[0].read(&wallets[0].address).unwrap();
+        let arrival = payment.outbound.remove(0);
+        payment.inbound = Inbound::Internal {
+            from: wallets[0].address.clone(),
+            value_nanogram: arrival.value_nanogram,
+            is_bounced: false,
+            body: arrival.body,
+        };
+        let recipient = address("EQAU3o5-Sp1MYRpw3U7b_wmARxqI49LxiFhEoVCxpUKjTdgh");
+        let reader = Reader { owner: &recipient, ..reader };
+        let arrived = reader.jetton_tx(&payment, &wallets[0], &mut Returns::default()).unwrap();
+        assert_eq!(references(&arrived.records), [text("test comment")]);
+
+        let mut funding = rows_of_owner[4].read(&owner).unwrap();
+        let encrypted = {
+            let mut body = CellBuilder::new();
+            body.store_u32(32, 0x2167_da4b).unwrap().store_slice(&[7; 64]).unwrap();
+            body.build().unwrap()
+        };
+        let long = "\u{1f600}".repeat(256);
+        for (sent, expected) in [
+            (comment_body(None).unwrap(), ""),
+            (comment_body(Some("deposit 42")).unwrap(), "deposit 42"),
+            (comment_body(Some(&long)).unwrap(), long.as_str()),
+            (encrypted, "Encrypted comment"),
+        ] {
+            if let Inbound::Internal { ref mut body, .. } = funding.inbound {
+                *body = sent.to_arc();
+            }
+            let reader = Reader { owner: &owner, ..reader };
+            let received =
+                one(reader.wallet_tx(&funding, &mut Returns::default()).unwrap().records);
+            assert_eq!(references(&[received]), [text(expected)]);
+        }
     }
 }

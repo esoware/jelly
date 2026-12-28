@@ -512,7 +512,7 @@ async fn paginated_history_resumes_from_linked_cells_without_skipping_transactio
         state.pages.push_back(json!([&rows[1]]));
     }
     let cursor = json!({
-        "version": 2,
+        "version": 3,
         "wallet": {"latest_lt": 50_377_299_000_002u64, "head_lt": 0, "stop_lt": 0, "next": null},
         "jettons": [],
         "returns": {"sends": [], "orphans": []},

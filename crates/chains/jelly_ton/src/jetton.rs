@@ -14,6 +14,8 @@ const TRANSFER_NOTIFICATION: u32 = 0x7362_d09c;
 const EXCESSES: u32 = 0xd532_76db;
 pub(crate) const BURN: u32 = 0x595f_07bc;
 pub(crate) const BURN_NOTIFICATION: u32 = 0x7bdd_97de;
+const COMMENT: u32 = 0;
+const ENCRYPTED_COMMENT: u32 = 0x2167_da4b;
 /// Prefixes a bounced body, followed by the first 256 bits of the original.
 const BOUNCED: u32 = 0xffff_ffff;
 /// Prefixes one in the format contracts can ask for, which has the original in a reference.
@@ -89,9 +91,9 @@ pub(crate) fn listed_wallet(
 
 #[derive(Debug)]
 pub(crate) enum Body {
-    Transfer { query_id: u64, amount: u128, destination: TonAddress },
+    Transfer { query_id: u64, amount: u128, destination: TonAddress, comment: Option<String> },
     Burn { query_id: u64, amount: u128 },
-    InternalTransfer { amount: u128, from: TonAddress },
+    InternalTransfer { amount: u128, from: TonAddress, comment: Option<String> },
     Notification { query_id: u64, sender: TonAddress },
     Excesses { query_id: u64 },
     Bounced { op: u32, query_id: u64 },
@@ -104,6 +106,32 @@ pub(crate) fn read_body(body: &Cell) -> Body {
     read(&mut parser).unwrap_or(Body::Other)
 }
 
+/// `None` when it can't be read.
+pub(crate) fn read_comment(parser: &mut CellParser<'_>) -> Option<String> {
+    if parser.remaining_bits() < 32 {
+        return Some(String::new());
+    }
+    match parser.load_u32(32).ok()? {
+        COMMENT => {
+            let bytes = parser.load_snake_format_aligned(false).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        ENCRYPTED_COMMENT => Some(String::from("Encrypted comment")),
+        _ => Some(String::new()),
+    }
+}
+
+/// What a transfer passes on to whoever it pays, after `response_address`, the `custom_payload` of
+/// the sender's own request, and `forward_ton_amount`.
+fn forwarded_comment(parser: &mut CellParser<'_>, has_custom_payload: bool) -> Option<String> {
+    parser.load_address().ok()?;
+    if has_custom_payload {
+        parser.load_maybe_cell_ref().ok()?;
+    }
+    parser.load_coins().ok()?;
+    read_comment(&mut parser.load_either_cell_or_cell_ref().ok()?.parser())
+}
+
 fn read(parser: &mut CellParser<'_>) -> Option<Body> {
     let op = parser.load_u32(32).ok()?;
     match op {
@@ -111,7 +139,8 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             let query_id = parser.load_u64(64).ok()?;
             let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
             let destination = parser.load_address().ok()?;
-            Some(Body::Transfer { query_id, amount, destination })
+            let comment = forwarded_comment(parser, true);
+            Some(Body::Transfer { query_id, amount, destination, comment })
         }
         BURN => {
             let query_id = parser.load_u64(64).ok()?;
@@ -122,7 +151,8 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             parser.load_u64(64).ok()?;
             let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
             let from = parser.load_address().ok()?;
-            Some(Body::InternalTransfer { amount, from })
+            let comment = forwarded_comment(parser, false);
+            Some(Body::InternalTransfer { amount, from, comment })
         }
         TRANSFER_NOTIFICATION => {
             let query_id = parser.load_u64(64).ok()?;

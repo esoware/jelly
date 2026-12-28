@@ -6,7 +6,9 @@ use crate::client::{Account, Position};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Returns};
 
-const SCAN_VERSION: u8 = 2;
+const SCAN_VERSION: u8 = 3;
+/// Its rows were read without their comments.
+const UNCOMMENTED_SCAN_VERSION: u8 = 2;
 
 /// The next endpoint can answer from an earlier block.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -291,10 +293,15 @@ impl Default for Cursor {
 
 impl Cursor {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, TonError> {
-        let cursor: Self = serde_json::from_slice(bytes)
+        let mut cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| TonError::Internal("stored ton history is unreadable"))?;
-        if cursor.version != SCAN_VERSION {
-            return Err(TonError::Internal("stored ton history has an unsupported format"));
+        match cursor.version {
+            SCAN_VERSION => {}
+            UNCOMMENTED_SCAN_VERSION => {
+                cursor.version = SCAN_VERSION;
+                cursor.start_over();
+            }
+            _ => return Err(TonError::Internal("stored ton history has an unsupported format")),
         }
         Ok(cursor)
     }
@@ -436,6 +443,23 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    /// As Jelly 0.5.0 stored one.
+    #[test]
+    fn a_history_read_without_its_comments_is_read_again_and_keeps_the_rest() {
+        let walk = json!({"latest_lt":9,"head_lt":9,"stop_lt":0,"next":null});
+        let wallet = TonAddress::new(0, [7; 32].into());
+        let stored = json!({"version":2,"wallet":walk,"returns":{"sends":[],"orphans":[]},
+            "jettons":[{"token":"usdt_jetton","wallet":wallet.to_hex(),"is_confirmed":true,
+                "balance":"5","balance_lt":7,"walk":walk}]});
+        let mut cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert_eq!(cursor.version, SCAN_VERSION);
+        for stream in [Stream::Wallet, Stream::Jetton(0)] {
+            assert!(!cursor.walk_mut(stream).is_at(9), "{stream:?}");
+        }
+        assert!(cursor.known().has_wallet(TokenId::UsdtJetton.into(), &wallet));
+        assert_eq!(cursor.jettons[0].balance(), Amount::from_base_units(5));
     }
 
     #[test]

@@ -130,7 +130,7 @@ fn internal_message(
     Ok((message.to_arc(), mode))
 }
 
-fn comment_body(comment: Option<&str>) -> Result<Cell, TonError> {
+pub(crate) fn comment_body(comment: Option<&str>) -> Result<Cell, TonError> {
     let mut body = CellBuilder::new();
     if let Some(comment) = comment {
         let (head, rest) = comment.as_bytes().split_at(comment.len().min(COMMENT_HEAD_BYTES));
