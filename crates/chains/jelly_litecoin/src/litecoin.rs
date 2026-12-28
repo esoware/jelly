@@ -26,7 +26,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
-    // About $2. The 0.02 LTC fee ceiling refuses any fee before it gets here.
+    // About $2.
     high_fee: Amount::from_base_units(3_500_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -123,7 +123,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
             message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
         },
     ],
-    fee_ceiling: Amount::from_base_units(2_000_000),
+    // Litecoin Core's `-maxtxfee` default.
+    fee_ceiling: Amount::from_base_units(10_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection
     // doesn't overprice change.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),

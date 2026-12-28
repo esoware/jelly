@@ -109,7 +109,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     pegout_maturity: 0,
     address_notes: &[],
     address_refusals: &[],
-    fee_ceiling: Amount::from_base_units(2_000_000),
+    // Core's `-maxtxfee` default.
+    fee_ceiling: Amount::from_base_units(10_000_000),
     // Core's `consolidatefeerate` of 10 sat/vB.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(2_500),
 };

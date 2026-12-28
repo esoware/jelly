@@ -5,8 +5,8 @@ use bitcoin::consensus::serialize;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, TxWarningKind,
-    WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, SendAmount,
+    TxRequest, TxWarningKind, WalletEvent,
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
@@ -236,10 +236,11 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[20_000_000]).await;
         let error = harness
             .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "20000"))
+            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "100000"))
             .await
             .expect_err("the ceiling refuses it");
-        let limit = format!("exceeds Jelly's limit of 0.02 {}.", params.chain.coin().symbol());
+        let ceiling = if params.chain == BITCOIN_CASH.chain { "0.02" } else { "0.1" };
+        let limit = format!("exceeds Jelly's limit of {ceiling} {}.", params.chain.coin().symbol());
         assert!(error.to_string().contains(&limit), "{error}");
         assert!(!error.to_string().contains("base units"), "{error}");
 
@@ -247,9 +248,24 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
         let (harness, wallet) = synced(Setup::on(&raised), kind_of(&params), &[20_000_000]).await;
         harness
             .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "20000"))
+            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "100000"))
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bug_many_coins_can_be_combined_at_a_busy_rate() {
+    for (params, rate) in [(BITCOIN, "50"), (LITECOIN, "50")] {
+        let coins = [10_000; 700];
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &coins).await;
+        let request = TxRequest {
+            amount: SendAmount::Max,
+            ..harness.request(wallet.ours.address(), 1, rate)
+        };
+        let built = harness.adapter.build_tx(&request).await.expect("a fee Core would pay");
+        // 700 inputs of 68 vB each, one output of 31, and an overhead of 11.
+        assert!(built.preview.fee > units(47_600 * 50), "{}", built.preview.fee);
     }
 }
 

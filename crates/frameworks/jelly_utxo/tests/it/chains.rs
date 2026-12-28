@@ -47,8 +47,10 @@ fn each_table_carries_its_chains_published_constants() {
         "ten billion DOGE bounds one transaction, not the supply"
     );
 
-    for params in [BITCOIN, LITECOIN, BITCOIN_CASH] {
-        assert_eq!(params.fee_ceiling, Amount::from_base_units(2_000_000), "{}", params.chain);
+    for (params, ceiling) in
+        [(BITCOIN, 10_000_000), (LITECOIN, 10_000_000), (BITCOIN_CASH, 2_000_000)]
+    {
+        assert_eq!(params.fee_ceiling, Amount::from_base_units(ceiling), "{}", params.chain);
         assert_eq!(params.coinbase_maturity, 100, "{}", params.chain);
     }
     assert_eq!(DOGECOIN.fee_ceiling, Amount::from_base_units(100 * 100_000_000));

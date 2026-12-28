@@ -286,13 +286,13 @@ mod tests {
 
     #[test]
     fn the_absolute_fee_ceiling_is_the_tables_own() {
-        check_fee_ceiling(&BITCOIN, units(2_000_000)).unwrap();
+        check_fee_ceiling(&BITCOIN, units(10_000_000)).unwrap();
         assert!(matches!(
-            check_fee_ceiling(&BITCOIN, units(2_000_001)),
+            check_fee_ceiling(&BITCOIN, units(10_000_001)),
             Err(UtxoError::FeeCeiling { .. })
         ));
-        let raised = UtxoParams { fee_ceiling: units(3_000_000), ..*BITCOIN };
-        check_fee_ceiling(&raised, units(2_000_001)).unwrap();
+        let raised = UtxoParams { fee_ceiling: units(11_000_000), ..*BITCOIN };
+        check_fee_ceiling(&raised, units(10_000_001)).unwrap();
     }
 
     #[test]

@@ -378,11 +378,11 @@ mod tests {
             ),
             (
                 UtxoError::FeeCeiling {
-                    fee: units(2_000_001),
-                    ceiling: units(2_000_000),
+                    fee: units(10_000_001),
+                    ceiling: units(10_000_000),
                     chain: ChainId::Litecoin,
                 },
-                "The fee of 0.02000001 LTC exceeds Jelly's limit of 0.02 LTC. Choose a lower fee rate.",
+                "The fee of 0.10000001 LTC exceeds Jelly's limit of 0.1 LTC. Choose a lower fee rate.",
             ),
             (
                 UtxoError::AboveMaxMoney {
