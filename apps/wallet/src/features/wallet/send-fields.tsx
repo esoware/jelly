@@ -358,6 +358,7 @@ interface AmountFieldProps {
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    accountBalance: bigint | null
     isPartHeld: boolean
     isFeeUncovered: boolean
     linkAmount: Amount | null
@@ -376,6 +377,7 @@ export function AmountField({
     onSendMax,
     isLocked,
     balance,
+    accountBalance,
     isPartHeld,
     isFeeUncovered,
     linkAmount,
@@ -403,10 +405,19 @@ export function AmountField({
 
     const typedUnits = amountToBigInt(typedAmount)
     let balanceNote: string | null = null
-    if (typedUnits !== null && balance !== null && typedUnits > balance) {
-        balanceNote = isPartHeld
-            ? "This is more than you can spend now."
-            : "This is more than your balance."
+    if (
+        typedUnits !== null &&
+        balance !== null &&
+        accountBalance !== null &&
+        typedUnits > balance
+    ) {
+        if (typedUnits <= accountBalance) {
+            balanceNote = "This also spends coins of your other addresses."
+        } else {
+            balanceNote = isPartHeld
+                ? "This is more than you can spend now."
+                : "This is more than your balance."
+        }
     } else if (isFeeUncovered && typedAmount !== null && !isZeroAmount(typedAmount)) {
         balanceNote = "Use Max to send what is left after the fee."
     }

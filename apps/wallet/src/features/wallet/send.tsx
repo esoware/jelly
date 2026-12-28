@@ -32,6 +32,7 @@ import {
 } from "@/features/wallet/send-state.ts"
 import type { AmountInput, SendFormErrors } from "@/features/wallet/send-state.ts"
 import type {
+    AddressRecord,
     AmountEntry,
     AssetId,
     ChainId,
@@ -41,7 +42,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, formatAmount } from "@/lib/amount.ts"
-import { assetDecimals, assetLabel, chainMeta, isSameAsset } from "@/lib/chain.ts"
+import { accountMembers, assetDecimals, assetLabel, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
 import { addressBalance, canSpendAsset, spendableAmount } from "@/lib/portfolio.ts"
@@ -131,18 +132,23 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     }
     const fromIds = chosenFromIds ?? sourceIdsFor(asset)
     const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
+    const payers = sources.flatMap((row) => accountMembers(sourceAddresses, row))
 
     function balanceFor(addressId: number, wanted: AssetId): bigint | null {
         const balance = addressBalance(balanceRows, addressId, wanted)
         return balance === undefined ? null : spendableAmount(balance)
     }
 
-    function totalFor(wanted: AssetId): bigint | null {
+    function totalOf(rows: readonly AddressRecord[], wanted: AssetId): bigint | null {
         let total: bigint | null = ZERO_AMOUNT
-        for (const row of sources) {
+        for (const row of rows) {
             total = addAmounts(total, balanceFor(row.id, wanted))
         }
         return total
+    }
+
+    function totalFor(wanted: AssetId): bigint | null {
+        return totalOf(sources, wanted)
     }
 
     const displayedInput = displayableInput(amountInput, entry, price)
@@ -454,7 +460,8 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 }}
                                 isLocked={shouldDeleteAccount}
                                 balance={totalFor(asset)}
-                                isPartHeld={sources.some((row) => {
+                                accountBalance={totalOf(payers, asset)}
+                                isPartHeld={payers.some((row) => {
                                     const balance = addressBalance(balanceRows, row.id, asset)
                                     return balance !== undefined && balance.held.length > 0
                                 })}

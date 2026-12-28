@@ -287,6 +287,19 @@ export function isStandaloneKey(source: KeySource): boolean {
     return source.kind === "imported"
 }
 
+export function accountMembers(
+    rows: readonly AddressRecord[],
+    row: AddressRecord,
+): readonly AddressRecord[] {
+    const { source } = row
+    if (source.kind !== "subaddress") {
+        return [row]
+    }
+    return rows.filter(
+        ({ source: other }) => other.kind === "subaddress" && other.major === source.major,
+    )
+}
+
 export function keyHolders(
     rows: readonly AddressRecord[],
     row: AddressRecord,
