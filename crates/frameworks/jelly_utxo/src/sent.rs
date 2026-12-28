@@ -64,6 +64,7 @@ impl SentTx {
             block: None,
             unlisted: None,
             is_checked: true,
+            is_given_up: false,
         }
     }
 

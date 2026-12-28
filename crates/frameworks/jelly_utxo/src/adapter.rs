@@ -211,7 +211,7 @@ impl UtxoAdapter {
         let ancestors = self.ancestors(plan.unsettled(), &outpoints);
         let waiting = Waiting::of(&built.payload, ancestors.as_deref(), rate, Amount::ZERO);
         let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0, waiting)?;
-        unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
+        unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, conflicts));
         self.claims.claim(owner, &outpoints)?;
         self.claims.evict(owner, plan.unsettled().spenders(&outpoints));
         Ok(unsigned)

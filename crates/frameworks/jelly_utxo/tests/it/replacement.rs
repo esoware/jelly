@@ -1266,6 +1266,82 @@ async fn bug_a_forged_descendant_an_older_version_stored_never_raises_a_replacem
     assert_eq!(with, without);
 }
 
+/// An older version stored three made-up spends of the first of two coins, which nobody lists now.
+#[tokio::test]
+async fn spends_the_wallet_gave_up_hold_no_coin_and_share_one_warning() {
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[FUNDING_SAT, 300_000]);
+    let older = Harness::new(Setup::on(&UNCHECKED));
+    older.watch(&[wallet.address()]).await.unwrap();
+    let made_up = [1_000, 2_000, 3_000]
+        .map(|value| tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)]));
+    made_up.iter().fold(wallet.ledger(), Ledger::mempool).serve(&older);
+    older.sync().await.unwrap();
+
+    let upgraded = Harness::over(Setup::on(&BITCOIN), Arc::clone(&older.cursors));
+    upgraded.watch(&[wallet.address()]).await.unwrap();
+    wallet.ledger().serve(&upgraded);
+    let tracker = upgraded.adapter.pending_tracker().expect("the adapter tracks sends");
+    for passed in 0..=6 {
+        upgraded.chain.tip(TIP + passed, BLOCK_UNIX_SECONDS);
+        upgraded.sync().await.unwrap();
+        let everything = drain(&BITCOIN, wallet.theirs.address(), at(LOWER));
+        let review = upgraded.adapter.build_tx(&everything).await.unwrap();
+        tracker.discard(&review).await.unwrap();
+        let preview = review.preview;
+        let spent = preview.amount.checked_add(preview.fee).unwrap();
+        let [warning] = preview.warnings.as_slice() else { panic!("{:?}", preview.warnings) };
+        if passed < 6 {
+            assert_eq!(spent, units(300_000), "{passed}");
+            assert!(warning.message.contains("This leaves out 0.005 BTC"), "{warning:?}");
+        } else {
+            assert_eq!(spent, units(FUNDING_SAT + 300_000), "{passed}");
+            assert_eq!(warning.kind, TxWarningKind::Replacement);
+            assert!(warning.message.contains("shows 3 earlier transactions"), "{warning:?}");
+        }
+    }
+}
+
+/// The fee of a payment being sped up has to come from another coin, which a payment that no server
+/// has any more spends too.
+#[tokio::test]
+async fn a_speed_up_says_when_it_takes_the_coin_of_a_payment_the_wallet_gave_up() {
+    for params in [BITCOIN, LITECOIN] {
+        let wallet = Wallet::new(&params, ScriptKind::P2wpkh, &[FUNDING_SAT, 300_000]);
+        let older = Harness::new(Setup::on(&UtxoParams { has_fork_id: true, ..params }));
+        older.watch(&[wallet.address()]).await.unwrap();
+        let dropped =
+            wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 499_000)]);
+        wallet.ledger().mempool(&dropped).serve(&older);
+        older.sync().await.unwrap();
+
+        let upgraded = Harness::over(Setup::on(&params), Arc::clone(&older.cursors));
+        upgraded.watch(&[wallet.address()]).await.unwrap();
+        let outputs =
+            [(wallet.theirs.script_pubkey(), 290_000), (wallet.ours.script_pubkey(), 5_000)];
+        let slow = wallet.spending(&wallet.payment, 1, &outputs);
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .unspent(&wallet.payment, 0, FUNDING_SAT, MINED_AT)
+            .mempool(&slow)
+            .unconfirmed(&slow, CHANGE_VOUT, 5_000)
+            .serve(&upgraded);
+        for passed in 0..=6 {
+            upgraded.chain.tip(TIP + passed, BLOCK_UNIX_SECONDS);
+            upgraded.sync().await.unwrap();
+        }
+        let bump = upgraded.adapter.fee_bump().expect("both chains have a way");
+        let txid = TxId::new(params.chain, slow.compute_txid().to_string());
+        let rate = at(FeeRate::from_sat_per_kwu(50_000));
+        let review = bump.build_bump(&txid, &rate).await.unwrap();
+        let spent = payload(&review).tx.input;
+        let coin = OutPoint { txid: wallet.payment.compute_txid(), vout: 0 };
+        assert!(spent.iter().any(|txin| txin.previous_output == coin), "{}", params.chain);
+        let warnings = &review.preview.warnings;
+        assert!(names(warnings, &dropped), "{}: {warnings:?}", params.chain);
+    }
+}
+
 #[tokio::test]
 async fn a_replacement_pays_for_what_the_recipient_really_spent() {
     for kind in [ScriptKind::P2tr, ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh] {
