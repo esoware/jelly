@@ -223,7 +223,10 @@ function AddEndpointForm({ chain }: AddEndpointFormProps) {
                 }
             }}
         >
-            <Field label="Add an endpoint" hint="Adding an existing endpoint enables it again.">
+            <Field
+                label="Add an endpoint"
+                hint="Whoever runs an endpoint decides which balances and payments Jelly shows. Add only one you run or trust."
+            >
                 <div className="flex items-center gap-3">
                     <Input
                         size="sm"

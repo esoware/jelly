@@ -72,7 +72,7 @@ function EditWalletDialog({ wallet, ...dialog }: EditWalletDialogProps) {
         mutationFn: () => ipc.updateWallet(wallet.id, trimmedName, color),
         invalidates: [walletKeys.root],
         successToast: "Wallet updated",
-        errorTitle: "Could not update the wallet",
+        errorTitle: null,
         onDone: () => {
             dialog.onOpenChange(false)
         },
@@ -86,7 +86,14 @@ function EditWalletDialog({ wallet, ...dialog }: EditWalletDialogProps) {
             submitLabel="Save"
             isSubmitDisabled={!canSave}
             isBusy={save.isPending}
-            error={save.error === null ? null : describeFailure(save.error)}
+            failure={
+                save.error === null
+                    ? null
+                    : {
+                          title: "Could not update the wallet",
+                          message: describeFailure(save.error),
+                      }
+            }
             onSubmit={() => {
                 save.mutate()
             }}

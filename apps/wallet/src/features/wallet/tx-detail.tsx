@@ -9,6 +9,7 @@ import { FeeSection, useFeeQuote } from "@/features/wallet/fee.tsx"
 import { ReviewStep } from "@/features/wallet/send-review.tsx"
 import { useSend } from "@/features/wallet/send-state.ts"
 import type {
+    Amount,
     ChainId,
     FeeSelection,
     FiatCurrency,
@@ -30,6 +31,7 @@ import {
 } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { HISTORICAL_PRICE_NOTICE, fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
+import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatClock, formatDay } from "@/lib/format.ts"
 import {
     TX_PROGRESS_LABELS,
@@ -45,6 +47,7 @@ import {
     txTitle,
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
+import { txPageQuery, txQueries } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useHistoricalPrice, usePrices } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -74,18 +77,18 @@ interface TxFiatValues {
     isCurrentStale: boolean
 }
 
-export function useTxFiat(row: TxEntry): TxFiatValues {
-    const prices = usePrices()
-    const isPreviousDay =
+function pastDayOf(row: TxEntry, prices: Prices): number | null {
+    const isPast =
         row.confirmations > 0 &&
         row.timestampUnixSecs !== null &&
         row.timestampUnixSecs < prices.judgedAtUnixSecs &&
         dayKey(row.timestampUnixSecs) !== dayKey(prices.judgedAtUnixSecs)
-    const historicalPrice = useHistoricalPrice(
-        row.asset,
-        prices.currency,
-        isPreviousDay ? row.timestampUnixSecs : null,
-    )
+    return isPast ? row.timestampUnixSecs : null
+}
+
+export function useTxFiat(row: TxEntry): TxFiatValues {
+    const prices = usePrices()
+    const historicalPrice = useHistoricalPrice(row.asset, prices.currency, pastDayOf(row, prices))
     const raw = isAmountUnknown(row) ? null : amountToBigInt(shownAmount(row))
     const signed = raw === null ? null : raw * directionSign(shownDirection(row))
     const decimals = assetDecimals(row.asset)
@@ -205,6 +208,40 @@ function TxCopyFact({ label, values }: TxCopyFactProps) {
     )
 }
 
+interface TxCostProps {
+    row: TxEntry
+    amount: Amount
+}
+
+function TxCost({ row, amount }: TxCostProps) {
+    const native = nativeAsset(assetChain(row.asset))
+    const prices = usePrices()
+    const pastDay = pastDayOf(row, prices)
+    const historicalPrice = useHistoricalPrice(native, prices.currency, pastDay)
+    const value = fiatValue(
+        amount,
+        assetDecimals(native),
+        historicalPrice ?? priceForAsset(native, prices),
+    )
+
+    return (
+        <span className="inline-flex flex-wrap items-baseline gap-x-1">
+            <CryptoAmount amount={amount} asset={native} />
+            {value === null ? null : (
+                <FiatValue
+                    value={value}
+                    currency={prices.currency}
+                    isStale={historicalPrice === null && isPriceStale(native, prices)}
+                    notice={historicalPrice === null ? undefined : HISTORICAL_PRICE_NOTICE}
+                />
+            )}
+            {value !== null && historicalPrice === null && pastDay !== null ? (
+                <span className="text-fg-faint">at today&apos;s price</span>
+            ) : null}
+        </span>
+    )
+}
+
 function statusText(row: TxEntry, chain: ChainId): string {
     return outcomeLabel(row) ?? TX_PROGRESS_LABELS[txProgress(chain, row.confirmations)]
 }
@@ -277,12 +314,12 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
             {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
             {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxFact label="Network fee">
-                    <CryptoAmount amount={row.fee} asset={nativeAsset(chain)} hasFiat />
+                    <TxCost row={row} amount={row.fee} />
                 </TxFact>
             )}
             {row.rent === null ? null : (
                 <TxFact label="Token account rent">
-                    <CryptoAmount amount={row.rent} asset={nativeAsset(chain)} hasFiat />
+                    <TxCost row={row} amount={row.rent} />
                 </TxFact>
             )}
             {fiat.currentValue === null && fiat.historicalValue === null ? null : (
@@ -453,39 +490,49 @@ function prepareReplacement(intent: ReplacementIntent): Promise<PreparedTx> {
 }
 
 interface TxDetailContentProps {
-    row: TxEntry
-    title: string
+    opened: TxEntry
+    addressId: number | null
+    shouldNameNative: boolean
     onClose: () => void
 }
 
-function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
-    const chain = assetChain(row.asset)
-    const [replacement, setReplacement] = useState<Replacement | null>(null)
+function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDetailContentProps) {
+    const { asset } = opened
+    const chain = assetChain(asset)
+    const current = useQuery({
+        ...txQueries.page(txPageQuery({ chain, asset, addressId, txid: opened.txid })),
+        staleTime: 0,
+    })
+    const row = current.data?.rows.at(0) ?? opened
+    const [chosenReplacement, setChosenReplacement] = useState<Replacement | null>(null)
 
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
     const txid: TxId = { chain, value: row.txid }
-    const quoteTarget: QuoteTarget = { kind: replacement ?? "bump", txid }
-    const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
 
     const flow = useSend<ReplacementIntent>({
         prepare: prepareReplacement,
         prepareErrorTitle:
-            replacement === "cancel"
+            chosenReplacement === "cancel"
                 ? "Could not build the cancel"
                 : "Could not build the replacement",
         onSubmitted: onClose,
     })
 
+    const isOffered = chosenReplacement === "cancel" ? canCancel(row) : canBumpFee(row)
+    const replacement = isOffered || flow.isBusy ? chosenReplacement : null
+    const quoteTarget: QuoteTarget = { kind: replacement ?? "bump", txid }
+    const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
+
     function begin(next: Replacement): void {
         setFee(NORMAL_FEE)
-        setReplacement(next)
+        setChosenReplacement(next)
     }
 
     let step: Step = "details"
     let content: ReactNode = (
         <>
             <DialogHeader>
-                <DialogTitle>{title}</DialogTitle>
+                <DialogTitle>{txTitle(row, assetSymbol(asset), shouldNameNative)}</DialogTitle>
                 <DialogDescription>
                     <TxAmount row={row} />
                 </DialogDescription>
@@ -516,7 +563,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
                 error={flow.error}
                 onBack={() => {
                     flow.reset()
-                    setReplacement(null)
+                    setChosenReplacement(null)
                 }}
                 onSubmit={() => {
                     flow.start({ replacement, txid, fee })
@@ -542,7 +589,8 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
 
 interface TxDetailDialogProps extends DialogStateProps {
     row: TxEntry | null
-    shouldNameNative?: boolean | undefined
+    addressId: number | null
+    shouldNameNative: boolean
 }
 
 export function TxDetailDialog({
@@ -550,7 +598,8 @@ export function TxDetailDialog({
     onOpenChange,
     onOpenChangeComplete,
     row,
-    shouldNameNative = false,
+    addressId,
+    shouldNameNative,
 }: TxDetailDialogProps) {
     if (row === null) {
         return null
@@ -559,8 +608,9 @@ export function TxDetailDialog({
         <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
             <DialogPopup>
                 <TxDetailContent
-                    row={row}
-                    title={txTitle(row, assetSymbol(row.asset), shouldNameNative)}
+                    opened={row}
+                    addressId={addressId}
+                    shouldNameNative={shouldNameNative}
                     onClose={() => {
                         onOpenChange(false)
                     }}

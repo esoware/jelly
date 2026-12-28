@@ -6,6 +6,7 @@ import type { WalletRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { settingQueries } from "@/query/setting.ts"
 import { walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -20,6 +21,9 @@ import { Splash } from "@/widgets/splash.tsx"
 
 const UNLOCK_FAILURE_TITLE = "Could not unlock the wallet"
 
+const FORGOTTEN_PASSWORD_HINT =
+    "Forgot it? Choose Add wallet and restore from your seed phrase. Delete this one once the new one shows your funds."
+
 interface UnlockWallet {
     walletId: number
     password: string
@@ -33,6 +37,7 @@ export function UnlockView() {
     })
     const navigate = useNavigate()
     const wallets = useQuery(walletQueries.all())
+    const settings = useQuery(settingQueries.all())
 
     const [chosenId, setChosenId] = useState(preselectedId)
     const [password, setPassword] = useState("")
@@ -42,10 +47,10 @@ export function UnlockView() {
     const unlock = useIpcMutation<null, UnlockWallet>({
         mutationFn: (variables) =>
             ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
-        errorTitle: UNLOCK_FAILURE_TITLE,
+        errorTitle: null,
     })
 
-    if (wallets.isPending) {
+    if (wallets.isPending || settings.isPending) {
         return <Splash />
     }
 
@@ -71,7 +76,11 @@ export function UnlockView() {
     }
 
     const rows = wallets.data
-    const selected = rows.find((row) => row.id === chosenId) ?? rows.at(0)
+    const lastId = settings.data?.lastWalletId ?? null
+    const selected =
+        rows.find((row) => row.id === chosenId) ??
+        rows.find((row) => row.id === lastId) ??
+        rows.at(0)
     if (selected === undefined) {
         return <Navigate to="/setup" replace />
     }
@@ -135,7 +144,11 @@ export function UnlockView() {
                     </Field>
                 ) : null}
 
-                <Field label="Password" error={passwordError}>
+                <Field
+                    label="Password"
+                    error={passwordError}
+                    hint={isWrongPassword ? FORGOTTEN_PASSWORD_HINT : undefined}
+                >
                     <PasswordInput
                         autoFocus
                         autoComplete="current-password"

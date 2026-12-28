@@ -39,8 +39,8 @@ export const commands = {
 	adoptKey: (vaultEntry: string, chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("adopt_key", { vaultEntry, chain, script, label })),
 	deleteUnlistedKey: (vaultEntry: string, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_unlisted_key", { vaultEntry, password, confirmation })),
 	openAddressExplorer: (chain: ChainId, address: string) => typedError<null, IpcError>(__TAURI_INVOKE("open_address_explorer", { chain, address })),
-	/**  Derives the lowest free index on the script's path. */
-	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
+	/**  Derives the lowest free index on the script's path, and answers with the new row's ID. */
+	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<number, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
 	addAddressAt: (chain: ChainId, path: DerivationPath, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address_at", { chain, path, script, label })),
 	/**  The seed phrase can't restore the new key. */
 	createImportedAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("create_imported_address", { chain, script, label })),
@@ -132,8 +132,11 @@ export const commands = {
 	 */
 	syncNow: (chain: "bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null) => typedError<ChainId[], IpcError>(__TAURI_INVOKE("sync_now", { chain })),
 	listEnabledChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_enabled_chains")),
-	/**  The chains whose history isn't all read yet. */
-	listLoadingChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_loading_chains")),
+	/**
+	 *  The chains whose history isn't all read yet, with the blocks a scan has left where they are
+	 *  known.
+	 */
+	listLoadingChains: () => typedError<Partial<{ [key in ChainId]: number | null }>, IpcError>(__TAURI_INVOKE("list_loading_chains")),
 	/**  The chains that keep failing to sync, or whose results the database refuses. */
 	listStaleChains: () => typedError<StaleChain[], IpcError>(__TAURI_INVOKE("list_stale_chains")),
 	setChainEnabled: (chain: ChainId, isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_chain_enabled", { chain, isEnabled })),
@@ -181,6 +184,7 @@ export const commands = {
 	setShownAsset: (asset: AssetId) => typedError<null, IpcError>(__TAURI_INVOKE("set_shown_asset", { asset })),
 	getAppVersion: () => typedError<string, IpcError>(__TAURI_INVOKE("get_app_version")),
 	getDataDir: () => typedError<string, IpcError>(__TAURI_INVOKE("get_data_dir")),
+	openDownloadPage: () => typedError<null, IpcError>(__TAURI_INVOKE("open_download_page")),
 	/**  Answers at once, unlike the commands that wait for startup. */
 	getStartupStatus: () => typedError<StartupStatus, IpcError>(__TAURI_INVOKE("get_startup_status")),
 	/**  Takes effect once Jelly is reopened. */
@@ -241,6 +245,8 @@ export type AppSettings = {
 	fiatCurrency: FiatCurrency,
 	/**  Amounts are entered in units while the price feed is off, whatever this says. */
 	amountEntry: AmountEntry,
+	/**  Can name a wallet that is deleted by now. */
+	lastWalletId: number | null,
 };
 
 export type AssetHistory = {
@@ -322,6 +328,11 @@ export type ChainMeta = {
 	tokenIndex: string | null,
 	canHoldStandaloneKeys: boolean,
 	canPoolSources: boolean,
+	/**
+	 *  One address's private key and the account's public key together give every private key
+	 *  of the account.
+	 */
+	hasAccountKey: boolean,
 };
 
 /**

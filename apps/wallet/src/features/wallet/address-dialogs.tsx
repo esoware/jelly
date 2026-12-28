@@ -42,8 +42,11 @@ import { Textarea } from "@/ui/textarea.tsx"
 import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
+import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
+
+const ADD_FAILURE_TITLE = "Could not add the address"
 
 type ScriptChoice = ScriptKind | "default"
 
@@ -131,9 +134,9 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     const [script, setScript] = useState<ScriptKind | null>(null)
     const isSubaddress = chainMeta(chain).hasSubaddresses
 
-    const add = useIpcMutation<null>({
+    const add = useIpcMutation<number>({
         mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -153,7 +156,11 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
             }
             submitLabel="Add"
             isBusy={add.isPending}
-            error={add.error === null ? null : describeFailure(add.error)}
+            failure={
+                add.error === null
+                    ? null
+                    : { title: ADD_FAILURE_TITLE, message: describeFailure(add.error) }
+            }
             onSubmit={() => {
                 add.mutate()
             }}
@@ -176,7 +183,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
 
     const add = useIpcMutation<null>({
         mutationFn: () => ipc.addAddressAt(chain, trimmedPath, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -196,7 +203,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             submitLabel="Add"
             isSubmitDisabled={trimmedPath === ""}
             isBusy={add.isPending}
-            error={isRejected ? null : message}
+            failure={message === null || isRejected ? null : { title: ADD_FAILURE_TITLE, message }}
             onSubmit={() => {
                 add.mutate()
             }}
@@ -242,7 +249,7 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
 
     const generate = useIpcMutation<null>({
         mutationFn: () => ipc.createImportedAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not generate the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key generated",
         onDone: () => {
@@ -258,7 +265,14 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
             description={GENERATE_KEY_DESCRIPTION}
             submitLabel="Generate"
             isBusy={generate.isPending}
-            error={generate.error === null ? null : describeFailure(generate.error)}
+            failure={
+                generate.error === null
+                    ? null
+                    : {
+                          title: "Could not generate the key",
+                          message: describeFailure(generate.error),
+                      }
+            }
             onSubmit={() => {
                 generate.mutate()
             }}
@@ -275,6 +289,14 @@ const IMPORT_KEY_DESCRIPTION =
 const TON_DESCRIPTION =
     "Import a 32-byte Ed25519 seed or a native 24-word TON phrase as a V5R1 wallet. For a BIP-39 seed phrase, restore a wallet instead."
 
+const XRP_DESCRIPTION =
+    "Import a family seed that starts with s, eight secret numbers, or a 32-byte hex key. Check the address after the import. Some apps make another account from the same secret, and Jelly then opens an empty one."
+
+const IMPORT_DESCRIPTIONS: Partial<Record<ChainId, string>> = {
+    ton: TON_DESCRIPTION,
+    xrp: XRP_DESCRIPTION,
+}
+
 const KEY_ROWS = 4
 
 interface ImportKeyDialogProps extends DialogStateProps {
@@ -286,6 +308,8 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
     const [keyPassword, setKeyPassword] = useState("")
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
+
+    useSecretScreen()
 
     const trimmedMaterial = material.trim()
     const isKeystore = trimmedMaterial.startsWith("{") && /"[cC]rypto"/u.test(trimmedMaterial)
@@ -301,7 +325,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 script,
                 trimmedOrNull(label),
             ),
-        errorTitle: "Could not import the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key imported",
         onDone: () => {
@@ -313,19 +337,31 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
         <FormDialog
             {...dialog}
             title="Import a private key"
-            description={chain === "ton" ? TON_DESCRIPTION : IMPORT_KEY_DESCRIPTION}
+            description={IMPORT_DESCRIPTIONS[chain] ?? IMPORT_KEY_DESCRIPTION}
             submitLabel="Import"
+            canCloseOnOutsideClick={false}
             isSubmitDisabled={trimmedMaterial === ""}
             isBusy={importKey.isPending}
-            error={importKey.error === null ? null : describeFailure(importKey.error)}
+            failure={
+                importKey.error === null
+                    ? null
+                    : {
+                          title: "Could not import the key",
+                          message: describeFailure(importKey.error),
+                      }
+            }
             onSubmit={() => {
                 importKey.mutate()
             }}
         >
-            <Field label="Private key">
+            <Field
+                label="Private key"
+                hint="Close any screen sharing first. Anyone else who has this key can still spend from its address."
+            >
                 <Textarea
                     rows={KEY_ROWS}
                     autoComplete="off"
+                    spellCheck={false}
                     value={material}
                     onChange={(e) => {
                         setMaterial(e.target.value)
@@ -481,7 +517,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             ipc.deleteKey(variables.addressId, variables.password, variables.confirmation),
         invalidates: ADDRESS_CHANGE_KEYS,
         shouldRefreshOnError: true,
-        errorTitle: "Could not delete the key",
+        errorTitle: null,
         successToast: "Key deleted",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -525,6 +561,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             confirmLabel="Delete key"
             isPasswordRequired
             isBusy={deleteKey.isPending}
+            errorTitle="Could not delete the key"
             error={deleteKey.error}
             onConfirm={(confirmation, password) => {
                 deleteKey.mutate({ addressId, password, confirmation })

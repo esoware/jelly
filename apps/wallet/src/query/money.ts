@@ -1,11 +1,18 @@
-import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query"
+import {
+    queryOptions,
+    useQueries,
+    useQuery,
+    useQueryClient,
+    useSuspenseQuery,
+} from "@tanstack/react-query"
 import { useEffect, useRef } from "react"
 
 import type { AssetId, CandleInterval, ChainId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { assetKey, customToken } from "@/lib/chain.ts"
-import { holdingsFor } from "@/lib/portfolio.ts"
-import type { Holdings } from "@/lib/portfolio.ts"
+import { balanceCoverage, holdingsFor } from "@/lib/portfolio.ts"
+import type { BalanceCoverage, Holdings } from "@/lib/portfolio.ts"
+import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { setPriceHistory, setPrices, useFiatCurrency } from "@/store.ts"
@@ -44,6 +51,20 @@ export function useHoldings(): readonly Holdings[] {
     const chains = useSuspenseQuery(chainQueries.enabled())
     const totals = useSuspenseQuery(moneyQueries.totals())
     return chains.data.map((chain) => holdingsFor(chain, totals.data))
+}
+
+export function useBalanceCoverage(chains: readonly ChainId[]): BalanceCoverage {
+    const balances = useQuery(moneyQueries.balances())
+    const loadingChains = useQuery(chainQueries.loading())
+    const addresses = useQueries({ queries: chains.map((chain) => addressQueries.list(chain)) })
+    if (balances.data === undefined || addresses.some((list) => list.data === undefined)) {
+        return "pending"
+    }
+    return balanceCoverage(
+        addresses.flatMap((list) => list.data ?? []),
+        balances.data,
+        loadingChains.data ?? {},
+    )
 }
 
 export function usePriceChartPrefetch(chain: ChainId): (interval: CandleInterval) => void {

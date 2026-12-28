@@ -4,6 +4,7 @@ import { useState } from "react"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
+import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import { useActiveWallet } from "@/query/wallet.ts"
@@ -16,6 +17,7 @@ import type { IconName } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
+import { DetailList } from "@/widgets/copyable.tsx"
 import { SecretRevealDialog } from "@/widgets/secret-reveal.tsx"
 
 interface PasswordErrors {
@@ -40,7 +42,8 @@ function ChangePasswordForm() {
     const change = useIpcMutation<null, PasswordChange>({
         mutationFn: (variables) => ipc.changePassword(variables.current, variables.next),
         successToast: "Password changed",
-        errorTitle: "Could not change the password",
+        errorTitle: (error) =>
+            hasCode(error, "wrong_password") ? null : "Could not change the password",
         onDone: () => {
             setCurrent("")
             setNext("")
@@ -49,6 +52,7 @@ function ChangePasswordForm() {
         },
     })
 
+    const passwordWarning = weakPasswordHint(next)
     const wrongPasswordError = hasCode(change.error, "wrong_password")
         ? describeFailure(change.error)
         : null
@@ -94,7 +98,16 @@ function ChangePasswordForm() {
                 />
             </Field>
 
-            <Field label="New password" error={errors.next} className="max-w-56">
+            <Field
+                label="New password"
+                error={errors.next}
+                hint={
+                    passwordWarning === null ? undefined : (
+                        <span className="text-warn">{passwordWarning}</span>
+                    )
+                }
+                className="max-w-56"
+            >
                 <PasswordInput
                     size="sm"
                     autoComplete="new-password"
@@ -239,6 +252,23 @@ const EXPORTS: readonly SecretExport[] = [
     },
 ]
 
+const FIRST_MONERO_HEIGHT = 1_600_000
+
+interface MoneroRestoreHeightProps {
+    height: number
+}
+
+function MoneroRestoreHeight({ height }: MoneroRestoreHeightProps) {
+    return (
+        <>
+            <DetailList items={[{ label: "Restore height", value: String(height) }]} />
+            <p className="text-caption text-fg-muted">
+                Enter this height with the words, or the other wallet scans the whole chain.
+            </p>
+        </>
+    )
+}
+
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
     const exportDialog = useDialogPayload<SecretExport>()
@@ -278,6 +308,13 @@ function ExportSecrets() {
                     title={exportDialog.payload.title}
                     warning={exportDialog.payload.warning}
                     isWordGrid={exportDialog.payload.isWordGrid}
+                    details={
+                        exportDialog.payload.id === "monero" ? (
+                            <MoneroRestoreHeight
+                                height={wallet?.restoreHeights.monero ?? FIRST_MONERO_HEIGHT}
+                            />
+                        ) : null
+                    }
                     fetchSecret={exportDialog.payload.fetchSecret}
                 />
             )}

@@ -1,8 +1,8 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
-import { TxDayList } from "@/features/wallet/activity.tsx"
+import { ActivityList } from "@/features/wallet/activity.tsx"
 import { AllocationMark, Donut, allocationSlices } from "@/features/wallet/donut.tsx"
 import {
     HeroFigure,
@@ -12,24 +12,20 @@ import {
     HeroPanelTop,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
-import { TxDetailDialog } from "@/features/wallet/tx-detail.tsx"
-import type { AssetId, FiatCurrency, TxEntry } from "@/ipc/bindings.gen.ts"
+import type { AssetId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetName, chainName } from "@/lib/chain.ts"
 import { formatFiat } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import { allocate, formatShare } from "@/lib/portfolio.ts"
-import type { Allocation, AssetValue } from "@/lib/portfolio.ts"
-import { useHoldings } from "@/query/money.ts"
+import type { Allocation, AssetValue, BalanceCoverage } from "@/lib/portfolio.ts"
+import { useBalanceCoverage, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
-import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { usePrices } from "@/store.ts"
-import { useDialogPayload } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
-import { ListStatus } from "@/widgets/list-status.tsx"
 import { AssetLogo, ChainLogo } from "@/widgets/logos.tsx"
 
 const LONG_FIGURE_CHARS = 15
@@ -50,13 +46,27 @@ function priceNote(allocation: Allocation, isPriceFeedEnabled: boolean): string 
         : "Turn on prices in settings to see values."
 }
 
+function hasNothingRead(allocation: Allocation, coverage: BalanceCoverage): boolean {
+    return allocation.assets.length === 0 && (coverage === "pending" || coverage === "none")
+}
+
+function holdingsLine(chainCount: number, isUnread: boolean): string {
+    if (chainCount > 0) {
+        return `Held on ${String(chainCount)} chain${chainCount === 1 ? "" : "s"}`
+    }
+    return isUnread ? "Balances have not loaded yet" : "No holdings yet"
+}
+
 interface SummaryPanelProps {
     allocation: Allocation
+    coverage: BalanceCoverage
     isPriceFeedEnabled: boolean
 }
 
-function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
-    const isKnown = !isUnvalued(allocation)
+function SummaryPanel({ allocation, coverage, isPriceFeedEnabled }: SummaryPanelProps) {
+    const isUnread = hasNothingRead(allocation, coverage)
+    const isPartial = !isUnread && (coverage === "none" || coverage === "some")
+    const isKnown = !isUnread && !isUnvalued(allocation)
     const text = isKnown ? formatFiat(allocation.total, allocation.currency) : NONE
     const chainCount = new Set(allocation.assets.map((entry) => assetChain(entry.asset))).size
     const note = priceNote(allocation, isPriceFeedEnabled)
@@ -82,10 +92,13 @@ function SummaryPanel({ allocation, isPriceFeedEnabled }: SummaryPanelProps) {
                     )}
                 </HeroFigure>
                 <span className="text-body text-fg-muted">
-                    {chainCount === 0
-                        ? "No holdings yet"
-                        : `Held on ${String(chainCount)} chain${chainCount === 1 ? "" : "s"}`}
+                    {holdingsLine(chainCount, isUnread)}
                 </span>
+                {isPartial ? (
+                    <span className="text-caption text-fg-faint">
+                        Some balances have not loaded yet.
+                    </span>
+                ) : null}
                 {note === null ? null : <span className="text-caption text-fg-faint">{note}</span>}
             </HeroPanelFigures>
         </HeroPanel>
@@ -166,12 +179,19 @@ function HoldingRow({
 
 interface HoldingsPanelProps {
     allocation: Allocation
+    isUnread: boolean
     activeKey: string | null
     onActiveChange: (key: string | null) => void
     onSelect: (asset: AssetId) => void
 }
 
-function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: HoldingsPanelProps) {
+function HoldingsPanel({
+    allocation,
+    isUnread,
+    activeKey,
+    onActiveChange,
+    onSelect,
+}: HoldingsPanelProps) {
     return (
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
@@ -179,8 +199,12 @@ function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: Hold
                 {allocation.assets.length === 0 ? (
                     <EmptyState
                         isCompact
-                        title="No holdings yet"
-                        description="Receive coins and they will show up here."
+                        title={isUnread ? "Loading balances" : "No holdings yet"}
+                        description={
+                            isUnread
+                                ? "Holdings will show up here as they load."
+                                : "Receive coins and they will show up here."
+                        }
                     />
                 ) : (
                     allocation.assets.map((entry) => (
@@ -200,15 +224,20 @@ function HoldingsPanel({ allocation, activeKey, onActiveChange, onSelect }: Hold
     )
 }
 
-function emptyWheelLabel(allocation: Allocation, isPriceFeedEnabled: boolean): string {
+function emptyWheelLabel(
+    allocation: Allocation,
+    isUnread: boolean,
+    isPriceFeedEnabled: boolean,
+): string {
     if (allocation.assets.length === 0) {
-        return "No holdings yet"
+        return isUnread ? "Loading balances" : "No holdings yet"
     }
     return isPriceFeedEnabled ? "No prices yet" : "Prices are off"
 }
 
 interface AllocationStageProps {
     allocation: Allocation
+    isUnread: boolean
     activeKey: string | null
     onActiveChange: (key: string | null) => void
     onSelect: (asset: AssetId) => void
@@ -217,6 +246,7 @@ interface AllocationStageProps {
 
 function AllocationStage({
     allocation,
+    isUnread,
     activeKey,
     onActiveChange,
     onSelect,
@@ -248,7 +278,7 @@ function AllocationStage({
             >
                 {focused === undefined || isUnvalued(allocation) ? (
                     <span className="mt-2 max-w-3/5 truncate text-body text-fg-muted">
-                        {emptyWheelLabel(allocation, isPriceFeedEnabled)}
+                        {emptyWheelLabel(allocation, isUnread, isPriceFeedEnabled)}
                     </span>
                 ) : (
                     <>
@@ -275,43 +305,6 @@ function AllocationStage({
     )
 }
 
-const SKELETON_ROWS = 4
-
-function RecentActivity() {
-    const page = useQuery(txQueries.page(txPageQuery({ chain: null })))
-    const detail = useDialogPayload<TxEntry>()
-    const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
-    const rows = page.data?.rows ?? []
-
-    return (
-        <PanelBody ref={setScrollArea}>
-            <ListStatus
-                state={page}
-                isEmpty={rows.length === 0}
-                errorTitle="Could not load the activity"
-                emptyTitle="No transactions yet"
-                emptyDescription="Receive something and it will show up here."
-                skeletonRowCount={SKELETON_ROWS}
-            >
-                <TxDayList
-                    rows={rows}
-                    scrollElement={scrollArea}
-                    shouldShowChain
-                    onOpen={(row) => {
-                        detail.show(row)
-                    }}
-                />
-            </ListStatus>
-            <TxDetailDialog
-                key={detail.key}
-                {...detail.props}
-                row={detail.payload}
-                shouldNameNative
-            />
-        </PanelBody>
-    )
-}
-
 type Board = "allocation" | "activity"
 
 const BOARDS = [
@@ -323,6 +316,8 @@ export function PortfolioView() {
     const holdings = useHoldings()
     const prices = usePrices()
     const allocation = allocate(holdings, prices)
+    const coverage = useBalanceCoverage(holdings.map((entry) => entry.chain))
+    const isUnread = hasNothingRead(allocation, coverage)
     const { isPriceFeedEnabled } = useSuspenseQuery(settingQueries.all()).data
     const saveShownAsset = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
@@ -335,9 +330,14 @@ export function PortfolioView() {
     return (
         <>
             <div className="flex w-72 shrink-0 flex-col gap-3">
-                <SummaryPanel allocation={allocation} isPriceFeedEnabled={isPriceFeedEnabled} />
+                <SummaryPanel
+                    allocation={allocation}
+                    coverage={coverage}
+                    isPriceFeedEnabled={isPriceFeedEnabled}
+                />
                 <HoldingsPanel
                     allocation={allocation}
+                    isUnread={isUnread}
                     activeKey={activeKey}
                     onActiveChange={setActiveKey}
                     onSelect={handleSelect}
@@ -350,13 +350,14 @@ export function PortfolioView() {
                 {board === "allocation" ? (
                     <AllocationStage
                         allocation={allocation}
+                        isUnread={isUnread}
                         activeKey={activeKey}
                         onActiveChange={setActiveKey}
                         onSelect={handleSelect}
                         isPriceFeedEnabled={isPriceFeedEnabled}
                     />
                 ) : (
-                    <RecentActivity />
+                    <ActivityList chain={null} />
                 )}
             </Panel>
         </>

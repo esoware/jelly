@@ -16,10 +16,12 @@ import {
     chainMeta,
     chainName,
     describeKeySource,
+    examplePath,
     explorerAddressUrl,
     hasScriptChoice,
     isStandaloneKey,
     keyHolders,
+    unlabeledName,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
@@ -70,10 +72,11 @@ type AddressDialog =
 
 interface LabelFieldProps {
     label: string | null
+    fallback: string
     onCommit: (draft: string) => void
 }
 
-function LabelField({ label, onCommit }: LabelFieldProps) {
+function LabelField({ label, fallback, onCommit }: LabelFieldProps) {
     const [draft, setDraft] = useState<string | null>(null)
 
     if (draft !== null) {
@@ -115,7 +118,7 @@ function LabelField({ label, onCommit }: LabelFieldProps) {
                 setDraft(label ?? "")
             }}
         >
-            {label ?? <span className="text-fg-faint">Unnamed</span>}
+            {label ?? <span className="text-fg-faint">{fallback}</span>}
         </button>
     )
 }
@@ -128,6 +131,7 @@ interface AddressMenuProps {
 
 function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
     const isStandalone = isStandaloneKey(row.source)
+    const { hasSubaddresses } = chainMeta(row.chain)
     return (
         <Menu>
             <MenuTrigger render={<Button variant="ghost" size="icon-xs" />}>
@@ -143,14 +147,16 @@ function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
                         <Icon name="info" />
                         Details
                     </MenuItem>
-                    <MenuItem
-                        onClick={() => {
-                            onOpen({ kind: "export", addressId: row.id })
-                        }}
-                    >
-                        <Icon name="key" />
-                        Export private key...
-                    </MenuItem>
+                    {hasSubaddresses ? null : (
+                        <MenuItem
+                            onClick={() => {
+                                onOpen({ kind: "export", addressId: row.id })
+                            }}
+                        >
+                            <Icon name="key" />
+                            Export private key...
+                        </MenuItem>
+                    )}
                 </MenuGroup>
 
                 <MenuGroup>
@@ -199,8 +205,14 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
         >
             <div className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField label={row.label} onCommit={onRename} />
-                    {isStandaloneKey(row.source) ? <Badge>Standalone</Badge> : null}
+                    <LabelField
+                        label={row.label}
+                        fallback={unlabeledName(row)}
+                        onCommit={onRename}
+                    />
+                    {isStandaloneKey(row.source) && row.label !== null ? (
+                        <Badge>Standalone</Badge>
+                    ) : null}
                     <RowActions>
                         <CopyButton value={row.address} />
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
@@ -279,11 +291,13 @@ function AddAddressMenu({ chain, onOpen }: AddAddressMenuProps) {
     )
 }
 
-const UNSUPPORTED_XPUB =
-    "This address has no account xpub. Xpubs are unavailable for Solana, TON, Monero, standalone keys, and paths without a hardened account prefix."
+const UNSUPPORTED_ACCOUNT_KEY =
+    "This address has no account key. Account keys are unavailable for Solana, TON, Monero, standalone keys, and paths without a hardened account prefix."
 
-const XPUB_CAVEAT =
-    "An xpub reveals all addresses derived from it. Share it only with people or services you trust."
+const ACCOUNT_KEY_CAVEAT =
+    "An account key reveals all addresses derived from it. Share it only with people or services you trust. Together with the private key of any one address, it can spend from every address in this account."
+
+const TAPROOT_DESCRIPTOR_PREFIX = "tr("
 
 interface XpubCardProps {
     addressId: number
@@ -306,8 +320,8 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
         <Card className="space-y-2 p-3">
             <SectionHeader
                 level="subsection"
-                title="Account xpub"
-                description="Use this extended public key to watch the account without its private keys."
+                title="Account key"
+                description="Use this public key to watch the account in another wallet without its private keys."
                 actions={
                     <Button
                         size="sm"
@@ -332,8 +346,14 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
                 </div>
             )}
 
+            {xpubValue?.startsWith(TAPROOT_DESCRIPTOR_PREFIX) === true ? (
+                <p className="text-caption text-fg-muted">
+                    Import this descriptor in a wallet that supports taproot.
+                </p>
+            ) : null}
+
             {isUnsupported ? (
-                <p className="text-caption text-fg-muted">{UNSUPPORTED_XPUB}</p>
+                <p className="text-caption text-fg-muted">{UNSUPPORTED_ACCOUNT_KEY}</p>
             ) : null}
             {xpub.error === null ? null : (
                 <Callout tone="danger" heading="Could not fetch the public key">
@@ -386,9 +406,16 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
                 </Collapsible>
             )}
 
-            <p className="text-caption text-fg-faint">{XPUB_CAVEAT}</p>
+            <p className="text-caption text-fg-faint">{ACCOUNT_KEY_CAVEAT}</p>
         </Card>
     )
+}
+
+function keySourceText(address: AddressRecord): string {
+    const source = describeKeySource(address.source)
+    return address.source.kind === "subaddress"
+        ? `${examplePath(address.chain)} (SLIP-10 ed25519), ${source}`
+        : source
 }
 
 interface AddressDetailsProps {
@@ -400,7 +427,7 @@ function AddressDetails({ address }: AddressDetailsProps) {
     const derivedPath = address.source.kind === "derived" ? address.source.path : null
     const items: readonly DetailRow[] = [
         { label: "Chain", value: chainName(address.chain) },
-        { label: "Key source", value: describeKeySource(address.source) },
+        { label: "Key source", value: keySourceText(address) },
         ...(address.scriptKind === null || !hasScriptChoice(address.chain)
             ? []
             : [{ label: "Address type", value: SCRIPT_LABELS[address.scriptKind] }]),
@@ -414,6 +441,12 @@ function AddressDetails({ address }: AddressDetailsProps) {
     return (
         <>
             <DetailList items={items} />
+            {address.chain === "monero" ? (
+                <p className="text-caption text-fg-muted">
+                    Most other wallets open a different Monero account from your seed phrase. They
+                    need the 25-word Monero seed, which you can export in Security settings.
+                </p>
+            ) : null}
             {explorer === null ? null : (
                 <div className="flex gap-2">
                     <ExplorerActions
@@ -457,6 +490,38 @@ function AddressDetailsDialog({ address, ...dialog }: AddressDetailsDialogProps)
 const EXPORT_WARNING =
     "Anyone with this private key can spend the funds at this address. Keep it private."
 
+const ACCOUNT_WARNING =
+    "Together with the account key, this private key can spend from every address in this account."
+
+function exportWarning(row: AddressRecord | undefined): string {
+    return row?.source.kind === "derived" && chainMeta(row.chain).hasAccountKey
+        ? `${EXPORT_WARNING} ${ACCOUNT_WARNING}`
+        : EXPORT_WARNING
+}
+
+interface ExportedKeyDetailsProps {
+    row: AddressRecord
+}
+
+function ExportedKeyDetails({ row }: ExportedKeyDetailsProps) {
+    if (row.scriptKind === null || !hasScriptChoice(row.chain)) {
+        return null
+    }
+    return (
+        <>
+            <DetailList
+                items={[
+                    { label: "Address", value: row.address },
+                    { label: "Address type", value: SCRIPT_LABELS[row.scriptKind] },
+                ]}
+            />
+            <p className="text-caption text-fg-muted">
+                Choose this address type when you import the key.
+            </p>
+        </>
+    )
+}
+
 interface AddressDialogsProps {
     chain: ChainId
     rows: readonly AddressRecord[]
@@ -486,11 +551,13 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
         }
         case "export": {
             const { addressId } = dialog.payload
+            const row = rows.find((entry) => entry.id === addressId)
             return (
                 <SecretRevealDialog
                     {...dialog.props}
                     title="Export private key"
-                    warning={EXPORT_WARNING}
+                    warning={exportWarning(row)}
+                    details={row === undefined ? null : <ExportedKeyDetails row={row} />}
                     fetchSecret={(password) => ipc.exportPrivateKey(addressId, password)}
                 />
             )

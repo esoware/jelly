@@ -1,14 +1,30 @@
 import { useRef } from "react"
+import type { ReactNode } from "react"
 
 import { ContactPicker } from "@/features/wallet/contacts.tsx"
-import type { AddressRecord, Amount, AmountEntry, AssetId, ChainId } from "@/ipc/bindings.gen.ts"
-import { ZERO_AMOUNT, formatAmount } from "@/lib/amount.ts"
-import { assetDecimals, assetSymbol, chainMeta, nativeAsset } from "@/lib/chain.ts"
-import { CURRENCIES, PRICE_DECIMALS } from "@/lib/fiat.ts"
+import type { AmountInput } from "@/features/wallet/send-state.ts"
+import type {
+    AddressRecord,
+    Amount,
+    AmountEntry,
+    AssetId,
+    ChainId,
+    SendAmount,
+} from "@/ipc/bindings.gen.ts"
+import { ZERO_AMOUNT, amountToBigInt, formatAmount, isZeroAmount } from "@/lib/amount.ts"
+import {
+    assetChain,
+    assetDecimals,
+    assetSymbol,
+    canAssetCarryData,
+    chainMeta,
+    nativeAsset,
+} from "@/lib/chain.ts"
+import { CURRENCIES, fiatInputText } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { useVisibleAssets } from "@/query/token.ts"
-import { useFiatCurrency, useFiatValue } from "@/store.ts"
+import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/ui/collapsible.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -52,6 +68,12 @@ function SourceOptions({ chain, addresses, balanceFor }: SourceOptionsProps) {
     )
 }
 
+function poolHint(sourceCount: number): string {
+    return sourceCount > 1
+        ? "Coins from several addresses spent together show publicly that they are yours."
+        : "Any coin at this address can be spent. To hold one back, keep it at another address."
+}
+
 interface SourceFieldsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
@@ -76,6 +98,7 @@ export function SourceFields({
     totalFor,
 }: SourceFieldsProps) {
     const assets = useVisibleAssets(chain)
+    const { canPoolSources } = chainMeta(chain)
     const first = sources.at(0) ?? null
     const sourceLabel =
         first === null ? (
@@ -90,8 +113,13 @@ export function SourceFields({
 
     return (
         <div className="flex gap-3">
-            <Field label="From" error={fromError} className="min-w-0 flex-1">
-                {chainMeta(chain).canPoolSources ? (
+            <Field
+                label="From"
+                error={fromError}
+                hint={canPoolSources ? poolHint(sources.length) : undefined}
+                className="min-w-0 flex-1"
+            >
+                {canPoolSources ? (
                     <MultiSelect
                         values={sources.map((row) => String(row.id))}
                         onValuesChange={(next) => {
@@ -267,7 +295,7 @@ export function CommentField({ chain, value, onValueChange }: CommentFieldProps)
     return (
         <Field
             label="Comment"
-            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it."
+            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it. Comments are public."
         >
             <Input
                 autoComplete="off"
@@ -290,14 +318,14 @@ interface AmountFieldProps {
     entry: AmountEntry
     canChooseEntry: boolean
     onEntryChange: (entry: AmountEntry) => void
-    amount: string
-    parsedAmount: Parsed<Amount>
-    onAmountChange: (amount: string) => void
-    shouldSendMax: boolean
+    input: AmountInput
+    parsedAmount: Parsed<SendAmount>
+    onAmountChange: (text: string) => void
     maxAmount: Amount | null
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    isFeeUncovered: boolean
     error: string | undefined
 }
 
@@ -306,38 +334,52 @@ export function AmountField({
     entry,
     canChooseEntry,
     onEntryChange,
-    amount,
+    input,
     parsedAmount,
     onAmountChange,
-    shouldSendMax,
     maxAmount,
     onSendMax,
     isLocked,
     balance,
+    isFeeUncovered,
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
-    const maxFiat = useFiatValue(maxAmount, asset)
+    const isMax = input.kind === "max"
+    const typedAmount =
+        parsedAmount.isOk && parsedAmount.value.kind === "exact" ? parsedAmount.value.value : null
+    const amount = isMax ? maxAmount : typedAmount
+    const amountFiat = useFiatValue(amount, asset)
     const balanceFiat = useFiatValue(balance, asset)
-    const typedAmount = parsedAmount.isOk ? parsedAmount.value : null
-    const typedError =
-        !shouldSendMax && !parsedAmount.isOk && amount !== "" ? parsedAmount.error : null
-    const previewAmount = (shouldSendMax ? maxAmount : typedAmount) ?? ZERO_AMOUNT
+    const isPriceStale = useIsFiatStale(asset)
+    const typedError = !isMax && !parsedAmount.isOk && input.text !== "" ? parsedAmount.error : null
 
-    let shown = amount
-    if (shouldSendMax && entry === "fiat") {
-        shown =
-            maxFiat === null
-                ? ""
-                : formatAmount(maxFiat, PRICE_DECIMALS, {
-                      maxFractionDigits: CURRENCIES[currency].fractionDigits,
-                      shouldGroup: false,
-                  })
-    } else if (shouldSendMax) {
-        shown =
-            maxAmount === null
-                ? ""
-                : formatAmount(maxAmount, assetDecimals(asset), { shouldGroup: false })
+    let shown = ""
+    if (!isMax && input.entry === entry) {
+        shown = input.text
+    } else if (entry === "fiat") {
+        shown = amountFiat === null ? "" : fiatInputText(amountFiat, currency)
+    } else if (amount !== null) {
+        shown = formatAmount(amount, assetDecimals(asset), { shouldGroup: false })
+    }
+    const isMaxUnknown = isMax && shown === ""
+
+    const typedUnits = amountToBigInt(typedAmount)
+    let balanceNote: string | null = null
+    if (typedUnits !== null && balance !== null && typedUnits > balance) {
+        balanceNote = "This is more than your balance."
+    } else if (isFeeUncovered && typedAmount !== null && !isZeroAmount(typedAmount)) {
+        balanceNote = "Use Max to send what is left after the fee."
+    }
+
+    let converted: ReactNode = NONE
+    if (!isMax || amount !== null) {
+        converted =
+            entry === "fiat" ? (
+                <CryptoAmount amount={amount ?? ZERO_AMOUNT} asset={asset} />
+            ) : (
+                <FiatAmount amount={amount ?? ZERO_AMOUNT} asset={asset} />
+            )
     }
 
     return (
@@ -345,39 +387,43 @@ export function AmountField({
             label="Amount"
             error={error ?? typedError}
             hint={
-                <span className="flex items-baseline justify-between gap-2">
-                    <span>
-                        {entry === "fiat" ? (
-                            <CryptoAmount amount={previewAmount} asset={asset} />
-                        ) : (
-                            <FiatAmount amount={previewAmount} asset={asset} />
-                        )}
+                <>
+                    <span className="flex items-baseline justify-between gap-2">
+                        <span>{converted}</span>
+                        <span className="inline-flex items-baseline gap-1">
+                            Balance
+                            {balance === null ? (
+                                NONE
+                            ) : (
+                                <>
+                                    <CryptoAmount amount={balance} asset={asset} />
+                                    {balanceFiat === null ? null : (
+                                        <>
+                                            <span>·</span>
+                                            <FiatAmount amount={balance} asset={asset} />
+                                        </>
+                                    )}
+                                </>
+                            )}
+                        </span>
                     </span>
-                    <span className="inline-flex items-baseline gap-1">
-                        Balance
-                        {balance === null ? (
-                            NONE
-                        ) : (
-                            <>
-                                <CryptoAmount amount={balance} asset={asset} />
-                                {balanceFiat === null ? null : (
-                                    <>
-                                        <span>·</span>
-                                        <FiatAmount amount={balance} asset={asset} />
-                                    </>
-                                )}
-                            </>
-                        )}
-                    </span>
-                </span>
+                    {balanceNote === null ? null : (
+                        <span className="block text-warn">{balanceNote}</span>
+                    )}
+                    {entry === "fiat" && isPriceStale ? (
+                        <span className="block text-warn">
+                            {`The price is out of date. Check the amount in ${assetSymbol(asset)}.`}
+                        </span>
+                    ) : null}
+                </>
             }
         >
             <Input
                 isMono
                 inputMode="decimal"
                 autoComplete="off"
-                placeholder="0"
-                prefix={entry === "fiat" ? CURRENCIES[currency].prefix : undefined}
+                placeholder={isMax ? "Max" : "0"}
+                prefix={entry === "fiat" && !isMaxUnknown ? CURRENCIES[currency].prefix : undefined}
                 suffix={entry === "fiat" ? undefined : ` ${assetSymbol(asset)}`}
                 readOnly={isLocked}
                 value={shown}
@@ -407,7 +453,7 @@ export function AmountField({
 }
 
 interface AdvancedFieldsProps {
-    chain: ChainId
+    asset: AssetId
     nonce: string
     data: string
     nonceError: string | undefined
@@ -417,7 +463,7 @@ interface AdvancedFieldsProps {
 }
 
 export function AdvancedFields({
-    chain,
+    asset,
     nonce,
     data,
     nonceError,
@@ -425,7 +471,8 @@ export function AdvancedFields({
     onNonceChange,
     onDataChange,
 }: AdvancedFieldsProps) {
-    const { canPinNonce, canCarryData } = chainMeta(chain)
+    const { canPinNonce } = chainMeta(assetChain(asset))
+    const canCarryData = canAssetCarryData(asset)
     if (!canPinNonce && !canCarryData) {
         return null
     }
@@ -454,7 +501,7 @@ export function AdvancedFields({
                     <Field
                         label="Data (hex)"
                         error={dataError}
-                        hint="Sent in place of the transfer, for a contract call."
+                        hint="Sent together with the amount, and calls the recipient's contract. The amount can be 0."
                     >
                         <Input
                             isMono

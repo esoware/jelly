@@ -19,7 +19,7 @@ import { ReceiveDialog } from "@/features/wallet/receive.tsx"
 import { SendDialog } from "@/features/wallet/send.tsx"
 import { TokenMenu } from "@/features/wallet/token-menu.tsx"
 import type { AssetId } from "@/ipc/bindings.gen.ts"
-import { formatAmount } from "@/lib/amount.ts"
+import { formatAmount, isZeroAmount } from "@/lib/amount.ts"
 import {
     assetDecimals,
     assetName,
@@ -31,7 +31,7 @@ import {
 } from "@/lib/chain.ts"
 import { positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
+import { useBalanceCoverage, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
@@ -63,8 +63,10 @@ function BalancePanel({
     onReceive,
 }: BalancePanelProps) {
     const { chain } = holdings
-    const position = positionOf(holdings, asset)
-    const text = formatAmount(position.amount, assetDecimals(asset))
+    const coverage = useBalanceCoverage([chain])
+    const held = positionOf(holdings, asset).amount
+    const amount = coverage === "none" && isZeroAmount(held) ? null : held
+    const text = formatAmount(amount, assetDecimals(asset))
 
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
@@ -103,10 +105,17 @@ function BalancePanel({
                     <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
                 </p>
                 <FiatAmount
-                    amount={position.amount}
+                    amount={amount}
                     asset={asset}
                     className="text-body not-data-[stale=true]:text-fg-muted"
                 />
+                {coverage === "none" || coverage === "some" ? (
+                    <span className="text-caption text-fg-faint">
+                        {amount === null
+                            ? "The balance has not loaded yet."
+                            : "Some balances have not loaded yet."}
+                    </span>
+                ) : null}
             </HeroPanelFigures>
 
             <div className="flex gap-2">
