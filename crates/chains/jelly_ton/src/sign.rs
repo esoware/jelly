@@ -233,7 +233,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert_eq!(signed_count, 20, "the vectors that are payments Jelly builds");
+        assert_eq!(signed_count, 22, "the vectors that are payments Jelly builds");
     }
 
     #[test]

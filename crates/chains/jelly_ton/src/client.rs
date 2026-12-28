@@ -493,6 +493,28 @@ mod tests {
     }
 
     #[test]
+    fn an_anycast_bit_never_shifts_the_account_that_is_read() {
+        // `addr_std$10`, the anycast bit, workchain 0, and a hash, with no rewrite prefix.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        stack_address(Some(&entry)).unwrap_err();
+
+        // With one, five bits of depth and that many of the account's first bits.
+        let mut builder = CellBuilder::new();
+        builder.store_u8(2, 0b10).unwrap().store_bit(true).unwrap();
+        builder.store_u8(5, 8).unwrap().store_u8(8, 0x7f).unwrap();
+        builder.store_u8(8, 0).unwrap().store_slice(&[0x42; 32]).unwrap();
+        let boc = builder.build().unwrap().to_boc(false).unwrap();
+        let entry = json!(["cell", {"bytes": STANDARD.encode(boc)}]);
+        let mut rewritten = [0x42; 32];
+        rewritten[0] = 0x7f;
+        assert_eq!(stack_address(Some(&entry)).unwrap(), TonAddress::new(0, rewritten.into()));
+    }
+
+    #[test]
     fn only_a_num_entry_in_non_negative_hex_reads_as_a_number() {
         for text in ["-0x1", "12", "0xzz"] {
             stack_number(Some(&json!(["num", text]))).unwrap_err();

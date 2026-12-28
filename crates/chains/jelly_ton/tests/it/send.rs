@@ -1,5 +1,6 @@
 use std::slice::from_ref;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
     Token, TokenId, TxWarningKind,
@@ -7,7 +8,7 @@ use jelly_core::{
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
-use tonlib_core::cell::Cell;
+use tonlib_core::cell::{Cell, CellBuilder};
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
 use tonlib_core::tlb_types::block::msg_address::MsgAddress;
 use tonlib_core::tlb_types::primitives::either::EitherRefLayout;
@@ -96,6 +97,28 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
         state.calls.iter().find(|(method, _)| *method == Method::EstimateFee).unwrap();
     assert!(!estimate["init_code"].as_str().unwrap().is_empty());
     assert!(!estimate["init_data"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_payment_to_a_masterchain_account_signs_its_workchain() {
+    // wallet-core once read workchain -1 as 255.
+    let masterchain = "Ef8JfFPRpHBV_tZpCurvxMJW69nt2js3SuGEWojGnOpCVPRe";
+    let node = Node::new();
+    node.state.lock().used.push(TonAddress::from_base64_url(masterchain).unwrap());
+    let adapter = node.adapter().await;
+    let mut request = request();
+    request.to = masterchain.to_owned();
+    let tx = adapter.build_tx(&request).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (outgoing, _) = v5_message(signed.raw.as_bytes());
+    let CommonMsgInfo::Int(info) = outgoing.info else { panic!("expected an internal message") };
+    let mut destination = CellBuilder::new();
+    let destination = info.dest.write(&mut destination).map(|()| destination.build().unwrap());
+    let mut parser = destination.as_ref().unwrap().parser();
+    assert_eq!(parser.load_u8(3).unwrap(), 0b100, "`addr_std$10` with no anycast");
+    assert_eq!(parser.load_i8(8).unwrap(), -1);
+    let bytes = URL_SAFE.decode(masterchain).unwrap();
+    assert_eq!(parser.load_bytes(32).unwrap(), bytes[2..34]);
 }
 
 #[tokio::test]

@@ -237,13 +237,22 @@ pub(crate) fn transfer(owner: &TonAddress, units: u32) -> Result<ArcCell, TonCel
     transfer.to_cell().map(Cell::to_arc)
 }
 
+/// How a wallet's transaction went after it accepted the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Done,
+    Aborted,
+    /// The only action failed, and mode 2 passed over it.
+    Skipped,
+}
+
 pub(crate) fn row(
     owner: &TonAddress,
     inbound: &ArcCell,
     outbound: Vec<ArcCell>,
     previous: &Value,
     (lt, unix_secs): (u64, u32),
-    is_aborted: bool,
+    ending: Ending,
 ) -> Result<Value, TonCellError> {
     let previous_lt = previous["lt"].as_str().and_then(|lt| lt.parse().ok()).expect("an lt");
     let previous_hash = previous["hash"].as_str().expect("a hash");
@@ -255,10 +264,21 @@ pub(crate) fn row(
         val_writer_ref_cell,
         (0u16..).zip(outbound).collect(),
     )?;
-    // `trans_ord$0000` with no phase but a skipped compute, then `aborted`, no bounce, and
-    // `destroyed`.
+    // `trans_ord$0000` with no phase but a skipped compute and the action, then `aborted`, no
+    // bounce, and `destroyed`.
     let mut description = CellBuilder::new();
-    description.store_u16(11, 0)?.store_bit(is_aborted)?.store_u8(2, 0)?;
+    description.store_u16(10, 0)?.store_bit(ending == Ending::Skipped)?;
+    if ending == Ending::Skipped {
+        // `success` and `valid`, no fees, code 0, and of one action none special, one skipped, and
+        // no message created.
+        let mut action = CellBuilder::new();
+        action.store_u8(6, 0b11_0000)?.store_u32(32, 0)?.store_bit(false)?;
+        for count in [1, 0, 1, 0] {
+            action.store_u16(16, count)?;
+        }
+        description.store_child(action.build()?)?;
+    }
+    description.store_bit(ending == Ending::Aborted)?.store_u8(2, 0)?;
     let mut transaction = CellBuilder::new();
     transaction
         .store_u8(4, 7)?

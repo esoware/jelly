@@ -93,6 +93,8 @@ fn has_excess_depth(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::Value;
     use tonlib_core::cell::CellBuilder;
@@ -112,6 +114,30 @@ mod tests {
     fn a_bag_is_read_down_to_the_depth_tvm_allows_and_no_deeper() {
         assert_eq!(root(&chain(MAX_DEPTH)).unwrap().cell_depth(), MAX_DEPTH);
         root(&chain(MAX_DEPTH + 1)).unwrap_err();
+    }
+
+    /// Each cell but the last refers to the next one this many times.
+    fn repeating(cell_count: u16, references: u8) -> Vec<u8> {
+        let mut bag = vec![0xb5, 0xee, 0x9c, 0x72, 2, 2];
+        for field in [cell_count, 1, 0, 0, 0] {
+            bag.extend(field.to_be_bytes());
+        }
+        for next in 1..cell_count {
+            bag.extend([references, 0]);
+            bag.extend(next.to_be_bytes().repeat(usize::from(references)));
+        }
+        bag.extend([0, 0]);
+        bag
+    }
+
+    #[test]
+    fn shared_references_do_not_multiply_the_work_and_a_long_chain_needs_little_stack() {
+        assert_eq!(root(&repeating(MAX_DEPTH + 1, 4)).unwrap().cell_depth(), MAX_DEPTH);
+        let refused = thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| root(&repeating(4_095, 1)).is_err())
+            .unwrap();
+        assert!(refused.join().unwrap());
     }
 
     #[test]

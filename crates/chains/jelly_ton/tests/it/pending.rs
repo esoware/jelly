@@ -16,7 +16,7 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
+    Ending, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
     three_passes, watched, watched_as,
 };
 
@@ -146,8 +146,8 @@ fn land(node: &Node, signed: &SignedTx) -> Value {
     let inbound = Cell::from_boc(signed.raw.as_bytes()).expect("the send is a BOC").to_arc();
     let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at)
         .expect("the message serializes");
-    let landed =
-        row(&owner, &inbound, vec![paid], &state.position, at, false).expect("the row serializes");
+    let landed = row(&owner, &inbound, vec![paid], &state.position, at, Ending::Done)
+        .expect("the row serializes");
     state.position = landed["transaction_id"].clone();
     landed
 }

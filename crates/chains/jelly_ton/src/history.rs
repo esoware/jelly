@@ -848,6 +848,36 @@ mod tests {
     }
 
     #[test]
+    fn a_send_whose_only_message_was_skipped_is_a_failed_send_of_nothing() {
+        // Mainnet sends of Gram and of USDT that the wallet accepted. Neither was aborted, and the
+        // one action of each was skipped.
+        for (row, owner, txid, fee_nanogram) in [
+            (
+                include_str!("../tests/fixtures/skipped_gram.json"),
+                "UQD70btWHfH1rH9t0rp_QdNM5ZUt1eLG74KsvM4iXjmckRuf",
+                "df50dd7d73235dbae633cb52fc56b58d41d2cb5cbfc79ea0424f3ba457bb3d1f",
+                2_713_210,
+            ),
+            (
+                include_str!("../tests/fixtures/skipped_usdt.json"),
+                "UQCZtnMuh6LDmnglxhRDX9f4xJSZy8FZRJ4D8mhow9VpqlxW",
+                "f2210d1542f44d9c52193adf421a6aa8f2eca23959f08c74330eb7ecff023b0e",
+                2_255_794,
+            ),
+        ] {
+            let row: AccountTx = serde_json::from_str(row).unwrap();
+            let owner = address(owner);
+            let record = one(walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row)));
+            assert_eq!(record.txid.value(), txid);
+            assert_eq!(
+                (record.asset, record.direction, record.outcome),
+                (NATIVE, TxDirection::Outgoing, TxOutcome::Failed)
+            );
+            assert_eq!((record.amount, fee(&record)), (Amount::ZERO, fee_nanogram));
+        }
+    }
+
+    #[test]
     fn an_external_send_of_a_zero_value_message_reads_as_a_success() {
         // A mainnet V5R1 send whose one internal message carries no value.
         let row: AccountTx =

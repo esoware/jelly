@@ -28,7 +28,7 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
+    ADDED_SEED, Ending, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
     jetton_request, key, outbound, replay_usdt, request, row, transfer, watched, watched_as,
 };
 
@@ -430,7 +430,7 @@ fn batch(
         outbound(owner, usdt_wallet, 50_000_000, transfer(owner, 5_000_000)?, at)?,
     ];
     let first = json!({"lt": "0", "hash": ZERO_HASH});
-    row(owner, &inbound.to_cell()?.to_arc(), sent, &first, at, false)
+    row(owner, &inbound.to_cell()?.to_arc(), sent, &first, at, Ending::Done)
 }
 
 #[tokio::test]
@@ -463,22 +463,20 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
     let gram = AssetId::Native(ChainId::Ton);
     let added = AssetId::Token(custom().into());
     let units = 1_000_000_000;
+    let failed = vec![(gram, TxOutcome::Failed, 0, true), (added, TxOutcome::Failed, 0, false)];
     // The user kept the jetton, removed it before the send landed, or kept it and the send failed.
-    for (kept, is_aborted, expected) in [
-        (&[custom()][..], false, vec![(added, TxOutcome::Success, units, true)]),
+    for (kept, ending, expected) in [
+        (&[custom()][..], Ending::Done, vec![(added, TxOutcome::Success, units, true)]),
         (
             &[],
-            false,
+            Ending::Done,
             vec![
                 (gram, TxOutcome::Success, 50_000_000, true),
                 (added, TxOutcome::Success, units, false),
             ],
         ),
-        (
-            &[custom()],
-            true,
-            vec![(gram, TxOutcome::Failed, 0, true), (added, TxOutcome::Failed, 0, false)],
-        ),
+        (&[custom()], Ending::Aborted, failed.clone()),
+        (&[custom()], Ending::Skipped, failed),
     ] {
         let node = Node::new();
         let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
@@ -497,10 +495,10 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
             let inbound = Cell::from_boc(signed.raw.as_bytes()).unwrap().to_arc();
             let body = transfer(&owner, u32::try_from(units).unwrap()).unwrap();
             let mut sent = vec![outbound(&owner, &jetton_wallet, 50_000_000, body, at).unwrap()];
-            if is_aborted {
+            if ending != Ending::Done {
                 sent.clear();
             }
-            let landed = row(&owner, &inbound, sent, &state.position, at, is_aborted).unwrap();
+            let landed = row(&owner, &inbound, sent, &state.position, at, ending).unwrap();
             state.position = landed["transaction_id"].clone();
             state.pages = [json!([landed])].into();
         }
@@ -516,7 +514,7 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
                 (record.asset, record.outcome, units, record.fee.is_some())
             })
             .collect();
-        assert_eq!(read, expected);
+        assert_eq!(read, expected, "{ending:?}");
         adapter.build_tx(&request()).await.expect("the address can send again");
     }
 }
@@ -655,7 +653,7 @@ async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_i
         info.bounced = true;
         let refusal = refusal.to_cell().unwrap().to_arc();
         let first = json!({"lt": "0", "hash": ZERO_HASH});
-        let returned = row(&usdt_wallet, &refusal, Vec::new(), &first, at, false).unwrap();
+        let returned = row(&usdt_wallet, &refusal, Vec::new(), &first, at, Ending::Done).unwrap();
         let jetton = state.jetton(TokenId::UsdtJetton);
         jetton.status = String::from("active");
         jetton.position = returned["transaction_id"].clone();
