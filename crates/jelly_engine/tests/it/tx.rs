@@ -3,9 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, FeeSelection, PendingTxId,
-    RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord, TxRequest,
-    TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
+    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
+    PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
+    TxRequest, TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
 };
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
 use tokio::time::{pause, sleep, timeout};
@@ -802,4 +802,19 @@ async fn bug_a_lock_shows_at_once_while_a_broadcast_hangs() {
     timeout(Duration::from_secs(5), locking).await.expect_err("the broadcast has to end first");
     assert!(!harness.engine.lock_state_now().is_unlocked(), "the wallet is still on screen");
     submitting.abort();
+}
+
+#[tokio::test]
+async fn a_send_the_full_disk_cannot_record_is_refused_as_a_storage_failure() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_reserve.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    test_util::set_disk_full(&harness.engine, true).await;
+
+    let refused =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Storage);
+    assert_eq!(state.broadcast_count(), 0);
+    assert_eq!(state.discards(), 1);
 }

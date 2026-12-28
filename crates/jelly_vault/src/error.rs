@@ -104,6 +104,7 @@ impl From<VaultError> for CoreError {
             VaultError::AlreadyExists(_) | VaultError::KeychainOccupied => {
                 Self::AlreadyExists { entity: "vault" }
             }
+            error @ VaultError::Io { .. } => Self::storage("the vault file", error),
             error @ (VaultError::Keychain(_)
             | VaultError::KeychainUnavailable
             | VaultError::KeychainMissing
@@ -115,7 +116,6 @@ impl From<VaultError> for CoreError {
             | VaultError::UnsupportedPayloadVersion { .. }
             | VaultError::WeakKdfParams { .. }
             | VaultError::KdfParams(_)
-            | VaultError::Io { .. }
             | VaultError::Entropy(_)
             | VaultError::Internal { .. }) => Self::internal("the vault file", error),
         }

@@ -154,3 +154,19 @@ fn a_storage_failure_never_names_a_file() {
         assert!(!error.message.contains(fragment), "{fragment} reached the message");
     }
 }
+
+#[test]
+fn bug_a_locked_and_a_damaged_database_reach_the_page_in_their_own_words() {
+    for (error, message) in [
+        (
+            StartupError::DatabaseLocked,
+            "Another program is using Jelly's files. Close any other copy of Jelly and try again.",
+        ),
+        (StartupError::Corrupt, "The wallet database is damaged, and Jelly could not replace it."),
+    ] {
+        let error = IpcError::from(error);
+        // The page shows the message for this code alone.
+        assert_eq!(error.code, ErrorCode::InvalidInput.into());
+        assert_eq!(error.message, message);
+    }
+}

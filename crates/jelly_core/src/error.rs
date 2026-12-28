@@ -43,6 +43,12 @@ pub enum ChainError {
     },
     #[error("{} speaks protocol v{version}, which is newer than this build", chain.display_name())]
     ProtocolTooNew { chain: ChainId, version: String },
+    #[error("storage: {context}")]
+    Storage {
+        context: &'static str,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -109,7 +115,33 @@ impl ChainError {
             Self::Unsupported(_) => ErrorCode::Unsupported,
             Self::InvalidInput { .. } => ErrorCode::InvalidInput,
             Self::ProtocolTooNew { .. } => ErrorCode::ProtocolTooNew,
+            Self::Storage { .. } => ErrorCode::Storage,
             Self::Internal { .. } => ErrorCode::Internal,
+        }
+    }
+}
+
+/// What the [`crate::CursorStore`] answered an adapter.
+impl From<CoreError> for ChainError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::Chain(error) => error,
+            CoreError::Storage { context, source } => Self::Storage { context, source },
+            CoreError::Internal { context, source } => Self::Internal { context, source },
+            error @ (CoreError::Locked
+            | CoreError::WrongPassword
+            | CoreError::WrongPassphrase
+            | CoreError::PassphraseRequired
+            | CoreError::NotFound { .. }
+            | CoreError::AlreadyExists { .. }
+            | CoreError::InvalidInput { .. }
+            | CoreError::NoAdapter { .. }
+            | CoreError::Unsupported(_)
+            | CoreError::ConfirmationRequired { .. }
+            | CoreError::UnknownPendingTx(_)
+            | CoreError::RebuildRequired
+            | CoreError::AddressMismatch { .. }
+            | CoreError::Keychain { .. }) => Self::internal("an adapter's stored state", error),
         }
     }
 }

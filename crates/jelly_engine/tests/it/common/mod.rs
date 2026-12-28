@@ -10,10 +10,10 @@ use jelly_core::{
     AdapterBuilder, AdapterSet, Address, Amount, AssetId, BalanceUpdate, BuildRequest,
     ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
     CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial, PendingTracker,
-    PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy, ScanStream, ScriptProbe,
-    SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TokenFacts, TokenReader, TxCancel,
-    TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest, UnsignedTx, WalletColor,
-    WalletEvent, WatchedAddress,
+    PhraseLength, RawTx, Rejection, RejectionKind, ReservationSlot, RetryPolicy, ScanStream,
+    ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TokenFacts,
+    TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest,
+    UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -146,6 +146,8 @@ pub(crate) struct FakeState {
     pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) should_hang_broadcast: AtomicBool,
+    /// Like the chains that follow a send, stores the bytes before they go out.
+    pub(crate) should_reserve: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
     pub(crate) is_behind: AtomicBool,
@@ -455,6 +457,12 @@ impl ChainAdapter for FakeAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _gate = self.state.gate.lock().await;
+        if self.state.should_reserve.load(Ordering::SeqCst) {
+            let from = self.state.last_watch_set.lock().first().expect("a watched address").id;
+            let signed = CursorBytes::new(vec![7; 1 << 16]);
+            let slot = ReservationSlot::EvmNonces;
+            self.cursors.reserve(CursorScope::Address(from), slot, signed).await?;
+        }
         self.state.broadcasts.fetch_add(1, Ordering::SeqCst);
         if self.state.should_hang_broadcast.load(Ordering::SeqCst) {
             self.state.read_started.notify_one();
