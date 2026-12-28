@@ -41,14 +41,19 @@ impl Draft {
         chain: ChainId,
         tokens: &TokenTable,
     ) -> Result<Self, EvmError> {
+        let token = tokens.of_asset(request.asset)?;
+        let overrides = Overrides::of(request)?;
+        if token.is_some() && overrides.calldata.is_some() {
+            return Err(EvmError::DataWithToken { chain });
+        }
         Ok(Self {
             from_address_id: request.sole_source().ok_or(EvmError::NotOneSource)?,
             to: address::parse(chain, &request.to),
             asset: request.asset,
-            token: tokens.of_asset(request.asset)?,
+            token,
             amount: request.amount,
             at_most: None,
-            overrides: Overrides::of(request)?,
+            overrides,
             purpose: Purpose::Send,
         })
     }
@@ -71,7 +76,7 @@ impl EvmAdapter {
         let from = self.sender(draft.from_address_id)?;
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = draft.token;
-        if token.is_some_and(|token| token.address() == to) && overrides.calldata.is_none() {
+        if token.is_some_and(|token| token.address() == to) {
             return Err(EvmError::OwnContract);
         }
 
@@ -123,7 +128,6 @@ impl EvmAdapter {
         };
         // An estimate of a transfer the balance can't cover only says that it fails.
         if overrides.gas_limit.is_none()
-            && calldata.is_none()
             && let Some(holding) = holding
         {
             send::check_token_funding(draft.asset, provisional, holding)?;
@@ -140,10 +144,7 @@ impl EvmAdapter {
         };
         let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
 
-        // Calldata replaces the transfer, so no known amount moves.
-        let is_call = calldata.is_some();
         let amount = match draft.amount {
-            _ if is_call => Amount::ZERO,
             SendAmount::Max => {
                 let everything = send::send_max_amount(
                     draft.asset,
@@ -165,7 +166,7 @@ impl EvmAdapter {
             asset: draft.asset,
             token: holding,
             amount,
-            should_send_max: draft.amount == SendAmount::Max && !is_call,
+            should_send_max: draft.amount == SendAmount::Max,
             reduced_from: draft.at_most.filter(|at_most| amount < *at_most),
             nonce,
             next_nonce,

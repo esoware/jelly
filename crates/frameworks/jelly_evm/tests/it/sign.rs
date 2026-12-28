@@ -51,6 +51,16 @@ async fn dai_build(harness: &Harness) -> UnsignedTx {
     harness.adapter.build_tx(&request).await.expect("the token transfer builds")
 }
 
+/// The call `signing.json` pins, which carries coin.
+async fn deposit_build(harness: &Harness) -> UnsignedTx {
+    let pool = "0x2cac916b2a963bf162f076c0a8a4a8200bcfbfb4";
+    let native = AssetId::Native(ChainId::Ethereum);
+    let mut request = pinned(pool, native, ETH / 100, 27_900_000_000, GWEI, 205_000);
+    request.nonce = Some(1);
+    request.data = Some(String::from("0xd0e30db0"));
+    harness.adapter.build_tx(&request).await.expect("the call builds")
+}
+
 fn consensus(unsigned: &UnsignedTx) -> TxEip1559 {
     #[derive(serde::Deserialize)]
     struct Wire {
@@ -65,7 +75,7 @@ fn consensus(unsigned: &UnsignedTx) -> TxEip1559 {
 async fn the_pinned_vectors_reproduce_byte_for_byte() {
     let file = vectors();
     let cases = file.get("cases").and_then(Value::as_array).expect("a case table");
-    assert_eq!(cases.len(), 3);
+    assert_eq!(cases.len(), 4);
 
     for case in cases {
         let field = |key: &str| case.get(key).and_then(Value::as_str).expect(key);
@@ -77,6 +87,7 @@ async fn the_pinned_vectors_reproduce_byte_for_byte() {
             "native" => native_build(&harness).await,
             "usdt" => usdt_build(&harness).await,
             "dai" => dai_build(&harness).await,
+            "deposit" => deposit_build(&harness).await,
             other => panic!("{name}: no vector kind {other}"),
         };
         assert_eq!(unsigned.preview.from, [field("address")], "{name}: the sender the key derives");

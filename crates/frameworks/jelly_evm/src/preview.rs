@@ -4,12 +4,14 @@
 use alloy::hex;
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
+use crate::abi::{self, TokenCall};
 use crate::error::EvmError;
 use crate::fee::{FeeMarket, GasSource};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::{Plan, Purpose};
 use crate::token::{TokenHolding, TokenTable};
+use crate::units;
 
 const GWEI_DECIMALS: u8 = 9;
 
@@ -180,13 +182,15 @@ fn warnings(
             "No endpoint has a block from the last two minutes. The balance may be out of date, and this transaction may not reach the network. Check your endpoints and the clock of this device.",
         ));
     }
-    if plan.calldata.is_some() {
+    if let Some(calldata) = &plan.calldata {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
-            "Custom calldata overrides the transfer shown above. Check the data before signing.",
+            token_call_warning(plan, tokens, calldata).unwrap_or_else(|| {
+                String::from("This also calls the recipient's contract with your custom data. Check the data before signing.")
+            }),
         ));
     }
-    if plan.amount.is_zero() && !is_cancel {
+    if plan.amount.is_zero() && plan.calldata.is_none() && !is_cancel {
         warnings.push(TxWarning::new(TxWarningKind::Other, "The transfer amount is zero."));
     }
     if plan.to == plan.from && !is_cancel {
@@ -230,6 +234,40 @@ fn warnings(
         ));
     }
     warnings
+}
+
+/// Names whom the pasted data pays, or lets spend, which nobody reads out of its hex.
+fn token_call_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> Option<String> {
+    let token = tokens.at(plan.to);
+    let kind = token.map_or("this contract's token", |token| token.asset().symbol());
+    let amount = |value| match (units::to_u128("amount", value), token) {
+        (Ok(units), Some(token)) => {
+            format!("{} {kind}", Amount::from_base_units(units).format(token.decimals()))
+        }
+        (Ok(units), None) => format!("{units} units of {kind}"),
+        (Err(_), _) => format!("an unlimited amount of {kind}"),
+    };
+    Some(match abi::decode_token_call(calldata)? {
+        TokenCall::Transfer { from: None, to, value } => {
+            format!("The custom data sends {} from your address to {to}.", amount(value))
+        }
+        TokenCall::Transfer { from: Some(from), to, value } => {
+            format!("The custom data sends {} from {from} to {to}.", amount(value))
+        }
+        TokenCall::Approval { spender, value } if value.is_zero() => format!(
+            "The custom data takes back the permission of {spender} to spend {kind} from your address."
+        ),
+        TokenCall::Approval { spender, value } => format!(
+            "The custom data lets {spender} spend {} from your address, now or later, until you revoke it.",
+            amount(value)
+        ),
+        TokenCall::ApprovalForAll { operator, is_approved: true } => format!(
+            "The custom data lets {operator} take every token of this contract from your address, now or later, until you revoke it."
+        ),
+        TokenCall::ApprovalForAll { operator, is_approved: false } => format!(
+            "The custom data takes back the permission of {operator} to move this contract's tokens from your address."
+        ),
+    })
 }
 
 fn nonce_warning(plan: &Plan) -> Option<String> {

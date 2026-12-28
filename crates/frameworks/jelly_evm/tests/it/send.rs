@@ -392,22 +392,89 @@ async fn bug_a_token_cannot_be_sent_to_its_own_contract() {
 }
 
 #[tokio::test]
-async fn a_calldata_override_replaces_the_transfer_and_says_so() {
+async fn custom_data_rides_beside_the_coin_and_the_review_says_that_it_calls_the_recipient() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
 
     let mut request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     request.data = Some(String::from("0xdeadbeef"));
-    let preview = build(&harness, &request).await.unwrap().preview;
-    assert_eq!(detail(&preview.details, "Calldata"), "0xdeadbeef");
-    assert_eq!(detail(&preview.details, "Calldata bytes"), "4");
+    let unsigned = build(&harness, &request).await.unwrap();
+    let details = &unsigned.preview.details;
+    assert_eq!(unsigned.preview.amount.base_units(), ETH);
+    assert_eq!(detail(details, "Value in wei"), ETH.to_string());
+    assert_eq!(detail(details, "Calldata"), "0xdeadbeef");
+    assert_eq!(detail(details, "Calldata bytes"), "4");
+    let warnings = warnings_of(&unsigned);
     assert!(
-        preview
-            .warnings
-            .iter()
-            .any(|warning| warning.message.contains("Custom calldata overrides the transfer"))
+        warnings.iter().any(|text| text.contains("calls the recipient's contract")),
+        "{warnings:?}"
     );
+}
+
+/// Data goes to the token's contract, so the recipient shown would have no part in the call.
+#[tokio::test]
+async fn bug_custom_data_is_refused_on_a_token_send() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    ready(&harness, 0, 5 * ETH, Some(10_000_000));
+    harness.node.forget_calls();
+    let mut call = pinned(PEER, usdt(), 1_000_000, 30 * GWEI, GWEI, 65_000);
+    call.data = Some(String::from("0xdeadbeef"));
+    for refused in
+        [build(&harness, &call).await.map(drop), harness.adapter.quote_fee(&call).await.map(drop)]
+    {
+        assert!(
+            matches!(refused, Err(ChainError::InvalidInput { detail: ref text, .. })
+                if text.contains("choose ETH")),
+            "{refused:?}"
+        );
+    }
+    assert!(harness.node.calls().is_empty(), "nothing was asked");
+}
+
+fn warnings_of(unsigned: &UnsignedTx) -> Vec<&str> {
+    unsigned.preview.warnings.iter().map(|warning| warning.message.as_str()).collect()
+}
+
+#[tokio::test]
+async fn bug_the_review_names_who_custom_data_pays_or_lets_spend() {
+    const TAKER: &str = "0x1234ccCcccccccCCCccccCCccccCccCCcCcC9abC";
+    let word = |address: &str| format!("{:0>64}", address.trim_start_matches("0x").to_lowercase());
+    let amount = |units: u128| format!("{units:064x}");
+    let unlimited = "f".repeat(64);
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    for (contract, data, named) in [
+        (
+            USDC,
+            format!("a9059cbb{}{}", word(TAKER), amount(5_000_000_000)),
+            vec![TAKER, "5000 USDC"],
+        ),
+        (USDC, format!("23b872dd{}{}{}", word(PEER), word(TAKER), amount(1)), vec![PEER, TAKER]),
+        (
+            USDC,
+            format!("095ea7b3{}{unlimited}", word(TAKER)),
+            vec![TAKER, "unlimited amount of USDC"],
+        ),
+        (USDC, format!("095ea7b3{}{}", word(TAKER), amount(0)), vec![TAKER, "takes back"]),
+        (SECOND, format!("095ea7b3{}{}", word(TAKER), amount(7)), vec![TAKER, "7 units"]),
+        (SECOND, format!("a22cb465{}{}", word(TAKER), amount(1)), vec![TAKER, "every token"]),
+    ] {
+        ready(&harness, 0, 5 * ETH, None);
+        let mut call = pinned(contract, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 65_000);
+        call.data = Some(format!("0x{data}"));
+        let unsigned = build(&harness, &call).await.unwrap();
+        let warnings = warnings_of(&unsigned);
+        assert!(
+            warnings.iter().any(|text| named.iter().all(|name| text.contains(name))),
+            "{data} should name {named:?}: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|text| !text.contains("amount is zero")),
+            "a call needs no amount: {warnings:?}"
+        );
+    }
 }
 
 #[tokio::test]

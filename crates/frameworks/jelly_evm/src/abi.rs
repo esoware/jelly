@@ -2,7 +2,7 @@ use std::str;
 
 use alloy::primitives::{Address, B256, Bytes, U256, address};
 use alloy::sol;
-use alloy::sol_types::{SolCall as _, SolEvent as _};
+use alloy::sol_types::{SolCall, SolEvent as _};
 
 use crate::error::EvmError;
 
@@ -38,6 +38,15 @@ mod bor {
                 uint256 output2
             );
         }
+    }
+}
+
+sol! {
+    /// Only what lets someone else move tokens, which the wallet decodes and never builds.
+    interface ISpending {
+        function transferFrom(address from, address to, uint256 value) external returns (bool);
+        function approve(address spender, uint256 value) external returns (bool);
+        function setApprovalForAll(address operator, bool approved) external;
     }
 }
 
@@ -105,6 +114,44 @@ pub(crate) fn balance_of_calldata(owner: Address) -> Vec<u8> {
 /// The wallet never builds an approval, because an allowance outlives the send.
 pub(crate) fn transfer_calldata(to: Address, value: U256) -> Vec<u8> {
     IERC20::transferCall { to, value }.abi_encode()
+}
+
+/// A call that moves tokens, or lets someone else move them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenCall {
+    /// `from` is `None` for the caller's own tokens.
+    Transfer {
+        from: Option<Address>,
+        to: Address,
+        value: U256,
+    },
+    Approval {
+        spender: Address,
+        value: U256,
+    },
+    ApprovalForAll {
+        operator: Address,
+        is_approved: bool,
+    },
+}
+
+/// Validates every word, because a contract may read an address with other bytes above it
+/// differently. It ignores bytes after the arguments, as a contract does.
+pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
+    fn arguments<C: SolCall>(calldata: &[u8], words: usize) -> Option<C> {
+        C::abi_decode_validate(calldata.get(..4 + 32 * words)?).ok()
+    }
+    if let Some(call) = arguments::<IERC20::transferCall>(calldata, 2) {
+        return Some(TokenCall::Transfer { from: None, to: call.to, value: call.value });
+    }
+    if let Some(call) = arguments::<ISpending::transferFromCall>(calldata, 3) {
+        return Some(TokenCall::Transfer { from: Some(call.from), to: call.to, value: call.value });
+    }
+    if let Some(call) = arguments::<ISpending::approveCall>(calldata, 2) {
+        return Some(TokenCall::Approval { spender: call.spender, value: call.value });
+    }
+    let call = arguments::<ISpending::setApprovalForAllCall>(calldata, 2)?;
+    Some(TokenCall::ApprovalForAll { operator: call.operator, is_approved: call.approved })
 }
 
 pub(crate) fn decimals_calldata() -> Vec<u8> {
@@ -237,6 +284,48 @@ mod tests {
              0000000000000000000000005041ed759dd4afc3a72b8192c143f72f4724081a\
              00000000000000000000000000000000000000000000000000000000000f4240"
         );
+    }
+
+    /// `transfer` and `transferFrom` as `MetaMask`'s recipient tests spell them.
+    #[test]
+    fn calls_that_move_tokens_or_let_others_move_them_decode_to_whom_they_name() {
+        const FROM: &str = "0987654321098765432109876543210987654321";
+        const TO: &str = "1234cccccccccccccccccccccccccccccccc9abc";
+        const HUNDRED: &str = "0000000000000000000000000000000000000000000000000000000000000064";
+        let party = |text: &str| -> Address { text.parse().expect("an address") };
+        let word = |text: &str| format!("{text:0>64}");
+        let value = U256::from(100u64);
+        let cases = [
+            (
+                format!("a9059cbb{}{HUNDRED}", word(TO)),
+                TokenCall::Transfer { from: None, to: party(TO), value },
+            ),
+            (
+                format!("23b872dd{}{}{HUNDRED}", word(FROM), word(TO)),
+                TokenCall::Transfer { from: Some(party(FROM)), to: party(TO), value },
+            ),
+            (
+                format!("095ea7b3{}{HUNDRED}", word(TO)),
+                TokenCall::Approval { spender: party(TO), value },
+            ),
+            (
+                format!("a22cb465{}{}", word(TO), word("1")),
+                TokenCall::ApprovalForAll { operator: party(TO), is_approved: true },
+            ),
+        ];
+        for (text, expected) in cases {
+            let data = hex::decode(&text).expect("hex");
+            assert_eq!(decode_token_call(&data), Some(expected), "{text}");
+            for length in 0..data.len() {
+                assert_eq!(decode_token_call(&data[..length]), None, "{length} bytes of {text}");
+            }
+            let trailed = [data.clone(), vec![0xff; 40]].concat();
+            assert_eq!(decode_token_call(&trailed), Some(expected), "a contract ignores the rest");
+            let mut dirty = data;
+            dirty[4] = 1;
+            assert_eq!(decode_token_call(&dirty), None, "a byte above the address in {text}");
+        }
+        assert_eq!(decode_token_call(&hex::decode("d0e30db0").expect("hex")), None);
     }
 
     #[test]

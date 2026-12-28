@@ -53,6 +53,15 @@ pub enum EvmError {
         "This address is the token's own contract, and tokens sent to it would be lost. Paste the recipient's address instead."
     )]
     OwnContract,
+    #[error(
+        "Custom data cannot go with a token. To call a contract, choose {} and enter the contract as the recipient.",
+        chain.coin().symbol()
+    )]
+    DataWithToken { chain: ChainId },
+    #[error(
+        "This contract call was sent by an older version of Jelly, which cannot be sped up. You can still cancel it."
+    )]
+    OldTokenCall,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
@@ -204,6 +213,8 @@ impl EvmError {
             | Self::NotOneSource
             | Self::InvalidAddress(_)
             | Self::OwnContract
+            | Self::DataWithToken { .. }
+            | Self::OldTokenCall
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
@@ -261,6 +272,8 @@ impl From<EvmError> for ChainError {
             error @ (EvmError::NotWatched { .. }
             | EvmError::NotOneSource
             | EvmError::OwnContract
+            | EvmError::DataWithToken { .. }
+            | EvmError::OldTokenCall
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }

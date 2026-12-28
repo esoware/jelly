@@ -45,6 +45,10 @@ impl Replacing {
     }
 
     fn speed_up(self, tokens: &TokenTable, fee: &FeeSelection) -> Result<Draft, EvmError> {
+        // Version 0.5.0 could send one. Rebuilt from its parts, it would pay the recipient.
+        if matches!(self.original.asset, AssetId::Token(_)) && self.original.calldata.is_some() {
+            return Err(EvmError::OldTokenCall);
+        }
         let price = self.price(fee)?;
         let paid = self.original.amount;
         let is_send_max = self.original.is_send_max;

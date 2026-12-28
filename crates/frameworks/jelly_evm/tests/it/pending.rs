@@ -5,16 +5,16 @@ use std::time::Duration;
 use alloy::hex;
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
-    CustomToken, EventSink, ReservationSlot, ScanStream, TxDetection, TxDirection, TxId, TxOutcome,
-    TxRecord, WalletEvent, WatchedAddress,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope,
+    CursorStore as _, CustomToken, EventSink, FeeSelection, ReservationSlot, ScanStream,
+    TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent, WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, TIP_HEX, aggregate, key_material, payment, pinned, quantity, receipt,
+    TEST_KEY, TIP, TIP_HEX, USDT, aggregate, key_material, payment, pinned, quantity, receipt,
     receipt_for, sheet, sheets_on, usdt, watched, word,
 };
 
@@ -873,21 +873,43 @@ async fn bug_a_receipt_for_another_transaction_does_not_lock_the_wallet_out_afte
     assert!(watched.is_ok(), "one endpoint's wrong answer blocks every operation: {watched:?}");
 }
 
+/// Version 0.5.0 let custom data go to a token's contract and named the typed recipient.
 #[tokio::test]
-async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
+async fn an_approval_an_older_version_sent_as_a_token_payment_moves_no_tokens() {
     let harness = Harness::signer(Setup::default().one_window(), 12).await;
-    harness.node.always(Method::Call, Answer::ok(&word(10_000_000)));
     let approve = format!("0x095ea7b3{:0>64}{:064x}", PEER.trim_start_matches("0x"), 1);
-    let mut approval = pinned(PEER, usdt(), 2_500_000, 30 * GWEI, GWEI, 65_000);
+    let mut approval = pinned(USDT, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 65_000);
     approval.data = Some(approve);
     let signed = harness.send(&approval).await;
+    let stored = harness.stored_sent_set().await.expect("a stored set");
+    let mut stored: serde_json::Value =
+        stored.with_bytes(|bytes| serde_json::from_slice(bytes)).expect("a json sent set");
+    let entry = &mut stored["entries"][0];
+    assert_eq!(entry["amount"], "0", "a call named no amount");
+    entry["asset"] = serde_json::to_value(usdt()).expect("an asset is json");
+    entry["to"] = PEER.into();
+
+    let harness = harness.carrying(&[]);
+    harness.seed_sent_set(CursorBytes::new(stored.to_string().into_bytes())).await;
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let bump = harness.adapter.fee_bump().expect("ethereum can replace a transaction");
+    let refused = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await;
+    assert!(
+        matches!(refused, Err(ChainError::InvalidInput { ref detail, .. })
+            if detail.contains("still cancel")),
+        "a rebuild would pay the recipient named beside the call: {refused:?}"
+    );
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+    let cancel = harness.adapter.tx_cancel().expect("ethereum can cancel");
+    cancel.quote_cancel(&signed.txid, &FeeSelection::NORMAL).await.expect("a cancel is safe");
 
     harness.node.quiet(&sheet(5 * ETH));
     let landed = receipt_for(signed.txid.value(), TIP - 100);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
     harness.sync().await.unwrap();
-    let moved: u128 = harness
-        .records()
+    let records = harness.records();
+    assert!(records.iter().any(|record| record.txid == signed.txid), "{records:?}");
+    let moved: u128 = records
         .iter()
         .filter(|record| record.asset == usdt())
         .map(|record| record.amount.base_units())
