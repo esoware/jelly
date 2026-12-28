@@ -44,10 +44,11 @@ pub struct WalletRecord {
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub poll_secs: BTreeMap<ChainId, u32>,
     pub enabled_chains: Vec<ChainId>,
-    /// False only for a wallet that Jelly made and whose phrase nobody has confirmed or exported
-    /// since.
+    /// False only for a wallet that Jelly made, or found without its entry, and whose phrase nobody
+    /// has confirmed or exported since.
     pub is_backed_up: bool,
-    /// Keys that the seed phrase does not restore.
+    /// Keys that the seed phrase does not restore. Those without an address count only while the
+    /// wallet is open.
     pub standalone_key_count: u32,
 }
 
@@ -645,13 +646,22 @@ impl WalletEngine {
         let settings = self.inner.store.get_wallet_settings(row.id).await?;
         let states = self.inner.store.list_chain_states(row.id).await?;
         let addresses = self.inner.store.list_addresses(row.id, None).await?;
-        let standalone_keys: BTreeSet<String> = addresses
+        let mut standalone_keys: BTreeSet<String> = addresses
             .into_iter()
             .filter_map(|address| match address.source {
                 KeySource::Imported { vault_entry } => Some(vault_entry),
                 KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
             })
             .collect();
+        if let Some(session) = self.inner.session.current()
+            && session.wallet_id() == row.id
+        {
+            session.vault_read(|vault| {
+                let keys = vault.entries_of_kind(BlobKind::PrivateKey);
+                standalone_keys.extend(keys.map(|(id, _)| id.to_string()));
+                Ok(())
+            })?;
+        }
         Ok(WalletRecord {
             id: row.id,
             name: row.name,

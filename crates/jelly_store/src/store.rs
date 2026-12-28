@@ -221,7 +221,7 @@ impl Store {
                 name,
                 color: WalletColor::default(),
                 created_at_unix_secs: writer.now_unix_secs,
-                is_backed_up: true,
+                is_backed_up: false,
             };
             writer.adopt_wallet(&wallet, passphrase_policy)
         })
