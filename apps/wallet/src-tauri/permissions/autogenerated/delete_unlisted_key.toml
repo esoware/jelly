@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-unlisted-key"
+description = "Enables the delete_unlisted_key command without any pre-configured scope."
+commands.allow = ["delete_unlisted_key"]
+
+[[permission]]
+identifier = "deny-delete-unlisted-key"
+description = "Denies the delete_unlisted_key command without any pre-configured scope."
+commands.deny = ["delete_unlisted_key"]

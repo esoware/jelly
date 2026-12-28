@@ -26,8 +26,15 @@ statements! {
 
     DELETE = "DELETE FROM wallets WHERE id = ?1";
 
+    /// Keeps the id a vault file is named after.
+    ADOPT =
+        "INSERT INTO wallets (id, name, color, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?4)";
+
     INSERT_SETTINGS =
         "INSERT INTO wallet_settings (wallet_id, passphrase_policy) VALUES (?1, ?2)";
+
+    SET_POLICY = "UPDATE wallet_settings SET passphrase_policy = ?2 WHERE wallet_id = ?1";
 
     GET_SETTINGS = "SELECT passphrase_policy FROM wallet_settings WHERE wallet_id = ?1";
 
@@ -64,12 +71,15 @@ pub struct NewWallet {
     pub passphrase_policy: PassphrasePolicy,
 }
 
-/// Written once. The policy decides which keys the wallet derives, so changing it would orphan
-/// every stored address.
+/// The vault decides which keys the wallet derives, and this only says what an unlock has to ask
+/// for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalletSettingsRow {
     pub passphrase_policy: PassphrasePolicy,
 }
+
+/// The synced height of an adopted wallet, whose history was lost. A new wallet has none.
+const LOST_HISTORY: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainStateRow {
@@ -79,6 +89,14 @@ pub struct ChainStateRow {
     pub restore_height: Option<u64>,
     pub synced_height: Option<u64>,
     pub is_history_complete: bool,
+}
+
+impl ChainStateRow {
+    /// Whether the history has to be read again from the start, whatever a scan kept outside the
+    /// database says.
+    pub fn has_lost_history(&self) -> bool {
+        self.synced_height == Some(LOST_HISTORY)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -161,6 +179,32 @@ impl Writer<'_> {
         )?;
         sql::run(self.connection, INSERT_SETTINGS, params![wallet.id, passphrase_policy.as_str()])?;
         Ok(wallet)
+    }
+
+    pub(crate) fn adopt_wallet(
+        &self,
+        wallet: &WalletRow,
+        passphrase_policy: PassphrasePolicy,
+    ) -> Result<(), StoreError> {
+        let WalletRow { id, name, color, created_at_unix_secs } = wallet;
+        sql::run(self.connection, ADOPT, params![id, name, color.as_str(), created_at_unix_secs])
+            .constrained(WALLET)?;
+        sql::run(self.connection, INSERT_SETTINGS, params![id, passphrase_policy.as_str()])?;
+        let state =
+            ChainStatePatch { synced_height: Some(LOST_HISTORY), ..ChainStatePatch::default() };
+        ChainId::ALL.into_iter().try_for_each(|chain| self.set_chain_state(*id, chain, state))
+    }
+
+    pub(crate) fn set_passphrase_policy(
+        &self,
+        wallet_id: i64,
+        policy: PassphrasePolicy,
+    ) -> Result<(), StoreError> {
+        let changed = sql::run(self.connection, SET_POLICY, params![wallet_id, policy.as_str()])?;
+        if changed == 0 {
+            return Err(StoreError::not_found(WALLET_SETTINGS, wallet_id));
+        }
+        Ok(())
     }
 
     pub(crate) fn update_wallet(

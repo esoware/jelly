@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use jelly_core::EndpointLabel;
 use monero_wallet::transaction::{Pruned, Transaction};
 use serde::Deserialize;
@@ -88,13 +90,16 @@ struct HeldTransaction {
 impl HeldTransaction {
     /// `None` unless it's the transaction it's said to be.
     fn read(&self) -> Option<([u8; 32], Transaction<Pruned>)> {
-        let hash = |text: &str| <[u8; 32]>::try_from(hex::decode(text).ok()?).ok();
         let bytes = hex::decode(&self.pruned_as_hex).ok()?;
         let mut left = bytes.as_slice();
         let transaction = Transaction::<Pruned>::read(&mut left).ok()?;
-        let txid = transaction.hash_with_prunable_hash(hash(&self.prunable_hash)?)?;
-        (left.is_empty() && hash(&self.tx_hash) == Some(txid)).then_some((txid, transaction))
+        let txid = transaction.hash_with_prunable_hash(hash_in(&self.prunable_hash)?)?;
+        (left.is_empty() && hash_in(&self.tx_hash) == Some(txid)).then_some((txid, transaction))
     }
+}
+
+fn hash_in(text: &str) -> Option<[u8; 32]> {
+    hex::decode(text).ok()?.try_into().ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,7 +114,7 @@ impl PoolHashesAnswer {
         if self.status != "OK" {
             return None;
         }
-        self.tx_hashes.iter().map(|text| hex::decode(text).ok()?.try_into().ok()).collect()
+        self.tx_hashes.iter().map(|text| hash_in(text)).collect()
     }
 }
 
@@ -122,6 +127,17 @@ impl TransactionsAnswer {
             return Some(true);
         }
         self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
+    }
+
+    /// By transaction id, and unchecked. A false one gives its transaction another id.
+    pub(crate) fn prunable_hashes(&self) -> Option<BTreeMap<[u8; 32], [u8; 32]>> {
+        if self.status != "OK" {
+            return None;
+        }
+        self.txs
+            .iter()
+            .map(|held| Some((hash_in(&held.tx_hash)?, hash_in(&held.prunable_hash)?)))
+            .collect()
     }
 
     pub(crate) fn pooled(&self) -> Option<Vec<([u8; 32], Transaction<Pruned>)>> {

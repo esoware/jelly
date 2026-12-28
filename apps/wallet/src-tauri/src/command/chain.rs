@@ -1,5 +1,5 @@
 use jelly_core::ChainId;
-use jelly_engine::LoadingChains;
+use jelly_engine::{LoadingChains, StaleChain};
 use tauri::State;
 
 use crate::command::with_engine;
@@ -33,6 +33,15 @@ pub(crate) async fn list_loading_chains(
     state: State<'_, AppState>,
 ) -> Result<LoadingChains, IpcError> {
     with_engine(&state, async move |engine| Ok(engine.loading_chains().borrow().clone())).await
+}
+
+/// The chains that keep failing to sync, or whose results the database refuses.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_stale_chains(
+    state: State<'_, AppState>,
+) -> Result<Vec<StaleChain>, IpcError> {
+    with_engine(&state, async move |engine| Ok(engine.stale_chains().borrow().clone())).await
 }
 
 #[tauri::command]

@@ -45,6 +45,19 @@ fn tampering_with_any_field_never_reads_as_a_wrong_password() {
     }
 }
 
+/// The file sets no upper limit, so only the header's MAC keeps one that asks for 4 TiB from
+/// reaching the KDF.
+#[test]
+fn a_huge_kdf_cost_is_corruption_before_the_kdf_runs() {
+    let fixture = filled();
+    let mut forge = fixture.forge();
+    forge.set("/kdf/m_cost_kib", Value::from(u32::MAX));
+    forge.set("/kdf/t_cost", Value::from(u32::MAX));
+    forge.write();
+    let refused = fixture.unlock();
+    assert!(matches!(refused, Err(VaultError::Corrupt { .. })), "{refused:?}");
+}
+
 #[test]
 fn a_different_master_key_cannot_verify_the_header() {
     let fixture = filled();
@@ -85,4 +98,21 @@ fn an_added_or_removed_field_is_not_a_vault() {
     json.as_object_mut().expect("object").remove("commitment");
     fixture.install(&serde_json::to_vec(&json).expect("encode"));
     assert!(matches!(fixture.unlock(), Err(VaultError::Malformed(_))));
+}
+
+#[test]
+fn a_newer_format_is_named_whatever_else_it_changed() {
+    let fixture = filled();
+    let mut json: Value = serde_json::from_slice(&fixture.read_file()).expect("json");
+    let object = json.as_object_mut().expect("object");
+    object.insert(String::from("format_version"), Value::from(4u32));
+    fixture.install(&serde_json::to_vec(object).expect("encode"));
+    assert!(matches!(fixture.unlock(), Err(VaultError::UnsupportedVersion { found: 4, .. })));
+
+    let mut json: Value = serde_json::from_slice(&fixture.read_file()).expect("json");
+    let object = json.as_object_mut().expect("object");
+    object.insert(String::from("extra"), Value::Null);
+    object.remove("commitment");
+    fixture.install(&serde_json::to_vec(object).expect("encode"));
+    assert!(matches!(fixture.unlock(), Err(VaultError::UnsupportedVersion { found: 4, .. })));
 }

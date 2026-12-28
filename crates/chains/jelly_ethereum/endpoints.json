@@ -8,11 +8,6 @@
             "note": "PublicNode, no key, no log windows"
         },
         {
-            "url": "https://0xrpc.io/eth",
-            "transport": "http_jsonrpc",
-            "note": "0xRPC public endpoint"
-        },
-        {
             "url": "https://eth.api.pocket.network",
             "transport": "http_jsonrpc",
             "note": "Pocket Network public gateway"
@@ -36,11 +31,6 @@
             "url": "wss://ethereum-rpc.publicnode.com",
             "transport": "ws_jsonrpc",
             "note": "PublicNode websocket"
-        },
-        {
-            "url": "wss://0xrpc.io/eth",
-            "transport": "ws_jsonrpc",
-            "note": "0xRPC public websocket"
         },
         {
             "url": "wss://eth.api.pocket.network",

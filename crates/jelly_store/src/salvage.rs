@@ -1,0 +1,320 @@
+//! Copies what a damaged file still answers into its replacement. Balances and history sync again,
+//! so only what exists nowhere else is copied.
+//!
+//! A scan stops at the first bad page, so rows are looked up one at a time.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use jelly_core::{
+    ChainId, CursorBytes, CursorScope, DatabasePart, PassphrasePolicy, ReservationSlot,
+};
+use rusqlite::{Connection, OpenFlags, Params, Row, config::DbConfig, params};
+
+use crate::address::{AddressRow, NewAddress};
+use crate::codec::{self, Column};
+use crate::contact::NewContact;
+use crate::db;
+use crate::error::{Refusal, StoreError};
+use crate::patch::Patch;
+use crate::store::{Reader, Writer};
+use crate::wallet::ChainStatePatch;
+
+/// A damaged file can name any id as its highest.
+const MAX_SCANNED_ID: i64 = 1 << 16;
+
+const CHAIN_STATE: &str = "SELECT enabled, poll_secs, restore_height FROM wallet_chain_state \
+                           WHERE wallet_id = ?1 AND chain = ?2";
+
+const CONTACT: &str = "SELECT wallet_id, chain, address, name, note FROM contacts WHERE id = ?1";
+
+const RESERVATION: &str =
+    "SELECT cursor FROM scan_cursors WHERE address_id = ?1 AND namespace = ?2";
+
+const POLL_SECS: Column = Column::new("chain state", "poll_secs");
+const RESTORE_HEIGHT: Column = Column::new("chain state", "restore_height");
+const CONTACT_CHAIN: Column = Column::new("contact", "chain");
+
+struct Salvage<'a> {
+    damaged: Reader<'a>,
+    /// Older files lack the tables and columns that later steps added.
+    version: i64,
+    fresh: &'a Writer<'a>,
+    lost: BTreeSet<DatabasePart>,
+}
+
+/// Answers with the parts that couldn't be copied whole. `path` isn't written to.
+pub(crate) fn salvage(
+    path: &Path,
+    fresh: &Writer<'_>,
+) -> Result<BTreeSet<DatabasePart>, StoreError> {
+    let connection = match open_damaged(path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(
+                target: "jelly::store",
+                %error,
+                "nothing could be read from the damaged database"
+            );
+            return Ok(DatabasePart::ALL.into_iter().collect());
+        }
+    };
+    let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap_or(0);
+    let damaged = Reader { connection: &connection };
+    let mut salvage = Salvage { damaged, version, fresh, lost: BTreeSet::new() };
+    let wallet_ids = salvage.wallets()?;
+    let address_ids = salvage.addresses(&wallet_ids)?;
+    salvage.reservations(&address_ids)?;
+    salvage.contacts(&wallet_ids)?;
+    salvage.tokens(&wallet_ids)?;
+    salvage.endpoints()?;
+    Ok(salvage.lost)
+}
+
+/// Reads the write-ahead log without checkpointing it, so both files stay as the damage left them.
+fn open_damaged(path: &Path) -> Result<Connection, StoreError> {
+    let has_log = db::sidecar(path, db::LOG_SUFFIX).exists();
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(path, flags)?;
+    // Without a log to keep, the close removes the empty one it opened.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_log)?;
+    connection.pragma_update(None, "query_only", true)?;
+    connection.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+    Ok(connection)
+}
+
+impl<'a> Salvage<'a> {
+    fn wallets(&mut self) -> Result<Vec<i64>, StoreError> {
+        let mut copied = Vec::new();
+        for id in self.ids("wallets", DatabasePart::Wallets) {
+            let Some(wallet) = self.read(DatabasePart::Wallets, |damaged| damaged.get_wallet(id))
+            else {
+                continue;
+            };
+            // The vault tells which passphrase opens it.
+            let policy = self
+                .read(DatabasePart::Wallets, |damaged| damaged.get_wallet_settings(id))
+                .map_or(PassphrasePolicy::Prompt, |settings| settings.passphrase_policy);
+            if !self.write(DatabasePart::Wallets, |fresh| fresh.adopt_wallet(&wallet, policy))? {
+                continue;
+            }
+            copied.push(id);
+            for chain in ChainId::ALL {
+                let state = self.read(DatabasePart::Wallets, |damaged| {
+                    first(damaged.connection, CHAIN_STATE, params![id, chain.as_str()], |row| {
+                        Ok(ChainStatePatch {
+                            enabled: Some(row.get("enabled")?),
+                            poll_secs: kept(codec::optional_int(row, POLL_SECS)?),
+                            restore_height: kept(codec::optional_int(row, RESTORE_HEIGHT)?),
+                            ..ChainStatePatch::default()
+                        })
+                    })
+                });
+                if let Some(state) = state {
+                    self.write(DatabasePart::Wallets, |fresh| {
+                        fresh.set_chain_state(id, chain, state)
+                    })?;
+                }
+            }
+        }
+        Ok(copied)
+    }
+
+    fn addresses(&mut self, wallet_ids: &[i64]) -> Result<Vec<i64>, StoreError> {
+        const PART: DatabasePart = DatabasePart::Addresses;
+        let mut copied = Vec::new();
+        for id in self.ids("addresses", PART) {
+            let Some(row) = self.read(PART, |damaged| damaged.get_address(id)) else {
+                continue;
+            };
+            let AddressRow {
+                wallet_id,
+                chain,
+                address,
+                source,
+                script_kind,
+                derivation_index,
+                label,
+                ..
+            } = row;
+            // Its wallet is already counted as lost.
+            if !wallet_ids.contains(&wallet_id) {
+                continue;
+            }
+            let new = NewAddress {
+                wallet_id,
+                chain,
+                address,
+                source,
+                script_kind,
+                derivation_index,
+                label,
+            };
+            if self.write(PART, |fresh| fresh.insert_address_as(Some(id), &new).map(drop))? {
+                copied.push(id);
+            }
+        }
+        Ok(copied)
+    }
+
+    fn reservations(&mut self, address_ids: &[i64]) -> Result<(), StoreError> {
+        const PART: DatabasePart = DatabasePart::Sends;
+        for &address_id in address_ids {
+            for slot in ReservationSlot::ALL {
+                let payload = self.read(PART, |damaged| {
+                    let key = params![address_id, slot.as_str()];
+                    first(damaged.connection, RESERVATION, key, |row| {
+                        Ok(CursorBytes::new(row.get("cursor")?))
+                    })
+                });
+                if let Some(payload) = payload {
+                    let scope = CursorScope::Address(address_id);
+                    self.write(PART, |fresh| fresh.reserve(scope, slot, &payload))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn contacts(&mut self, wallet_ids: &[i64]) -> Result<(), StoreError> {
+        const PART: DatabasePart = DatabasePart::Contacts;
+        for id in self.ids("contacts", PART) {
+            let contact = self.read(PART, |damaged| {
+                first(damaged.connection, CONTACT, params![id], |row| {
+                    Ok(NewContact {
+                        wallet_id: row.get("wallet_id")?,
+                        chain: codec::wire(row, CONTACT_CHAIN, ChainId::parse)?,
+                        address: row.get("address")?,
+                        name: row.get("name")?,
+                        note: row.get("note")?,
+                    })
+                })
+            });
+            if let Some(contact) = contact.filter(|contact| wallet_ids.contains(&contact.wallet_id))
+            {
+                self.write(PART, |fresh| fresh.insert_contact(&contact).map(drop))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tokens(&mut self, wallet_ids: &[i64]) -> Result<(), StoreError> {
+        const PART: DatabasePart = DatabasePart::Tokens;
+        const ADDED_IN: i64 = 4;
+        if self.version < ADDED_IN {
+            return Ok(());
+        }
+        for &wallet_id in wallet_ids {
+            let tokens = self.read(PART, |damaged| damaged.list_tokens(wallet_id));
+            for token in tokens.into_iter().flatten() {
+                self.write(PART, |fresh| fresh.insert_token(wallet_id, &token))?;
+            }
+            let hidden = self.read(PART, |damaged| damaged.hidden_tokens(wallet_id));
+            for token in hidden.into_iter().flatten() {
+                self.write(PART, |fresh| fresh.set_token_hidden(wallet_id, token, true))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn endpoints(&mut self) -> Result<(), StoreError> {
+        const PART: DatabasePart = DatabasePart::Endpoints;
+        const PINS_KEYED_BY_PORT_IN: i64 = 2;
+        let endpoints = self.read(PART, Reader::list_endpoints);
+        for (chain, endpoint) in endpoints.into_iter().flatten() {
+            self.write(PART, |fresh| {
+                fresh.set_endpoint_enabled(chain, &endpoint.url, endpoint.is_enabled)?;
+                fresh.set_endpoint_pinned(chain, &endpoint.url, endpoint.is_pinned)
+            })?;
+        }
+        // An older pin is recorded again at the next connection.
+        if self.version >= PINS_KEYED_BY_PORT_IN {
+            let pins = self.read(PART, Reader::list_pins);
+            for pin in pins.into_iter().flatten() {
+                self.write(PART, |fresh| fresh.put_pin(&pin))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every id the table can have handed out.
+    fn ids(
+        &mut self,
+        table: &'static str,
+        part: DatabasePart,
+    ) -> impl Iterator<Item = i64> + use<> {
+        let connection = self.damaged.connection;
+        let handed_out = connection.query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        );
+        let highest = connection.query_row(&format!("SELECT max(id) FROM {table}"), [], |row| {
+            row.get::<_, Option<i64>>(0)
+        });
+        let last = match (handed_out, highest) {
+            (Ok(handed_out), Ok(highest)) => handed_out.max(highest.unwrap_or(0)),
+            (Ok(id), Err(_)) | (Err(_), Ok(Some(id))) => id,
+            // A table that never held a row has no sequence either.
+            (Err(rusqlite::Error::QueryReturnedNoRows), Ok(None)) => 0,
+            (Err(_), Ok(None) | Err(_)) => {
+                self.lost.insert(part);
+                let is_there = connection.prepare(&format!("SELECT id FROM {table}")).is_ok();
+                if is_there { MAX_SCANNED_ID } else { 0 }
+            }
+        };
+        1..=last.min(MAX_SCANNED_ID)
+    }
+
+    /// A row that isn't there is no loss.
+    fn read<T>(
+        &mut self,
+        part: DatabasePart,
+        read: impl FnOnce(&Reader<'a>) -> Result<T, StoreError>,
+    ) -> Option<T> {
+        match read(&self.damaged) {
+            Ok(found) => Some(found),
+            Err(StoreError::NotFound { .. }) => None,
+            Err(_) => {
+                self.lost.insert(part);
+                None
+            }
+        }
+    }
+
+    /// Whether the replacement took it. A row it refuses is lost, and a full disk fails the whole
+    /// copy.
+    fn write(
+        &mut self,
+        part: DatabasePart,
+        write: impl FnOnce(&Writer<'_>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        match write(self.fresh) {
+            Ok(()) => Ok(true),
+            Err(error) if error.refusal() == Refusal::Unwritable => Err(error),
+            Err(_) => {
+                self.lost.insert(part);
+                Ok(false)
+            }
+        }
+    }
+}
+
+const fn kept<T: Copy>(value: Option<T>) -> Patch<T> {
+    match value {
+        Some(value) => Patch::Set(value),
+        None => Patch::Keep,
+    }
+}
+
+fn first<T, P: Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+    map: impl FnOnce(&Row<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let mut rows = statement.query(params)?;
+    let row = rows.next()?.ok_or_else(|| StoreError::not_found("damaged row", 0))?;
+    map(row)
+}

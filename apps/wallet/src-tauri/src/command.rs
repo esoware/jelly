@@ -1,7 +1,7 @@
 //! A startup timeout returns `Starting` without running the command. Work runs in a joined
 //! task, so a panic becomes `Panic` instead of a promise that never settles.
 //!
-//! Handlers move secret arguments into `secrecy` or `zeroize` types before use.
+//! A handler takes a secret argument as `SecretText`, so nothing has to convert it before use.
 
 pub(crate) mod address;
 pub(crate) mod app;

@@ -4,11 +4,12 @@ use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
+use jelly_core::{
+    ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, SecretText, wire_enum,
+};
 use jelly_keypair::Seed;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
 use parking_lot::RwLock;
-use secrecy::SecretString;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
@@ -29,6 +30,8 @@ wire_enum! {
         /// Nothing is open, or the user locked it.
         Requested => "requested",
         Idle => "idle",
+        /// Jelly can't store what it syncs until it restarts, so no wallet opens before.
+        Failed => "failed",
     }
 }
 
@@ -81,9 +84,9 @@ impl Moment {
 pub(crate) struct Session {
     wallet_id: i64,
     table: &'static ChainTable,
-    /// An `RwLock` lets reads proceed during a reauthentication, which needs only shared
-    /// access but can take hundreds of milliseconds. A write holds it exclusively and
-    /// blocks inline reads on their runtime worker.
+    /// A reauthentication holds it shared for the whole Argon2 run, hundreds of milliseconds, so
+    /// no write changes the password under the check. Reads go on meanwhile, until a write queues.
+    /// From then on they block their runtime worker until the write is done.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
     last_activity: RwLock<Moment>,
@@ -218,7 +221,7 @@ impl Session {
         .await
     }
 
-    pub(crate) async fn verify_password(&self, password: SecretString) -> Result<(), CoreError> {
+    pub(crate) async fn verify_password(&self, password: SecretText) -> Result<(), CoreError> {
         let password = VaultPassword::new(password);
         self.vault_reauth(move |vault| vault.verify_password(&password)).await
     }
@@ -258,6 +261,14 @@ impl SessionSlot {
             Ok(work())
         } else {
             Err(CoreError::Locked)
+        }
+    }
+
+    /// Holds the slot's read guard while `work` runs, so a lock clears whatever it changes.
+    pub(crate) fn while_open(&self, work: impl FnOnce()) {
+        let current = self.current.read();
+        if current.is_some() {
+            work();
         }
     }
 
@@ -312,6 +323,13 @@ impl WalletEngine {
         self.lock_inner(LockReason::Requested).await;
     }
 
+    /// Every chain would sync on with nothing stored.
+    pub(crate) async fn lock_for_good(&self) {
+        let _transition = self.inner.session.transition.lock().await;
+        self.lock_inner(LockReason::Failed).await;
+        self.inner.session.publish(LockState::Locked { reason: LockReason::Failed });
+    }
+
     /// The idle watcher and every session-scoped operation go through this, so an expired
     /// session is never usable even if the watcher is late.
     pub(crate) async fn poll_auto_lock(&self) -> bool {
@@ -350,15 +368,17 @@ impl WalletEngine {
     /// The caller holds the transition lock. The retiring task keeps the send guard even
     /// if this future is dropped, so no later session can install before the old tasks
     /// drain.
+    ///
+    /// Announced before the wait for a broadcast, which can take minutes.
     pub(crate) async fn lock_inner(&self, reason: LockReason) {
         if let Some(session) = self.inner.session.current() {
             session.cancel.cancel();
+            self.inner.session.publish(LockState::Locked { reason });
         }
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
         let Some(session) = self.inner.session.current.write().take() else {
             return;
         };
-        self.inner.session.publish(LockState::Locked { reason });
         session.tasks.close();
         let inner = Arc::clone(&self.inner);
         let retiring = self.inner.tasks.spawn(async move {

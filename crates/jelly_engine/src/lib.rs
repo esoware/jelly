@@ -32,7 +32,7 @@ mod token;
 mod tx;
 mod wallet;
 
-pub use crate::address::AddressRecord;
+pub use crate::address::{AddressRecord, UnlistedKey};
 pub use crate::balance::{AssetTotal, BalanceRecord};
 pub use crate::config::EngineConfig;
 pub use crate::contact::ContactRecord;
@@ -43,6 +43,6 @@ pub use crate::history::{TxEntry, TxPage, TxQuery};
 pub use crate::pending::PreparedTx;
 pub use crate::session::{LockReason, LockState};
 pub use crate::settings::{AmountEntry, AppSettings, BackdropSetting};
-pub use crate::status::LoadingChains;
+pub use crate::status::{LoadingChains, StaleChain};
 pub use crate::token::{IndexLabels, LogoRecord, TokenInspection, TokenRecord, WalletTokens};
 pub use crate::wallet::{CreatedWallet, PassphraseInput, WalletRecord};

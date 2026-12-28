@@ -47,7 +47,7 @@ async fn a_reload_replaces_the_whole_rotation() {
 
     engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.set_endpoint_enabled(CHAIN, curated.clone(), false).await.unwrap();
-    services.endpoints_changed().await.unwrap();
+    services.endpoints_changed(CHAIN).await.unwrap();
 
     let edited_urls = rotation(&services, CHAIN, TRANSPORT);
     assert!(edited_urls.iter().any(|url| url == MY_NODE_URL), "{edited_urls:?}");
@@ -55,7 +55,7 @@ async fn a_reload_replaces_the_whole_rotation() {
 
     engine.delete_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.delete_endpoint(CHAIN, curated).await.unwrap();
-    services.endpoints_changed().await.unwrap();
+    services.endpoints_changed(CHAIN).await.unwrap();
     assert_eq!(rotation(&services, CHAIN, TRANSPORT), shipped_urls);
 
     drop(engine);
@@ -69,7 +69,7 @@ async fn an_override_carries_its_whole_row_into_the_rotation() {
     let engine = services.engine().unwrap();
     engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.set_endpoint_pinned(CHAIN, MY_NODE_URL.to_owned(), true).await.unwrap();
-    services.endpoints_changed().await.unwrap();
+    services.endpoints_changed(CHAIN).await.unwrap();
 
     let configured = services.network().registry().configured(CHAIN).unwrap();
     let mine = configured
@@ -93,7 +93,7 @@ async fn a_stored_plaintext_override_joins_the_rotation() {
     let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let plaintext = "http://198.51.100.7:8545";
     services.engine().unwrap().add_endpoint(ChainId::Solana, plaintext.to_owned()).await.unwrap();
-    services.endpoints_changed().await.unwrap();
+    services.endpoints_changed(ChainId::Solana).await.unwrap();
 
     let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc);
     assert!(urls.iter().any(|url| url == plaintext), "{urls:?}");
@@ -129,7 +129,7 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
         // without pausing, so the loop retries until one pauses.
         let mut paused_reload = None;
         for _ in 0..100 {
-            let mut reload = Box::pin(services.endpoints_changed());
+            let mut reload = Box::pin(services.endpoints_changed(ChainId::Ethereum));
             match reload.as_mut().poll(&mut Context::from_waker(&waker)) {
                 Poll::Pending => {
                     paused_reload = Some(reload);
@@ -143,7 +143,7 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
 
         let mut second_command = pin!(async {
             engine.set_endpoint_enabled(ChainId::Ethereum, shipped.clone(), false).await.unwrap();
-            services.endpoints_changed().await.unwrap();
+            services.endpoints_changed(ChainId::Ethereum).await.unwrap();
         });
         // The paused clock jumps only when nothing but timers can run, and a blocking-pool
         // database call holds it still, so the timeout fires only once the second is stuck.
@@ -177,7 +177,7 @@ async fn an_unusable_stored_endpoint_is_deleted_and_its_chain_keeps_the_curated_
     let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
     engine.add_endpoint(ChainId::Solana, "not an address".to_owned()).await.unwrap();
-    services.endpoints_changed().await.unwrap();
+    services.endpoints_changed(ChainId::Solana).await.unwrap();
 
     assert!(engine.list_endpoints().await.unwrap().is_empty());
     assert!(!services.network().registry().configured(ChainId::Solana).unwrap().is_empty());
@@ -208,7 +208,7 @@ async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_sta
 async fn add_my_node(services: &Services) {
     let engine = services.engine().expect("the engine runs");
     engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.expect("the endpoint is stored");
-    services.endpoints_changed().await.expect("the registry reloads");
+    services.endpoints_changed(CHAIN).await.expect("the registry reloads");
 }
 
 #[tokio::test]

@@ -34,6 +34,10 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
         pending::<()>().await;
     }
 
+    /// The user asked for a sync, so the next pass reads what a slower timer would put off. Doesn't
+    /// wait for a pass that is running.
+    fn hurry(&self) {}
+
     /// Prices `request.fee` and every other level, reading the market as
     /// [`ChainAdapter::build_tx`] would.
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError>;

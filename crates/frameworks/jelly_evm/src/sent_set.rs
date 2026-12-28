@@ -266,6 +266,10 @@ mod tests {
     use alloy::consensus::SignableTransaction as _;
     use alloy::eips::eip2718::Encodable2718 as _;
     use alloy::primitives::Signature;
+    use jelly_core::RetryPolicy;
+    use proptest::prelude::*;
+    use proptest::sample::Index;
+    use proptest::test_runner::RngSeed;
     use serde_json::Value;
 
     use super::*;
@@ -273,10 +277,16 @@ mod tests {
     use crate::ledger::Counts;
     use crate::payload::{self, Shape};
 
+    const PROPERTY_SEED: u64 = 20_261_021;
+
+    fn envelope_of(payload: &EvmPayload) -> Envelope {
+        let signed = payload.tx().clone().into_signed(Signature::test_signature());
+        Envelope { txid: *signed.hash(), raw: signed.encoded_2718().into() }
+    }
+
     /// Signed for real, because a restored send is read from its bytes.
     fn sent(ledger: &mut Ledger, payload: EvmPayload) -> B256 {
-        let signed = payload.tx().clone().into_signed(Signature::test_signature());
-        let envelope = Envelope { txid: *signed.hash(), raw: signed.encoded_2718().into() };
+        let envelope = envelope_of(&payload);
         let txid = envelope.txid;
         ledger.record_signed(Tracked::signed(payload, Some(1_700_000_000), envelope));
         assert!(ledger.mark_sent(txid));
@@ -403,5 +413,209 @@ mod tests {
         let empty =
             SentSet::decode(br#"{"version":1,"entries":[],"settled":[]}"#).expect("it decodes");
         assert!(empty.entries.is_empty());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        /// The node that counts the sender's transactions can be this many behind.
+        Build {
+            lag: u64,
+        },
+        Replace(Index),
+        Sign(Index),
+        Discard(Index),
+        Send(Index),
+        /// Sent, and refused in a way that proves this attempt reached no mempool.
+        Refuse(Index),
+        Resend(Index),
+        /// One of the sends at the next nonce, or a transaction of another wallet with this key.
+        Mine {
+            is_foreign: bool,
+            winner: Index,
+        },
+        Acknowledge,
+        Restart,
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let step = prop_oneof![
+            3 => (0..3u64).prop_map(|lag| Step::Build { lag }),
+            2 => any::<Index>().prop_map(Step::Replace),
+            4 => any::<Index>().prop_map(Step::Sign),
+            1 => any::<Index>().prop_map(Step::Discard),
+            4 => any::<Index>().prop_map(Step::Send),
+            1 => any::<Index>().prop_map(Step::Refuse),
+            1 => any::<Index>().prop_map(Step::Resend),
+            2 => (prop::bool::weighted(0.2), any::<Index>())
+                .prop_map(|(is_foreign, winner)| Step::Mine { is_foreign, winner }),
+            1 => Just(Step::Acknowledge),
+            1 => Just(Step::Restart),
+        ];
+        prop::collection::vec(step, 1..40)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Slot {
+        payload: EvmPayload,
+        txid: Option<B256>,
+        attempts: u32,
+    }
+
+    /// What the ledger has to agree with, oldest build first.
+    #[derive(Debug, Default)]
+    struct Model {
+        slots: Vec<Slot>,
+        mined: u64,
+        /// The nonce after the last one a send of this wallet was mined or replaced at.
+        settled_to: u64,
+        builds: u128,
+    }
+
+    impl Model {
+        fn pick(&self, index: Index, is_wanted: impl Fn(&Slot) -> bool) -> Option<usize> {
+            let wanted: Vec<usize> =
+                (0..self.slots.len()).filter(|&at| is_wanted(&self.slots[at])).collect();
+            (!wanted.is_empty()).then(|| *index.get(&wanted))
+        }
+
+        /// Every build has a fee of its own, so no two are the same transaction.
+        fn hold(&mut self, ledger: &mut Ledger, nonce: u64) {
+            self.builds += 1;
+            let fee = pair(1_000 * self.builds);
+            let payload = payload(payment(address(1), address(9)), nonce, fee);
+            ledger.hold(Tracked::held(payload.clone(), 0));
+            self.slots.push(Slot { payload, txid: None, attempts: 0 });
+        }
+    }
+
+    fn at_nonce(slot: &Slot) -> u64 {
+        slot.payload.tx().nonce
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_nonce_is_given_out_once_whatever_happens_to_the_sends(steps in steps()) {
+            let owner = address(1);
+            let mut ledger = Ledger::new();
+            let mut model = Model::default();
+            for step in steps {
+                match step {
+                    Step::Build { lag } => {
+                        let counted = model.mined.saturating_sub(lag);
+                        let counts = Counts { pending: counted, mined: counted };
+                        let nonce = ledger.next_nonce(owner, counts);
+                        prop_assert!(nonce >= model.settled_to, "nonce {} is spent", nonce);
+                        prop_assert!(
+                            model.slots.iter().all(|slot| at_nonce(slot) != nonce),
+                            "nonce {} is taken",
+                            nonce
+                        );
+                        prop_assert!(
+                            (model.mined..nonce)
+                                .all(|below| model.slots.iter().any(|slot| at_nonce(slot) == below)),
+                            "nonce {} leaves a hole",
+                            nonce
+                        );
+                        model.hold(&mut ledger, nonce);
+                    }
+                    Step::Replace(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.attempts > 0) else { continue };
+                        let nonce = at_nonce(&model.slots[at]);
+                        model.hold(&mut ledger, nonce);
+                    }
+                    Step::Sign(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.txid.is_none()) else { continue };
+                        let slot = &mut model.slots[at];
+                        let envelope = envelope_of(&slot.payload);
+                        slot.txid = Some(envelope.txid);
+                        ledger.record_signed(Tracked::signed(slot.payload.clone(), None, envelope));
+                    }
+                    Step::Discard(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.attempts == 0) else { continue };
+                        let nonce = at_nonce(&model.slots[at]);
+                        model.slots.retain(|slot| slot.attempts > 0 || at_nonce(slot) != nonce);
+                        ledger.release_held(owner, nonce);
+                    }
+                    Step::Send(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.txid.is_some()) else { continue };
+                        let slot = &mut model.slots[at];
+                        slot.attempts += 1;
+                        prop_assert!(ledger.mark_sent(slot.txid.expect("a signed send")));
+                    }
+                    Step::Refuse(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.txid.is_some()) else { continue };
+                        let slot = &mut model.slots[at];
+                        slot.attempts += 1;
+                        let is_only_attempt = slot.attempts == 1;
+                        let txid = slot.txid.expect("a signed send");
+                        prop_assert!(ledger.mark_sent(txid));
+                        let has_released = ledger.release_refused(txid, RetryPolicy::DidNotLand);
+                        prop_assert_eq!(has_released, is_only_attempt);
+                        if is_only_attempt {
+                            model.slots.remove(at);
+                        }
+                    }
+                    Step::Resend(index) => {
+                        let Some(at) = model.pick(index, |slot| slot.attempts > 0) else { continue };
+                        let (nonce, txid) = (at_nonce(&model.slots[at]), model.slots[at].txid);
+                        let is_taken_back = model.slots[at + 1..]
+                            .iter()
+                            .any(|later| later.attempts > 0 && at_nonce(later) == nonce);
+                        let resent = ledger.resend(txid.expect("a sent one is signed"));
+                        prop_assert_eq!(resent.is_none(), is_taken_back);
+                        model.slots[at].attempts += u32::from(!is_taken_back);
+                    }
+                    Step::Mine { is_foreign, winner } => {
+                        let next = model.mined;
+                        let is_next = |slot: &Slot| slot.attempts > 0 && at_nonce(slot) == next;
+                        let winner = model.pick(winner, is_next).filter(|_| !is_foreign);
+                        if winner.is_none() && !is_foreign {
+                            continue;
+                        }
+                        let winner = winner.and_then(|at| model.slots[at].txid);
+                        for slot in model.slots.iter().filter(|slot| is_next(slot)) {
+                            model.settled_to = next + 1;
+                            let txid = slot.txid.expect("a sent one is signed");
+                            let landing = Landing { height: 100 + next, block_hash: None };
+                            let receipt = Receipt { status: Some(1), ..Receipt::unstated(txid, landing) };
+                            let receipt = (winner == Some(txid)).then_some(receipt);
+                            ledger.retire(txid, receipt, next);
+                        }
+                        model.slots.retain(|slot| !is_next(slot));
+                        model.mined += 1;
+                    }
+                    Step::Acknowledge => {
+                        ledger.acknowledge(owner, u64::MAX, Some(model.mined), |_| true);
+                    }
+                    Step::Restart => {
+                        let stored = SentSet::of(&ledger, owner).encode();
+                        ledger = Ledger::new();
+                        let set = SentSet::decode(&stored).expect("it decodes");
+                        ledger.restore(set.into_entries(owner, model.mined).expect("it loads"));
+                        model.slots.retain(|slot| slot.attempts > 0);
+                        for slot in &mut model.slots {
+                            slot.attempts = 1;
+                        }
+                    }
+                }
+
+                prop_assert_eq!(ledger.len(), model.slots.len());
+                for slot in model.slots.iter().filter(|slot| slot.attempts > 0) {
+                    let entry = ledger.entry(slot.txid.expect("a sent one is signed"));
+                    prop_assert!(entry.is_some_and(Tracked::is_sent), "{:?} is forgotten", slot);
+                }
+                let counts = Counts { pending: model.mined, mined: model.mined };
+                let free = (model.mined..=u64::MAX)
+                    .find(|&nonce| model.slots.iter().all(|slot| at_nonce(slot) != nonce));
+                prop_assert_eq!(Some(ledger.next_nonce(owner, counts)), free);
+            }
+        }
     }
 }

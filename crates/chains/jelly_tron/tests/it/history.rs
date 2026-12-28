@@ -1,4 +1,6 @@
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::iter;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,12 +22,18 @@ use jelly_tron::{
     },
 };
 use parking_lot::Mutex;
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+use tokio::runtime::Builder;
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
-    clock_at_head, fixture, head_after, history_page, key_material, pass, quiet_history, ready,
-    request, returned, sender, transfer_row, txids, watched, watching_owner, word,
+    Answer, FakeNode, HEAD_MILLIS, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only,
+    block_kept, clock_at_head, fixture, head_after, history_page, key_material, pass,
+    quiet_history, ready, request, returned, sender, transfer_row, txids, watched, watching_owner,
+    word,
 };
+
+const PROPERTY_SEED: u64 = 20_261_021;
 
 fn reads(harness: &Harness) -> [usize; 3] {
     let calls = harness.fake.calls();
@@ -620,10 +628,32 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
 #[derive(Debug)]
 struct Indexer {
     inner: Arc<FakeNode>,
-    /// The time and size of each, newest first.
-    rows: Mutex<Vec<(i64, usize)>>,
+    /// Newest first.
+    rows: Mutex<Vec<Listed>>,
     /// A fingerprint an earlier edition gave out gets HTTP 400 too.
     edition: AtomicUsize,
+    /// How many history calls to answer before one gets HTTP 429.
+    refuses_after: Mutex<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Listed {
+    millis: i64,
+    bytes: usize,
+    /// Its transaction's.
+    id: usize,
+}
+
+impl Listed {
+    fn txid(&self) -> String {
+        format!("{:064x}", self.id)
+    }
+}
+
+/// `rows` holds the time and size of each, newest first.
+fn listed(rows: &[(i64, usize)]) -> Vec<Listed> {
+    let ids = (1..=rows.len()).rev();
+    rows.iter().zip(ids).map(|(&(millis, bytes), id)| Listed { millis, bytes, id }).collect()
 }
 
 impl Indexer {
@@ -639,35 +669,32 @@ impl Indexer {
         let bounds = format!("{edition}{bounds}");
         let rows = self.rows.lock();
         let start = if let Some(fingerprint) = asked("fingerprint") {
-            let (given_for, start) = fingerprint.split_once('_').expect("a fingerprint");
+            let (given_for, last) = fingerprint.split_once('_').expect("a fingerprint");
             if given_for != bounds {
                 return Err(NetError::Status { endpoint: endpoint(), status: 400 });
             }
-            number(start)
+            let last = number(last);
+            rows.iter().position(|row| row.id == last).expect("the row it names") + 1
         } else {
             let until: i64 =
                 asked("max_timestamp").map_or(i64::MAX, |text| text.parse().expect("a time"));
-            rows.iter().take_while(|(time, _)| *time > until).count()
+            rows.iter().take_while(|row| row.millis > until).count()
         };
         let row_count = rows.len();
         let end = row_count.min(start + number(asked("limit").expect("a limit")));
         let listed = &rows[start..end];
-        if listed.iter().map(|(_, bytes)| bytes).sum::<usize>() > Self::MAX_BYTES {
+        if listed.iter().map(|row| row.bytes).sum::<usize>() > Self::MAX_BYTES {
             let max_bytes = Self::MAX_BYTES;
             return Err(NetError::TooLarge { endpoint: endpoint(), max_bytes });
         }
-        let rows: Vec<String> = (start..end)
-            .zip(listed)
-            .map(|(index, (time, _))| {
-                let txid = format!("{:064x}", row_count - index);
-                transfer_row(&txid, *time, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
-            })
+        let rows: Vec<String> = listed
+            .iter()
+            .map(|row| transfer_row(&row.txid(), row.millis, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5))
             .collect();
-        let next = if end < row_count {
-            format!(r#""fingerprint":"{bounds}_{end}""#)
-        } else {
-            String::new()
-        };
+        let next = listed
+            .last()
+            .filter(|_| end < row_count)
+            .map_or_else(String::new, |last| format!(r#""fingerprint":"{bounds}_{}""#, last.id));
         Ok(format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
     }
 }
@@ -677,6 +704,19 @@ impl TronNode for Indexer {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
         if request.route() != Route::NativeHistory {
             return self.inner.call(request).await;
+        }
+        let refuses_now = match self.refuses_after.lock().as_mut() {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
+        if refuses_now {
+            *self.refuses_after.lock() = None;
+            let refusal = NetError::RateLimited { endpoint: endpoint(), retry_after: None };
+            return Err(TronError::Net(refusal));
         }
         let page = self.page(request.query()).map_err(TronError::Net)?;
         Ok(Answered::new(endpoint(), request.route(), page))
@@ -692,13 +732,14 @@ impl TronNode for Indexer {
 }
 
 async fn over_indexer(
-    rows: Vec<(i64, usize)>,
+    rows: &[(i64, usize)],
     config: TronConfig,
 ) -> (Arc<Indexer>, Arc<FakeClock>, TronAdapter) {
     let indexer = Arc::new(Indexer {
         inner: quiet_history(&balances_only(TRX_OWNER)),
-        rows: Mutex::new(rows),
+        rows: Mutex::new(listed(rows)),
         edition: AtomicUsize::new(0),
+        refuses_after: Mutex::new(None),
     });
     let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
@@ -722,16 +763,17 @@ async fn bug_a_walk_whose_stored_fingerprint_is_refused_still_reports_every_paym
     for (has_older_frontier, refused_from) in [(false, 1), (true, 3)] {
         let whole = [block.clone(), first.clone()].concat();
         let rows = if has_older_frontier { first.clone() } else { whole.clone() };
-        let (indexer, clock, adapter) = over_indexer(rows, config.clone()).await;
+        let (indexer, clock, adapter) = over_indexer(&rows, config.clone()).await;
         let sink = FakeEventSink::new();
         let mut reported = BTreeSet::new();
         for sweep in 0..12u8 {
             if sweep == 1 {
-                indexer.rows.lock().clone_from(&whole);
+                *indexer.rows.lock() = listed(&whole);
             }
             if sweep == refused_from {
                 indexer.edition.fetch_add(1, Ordering::SeqCst);
-                indexer.rows.lock().insert(0, (1_786_585_000_000, 1));
+                let newest = Listed { millis: 1_786_585_000_000, bytes: 1, id: whole.len() + 1 };
+                indexer.rows.lock().insert(0, newest);
             }
             let deadline = clock.deadline_in(Duration::from_secs(30));
             adapter.sync(deadline, &sink).await.unwrap();
@@ -762,7 +804,7 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
         })
         .collect();
     let row_count = rows.len();
-    let (_, clock, adapter) = over_indexer(rows, TronConfig::default()).await;
+    let (_, clock, adapter) = over_indexer(&rows, TronConfig::default()).await;
 
     let sink = FakeEventSink::new();
     let mut reported = BTreeSet::new();
@@ -807,4 +849,131 @@ async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
         "a payment neither the indexer nor any node has two hundred blocks on does not stay \
          received in block 85304900"
     );
+}
+
+/// How long after its block `TronGrid` can still list a row, behind rows it listed sooner.
+const LISTED_WITHIN_SECS: i64 = 3_600;
+
+#[derive(Debug, Clone)]
+struct Sweep {
+    secs: i64,
+    blocks: Vec<Block>,
+    refuses_after: Option<usize>,
+    /// The fingerprints given out so far stop working.
+    has_new_edition: bool,
+}
+
+/// Payments of one block, by how long before the sweep it was made.
+#[derive(Debug, Clone)]
+struct Block {
+    before_secs: i64,
+    payments: usize,
+    bytes: usize,
+    listed_after_secs: i64,
+}
+
+fn sweeps() -> impl Strategy<Value = Vec<Sweep>> {
+    let sweep = prop_oneof![600..4_000i64, 600..90_000i64].prop_flat_map(|secs| {
+        let block = (
+            0..secs,
+            prop_oneof![4 => 1..4usize, 1 => 40..130usize],
+            prop_oneof![5 => Just(1), 1 => Just(600)],
+            prop_oneof![2 => Just(0), 1 => 0..LISTED_WITHIN_SECS],
+        )
+            .prop_map(|(before_secs, payments, bytes, listed_after_secs)| Block {
+                before_secs,
+                payments,
+                bytes,
+                listed_after_secs,
+            });
+        (
+            prop::collection::vec(block, 0..5),
+            prop::option::weighted(0.3, 0..6usize),
+            prop::bool::weighted(0.2),
+        )
+            .prop_map(move |(blocks, refuses_after, has_new_edition)| Sweep {
+                secs,
+                blocks,
+                refuses_after,
+                has_new_edition,
+            })
+    });
+    prop::collection::vec(sweep, 1..8)
+}
+
+/// Returns whether the walk is done, and what it never reported.
+async fn walk_through(sweeps: &[Sweep], config: TronConfig) -> (bool, Vec<Listed>) {
+    // The row's own block has to be behind the head by enough for no fork to drop it.
+    const BEGIN_SECS: i64 = 600;
+    let (indexer, clock, adapter) = over_indexer(&[], config).await;
+    let sink = FakeEventSink::new();
+    clock.advance(Duration::from_secs(BEGIN_SECS.unsigned_abs()));
+    let mut secs = BEGIN_SECS;
+    let mut all: Vec<(i64, Listed)> = Vec::new();
+    let mut reported = BTreeSet::new();
+    let mut is_complete = false;
+    let last_secs = sweeps.iter().map(|sweep| sweep.secs).sum::<i64>() + LISTED_WITHIN_SECS;
+    let payments: usize =
+        sweeps.iter().flat_map(|sweep| &sweep.blocks).map(|block| block.payments).sum();
+    // A block with large rows is read from its start again at each narrower page size.
+    let most_passes = 10 + 3 * payments;
+    let honest =
+        Sweep { secs: 600, blocks: Vec::new(), refuses_after: None, has_new_edition: false };
+    let first_honest = Sweep { secs: LISTED_WITHIN_SECS, ..honest.clone() };
+    let finishing = iter::once(first_honest).chain(iter::repeat_n(honest, most_passes));
+    for sweep in sweeps.iter().cloned().chain(finishing) {
+        secs += sweep.secs;
+        for block in &sweep.blocks {
+            let made_secs = secs - block.before_secs;
+            for _ in 0..block.payments {
+                let id = all.len() + 1;
+                let millis = HEAD_MILLIS + made_secs * 1_000;
+                let listed = Listed { millis, bytes: block.bytes, id };
+                all.push((made_secs + block.listed_after_secs, listed));
+            }
+        }
+        let mut rows: Vec<Listed> =
+            all.iter().filter(|(since, _)| *since <= secs).map(|(_, listed)| *listed).collect();
+        rows.sort_by_key(|row| Reverse((row.millis, row.id)));
+        *indexer.rows.lock() = rows;
+        *indexer.refuses_after.lock() = sweep.refuses_after;
+        if sweep.has_new_edition {
+            indexer.edition.fetch_add(1, Ordering::SeqCst);
+        }
+        indexer.inner.always(Route::NowBlock, head_after(secs));
+        clock.advance(Duration::from_secs(sweep.secs.unsigned_abs()));
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        let progress = adapter.sync(deadline, &sink).await.expect("the pass completes");
+        reported.extend(
+            records(&sink.drain()).into_iter().map(|record| record.txid.value().to_owned()),
+        );
+        is_complete = progress.is_history_complete;
+        if is_complete && secs >= BEGIN_SECS + last_secs && reported.len() == all.len() {
+            break;
+        }
+    }
+    let lost = all.into_iter().map(|(_, listed)| listed);
+    (is_complete, lost.filter(|listed| !reported.contains(&listed.txid())).collect())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_walk_over_any_history_reports_every_payment(
+        sweeps in sweeps(),
+        forward_pages in 1..3u32,
+        backfill_pages in 1..4u32,
+    ) {
+        let config = TronConfig { forward_pages, backfill_pages, ..TronConfig::default() };
+        let runtime = Builder::new_current_thread().enable_all().build().expect("a runtime");
+        let (is_complete, lost) = runtime.block_on(walk_through(&sweeps, config));
+        prop_assert!(is_complete);
+        prop_assert!(lost.is_empty(), "{:?}", lost);
+    }
 }

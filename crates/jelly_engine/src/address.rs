@@ -12,9 +12,10 @@ use jelly_keypair::{
 };
 use jelly_mnemonic::Mnemonic;
 use jelly_store::{AddressRow, NewAddress};
-use jelly_vault::{BlobContent, EntryId, SecretBlob};
-use secrecy::SecretString;
+use jelly_vault::{BlobContent, BlobKind, EntryId, SecretBlob, VaultError};
 use serde::Serialize;
+use tokio::join;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -59,6 +60,17 @@ impl From<AddressRow> for AddressRecord {
     }
 }
 
+/// A standalone key in the vault that no address names, as after the database was lost or a crash
+/// came between storing the key and its address.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlistedKey {
+    pub vault_entry: String,
+    /// Those a key of its kind works on. The vault doesn't say which one it was for.
+    pub chains: Vec<ChainId>,
+}
+
 struct StandaloneKey {
     material: KeyMaterial,
     script_kind: Option<ScriptKind>,
@@ -77,15 +89,151 @@ impl StandaloneKey {
     }
 }
 
+/// `address` as the wallet lists it if it is one of its own, or unchanged.
+///
+/// Zcash can pay one account under a t1, a TEX, or a unified address, and history finds the wallet's
+/// own payments by text.
+pub(crate) async fn own_spelling(
+    inner: &Inner,
+    wallet_id: i64,
+    chain: ChainId,
+    address: String,
+) -> String {
+    let codec = inner.table.entry(chain).codec();
+    let listed = codec.script_pubkey(&address).and_then(|script| codec.address_of(&script));
+    let Some(listed) = listed.filter(|listed| *listed != address) else { return address };
+    match inner.store.list_addresses(wallet_id, Some(chain)).await {
+        Ok(rows) if rows.iter().any(|row| row.address == listed) => listed,
+        Ok(_) => address,
+        Err(error) => {
+            tracing::warn!(target: TARGET, %error, "could not tell whether a payment stays here");
+            address
+        }
+    }
+}
+
 impl WalletEngine {
+    /// Leaves out what [`WalletEngine::list_mismatched_addresses`] lists.
     pub async fn list_addresses(
         &self,
         chain: Option<ChainId>,
     ) -> Result<Vec<AddressRecord>, CoreError> {
+        let (matching, _) = self.split_addresses(chain).await?;
+        Ok(matching)
+    }
+
+    /// The addresses that no key of the open wallet belongs to, because their row is damaged,
+    /// their key is lost, or the database is another wallet's. Paying one could lose the money.
+    pub async fn list_mismatched_addresses(&self) -> Result<Vec<AddressRecord>, CoreError> {
+        let (_, mismatched) = self.split_addresses(None).await?;
+        Ok(mismatched)
+    }
+
+    async fn split_addresses(
+        &self,
+        chain: Option<ChainId>,
+    ) -> Result<(Vec<AddressRecord>, Vec<AddressRecord>), CoreError> {
         let session = self.require_session().await?;
         let rows = self.inner.store.list_addresses(session.wallet_id(), chain).await?;
-        let rows = derive::verify_rows(&session, rows).await?;
-        Ok(rows.into_iter().map(AddressRecord::from).collect())
+        let (matching, mismatched) = derive::split_rows(&session, rows).await?;
+        let records =
+            |rows: Vec<AddressRow>| rows.into_iter().map(AddressRecord::from).collect::<Vec<_>>();
+        Ok((records(matching), records(mismatched)))
+    }
+
+    pub async fn list_unlisted_keys(&self) -> Result<Vec<UnlistedKey>, CoreError> {
+        let session = self.require_session().await?;
+        let named = self.named_entries(&session).await?;
+        let keys = session.vault_read(|vault| {
+            vault
+                .entries_of_kind(BlobKind::PrivateKey)
+                .filter(|(id, _)| !named.contains(&id.to_string()))
+                .map(|(id, _)| Ok((id, vault.key_material(id)?.kind())))
+                .collect::<Result<Vec<_>, VaultError>>()
+        })?;
+        let chains = |kind: KeyKind| {
+            let specs = self.inner.table.entries().iter().map(|entry| entry.spec());
+            specs
+                .filter(|spec| spec.key_kind == kind && spec.can_hold_standalone_keys())
+                .map(|spec| spec.chain)
+                .collect()
+        };
+        Ok(keys
+            .into_iter()
+            .map(|(id, kind)| UnlistedKey { vault_entry: id.to_string(), chains: chains(kind) })
+            .collect())
+    }
+
+    /// Gives an unlisted key an address again.
+    pub async fn adopt_key(
+        &self,
+        vault_entry: &str,
+        chain: ChainId,
+        script: Option<ScriptKind>,
+        label: Option<String>,
+    ) -> Result<AddressRecord, CoreError> {
+        let session = self.require_session().await?;
+        let id = self.require_unlisted(&session, vault_entry).await?;
+        let spec = self.inner.table.spec(chain);
+        require_standalone_keys(spec)?;
+        let material = session.vault_read(|vault| vault.key_material(id))?;
+        if material.kind() != spec.key_kind {
+            return Err(KeyError::WrongKeyKind { chain }.into());
+        }
+        let StandaloneKey { script_kind, address, .. } = session
+            .derive(move |session| StandaloneKey::new(session.entry(chain), material, script))
+            .await?;
+        let new = NewAddress {
+            wallet_id: session.wallet_id(),
+            chain,
+            address,
+            source: KeySource::Imported { vault_entry: id.to_string() },
+            script_kind,
+            derivation_index: None,
+            label,
+        };
+        let added = self.insert_address(new).await?;
+        self.adopt_used_scripts(&session, &added).await;
+        Ok(added)
+    }
+
+    pub async fn delete_unlisted_key(
+        &self,
+        vault_entry: &str,
+        password: SecretText,
+        confirmation: &str,
+    ) -> Result<(), CoreError> {
+        require_delete_confirmation(confirmation)?;
+        let session = self.require_session().await?;
+        let id = self.require_unlisted(&session, vault_entry).await?;
+        session.verify_password(password).await?;
+        session.vault_write(move |vault| vault.remove(id)).await?;
+        tracing::warn!(target: TARGET, "unlisted standalone key deleted");
+        Ok(())
+    }
+
+    async fn named_entries(&self, session: &Session) -> Result<BTreeSet<String>, CoreError> {
+        let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match row.source {
+                KeySource::Imported { vault_entry } => Some(vault_entry),
+                KeySource::Derived { .. } | KeySource::Subaddress { .. } => None,
+            })
+            .collect())
+    }
+
+    /// Refuses a key that an address names, since the two are deleted together.
+    async fn require_unlisted(
+        &self,
+        session: &Session,
+        vault_entry: &str,
+    ) -> Result<EntryId, CoreError> {
+        let id = EntryId::parse(vault_entry)?;
+        if self.named_entries(session).await?.contains(&id.to_string()) {
+            return Err(CoreError::AlreadyExists { entity: "address" });
+        }
+        Ok(id)
     }
 
     pub async fn add_address(
@@ -234,12 +382,13 @@ impl WalletEngine {
     }
 
     /// Refuses the last address of a standalone key, so deleting an address never loses a
-    /// key.
+    /// key. A row whose key isn't its own can go, and whatever key it names stays.
     pub async fn delete_address(&self, address_id: i64) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
         if matches!(row.source, KeySource::Imported { .. })
             && self.key_holders(session.wallet_id(), &row).await?.len() < 2
+            && derive::verify_rows(&session, vec![row]).await.is_ok()
         {
             return Err(CoreError::Unsupported("a standalone key is deleted along with its key"));
         }
@@ -249,20 +398,18 @@ impl WalletEngine {
     pub async fn delete_key(
         &self,
         address_id: i64,
-        password: SecretString,
+        password: SecretText,
         confirmation: &str,
     ) -> Result<(), CoreError> {
-        if confirmation != DELETE_KEY_CONFIRMATION {
-            return Err(CoreError::ConfirmationRequired {
-                expected: String::from(DELETE_KEY_CONFIRMATION),
-            });
-        }
+        require_delete_confirmation(confirmation)?;
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
         let KeySource::Imported { ref vault_entry } = row.source else {
             return Err(CoreError::Unsupported("only a standalone key can be deleted"));
         };
         let entry = EntryId::parse(vault_entry)?;
+        // A damaged row can name the key of another address.
+        derive::verify_rows(&session, vec![row.clone()]).await?;
         session.verify_password(password).await?;
         // Rows go first, so a failed vault write leaves an orphan entry, not a row without
         // its key.
@@ -293,7 +440,10 @@ impl WalletEngine {
         let Some(account) = account_prefix(&bip32_path) else {
             return Ok(None);
         };
-        Ok(Some(session.derive(move |session| session.seed().xpub_at(&account)).await?))
+        let format = session.entry(row.chain).account_key_format(row.script_kind);
+        let account_key =
+            session.derive(move |session| session.seed().account_key_at(&account, format)).await?;
+        Ok(Some(account_key))
     }
 
     async fn key_holders(
@@ -308,19 +458,13 @@ impl WalletEngine {
     /// Adds the key's other script flavors that the chain shows in use, so funds another
     /// wallet put there show up.
     async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
-        let adopting = session.until_locked(self.try_adopt_used_scripts(session, added));
-        match timeout(SCRIPT_PROBE_TIMEOUT, adopting).await {
-            Ok(Ok(()) | Err(CoreError::Locked)) => {}
-            Ok(Err(error)) => tracing::warn!(
+        match session.until_locked(self.try_adopt_used_scripts(session, added)).await {
+            Ok(()) | Err(CoreError::Locked) => {}
+            Err(error) => tracing::warn!(
                 target: TARGET,
                 chain = added.chain.as_str(),
                 %error,
                 "could not check the other script flavors of a new key"
-            ),
-            Err(_) => tracing::warn!(
-                target: TARGET,
-                chain = added.chain.as_str(),
-                "the check of a new key's other script flavors ran out of time"
             ),
         }
     }
@@ -333,7 +477,10 @@ impl WalletEngine {
         let Ok(adapter) = self.adapter(added.chain) else {
             return Ok(());
         };
-        let Some(probe) = adapter.script_probe() else {
+        let is_derived = matches!(added.source, KeySource::Derived { .. });
+        let Some(probe) =
+            adapter.script_probe().filter(|probe| !is_derived || probe.should_check_derived_keys())
+        else {
             return Ok(());
         };
         let chain = added.chain;
@@ -360,27 +507,46 @@ impl WalletEngine {
         if unheld.is_empty() {
             return Ok(());
         }
-        let (scripts, addresses): (Vec<ScriptKind>, Vec<Address>) = unheld.into_iter().unzip();
-        let used = probe.used(&addresses).await?;
-        for (script, address) in scripts.into_iter().zip(addresses) {
-            if !used.contains(&address) {
-                continue;
-            }
-            let new = NewAddress {
-                wallet_id: session.wallet_id(),
-                chain,
-                address: address.into_value(),
-                source: source.clone(),
-                script_kind: Some(script),
-                derivation_index,
-                label: None,
+        let addresses: Vec<Address> = unheld.iter().map(|(_, address)| address.clone()).collect();
+        let (sender, mut receiver) = unbounded_channel();
+        let looking = async move {
+            let hand_over = |address: Address| {
+                let _ = sender.send(address);
             };
-            match self.insert_address(new).await {
-                Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
-                Err(error) => return Err(error),
+            timeout(SCRIPT_PROBE_TIMEOUT, probe.find_used(&addresses, &hand_over)).await
+        };
+        // One at a time as they are found, since the wallet can lock while the rest are looked up.
+        let adopting = async {
+            while let Some(found) = receiver.recv().await {
+                let asked = unheld.iter().find(|(_, address)| *address == found);
+                let Some(&(script, _)) = asked else { continue };
+                let new = NewAddress {
+                    wallet_id: session.wallet_id(),
+                    chain,
+                    address: found.into_value(),
+                    source: source.clone(),
+                    script_kind: Some(script),
+                    derivation_index,
+                    label: None,
+                };
+                match self.insert_address(new).await {
+                    Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        let (looked, adopted) = join!(looking, adopting);
+        adopted?;
+        let Ok(outcome) = looked else {
+            tracing::warn!(
+                target: TARGET,
+                chain = chain.as_str(),
+                "the check of a new key's other script flavors ran out of time"
+            );
+            return Ok(());
+        };
+        Ok(outcome?)
     }
 
     pub(crate) async fn require_row(
@@ -470,6 +636,7 @@ impl WalletEngine {
 
     async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
         let row = self.inner.store.insert_address(new).await?;
+        self.wake_chain(row.chain);
         Ok(AddressRecord::from(row))
     }
 
@@ -566,6 +733,13 @@ fn family_for(spec: &ChainSpec, script: Option<ScriptKind>) -> PathTemplate {
         Some(purpose) => PathTemplate::bip44(purpose, spec.slip44),
         None => PathTemplate::parse(spec.default_path),
     }
+}
+
+fn require_delete_confirmation(confirmation: &str) -> Result<(), CoreError> {
+    if confirmation == DELETE_KEY_CONFIRMATION {
+        return Ok(());
+    }
+    Err(CoreError::ConfirmationRequired { expected: String::from(DELETE_KEY_CONFIRMATION) })
 }
 
 const fn require_standalone_keys(spec: &ChainSpec) -> Result<(), CoreError> {

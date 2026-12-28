@@ -1,6 +1,8 @@
 use std::fmt::Debug;
+use std::fs;
 
 use jelly_core::{AddressError, ChainId, CoreError};
+use serde_json::{Value, json};
 
 use crate::common::{PASSWORD, harness, secret};
 
@@ -142,4 +144,46 @@ async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
     let request = format!("ton://transfer/{ADDRESS}?amount=100&text=");
     let saved = harness.engine.add_contact(ChainId::Ton, &request, "Friend", None).await.unwrap();
     assert_eq!(saved.address, ADDRESS);
+}
+
+#[tokio::test]
+async fn contacts_and_labels_are_written_to_a_file_that_replaces_no_other() {
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+    let engine = &harness.engine;
+    engine.add_contact(ChainId::Ethereum, CHECKSUMMED, "Alice", Some("Rent")).await.unwrap();
+    engine.add_contact(ChainId::Bitcoin, BITCOIN, "Bob", None).await.unwrap();
+    let label = Some("Savings".to_owned());
+    let labeled = engine.add_address(ChainId::Bitcoin, None, label).await.unwrap();
+    engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("Downloads");
+    let first = engine.save_contacts_file(missing.clone()).await.unwrap();
+    let wanted = json!({
+        "contacts": [
+            { "chain": "bitcoin", "address": BITCOIN, "name": "Bob", "note": null },
+            { "chain": "ethereum", "address": CHECKSUMMED, "name": "Alice", "note": "Rent" },
+        ],
+        "labels": [{ "chain": "bitcoin", "address": labeled.address, "label": "Savings" }],
+    });
+    let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(read(&first), wanted);
+
+    fs::write(&first, b"mine").unwrap();
+    let second = engine.save_contacts_file(missing).await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&first).unwrap(), b"mine");
+    assert_eq!(read(&second), wanted);
+}
+
+#[tokio::test]
+async fn a_locked_wallet_saves_no_contacts_file() {
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+    harness.engine.lock_wallet().await;
+    let folder = tempfile::tempdir().unwrap();
+    let outcome = harness.engine.save_contacts_file(folder.path().to_path_buf()).await;
+    assert!(matches!(outcome, Err(CoreError::Locked)), "{outcome:?}");
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
 }

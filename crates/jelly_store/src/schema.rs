@@ -310,10 +310,12 @@ pub(crate) fn versions(
     Ok((found, supported))
 }
 
-pub(crate) fn migrate(
+/// `fill` commits together with the version stamp, so a file is never both stamped and unfilled.
+pub(crate) fn migrate<T>(
     connection: &mut Connection,
     migrations: &[Migration],
-) -> Result<(), StoreError> {
+    fill: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let failed = |error| StoreError::sqlite("migrating the schema", error);
     // With foreign keys on, dropping a rebuilt table's original cascades into its children.
     // The pragma is a no-op inside a transaction.
@@ -327,6 +329,9 @@ pub(crate) fn migrate(
         for migration in &migrations[found as usize..] {
             migration(&transaction).map_err(failed)?;
         }
+    }
+    let filled = fill(&transaction)?;
+    if found < supported {
         let mut check = transaction.prepare("PRAGMA foreign_key_check").map_err(failed)?;
         if check.exists([]).map_err(failed)? {
             return Err(StoreError::Internal { context: "a migration left a dangling reference" });
@@ -334,7 +339,8 @@ pub(crate) fn migrate(
         transaction.pragma_update(None, "user_version", supported).map_err(failed)?;
     }
     transaction.commit().map_err(failed)?;
-    connection.pragma_update(None, "foreign_keys", true).map_err(failed)
+    connection.pragma_update(None, "foreign_keys", true).map_err(failed)?;
+    Ok(filled)
 }
 
 #[cfg(test)]
@@ -344,8 +350,12 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::{MIGRATIONS, Migration, migrate};
+    use super::{MIGRATIONS, Migration};
     use crate::error::StoreError;
+
+    fn migrate(connection: &mut Connection, steps: &[Migration]) -> Result<(), StoreError> {
+        super::migrate(connection, steps, |_| Ok(()))
+    }
 
     const PARENT_AND_CHILD: &str = "
         CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
@@ -413,6 +423,20 @@ mod tests {
         }
         let next = MIGRATIONS.len() + 1;
         assert!(!golden(next).exists(), "v{next} has a recorded schema but no step");
+    }
+
+    #[test]
+    fn a_file_whose_filling_fails_is_neither_filled_nor_stamped() {
+        let mut connection = connection();
+        let failed = super::migrate(&mut connection, MIGRATIONS, |connection| {
+            connection.execute_batch(
+                "INSERT INTO wallets (name, created_at, updated_at) VALUES ('kept', 0, 0)",
+            )?;
+            Err::<(), _>(StoreError::DiskFull)
+        });
+        assert!(matches!(failed, Err(StoreError::DiskFull)), "{failed:?}");
+        assert_eq!(scalar(&connection, "PRAGMA user_version"), 0);
+        assert_eq!(scalar(&connection, "SELECT count(*) FROM sqlite_master"), 0);
     }
 
     #[test]

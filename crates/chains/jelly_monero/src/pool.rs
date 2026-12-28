@@ -10,14 +10,12 @@ use tokio::task::spawn_blocking;
 use crate::account::MoneroAccount;
 use crate::error::MoneroError;
 use crate::node::{Answered, height_index};
-use crate::params::{CHAIN, MAX_HARDFORK_VERSION};
+use crate::params::{CHAIN, MAX_ASKED_TRANSACTIONS, MAX_HARDFORK_VERSION};
 use crate::record::{Scanned, record_unmined};
 use crate::sync::{Carried, Pass, scan_block};
 use crate::window::WindowScanner;
 
 const TARGET: &str = "jelly::monero::pool";
-
-const REQUEST_TRANSACTIONS: usize = 100;
 
 /// The next pass goes on with the rest of a flood.
 const MAX_REQUESTS: usize = 10;
@@ -59,7 +57,7 @@ pub(crate) async fn read_pool(
     read.retain(|txid| pooled.contains(txid));
     let unread: Vec<[u8; 32]> = pooled.into_iter().filter(|txid| !read.contains(txid)).collect();
     let height = height_index(tip.saturating_add(1))?;
-    for txids in unread.chunks(REQUEST_TRANSACTIONS).take(MAX_REQUESTS) {
+    for txids in unread.chunks(MAX_ASKED_TRANSACTIONS).take(MAX_REQUESTS) {
         if pass.deadline.is_expired(pass.clock.as_ref()) {
             return Ok(());
         }
@@ -109,7 +107,11 @@ fn scan_unmined(
 
 /// The library scans whole blocks only. One each, so a transaction that doesn't scan hides no
 /// other.
-fn block_around(txid: [u8; 32], transaction: Transaction<Pruned>, height: usize) -> ScannableBlock {
+pub(crate) fn block_around(
+    txid: [u8; 32],
+    transaction: Transaction<Pruned>,
+    height: usize,
+) -> ScannableBlock {
     let header = BlockHeader {
         hardfork_version: MAX_HARDFORK_VERSION,
         hardfork_signal: MAX_HARDFORK_VERSION,

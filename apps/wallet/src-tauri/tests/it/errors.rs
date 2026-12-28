@@ -1,12 +1,19 @@
+use std::fs;
 use std::io;
+use std::sync::Arc;
 
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, EndpointLabel, ErrorCode,
-    FailureKind, Rejection, RejectionKind, RetryPolicy, SkipReason,
+    FailureKind, PhraseLength, Rejection, RejectionKind, RetryPolicy, SkipReason, SystemClock,
+    WalletColor,
 };
-use jelly_engine::StartupError;
+use jelly_engine::{EngineDeps, PassphraseInput, StartupError, WalletEngine, test_util};
 use jelly_lib::{IpcError, IpcErrorCode, IpcErrorDetail, ShellErrorCode};
+use jelly_vault::{MasterKeyStore, test_util::MemoryKeyStore};
+use serde_json::Value;
 use tokio::task::spawn_blocking;
+
+use crate::common::{PASSWORD, secret};
 
 #[test]
 fn the_interface_code_is_the_domain_code_plus_the_four_shell_states() {
@@ -153,4 +160,67 @@ fn a_storage_failure_never_names_a_file() {
     for fragment in [".sqlite", ":\\", "/"] {
         assert!(!error.message.contains(fragment), "{fragment} reached the message");
     }
+}
+
+#[test]
+fn bug_a_locked_and_a_damaged_database_reach_the_page_in_their_own_words() {
+    for (error, message) in [
+        (
+            StartupError::DatabaseLocked,
+            "Another program is using Jelly's files. Close any other copy of Jelly and try again.",
+        ),
+        (StartupError::Corrupt, "The wallet database is damaged, and Jelly could not replace it."),
+    ] {
+        let error = IpcError::from(error);
+        // The page shows the message for this code alone.
+        assert_eq!(error.code, ErrorCode::InvalidInput.into());
+        assert_eq!(error.message, message);
+    }
+}
+
+#[tokio::test]
+async fn bug_each_kind_of_vault_damage_reaches_the_page_as_its_own_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(MemoryKeyStore::new());
+    let deps = EngineDeps {
+        data_dir: directory.path().to_path_buf(),
+        clock: Arc::new(SystemClock),
+        keystore: Arc::<MemoryKeyStore>::clone(&keystore),
+        builder: Arc::new(test_util::NullAdapterBuilder),
+        table: jelly_chains::chains(),
+    };
+    let engine = WalletEngine::start(test_util::config(), deps).await.unwrap().engine;
+    let color = WalletColor::default();
+    let password = secret(PASSWORD);
+    let created = engine
+        .create_seed_wallet("damaged", color, password, PhraseLength::Twelve, PassphraseInput::None)
+        .await
+        .unwrap();
+    let id = created.wallet.id;
+    engine.lock_wallet().await;
+    let path = test_util::vault_path(directory.path(), id);
+    let whole = fs::read(&path).unwrap();
+    let code = async || {
+        let refused = engine.unlock_wallet(id, secret(PASSWORD), None).await;
+        IpcError::from(refused.expect_err("a damaged vault doesn't open")).code
+    };
+
+    fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    assert_eq!(code().await, ErrorCode::VaultUnreadable.into());
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(code().await, ErrorCode::VaultMissing.into());
+
+    let mut newer: Value = serde_json::from_slice(&whole).unwrap();
+    newer["format_version"] = Value::from(4u32);
+    fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+    assert_eq!(code().await, ErrorCode::VaultTooNew.into());
+
+    fs::write(&path, &whole).unwrap();
+    let master = keystore.get(&id.to_string()).unwrap().expect("a master key");
+    keystore.delete(&id.to_string()).unwrap();
+    assert_eq!(code().await, ErrorCode::MasterKeyMissing.into());
+
+    keystore.put(&id.to_string(), &master).unwrap();
+    engine.unlock_wallet(id, secret(PASSWORD), None).await.expect("the whole vault opens");
 }

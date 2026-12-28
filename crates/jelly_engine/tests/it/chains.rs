@@ -3,13 +3,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason, WalletColor,
+    Amount, AssetId, ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason,
+    WalletColor, test_util::TxRequestBuilder,
 };
 use jelly_engine::{PassphraseInput, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
-use tokio::time::{pause, sleep};
+use tokio::time::{pause, sleep, timeout};
 
-use crate::common::{Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, PASSWORD, add_synced_address, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -338,7 +339,7 @@ async fn endpoint_edits_are_debounced_into_one_rebuild() {
     pause();
 
     for _ in 0..5 {
-        harness.engine.endpoints_changed();
+        harness.engine.endpoints_changed(&[CHAIN]);
     }
     harness.builder.builds_reach(builds + 1).await;
     // Any extra rebuild would have run by now.
@@ -368,4 +369,81 @@ async fn bug_a_poll_interval_saved_during_a_rebuild_takes_effect() {
         ran >= 10,
         "a chain polled every second must run about 20 passes in 20 seconds, not {ran}"
     );
+}
+
+#[tokio::test]
+async fn bug_an_endpoint_edit_leaves_the_other_chains_alone() {
+    const EDITED: ChainId = ChainId::Solana;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, EDITED]);
+    harness.seed_wallet("chains").await;
+    for chain in [CHAIN, EDITED] {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+    }
+    let from = add_synced_address(&harness, CHAIN).await.id;
+    let (kept, replaced) = (harness.builder.weak(CHAIN), harness.builder.weak(EDITED));
+    let to = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+    let amount = Amount::from_base_units(10_000);
+    let request = TxRequestBuilder::new(from, to, AssetId::Native(CHAIN), amount).build();
+    let prepared = harness.engine.prepare_tx(request).await.unwrap();
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    let builds = harness.builder.builds();
+
+    harness.engine.endpoints_changed(&[EDITED]);
+    harness.builder.builds_reach(builds + 1).await;
+    let rebuilt = harness.builder.last_request().chains;
+    assert!(rebuilt.contains(&EDITED) && !rebuilt.contains(&CHAIN), "{rebuilt:?}");
+    while replaced.upgrade().is_some() {
+        sleep(Duration::from_millis(1)).await;
+    }
+    assert!(kept.upgrade().is_some());
+    assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes);
+    harness
+        .engine
+        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
+        .await
+        .expect("the review outlives an edit on another chain");
+}
+
+#[tokio::test]
+async fn bug_a_new_poll_interval_lets_the_running_pass_finish() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    add_synced_address(&harness, CHAIN).await;
+    let state = harness.builder.state(CHAIN);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    let started = state.sync_starts() + 1;
+    state.should_park_sync.store(true, Ordering::SeqCst);
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    state.sync_starts_reach(started).await;
+
+    for poll_secs in [40, 50, 1] {
+        harness.engine.set_poll_interval(CHAIN, Some(poll_secs)).await.unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(state.sync_starts(), started, "the pass goes on, and nothing runs beside it");
+    state.should_park_sync.store(false, Ordering::SeqCst);
+    state.unpark.notify_one();
+    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+
+    pause();
+    sleep(Duration::from_secs(20)).await;
+    let ran = test_util::sync_passes(&harness.engine, CHAIN) - passes;
+    assert!(ran >= 10, "one second between passes makes about 20 in 20 seconds, not {ran}");
+}
+
+#[tokio::test]
+async fn a_new_poll_interval_wakes_a_chain_that_waits_out_the_old_one() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
+    harness.engine.set_poll_interval(CHAIN, Some(86_400)).await.unwrap();
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
+    pause();
+    let next = test_util::wait_for_pass(&harness.engine, CHAIN, passes);
+    timeout(Duration::from_secs(5), next).await.expect("the day is over early");
 }

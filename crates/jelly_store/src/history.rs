@@ -112,6 +112,15 @@ statements! {
              WHERE t.chain = ?1 AND t.txid = ?2 AND t.wallet_id = ?3 AND t.asset = ?4 \
              ORDER BY t.id ASC",
         );
+
+    HAS_PENDING_SEND =
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM txs t \
+               WHERE t.wallet_id = ?1 AND t.asset = ?2 AND t.counterparty = ?3 AND t.amount = ?4 \
+                 AND ",
+            is_pending_send!(),
+            ")",
+        );
 }
 
 pub const TX_PAGE_SIZE: u32 = 50;
@@ -314,6 +323,22 @@ impl Reader<'_> {
             groups.push(TxGroup { direction: lead.direction, members });
         }
         Ok(TxGroupPage { groups, next_cursor })
+    }
+
+    pub(crate) fn has_pending_send(
+        &self,
+        wallet_id: i64,
+        asset: AssetId,
+        recipient: &str,
+        amount: Amount,
+    ) -> Result<bool, StoreError> {
+        sql::required(
+            self.connection,
+            HAS_PENDING_SEND,
+            params![wallet_id, asset.key(), recipient, codec::amount_to_blob(amount)],
+            |row| row.get(0).map_err(StoreError::from),
+            "an existence check returned no row",
+        )
     }
 
     /// `list` must select `sort_time` and `id`, and bind the position and limit after
