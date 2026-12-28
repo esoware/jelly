@@ -1,6 +1,8 @@
-use monero_epee::{Array, Epee, EpeeEntry, EpeeError, HEADER, Type, VERSION};
+use monero_epee::{Array, Epee, EpeeEntry, EpeeError, Type};
 use monero_interface::InterfaceError;
 use monero_wallet::io::VarInt;
+
+use crate::epee;
 
 pub(crate) const ROUTE: &str = "get_output_distribution.bin";
 
@@ -16,24 +18,13 @@ pub(crate) fn answer_limit(height: u64) -> usize {
 /// Always from block zero, because monerod caches one distribution and another start evicts it
 /// for every wallet on the node.
 pub(crate) fn request(height: u64) -> Vec<u8> {
-    let fields = [
-        ("amounts", Type::Uint8 as u8 | Array::Array as u8, vec![1 << 2, 0]),
-        ("compress", Type::Bool as u8, vec![1]),
-        ("cumulative", Type::Bool as u8, vec![0]),
-        ("from_height", Type::Uint64 as u8, 0u64.to_le_bytes().to_vec()),
-        ("to_height", Type::Uint64 as u8, height.to_le_bytes().to_vec()),
-    ];
-    let mut request = HEADER.to_vec();
-    request.push(VERSION);
-    let field_count = u8::try_from(fields.len()).expect("five fields");
-    request.push(field_count << 2);
-    for (name, kind, value) in fields {
-        request.push(u8::try_from(name.len()).expect("a short name"));
-        request.extend_from_slice(name.as_bytes());
-        request.push(kind);
-        request.extend_from_slice(&value);
-    }
-    request
+    epee::request(&[
+        ("amounts", Type::Uint8 as u8 | Array::Array as u8, &[1 << 2, 0]),
+        ("compress", Type::Bool as u8, &[1]),
+        ("cumulative", Type::Bool as u8, &[0]),
+        ("from_height", Type::Uint64 as u8, &0u64.to_le_bytes()),
+        ("to_height", Type::Uint64 as u8, &height.to_le_bytes()),
+    ])
 }
 
 /// The outputs on the chain through each block, from the first block with a `RingCT` output to

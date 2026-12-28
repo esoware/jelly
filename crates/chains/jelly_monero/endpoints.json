@@ -18,11 +18,6 @@
             "note": "Cryptostorm public node"
         },
         {
-            "url": "https://xmr.0xrpc.io",
-            "transport": "monero_rpc",
-            "note": "0xRPC public node on the standard TLS port"
-        },
-        {
             "url": "https://xmr.unshakled.net",
             "transport": "monero_rpc",
             "note": "Unshakled public node on the standard TLS port"

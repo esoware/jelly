@@ -49,7 +49,11 @@ pub(crate) const UNMINED_GRACE_BLOCKS: u64 = 10;
 
 pub(crate) const BLOCKS_A_DAY: u64 = 720;
 
-/// monerod's `COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT`. The library asks again for the rest.
+/// monerod's `RESTRICTED_TRANSACTIONS_COUNT`, the most a restricted node takes in one
+/// `get_transactions`.
+pub(crate) const MAX_ASKED_TRANSACTIONS: usize = 100;
+
+/// monerod's `COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT`. The rest takes another request.
 pub(crate) const MAX_ANSWER_TRANSACTIONS: u64 = 20_000;
 
 /// From June 2018. Trezor firmware 2.0.8 brought the derivation of a Monero account from a BIP-39
