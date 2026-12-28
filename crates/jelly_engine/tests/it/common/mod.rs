@@ -139,6 +139,9 @@ pub(crate) struct FakeState {
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) hurries: AtomicU64,
+    /// Holds a pass until `unpark`.
+    pub(crate) should_park_sync: AtomicBool,
+    pub(crate) unpark: Notify,
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
@@ -341,6 +344,9 @@ impl ChainAdapter for FakeAdapter {
             !self.state.should_panic_next_sync.swap(false, Ordering::SeqCst),
             "the fake pass panicked"
         );
+        if self.state.should_park_sync.load(Ordering::SeqCst) {
+            self.state.unpark.notified().await;
+        }
         if self.state.should_hang_sync.load(Ordering::SeqCst) {
             sleep(Duration::from_secs(3600)).await;
         }

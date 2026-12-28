@@ -28,7 +28,6 @@ pub(crate) struct ChainLoop {
     pub(crate) adapter: Arc<dyn ChainAdapter>,
     pub(crate) slot: Arc<ChainSlot>,
     pub(crate) supervision: CancellationToken,
-    pub(crate) poll: Duration,
 }
 
 impl ChainLoop {
@@ -38,9 +37,9 @@ impl ChainLoop {
     }
 
     async fn run_passes(self, weak: Weak<Inner>) {
-        let mut stored = None;
-        if let Some(hold_off) = self.slot.take_hold_off() {
-            self.rest(hold_off, false).await;
+        let mut accepted = None;
+        if self.slot.takes_rest_first() {
+            self.rest(false).await;
         }
         loop {
             self.slot.passes_resumed().await;
@@ -49,7 +48,7 @@ impl ChainLoop {
                 return;
             };
             let began_elapsed_millis = inner.clock.elapsed_millis();
-            let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind();
+            let pass = AssertUnwindSafe(self.pass(&inner, &mut accepted)).catch_unwind();
             let pass = tokio::select! {
                 biased;
                 // The next one reads again what this one hadn't stored.
@@ -61,11 +60,8 @@ impl ChainLoop {
                 Err(CoreError::internal_without_source("a sync pass panicked"))
             });
             let has_synced = matches!(outcome, Ok(true));
-            let wait = match outcome {
-                Ok(_) => {
-                    self.slot.reset_failures();
-                    self.poll
-                }
+            match outcome {
+                Ok(_) => self.slot.reset_failures(),
                 Err(CoreError::Locked) => return,
                 Err(ref error) => {
                     tracing::warn!(
@@ -80,9 +76,9 @@ impl ChainLoop {
                         began_elapsed_millis,
                         inner.clock.elapsed_millis(),
                     );
-                    backoff(self.poll, self.slot.count_failure())
+                    self.slot.count_failure();
                 }
-            };
+            }
             #[cfg(any(test, feature = "test-util"))]
             self.slot.passes.finished(outcome.err().map(|error| {
                 if let CoreError::Internal { context, .. } = error {
@@ -92,22 +88,29 @@ impl ChainLoop {
                 }
             }));
             if has_panicked {
-                self.slot.hold_off(wait);
+                self.slot.rest_first();
                 WalletEngine { inner }.replace_adapter(self.chain, &self.adapter);
                 return;
             }
             drop(inner);
-            self.rest(wait, has_synced).await;
+            self.rest(has_synced).await;
         }
     }
 
-    async fn rest(&self, wait: Duration, has_synced: bool) {
-        tokio::select! {
-            biased;
-            () = self.slot.kicked() => {}
-            // An adapter with history left to read answers at once until its next sync.
-            () = self.adapter.wait_activity(), if has_synced => {}
-            () = sleep(wait) => {}
+    /// Starts over when the interval changes.
+    async fn rest(&self, has_synced: bool) {
+        let mut poll = self.slot.poll();
+        loop {
+            let interval =
+                (*poll.borrow_and_update()).expect("a loop starts once its interval is known");
+            tokio::select! {
+                biased;
+                () = self.slot.kicked() => return,
+                // An adapter with history left to read answers at once until its next sync.
+                () = self.adapter.wait_activity(), if has_synced => return,
+                Ok(()) = poll.changed() => {}
+                () = sleep(wait_after(interval, self.slot.failures())) => return,
+            }
         }
     }
 
@@ -116,18 +119,26 @@ impl ChainLoop {
     async fn pass(
         &self,
         inner: &Inner,
-        stored: &mut Option<ChainStatePatch>,
+        accepted: &mut Option<Vec<AddressRow>>,
     ) -> Result<bool, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
-        let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
+        let mut rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
             inner.chains.status.set_loading(chain, false);
             inner.chains.status.forget_failures(chain);
             return Ok(false);
         }
         inner.chains.status.expect_first_pass(chain);
-        self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
+        for row in &mut rows {
+            row.label = None;
+        }
+        if accepted.as_ref() != Some(&rows) {
+            // One the adapter refuses, or takes only in part, is handed over again.
+            *accepted = None;
+            self.adapter.set_watch_set(&watch_set(&session, rows.clone()).await?).await?;
+            *accepted = Some(rows);
+        }
 
         let sink = inner.events.sink(session.wallet_id());
         let deadline = inner.clock.deadline_in(inner.config.pass_budget);
@@ -137,7 +148,7 @@ impl ChainLoop {
             Ok(Ok(progress)) => {
                 let now_unix_secs = inner.clock.now_secs().ok();
                 inner.chains.status.record_success(chain, progress, now_unix_secs);
-                persist_progress(inner, session.wallet_id(), progress, stored).await;
+                self.persist_progress(inner, session.wallet_id(), progress).await;
                 if let Some(tip) = progress.tip_height {
                     let prior_tip = self.slot.announce_tip(tip);
                     announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
@@ -148,6 +159,25 @@ impl ChainLoop {
             Err(_) => Err(CoreError::internal_without_source(
                 "the adapter did not return inside its budget",
             )),
+        }
+    }
+
+    async fn persist_progress(&self, inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
+        let patch = ChainStatePatch {
+            synced_height: progress.synced_height,
+            is_history_complete: Some(progress.is_history_complete),
+            ..ChainStatePatch::default()
+        };
+        if self.slot.has_stored(patch) {
+            return;
+        }
+        match inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
+            Ok(()) => self.slot.record_stored(patch),
+            Err(error) => tracing::warn!(
+                target: TARGET,
+                %error,
+                "could not record how far a chain is synced"
+            ),
         }
     }
 }
@@ -223,29 +253,8 @@ async fn announce_confirmations(
     }
 }
 
-/// Only this writes these columns, so a patch equal to the last one stored changes nothing.
-async fn persist_progress(
-    inner: &Inner,
-    wallet_id: i64,
-    progress: ChainSyncProgress,
-    stored: &mut Option<ChainStatePatch>,
-) {
-    let patch = ChainStatePatch {
-        synced_height: progress.synced_height,
-        is_history_complete: Some(progress.is_history_complete),
-        ..ChainStatePatch::default()
-    };
-    if *stored == Some(patch) {
-        return;
-    }
-    match inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
-        Ok(()) => *stored = Some(patch),
-        Err(error) => tracing::warn!(
-            target: TARGET,
-            %error,
-            "could not record how far a chain is synced"
-        ),
-    }
+fn wait_after(interval: Duration, failures: u32) -> Duration {
+    if failures == 0 { interval } else { backoff(interval, failures) }
 }
 
 /// Never sooner than after a pass that went well.

@@ -320,6 +320,31 @@ async fn bug_a_chain_whose_pass_panicked_syncs_again() {
     assert!(other.upgrade().is_some(), "the other chain keeps its adapter");
 }
 
+/// On Solana and TON a watch set costs a private key per address.
+#[tokio::test]
+async fn bug_a_watch_set_is_handed_over_only_when_it_changes_or_was_refused() {
+    let harness = harness().await;
+    let (_, address_id) = watching(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    let handed = state.watch_set_count();
+    for _ in 0..3 {
+        run_pass(&harness, CHAIN).await;
+    }
+    harness.engine.set_address_label(address_id, Some("savings".to_owned())).await.unwrap();
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(state.watch_set_count(), handed, "nothing the adapter watches has changed");
+
+    state.should_fail_watch_set.store(true, Ordering::SeqCst);
+    let added = add_synced_address(&harness, CHAIN).await;
+    assert_eq!(state.watch_set_count(), handed + 1);
+    harness.engine.delete_address(added.id).await.unwrap();
+    state.should_fail_watch_set.store(false, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(state.watch_set_count(), handed + 2, "a refused set may have been taken in part");
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(state.watch_set_count(), handed + 2);
+}
+
 #[tokio::test]
 async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
     let harness = harness().await;
@@ -327,6 +352,7 @@ async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
     let state = harness.builder.state(CHAIN);
     state.should_fail_watch_set.store(true, Ordering::SeqCst);
     let started = state.sync_starts();
+    harness.engine.add_address(CHAIN, None, None).await.unwrap();
 
     for _ in 0..2 {
         run_pass(&harness, CHAIN).await;
