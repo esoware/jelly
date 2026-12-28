@@ -4,6 +4,7 @@ mod event;
 #[cfg(test)]
 mod fixtures;
 mod log;
+mod qr;
 mod services;
 mod shell;
 mod state;

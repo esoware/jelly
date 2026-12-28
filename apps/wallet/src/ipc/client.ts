@@ -116,6 +116,7 @@ export const ipc = {
     deleteKey: unwrapped(commands.deleteKey),
     readPaymentRequest: unwrapped(commands.readPaymentRequest),
     writePaymentLink: unwrapped(commands.writePaymentLink),
+    readQrCode: unwrapped(commands.readQrCode),
     getXpub: unwrapped(commands.getXpub),
     getXpubForAddress: unwrapped(commands.getXpubForAddress),
     signMessage: unwrapped(commands.signMessage),

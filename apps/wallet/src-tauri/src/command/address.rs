@@ -4,12 +4,18 @@ use jelly_core::{
 use jelly_engine::{AddressRecord, SearchOutcome, SearchProgress, UnlistedKey};
 use tauri::State;
 use tauri::ipc::Channel;
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
 
-use crate::command::{open_in_browser, with_engine};
+use crate::command::{file_bytes, open_in_browser, with_engine};
 use crate::error::IpcError;
+use crate::qr::{self, QrError};
 use crate::state::AppState;
 
 const ADDRESS_PLACEHOLDER: &str = "{address}";
+
+/// One can take half a gigabyte.
+static QR_READINGS: Semaphore = Semaphore::const_new(1);
 
 #[tauri::command]
 #[specta::specta]
@@ -207,6 +213,18 @@ pub(crate) async fn write_payment_link(
     amount: Amount,
 ) -> Result<String, IpcError> {
     Ok(jelly_chains::chains().payment_link(chain, &address, amount).map_err(CoreError::from)?)
+}
+
+/// `image` is a PNG or JPEG file as a `data:` URL. The text of its code is unchecked.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn read_qr_code(image: String) -> Result<String, IpcError> {
+    let slot = QR_READINGS.acquire().await.expect("the semaphore is never closed");
+    let read = spawn_blocking(move || {
+        let _slot = slot;
+        qr::read(&file_bytes(&image).ok_or(QrError::Unreadable)?)
+    });
+    read.await?.map_err(|error| IpcError::invalid_input(error.copy()))
 }
 
 #[tauri::command]

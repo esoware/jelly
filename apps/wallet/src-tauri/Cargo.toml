@@ -30,7 +30,9 @@ jelly_tokens       = { workspace = true }
 jelly_vault        = { workspace = true }
 
 base64                       = { workspace = true }
+image                        = { workspace = true }
 parking_lot                  = { workspace = true }
+quircs                       = { workspace = true }
 serde                        = { workspace = true }
 specta                       = { workspace = true }
 specta-typescript            = { workspace = true, optional = true }

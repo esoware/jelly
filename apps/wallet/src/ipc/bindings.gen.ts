@@ -79,6 +79,8 @@ export const commands = {
 	readPaymentRequest: (chain: ChainId, value: string) => typedError<PaymentRequest, IpcError>(__TAURI_INVOKE("read_payment_request", { chain, value })),
 	/**  The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`. */
 	writePaymentLink: (chain: ChainId, address: string, amount: Amount) => typedError<string, IpcError>(__TAURI_INVOKE("write_payment_link", { chain, address, amount })),
+	/**  `image` is a PNG or JPEG file as a `data:` URL. The text of its code is unchecked. */
+	readQrCode: (image: string) => typedError<string, IpcError>(__TAURI_INVOKE("read_qr_code", { image })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
 	/**
