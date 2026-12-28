@@ -131,6 +131,7 @@ interface AddressMenuProps {
 
 function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
     const isStandalone = isStandaloneKey(row.source)
+    const { hasSubaddresses } = chainMeta(row.chain)
     return (
         <Menu>
             <MenuTrigger render={<Button variant="ghost" size="icon-xs" />}>
@@ -146,14 +147,16 @@ function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
                         <Icon name="info" />
                         Details
                     </MenuItem>
-                    <MenuItem
-                        onClick={() => {
-                            onOpen({ kind: "export", addressId: row.id })
-                        }}
-                    >
-                        <Icon name="key" />
-                        Export private key...
-                    </MenuItem>
+                    {hasSubaddresses ? null : (
+                        <MenuItem
+                            onClick={() => {
+                                onOpen({ kind: "export", addressId: row.id })
+                            }}
+                        >
+                            <Icon name="key" />
+                            Export private key...
+                        </MenuItem>
+                    )}
                 </MenuGroup>
 
                 <MenuGroup>
