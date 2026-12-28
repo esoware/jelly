@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, BookedPayment, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, Deadline,
-    EndpointLabel, HeldSend, RawTx, ReservationSlot, ScanStream, SendBook, SignedTx, Token, TxId,
+    AssetId, BookedPayment, Clock, ControlWatch, CursorBytes, CursorScope, CursorStore,
+    CustomToken, Deadline, EndpointLabel, HeldSend, RawTx, ReservationSlot, ScanStream, SendBook,
+    SignedTx, Token, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,7 @@ impl BookedPayment for Tracked {
 #[derive(Debug)]
 pub(crate) struct States {
     pub(crate) sends: SendBook<Tracked>,
+    pub(crate) control: ControlWatch,
     cursors: Arc<dyn CursorStore>,
     custom: Vec<CustomToken>,
     addresses: Mutex<BTreeMap<i64, AddressState>>,
@@ -218,6 +220,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>, custom: Vec<CustomToken>) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
+            control: ControlWatch::new(CHAIN),
             cursors,
             custom,
             addresses: Mutex::default(),
