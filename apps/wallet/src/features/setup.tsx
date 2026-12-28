@@ -12,6 +12,7 @@ import type {
 import { ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords } from "@/lib/format.ts"
+import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
@@ -182,6 +183,8 @@ interface WalletFieldsProps {
 }
 
 function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
+    const passwordWarning = weakPasswordHint(form.password)
+
     return (
         <>
             <div className="flex items-start gap-3">
@@ -231,7 +234,13 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 <Field
                     label="Password"
                     error={errors.password}
-                    hint="Use this password to unlock the wallet on this device."
+                    hint={
+                        passwordWarning === null ? (
+                            "Use this password to unlock the wallet on this device."
+                        ) : (
+                            <span className="text-warn">{passwordWarning}</span>
+                        )
+                    }
                 >
                     <PasswordInput
                         autoComplete="new-password"

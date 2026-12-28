@@ -4,6 +4,7 @@ import { useState } from "react"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
+import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import { useActiveWallet } from "@/query/wallet.ts"
@@ -49,6 +50,7 @@ function ChangePasswordForm() {
         },
     })
 
+    const passwordWarning = weakPasswordHint(next)
     const wrongPasswordError = hasCode(change.error, "wrong_password")
         ? describeFailure(change.error)
         : null
@@ -94,7 +96,16 @@ function ChangePasswordForm() {
                 />
             </Field>
 
-            <Field label="New password" error={errors.next} className="max-w-56">
+            <Field
+                label="New password"
+                error={errors.next}
+                hint={
+                    passwordWarning === null ? undefined : (
+                        <span className="text-warn">{passwordWarning}</span>
+                    )
+                }
+                className="max-w-56"
+            >
                 <PasswordInput
                     size="sm"
                     autoComplete="new-password"
