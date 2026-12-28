@@ -333,7 +333,10 @@ export function TxFacts({
             : null
     }
     const newPayee: Payee | null =
-        row.direction === "outgoing" && row.counterparty !== null && row.party === null
+        row.direction === "outgoing" &&
+        row.call === null &&
+        row.counterparty !== null &&
+        row.party === null
             ? { address: row.counterparty, reference: trimmedOrNull(row.reference ?? "") }
             : null
     const contract = assetContract(row.asset)
