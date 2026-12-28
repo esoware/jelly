@@ -1,7 +1,11 @@
-use jelly_core::{ChainId, CoreError, KeySource};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+
+use jelly_core::{ChainId, CoreError, KeySource, SecretText};
 use jelly_mnemonic::Mnemonic;
 use jelly_vault::{BlobKind, SecretBlob, VaultPassword};
-use secrecy::SecretString;
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::error::blocking;
@@ -9,10 +13,31 @@ use crate::{WalletEngine, derive, seed};
 
 const TARGET: &str = "jelly::engine::export";
 
+#[derive(Serialize)]
+struct ExportedContacts {
+    contacts: Vec<ExportedContact>,
+    labels: Vec<ExportedLabel>,
+}
+
+#[derive(Serialize)]
+struct ExportedContact {
+    chain: ChainId,
+    address: String,
+    name: String,
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExportedLabel {
+    chain: ChainId,
+    address: String,
+    label: String,
+}
+
 impl WalletEngine {
     pub async fn export_seed_phrase(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
         let phrase = blocking(move || {
@@ -25,7 +50,7 @@ impl WalletEngine {
 
     pub async fn export_seed_passphrase(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let blob = self.reauthed_export(password, BlobKind::SeedPassphrase).await?;
         let passphrase = blob.with_bytes(seed::passphrase_text)?;
@@ -35,7 +60,7 @@ impl WalletEngine {
 
     pub async fn export_seed_entropy_hex(
         &self,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
         tracing::warn!(target: TARGET, "seed entropy exported");
@@ -45,7 +70,7 @@ impl WalletEngine {
     pub async fn export_account_seed(
         &self,
         chain: ChainId,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         session.verify_password(password).await?;
@@ -62,7 +87,7 @@ impl WalletEngine {
     pub async fn export_account_view_key(
         &self,
         chain: ChainId,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         session.verify_password(password).await?;
@@ -74,7 +99,7 @@ impl WalletEngine {
     pub async fn export_private_key(
         &self,
         address_id: i64,
-        password: SecretString,
+        password: SecretText,
     ) -> Result<Zeroizing<String>, CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
@@ -94,14 +119,57 @@ impl WalletEngine {
         Ok(key)
     }
 
+    /// Writes the open wallet's contacts and address labels as a new JSON file in `directory`, and
+    /// returns its path.
+    pub async fn save_contacts_file(&self, directory: PathBuf) -> Result<PathBuf, CoreError> {
+        let contacts = self.list_contacts().await?.into_iter().map(|contact| ExportedContact {
+            chain: contact.chain,
+            address: contact.address,
+            name: contact.name,
+            note: contact.note,
+        });
+        let labels = self.list_addresses(None).await?.into_iter().filter_map(|row| {
+            row.label.map(|label| ExportedLabel { chain: row.chain, address: row.address, label })
+        });
+        let exported = ExportedContacts { contacts: contacts.collect(), labels: labels.collect() };
+        let json = serde_json::to_vec_pretty(&exported)
+            .map_err(|error| CoreError::internal("the contact export", error))?;
+        blocking(move || {
+            write_new(&directory, &json)
+                .map_err(|error| CoreError::storage("the contact export", error))
+        })
+        .await
+    }
+
     /// The vault checks the password itself, so a caller can't skip it.
     async fn reauthed_export(
         &self,
-        password: SecretString,
+        password: SecretText,
         kind: BlobKind,
     ) -> Result<SecretBlob, CoreError> {
         let session = self.require_session().await?;
         let password = VaultPassword::new(password);
         session.vault_reauth(move |vault| vault.export(&password, kind)).await
     }
+}
+
+fn write_new(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    for number in 1..=u16::MAX {
+        let name = match number {
+            1 => "jelly-contacts.json".to_owned(),
+            _ => format!("jelly-contacts-{number}.json"),
+        };
+        let path = directory.join(name);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        file.write_all(bytes).and_then(|()| file.sync_all()).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
+        return Ok(path);
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }

@@ -14,7 +14,7 @@ static DERIVATIONS: Semaphore = Semaphore::const_new(8);
 pub enum StartupError {
     #[error("The wallet database is schema v{found}, but this build supports v{supported}.")]
     SchemaTooNew { found: u32, supported: u32 },
-    #[error("Another instance already has the wallet database open.")]
+    #[error("Another program is using Jelly's files. Close any other copy of Jelly and try again.")]
     DatabaseLocked,
     #[error("The data directory cannot be written to.")]
     DataDirUnwritable {
@@ -23,7 +23,7 @@ pub enum StartupError {
     },
     #[error("The platform credential store did not start.")]
     KeychainUnavailable,
-    #[error("The wallet database is damaged beyond recovery.")]
+    #[error("The wallet database is damaged, and Jelly could not replace it.")]
     Corrupt,
     #[error("The settings file is not valid.")]
     SettingsInvalid {
@@ -58,6 +58,8 @@ impl From<StoreError> for StartupError {
             | StoreError::Rejected { .. }
             | StoreError::Decode { .. }
             | StoreError::Overflow { .. }
+            | StoreError::DiskFull
+            | StoreError::ReadOnly
             | StoreError::Clock(_)
             | StoreError::Sqlite { .. }
             | StoreError::Internal { .. }

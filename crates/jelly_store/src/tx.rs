@@ -9,6 +9,33 @@ use crate::store::Writer;
 
 pub(crate) const TX: &str = "transaction";
 
+macro_rules! merged_columns {
+    () => {
+        "(direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
+          timestamp)"
+    };
+}
+
+/// In the order of `merged_columns`.
+macro_rules! merged {
+    () => {
+        "(CASE WHEN detection = 'full' AND ?19 THEN direction ELSE excluded.direction END, \
+          CASE excluded.outcome WHEN 'unknown' THEN outcome ELSE excluded.outcome END, \
+          CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
+          CASE WHEN detection = 'full' AND ?19 THEN amount ELSE excluded.amount END, \
+          CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
+          COALESCE(excluded.rent, rent), \
+          CASE WHEN detection = 'full' AND ?19 THEN counterparty \
+            ELSE COALESCE(excluded.counterparty, counterparty) END, \
+          CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
+          CASE WHEN ?18 THEN excluded.height \
+            WHEN ?21 THEN COALESCE(height, excluded.height) \
+            ELSE COALESCE(excluded.height, height) END, \
+          CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
+            ELSE COALESCE(excluded.timestamp, timestamp) END)"
+    };
+}
+
 statements! {
     /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
     /// one away.
@@ -21,29 +48,25 @@ statements! {
     ///
     /// `?22` marks a send known only from being broadcast. It names the whole amount and an
     /// estimated fee under one address, so it changes nothing a pass has already read.
+    ///
+    /// A record that would change nothing writes nothing.
     UPSERT =
-        "INSERT INTO txs \
-           (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
-            fee, rent, counterparty, pays_for, height, timestamp, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
-         ON CONFLICT (address_id, asset, txid) DO UPDATE SET \
-           direction = CASE WHEN detection = 'full' AND ?19 THEN direction \
-             ELSE excluded.direction END, \
-           outcome = CASE excluded.outcome WHEN 'unknown' THEN outcome \
-             ELSE excluded.outcome END, \
-           detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
-           amount = CASE WHEN detection = 'full' AND ?19 THEN amount ELSE excluded.amount END, \
-           fee = CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
-           rent = COALESCE(excluded.rent, rent), \
-           counterparty = CASE WHEN detection = 'full' AND ?19 THEN counterparty \
-             ELSE COALESCE(excluded.counterparty, counterparty) END, \
-           pays_for = CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
-           height = CASE WHEN ?18 THEN excluded.height \
-             WHEN ?21 THEN COALESCE(height, excluded.height) \
-             ELSE COALESCE(excluded.height, height) END, \
-           timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
-             ELSE COALESCE(excluded.timestamp, timestamp) END \
-         WHERE NOT (?22 AND detection = 'full' AND (outcome <> 'unknown' OR height IS NOT NULL))";
+        concat!(
+            "INSERT INTO txs \
+               (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
+                fee, rent, counterparty, pays_for, height, timestamp, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+             ON CONFLICT (address_id, asset, txid) DO UPDATE SET ",
+            merged_columns!(),
+            " = ",
+            merged!(),
+            " WHERE NOT (?22 AND detection = 'full' \
+                 AND (outcome <> 'unknown' OR height IS NOT NULL)) \
+               AND ",
+            merged_columns!(),
+            " IS NOT ",
+            merged!(),
+        );
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
     /// even when the call reverted. The token row already says all the native row does.
@@ -84,6 +107,8 @@ pub enum TxWrite {
     Inserted,
     /// Includes a native call row that a token row made redundant.
     Updated,
+    /// The history already said all of it.
+    Unchanged,
 }
 
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
@@ -121,7 +146,7 @@ impl Writer<'_> {
             |row| row.get(0).map_err(StoreError::from),
             "an existence check returned no row",
         )?;
-        sql::run(
+        let written = sql::run(
             self.connection,
             UPSERT,
             params![
@@ -149,13 +174,14 @@ impl Writer<'_> {
                 is_only_broadcast,
             ],
         )?;
-        if let Some(placeholder) = &record.replaces {
-            sql::run(
+        let replaced = match &record.replaces {
+            Some(placeholder) => sql::run(
                 self.connection,
                 DROP_PLACEHOLDER,
                 params![record.address_id, asset, placeholder.value()],
-            )?;
-        }
+            )?,
+            None => 0,
+        };
         let contract = match record.asset {
             AssetId::Native(_) => record.counterparty.as_deref(),
             AssetId::Token(ref token) => Some(token.contract()),
@@ -181,7 +207,13 @@ impl Writer<'_> {
             None => 0,
         };
         let is_redundant = matches!(record.asset, AssetId::Native(_)) && dropped > 0;
-        Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
+        Ok(if !is_known && !is_redundant {
+            TxWrite::Inserted
+        } else if written + replaced + dropped > 0 {
+            TxWrite::Updated
+        } else {
+            TxWrite::Unchanged
+        })
     }
 
     pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {

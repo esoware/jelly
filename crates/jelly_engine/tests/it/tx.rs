@@ -3,15 +3,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, FeeSelection, PendingTxId,
-    RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord, TxRequest,
-    TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
+    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
+    PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
+    TxRequest, TxWarningKind, WalletColor, WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PreviewDigest, TxQuery, test_util};
-use tokio::time::{pause, timeout};
+use jelly_engine::{PassphraseInput, PreviewDigest, TxQuery, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
+use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
+    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, detected_so_far, harness,
+    next_announced, run_pass, secret,
 };
 
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -24,19 +26,16 @@ async fn ready() -> (Harness, i64) {
     ready_on(CHAIN).await
 }
 
-/// Adds the address only after the unlock's first pass finishes. A pass still running
-/// could hand the fake a new watch set between two builds and change the sender its
-/// previews name.
+/// The fake resolves sources from the last watch set.
 ///
-/// The fake resolves sources from the last watch set, so the second pass hands it the new
-/// address.
+/// The new address has to have had its pass, or one still running could hand over another set
+/// between two builds and change the sender its previews name.
 async fn ready_on(chain: ChainId) -> (Harness, i64) {
     let harness = harness().await;
     harness.builder.install(&[chain]);
     harness.seed_wallet("spender").await;
     test_util::wait_for_pass(&harness.engine, chain, 0).await;
-    let added = harness.engine.add_address(chain, None, None).await.expect("the address is added");
-    run_pass(&harness, chain).await;
+    let added = add_synced_address(&harness, chain).await;
     (harness, added.id)
 }
 
@@ -159,6 +158,19 @@ async fn a_guessed_or_spent_token_is_refused() {
     harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await.unwrap();
     let again = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
     assert!(matches!(again, Err(CoreError::UnknownPendingTx(_))), "{again:?}");
+    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
+}
+
+#[tokio::test]
+async fn two_submits_of_one_authorization_at_once_broadcast_once() {
+    let (harness, from) = ready().await;
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submit =
+        || harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    let (first, second) = tokio::join!(submit(), submit());
+    let (sent, refused) = if first.is_ok() { (first, second) } else { (second, first) };
+    sent.expect("one of them is sent");
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
 }
 
@@ -364,11 +376,14 @@ async fn a_build_that_previews_another_chain_is_refused() {
     let sent = send(&harness, request(from)).await;
 
     harness.builder.state(CHAIN).preview_chain(ChainId::Solana);
+    let state = harness.builder.state(CHAIN);
     let refused = harness.engine.prepare_tx(request(from)).await;
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
+    assert_eq!(state.discards(), 1, "nothing else would free the coins of a refused build");
 
     let refused = harness.engine.bump_fee(&sent, &rate("20")).await;
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
+    assert_eq!(state.discards(), 2);
 
     assert!(
         test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
@@ -619,4 +634,255 @@ async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
         "a quote reserves nothing, so the wallet must lock at once, but it is still {:?}",
         harness.engine.lock_state_now()
     );
+}
+
+async fn ready_on_both(first: ChainId, second: ChainId) -> (Harness, i64, i64) {
+    let harness = harness().await;
+    harness.builder.install(&[first, second]);
+    harness.seed_wallet("spender").await;
+    let mut from = [0; 2];
+    for (chain, from) in [first, second].into_iter().zip(&mut from) {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+        *from = add_synced_address(&harness, chain).await.id;
+    }
+    (harness, from[0], from[1])
+}
+
+fn request_on(chain: ChainId, from: i64, to: &str) -> TxRequest {
+    let amount = Amount::from_base_units(10_000);
+    TxRequestBuilder::new(from, to, AssetId::Native(chain), amount).build()
+}
+
+#[tokio::test]
+async fn bug_a_quote_that_hangs_holds_up_nothing_else() {
+    const HANGING: ChainId = ChainId::Zcash;
+    let (harness, slow, from) = ready_on_both(HANGING, CHAIN).await;
+    let state = harness.builder.state(HANGING);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let hanging = {
+        let engine = harness.engine.clone();
+        let to = "t1b9xfAk3kZp5Qk3rinDPq7zzLkJGHTChDS";
+        tokio::spawn(async move { engine.quote_fees(request_on(HANGING, slow, to)).await })
+    };
+    state.read_started.notified().await;
+
+    let others = async {
+        harness.engine.quote_fees(request(from)).await.unwrap();
+        send(&harness, request(from)).await;
+        test_util::rebuild_adapters(&harness.engine).await.unwrap();
+    };
+    timeout(Duration::from_secs(30), others).await.expect("nothing waits for the quote");
+    assert!(!hanging.is_finished());
+}
+
+#[tokio::test]
+async fn bug_a_send_ends_a_running_pass_and_no_failure_is_recorded() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    let mut started = state.sync_starts();
+    let mut hang_a_pass = async || {
+        harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+        started += 1;
+        state.sync_starts_reach(started).await;
+    };
+
+    hang_a_pass().await;
+    let prepare = harness.engine.prepare_tx(request(from));
+    let prepared = timeout(Duration::from_secs(30), prepare).await.unwrap().unwrap();
+    // The pass the build ended starts over, and the submission ends that one too.
+    started += 1;
+    state.sync_starts_reach(started).await;
+    let submit = harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    timeout(Duration::from_secs(30), submit).await.unwrap().unwrap();
+    started += 1;
+    state.sync_starts_reach(started).await;
+
+    assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes, "no pass has finished");
+    assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
+}
+
+#[tokio::test]
+async fn no_pass_starts_while_a_send_is_out() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move {
+            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
+        })
+    };
+    state.read_started.notified().await;
+
+    let started = state.sync_starts();
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    pause();
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(state.sync_starts(), started);
+    submitting.abort();
+    state.sync_starts_reach(started + 1).await;
+}
+
+#[tokio::test]
+async fn bug_a_new_review_releases_the_one_a_crashed_page_abandoned() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    let abandoned = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    assert_eq!(state.discards(), 1, "the second build has to find the first one's nonce free");
+
+    let digest = abandoned.preview_digest;
+    let refused = harness.engine.submit_tx(abandoned.id, secret(PASSWORD), digest).await;
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+    let sent =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let sent = sent.unwrap();
+
+    harness.engine.prepare_tx(request(from)).await.unwrap();
+    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    let cancel = harness.engine.cancel_tx(&sent, &FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(state.discards(), 3);
+    let held = test_util::list_pending_txs(&harness.engine).await.unwrap();
+    assert_eq!(held.iter().map(|held| held.id).collect::<Vec<_>>(), [cancel.id]);
+    let refused = harness.engine.delete_pending_tx(bump.id).await;
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_payment_that_repeats_a_pending_one_is_warned_about() {
+    const ETHEREUM: ChainId = ChainId::Ethereum;
+    let (harness, from) = ready_on(ETHEREUM).await;
+    let is_warned = async |to: &str, amount: u128| {
+        let amount = SendAmount::Exact { value: Amount::from_base_units(amount) };
+        let request = TxRequest { amount, ..request_on(ETHEREUM, from, to) };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let mut warnings = prepared.preview.warnings.iter();
+        warnings.any(|warning| warning.kind == TxWarningKind::RepeatedPayment)
+    };
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await);
+    let sent = send(&harness, request_on(ETHEREUM, from, EVM_RECIPIENT)).await;
+
+    assert!(is_warned(EVM_RECIPIENT, 10_000).await);
+    assert!(!is_warned(EVM_RECIPIENT, 10_001).await);
+    assert!(!is_warned("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F", 10_000).await);
+    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    assert!(bump.preview.warnings.is_empty(), "a replacement repeats what it replaces");
+
+    let mined = TxRecord::builder(
+        AssetId::Native(ETHEREUM),
+        from,
+        sent,
+        TxDirection::Outgoing,
+        Amount::from_base_units(10_000),
+    )
+    .confirmed_at(100, Some(1_800_000_000), 100)
+    .build();
+    test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(mined)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(!is_warned(EVM_RECIPIENT, 10_000).await, "that payment has landed");
+}
+
+#[tokio::test]
+async fn bug_a_lock_shows_at_once_while_a_broadcast_hangs() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move {
+            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
+        })
+    };
+    state.read_started.notified().await;
+
+    pause();
+    let locking = harness.engine.lock_wallet();
+    timeout(Duration::from_secs(5), locking).await.expect_err("the broadcast has to end first");
+    assert!(!harness.engine.lock_state_now().is_unlocked(), "the wallet is still on screen");
+    submitting.abort();
+}
+
+#[tokio::test]
+async fn a_send_the_full_disk_cannot_record_is_refused_as_a_storage_failure() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_reserve.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    test_util::set_disk_full(&harness.engine, true).await;
+
+    let refused =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Storage);
+    assert_eq!(state.broadcast_count(), 0);
+    assert_eq!(state.discards(), 1);
+}
+
+/// The all-abandon phrase's first two Zcash addresses, and the first as a TEX address, encoded by a
+/// script that also reproduces ZIP 320's pair.
+const ZCASH_FIRST_TEX: &str = "tex1j4jdnlkjg7vxk9dz747skwcr9m4js3mvsg2wra";
+const ZCASH_FIRST: &str = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+/// ZIP 320's.
+const STRANGERS_TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+
+/// The two ids of the phrase's first two addresses.
+async fn zcash_wallet() -> (Harness, [i64; 2]) {
+    const ZCASH: ChainId = ChainId::Zcash;
+    let harness = harness().await;
+    harness.builder.install(&[ZCASH]);
+    let (password, phrase) = (secret(PASSWORD), secret(TEST_PHRASE));
+    let color = WalletColor::default();
+    harness
+        .engine
+        .import_seed_wallet("zcash", color, password, phrase, PassphraseInput::None)
+        .await
+        .expect("the wallet imports");
+    test_util::wait_for_pass(&harness.engine, ZCASH, 0).await;
+    let first = add_synced_address(&harness, ZCASH).await;
+    assert_eq!(first.address, ZCASH_FIRST, "the phrase's first address");
+    let second = add_synced_address(&harness, ZCASH).await;
+    (harness, [first.id, second.id])
+}
+
+async fn zcash_row(harness: &Harness, txid: &str) -> (TxDirection, Option<String>) {
+    let query = TxQuery { txid: Some(txid.to_owned()), ..TxQuery::default() };
+    let row = harness.engine.list_txs(query).await.expect("the row is listed").rows.remove(0);
+    (row.direction, row.counterparty)
+}
+
+#[tokio::test]
+async fn bug_a_payment_to_another_spelling_of_an_own_address_reads_as_a_self_transfer() {
+    let (harness, [first, second]) = zcash_wallet().await;
+    for (from, counterparty) in [(first, None), (second, Some(ZCASH_FIRST.to_owned()))] {
+        let sent = send(&harness, request_on(ChainId::Zcash, from, ZCASH_FIRST_TEX)).await;
+        let own = (TxDirection::SelfTransfer, counterparty);
+        assert_eq!(zcash_row(&harness, sent.value()).await, own, "sent from {from}");
+    }
+    let sent = send(&harness, request_on(ChainId::Zcash, second, STRANGERS_TEX)).await;
+    let theirs = (TxDirection::Outgoing, Some(STRANGERS_TEX.to_owned()));
+    assert_eq!(zcash_row(&harness, sent.value()).await, theirs, "as the user entered it");
+}
+
+#[tokio::test]
+async fn bug_a_pass_that_names_an_own_address_in_another_spelling_reports_a_self_transfer() {
+    let (harness, [_, second]) = zcash_wallet().await;
+    let sink = test_util::event_sink(&harness.engine);
+    let txid = TxId::new(ChainId::Zcash, "aa".repeat(32));
+    let record = TxRecord::builder(
+        AssetId::Native(ChainId::Zcash),
+        second,
+        txid.clone(),
+        TxDirection::Outgoing,
+        Amount::from_base_units(5),
+    )
+    .counterparty(ZCASH_FIRST_TEX)
+    .seen_at(1_700_000_000)
+    .build();
+    sink.emit(WalletEvent::TxDetected(record)).await;
+    test_util::settled(&harness.engine).await;
+    let own = (TxDirection::SelfTransfer, Some(ZCASH_FIRST.to_owned()));
+    assert_eq!(zcash_row(&harness, txid.value()).await, own);
 }

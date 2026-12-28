@@ -31,6 +31,12 @@ pub enum StoreError {
     #[error("another program is holding the wallet database")]
     Busy,
 
+    #[error("the disk is full")]
+    DiskFull,
+
+    #[error("the wallet database can't be written to")]
+    ReadOnly,
+
     #[error("the {entity} column {column} holds a value this build doesn't recognize")]
     Decode { entity: &'static str, column: &'static str },
 
@@ -61,16 +67,54 @@ pub enum StoreError {
     Task(#[from] JoinError),
 }
 
+/// What trying a refused write again can expect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Passing,
+    /// The database takes no write at all until something outside Jelly changes.
+    Unwritable,
+    /// The database never takes these rows.
+    Final,
+}
+
 impl StoreError {
+    pub fn refusal(&self) -> Refusal {
+        match *self {
+            Self::DiskFull | Self::ReadOnly | Self::Io { .. } => Refusal::Unwritable,
+            Self::Sqlite { ref source, .. } => match source.sqlite_error_code() {
+                Some(
+                    ErrorCode::SystemIoFailure
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::PermissionDenied,
+                ) => Refusal::Unwritable,
+                _ => Refusal::Passing,
+            },
+            Self::NotFound { .. }
+            | Self::MissingReference { .. }
+            | Self::Rejected { .. }
+            | Self::Overflow { .. } => Refusal::Final,
+            Self::AlreadyExists { .. }
+            | Self::SchemaTooNew { .. }
+            | Self::Corrupt
+            | Self::Busy
+            | Self::Decode { .. }
+            | Self::Clock(_)
+            | Self::Internal { .. }
+            | Self::Task(_) => Refusal::Passing,
+        }
+    }
+
     pub(crate) fn not_found(entity: &'static str, id: i64) -> Self {
         Self::NotFound { entity, id: id.to_string() }
     }
 
-    /// The only place that recognizes a damaged or locked file.
+    /// The only place that recognizes a damaged, locked, or unwritable file.
     pub(crate) fn sqlite(context: &'static str, source: rusqlite::Error) -> Self {
         match source.sqlite_error_code() {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Corrupt,
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            Some(ErrorCode::DiskFull) => Self::DiskFull,
+            Some(ErrorCode::ReadOnly) => Self::ReadOnly,
             _ => Self::Sqlite { context, source },
         }
     }
@@ -92,6 +136,8 @@ impl From<StoreError> for CoreError {
             | StoreError::SchemaTooNew { .. }
             | StoreError::Corrupt
             | StoreError::Busy
+            | StoreError::DiskFull
+            | StoreError::ReadOnly
             | StoreError::Decode { .. }
             | StoreError::Overflow { .. }
             | StoreError::Io { .. }
@@ -158,7 +204,7 @@ mod tests {
     use jelly_core::{ClockError, CoreError, ErrorCode as CoreCode};
     use rusqlite::{ErrorCode, ffi};
 
-    use super::{Classify as _, StoreError};
+    use super::{Classify as _, Refusal, StoreError};
 
     fn failure(code: ErrorCode, extended: i32, message: &str) -> rusqlite::Error {
         rusqlite::Error::SqliteFailure(
@@ -209,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_or_locked_file_is_told_apart_from_other_failures() {
+    fn a_damaged_locked_or_unwritable_file_is_told_apart_from_other_failures() {
         let corrupt =
             StoreError::from(failure(ErrorCode::DatabaseCorrupt, ffi::SQLITE_CORRUPT, "malformed"));
         assert!(matches!(corrupt, StoreError::Corrupt), "{corrupt:?}");
@@ -225,8 +271,32 @@ mod tests {
             StoreError::from(failure(ErrorCode::DatabaseLocked, ffi::SQLITE_LOCKED, "locked"));
         assert!(matches!(locked, StoreError::Busy), "{locked:?}");
 
+        let full = StoreError::from(failure(ErrorCode::DiskFull, ffi::SQLITE_FULL, "full"));
+        assert!(matches!(full, StoreError::DiskFull), "{full:?}");
+
+        let read_only =
+            StoreError::from(failure(ErrorCode::ReadOnly, ffi::SQLITE_READONLY, "read only"));
+        assert!(matches!(read_only, StoreError::ReadOnly), "{read_only:?}");
+
         let other = StoreError::from(rusqlite::Error::QueryReturnedNoRows);
         assert!(matches!(other, StoreError::Sqlite { .. }), "{other:?}");
+    }
+
+    #[test]
+    fn a_refusal_says_whether_the_same_write_can_ever_succeed() {
+        for (error, expected) in [
+            (failure(ErrorCode::DiskFull, ffi::SQLITE_FULL, "full"), Refusal::Unwritable),
+            (failure(ErrorCode::ReadOnly, ffi::SQLITE_READONLY, "read"), Refusal::Unwritable),
+            (failure(ErrorCode::SystemIoFailure, ffi::SQLITE_IOERR, "io"), Refusal::Unwritable),
+            (failure(ErrorCode::DatabaseBusy, ffi::SQLITE_BUSY, "busy"), Refusal::Passing),
+            (failure(ErrorCode::OutOfMemory, ffi::SQLITE_NOMEM, "memory"), Refusal::Passing),
+        ] {
+            let error = StoreError::from(error);
+            assert_eq!(error.refusal(), expected, "{error:?}");
+        }
+        let rejected = StoreError::Rejected { entity: "wallet", constraint: "kind".to_owned() };
+        assert_eq!(rejected.refusal(), Refusal::Final);
+        assert_eq!(StoreError::Clock(ClockError::OutOfRange).refusal(), Refusal::Passing);
     }
 
     #[test]
@@ -243,6 +313,8 @@ mod tests {
             StoreError::SchemaTooNew { found: 9, supported: 1 },
             StoreError::Corrupt,
             StoreError::Busy,
+            StoreError::DiskFull,
+            StoreError::ReadOnly,
             StoreError::Decode { entity: "wallet", column: "color" },
             StoreError::Overflow { entity: "balance", column: "amount" },
             StoreError::Io {

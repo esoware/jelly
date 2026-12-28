@@ -39,6 +39,9 @@ pub(crate) struct TxConfirmed;
 pub(crate) struct LoadingChainsChanged;
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
+pub(crate) struct StaleChainsChanged;
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct LockChanged(LockState);
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -82,6 +85,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
 
     services.spawn(wallet_event_pump(handle.clone(), engine.subscribe()));
     services.spawn(watch_pump(handle.clone(), engine.loading_chains(), |_| LoadingChainsChanged));
+    services.spawn(watch_pump(handle.clone(), engine.stale_chains(), |_| StaleChainsChanged));
     services.spawn(watch_pump(handle.clone(), engine.lock_state(), LockChanged));
     services.spawn(watch_pump(handle.clone(), services.prices().subscribe(), |book| {
         PricesChanged(book.snapshot())
@@ -136,6 +140,8 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             Ok(WalletEvent::SyncProgress(_)) => {}
             Err(RecvError::Lagged(dropped)) => {
                 tracing::warn!(target: TARGET, dropped, "the interface fell behind the events");
+                // It rereads balances for this one too.
+                emit(&handle, &TxUpdated);
             }
             Err(RecvError::Closed) => return,
         }

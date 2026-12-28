@@ -37,6 +37,8 @@ wire_enum! {
         Replacement => "replacement",
         ChildPays => "child_pays",
         Estimated => "estimated",
+        /// Another payment of the same amount to the same recipient is still pending.
+        RepeatedPayment => "repeated_payment",
         Other => "other",
     }
 }

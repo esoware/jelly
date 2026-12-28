@@ -8,6 +8,7 @@ use jelly_core::{ChainId, ErrorCode, PhraseLength, ProxySetting, WalletColor};
 use jelly_engine::{AppSettings, PassphraseInput, StartupError};
 use jelly_lib::{AppState, Services, ShellDeps, StartupStatus};
 use jelly_vault::test_util::FailingKeyStore;
+use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::common::{PASSWORD, config, deps, secret};
@@ -173,16 +174,19 @@ async fn a_route_the_client_refuses_is_never_stored() {
     services.shutdown().await;
 }
 
-/// A second shell keeps the file open, since `SQLite` checkpoints on its own when the last
-/// connection closes and would hide a dropped engine.
+/// Another connection keeps the file open, since `SQLite` checkpoints on its own when the last one
+/// closes and would hide a dropped engine.
 #[tokio::test]
 async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_database() {
     let directory = tempfile::tempdir().unwrap();
-    let running = Services::start(config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let unusable = ProxySetting::Socks5h { url: String::from("nowhere at all") };
-    running.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
+    services.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
+    services.shutdown().await;
+    let other = Connection::open(directory.path().join("jelly.sqlite")).unwrap();
+    other.execute_batch("CREATE TABLE unrelated (id INTEGER)").unwrap();
     let log = directory.path().join("jelly.sqlite-wal");
-    assert!(fs::metadata(&log).unwrap().len() > 0, "the first start's writes are in the log");
+    assert!(fs::metadata(&log).unwrap().len() > 0, "the other connection wrote to the log");
 
     let failed = Services::start(config(), deps(directory.path()))
         .await
@@ -193,8 +197,7 @@ async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_databas
         0,
         "the failed start left the log for the next open to replay"
     );
-
-    running.shutdown().await;
+    drop(other);
 }
 
 /// An open wallet syncs at once, so its traffic goes to a local proxy that never answers.

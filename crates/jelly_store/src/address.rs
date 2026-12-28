@@ -27,8 +27,8 @@ statements! {
             "INSERT INTO addresses \
                (wallet_id, chain, address, key_source, derivation_path, vault_entry, \
                 subaddress_major, subaddress_minor, script_kind, derivation_index, label, \
-                created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                created_at, id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
              RETURNING ",
             columns!(),
         );
@@ -151,6 +151,15 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     pub(crate) fn insert_address(&self, new: &NewAddress) -> Result<AddressRow, StoreError> {
+        self.insert_address_as(None, new)
+    }
+
+    /// `None` takes the next id.
+    pub(crate) fn insert_address_as(
+        &self,
+        id: Option<i64>,
+        new: &NewAddress,
+    ) -> Result<AddressRow, StoreError> {
         let NewAddress { wallet_id, chain, address, source, script_kind, derivation_index, label } =
             new;
         let (discriminant, path, entry, major, minor) = match source {
@@ -178,6 +187,7 @@ impl Writer<'_> {
                 derivation_index.map(i64::from),
                 label,
                 self.now_unix_secs,
+                id,
             ],
             map,
             "an insert returned no address",

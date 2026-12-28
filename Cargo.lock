@@ -44,6 +44,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1587,6 +1588,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -3442,6 +3444,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -3855,7 +3858,8 @@ dependencies = [
  "jelly_vault",
  "jelly_win32",
  "parking_lot",
- "secrecy",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "specta",
@@ -3944,6 +3948,8 @@ name = "jelly_chains"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "bs58",
+ "hex",
  "jelly_arbitrum",
  "jelly_avalanche",
  "jelly_base",
@@ -3955,6 +3961,7 @@ dependencies = [
  "jelly_ethereum",
  "jelly_keypair",
  "jelly_litecoin",
+ "jelly_mnemonic",
  "jelly_monero",
  "jelly_net",
  "jelly_optimism",
@@ -4024,6 +4031,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
+ "futures-util",
  "hex",
  "hmac 0.13.0",
  "jelly_chains",
@@ -4035,7 +4043,6 @@ dependencies = [
  "jelly_store",
  "jelly_vault",
  "parking_lot",
- "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4128,6 +4135,7 @@ dependencies = [
  "bip39",
  "bitcoin",
  "hex",
+ "hmac 0.13.0",
  "jelly_core",
  "jelly_keypair",
  "pbkdf2 0.13.0",
@@ -4273,6 +4281,7 @@ version = "0.5.0"
 dependencies = [
  "hex",
  "jelly_core",
+ "jelly_store",
  "parking_lot",
  "rusqlite",
  "serde_json",

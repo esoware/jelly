@@ -5,8 +5,11 @@ use jelly_store::{Store, StoreError, SyncBatch};
 
 use crate::common;
 
-async fn write(store: &Store, balances: Vec<BalanceUpdate>) -> Result<(), StoreError> {
-    store.apply_sync_batch(SyncBatch { balances, ..SyncBatch::default() }).await.map(drop)
+async fn write(
+    store: &Store,
+    balances: Vec<BalanceUpdate>,
+) -> Result<Vec<BalanceUpdate>, StoreError> {
+    Ok(store.apply_sync_batch(SyncBatch { balances, ..SyncBatch::default() }).await?.balances)
 }
 
 const fn update(address_id: i64, asset: AssetId, amount: u128) -> BalanceUpdate {
@@ -43,6 +46,24 @@ async fn writing_the_same_pair_twice_replaces_the_amount() {
     let rows = harness.store.list_balances(wallet.id).await.unwrap();
     assert_eq!(rows.len(), 1, "the second write added a row instead of replacing one");
     assert_eq!(rows.first().map(|row| row.amount), Some(Amount::from_base_units(2)));
+}
+
+#[tokio::test]
+async fn a_write_answers_with_the_balances_it_changed() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "changes").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await;
+    let native = update(address.id, AssetId::Native(ChainId::Ethereum), 5);
+    let token = update(address.id, AssetId::Token(TokenId::UsdtErc20.into()), 9);
+    let grown = BalanceUpdate { balance: Amount::from_base_units(10), ..token };
+
+    for (stated, changed) in [
+        (vec![native, token], vec![native, token]),
+        (vec![native, token], Vec::new()),
+        (vec![native, grown], vec![grown]),
+    ] {
+        assert_eq!(write(&harness.store, stated).await.unwrap(), changed);
+    }
 }
 
 #[tokio::test]

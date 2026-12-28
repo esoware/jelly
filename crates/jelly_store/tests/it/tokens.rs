@@ -44,7 +44,7 @@ fn record(asset: AssetId, address_id: i64, txid: &str, amount: u128) -> TxRecord
 
 async fn write(harness: &Harness, txs: Vec<TxRecord>) -> Vec<TxWrite> {
     let batch = SyncBatch { txs, ..SyncBatch::default() };
-    harness.store.apply_sync_batch(batch).await.expect("the batch is written")
+    harness.store.apply_sync_batch(batch).await.expect("the batch is written").txs
 }
 
 fn txids(page: &TxPage) -> Vec<&str> {

@@ -12,10 +12,12 @@ use crate::store::{Reader, Writer};
 const BALANCE: &str = "balance";
 
 statements! {
+    /// Every pass states every balance again.
     UPSERT =
         "INSERT INTO balances (address_id, asset, amount, updated_at) VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (address_id, asset) DO UPDATE SET \
-           amount = excluded.amount, updated_at = excluded.updated_at";
+           amount = excluded.amount, updated_at = excluded.updated_at \
+         WHERE amount <> excluded.amount";
 
     /// Driving from `addresses` lets the unique address index supply the order.
     LIST =
@@ -76,8 +78,9 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn put_balance(&self, update: &BalanceUpdate) -> Result<(), StoreError> {
-        sql::run(
+    /// Whether it differs from what was stored.
+    pub(crate) fn put_balance(&self, update: &BalanceUpdate) -> Result<bool, StoreError> {
+        let changed = sql::run(
             self.connection,
             UPSERT,
             params![
@@ -88,6 +91,6 @@ impl Writer<'_> {
             ],
         )
         .referring_to(ADDRESS, update.address_id)?;
-        Ok(())
+        Ok(changed > 0)
     }
 }

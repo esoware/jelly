@@ -12,7 +12,7 @@ workspace = true
 [features]
 ipc = ["dep:specta", "jelly_core/ipc"]
 # Test seams. Enable only from [dev-dependencies].
-test-util = ["jelly_core/test-util"]
+test-util = ["jelly_core/test-util", "jelly_store/test-util"]
 
 [dependencies]
 jelly_core     = { workspace = true }
@@ -21,22 +21,22 @@ jelly_mnemonic = { workspace = true }
 jelly_store    = { workspace = true }
 jelly_vault    = { workspace = true }
 
-arc-swap    = { workspace = true }
-async-trait = { workspace = true }
-base64      = { workspace = true }
-hex         = { workspace = true }
-hmac        = { workspace = true }
-parking_lot = { workspace = true }
-secrecy     = { workspace = true }
-serde       = { workspace = true }
-serde_json  = { workspace = true }
-sha2        = { workspace = true }
-specta      = { workspace = true, optional = true }
-thiserror   = { workspace = true }
-tokio       = { workspace = true }
-tokio-util  = { workspace = true }
-tracing     = { workspace = true }
-zeroize     = { workspace = true }
+arc-swap     = { workspace = true }
+async-trait  = { workspace = true }
+base64       = { workspace = true }
+futures-util = { workspace = true }
+hex          = { workspace = true }
+hmac         = { workspace = true }
+parking_lot  = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+sha2         = { workspace = true }
+specta       = { workspace = true, optional = true }
+thiserror    = { workspace = true }
+tokio        = { workspace = true }
+tokio-util   = { workspace = true }
+tracing      = { workspace = true }
+zeroize      = { workspace = true }
 
 [dev-dependencies]
 jelly_chains  = { workspace = true }
