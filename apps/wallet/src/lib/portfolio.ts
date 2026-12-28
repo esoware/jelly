@@ -1,4 +1,6 @@
 import type {
+    AddressRecord,
+    Amount,
     AssetId,
     AssetTotal,
     BalanceRecord,
@@ -10,13 +12,18 @@ import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 
+interface Position {
+    asset: AssetId
+    amount: Amount | null
+}
+
 const WEIGHT_SCALE = 1_000_000n
 
 const TENTHS_PER_PERCENT = 10n
 
 const TENTHS_PER_WHOLE = 1000n
 
-export interface Holdings extends AssetTotal {
+export interface Holdings extends Position {
     chain: ChainId
     tokens: readonly AssetTotal[]
 }
@@ -27,18 +34,18 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
     return {
         chain,
         asset,
-        amount: native?.amount ?? "0",
+        amount: native?.amount ?? null,
         tokens: totals.filter(
             (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
         ),
     }
 }
 
-export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
+export function positionOf(holdings: Holdings, asset: AssetId): Position {
     const held = [holdings, ...holdings.tokens].find((position) =>
         isSameAsset(position.asset, asset),
     )
-    return held ?? { asset, amount: "0" }
+    return held ?? { asset, amount: holdings.amount === null ? null : "0" }
 }
 
 export function addressBalance(
@@ -47,6 +54,24 @@ export function addressBalance(
     asset: AssetId,
 ): BalanceRecord | undefined {
     return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
+}
+
+export type BalanceCoverage = "pending" | "none" | "some" | "all"
+
+export function balanceCoverage(
+    rows: readonly AddressRecord[],
+    balances: readonly BalanceRecord[],
+    loadingChains: readonly ChainId[],
+): BalanceCoverage {
+    const readRows = rows.filter(
+        (row) =>
+            addressBalance(balances, row.id, nativeAsset(row.chain)) !== undefined &&
+            (row.chain !== "monero" || !loadingChains.includes(row.chain)),
+    )
+    if (readRows.length === rows.length) {
+        return "all"
+    }
+    return readRows.length === 0 ? "none" : "some"
 }
 
 export function holdsFunds(
@@ -72,7 +97,10 @@ export interface Allocation {
 
 export function allocate(holdings: readonly Holdings[], prices: Prices): Allocation {
     const assets = holdings
-        .flatMap((entry) => [entry, ...entry.tokens])
+        .flatMap(({ asset, amount, tokens }) => [
+            ...(amount === null ? [] : [{ asset, amount }]),
+            ...tokens,
+        ])
         .filter((position) => !isZeroAmount(position.amount))
         .map(({ asset, amount }): AssetValue => {
             const value = fiatValue(amount, assetDecimals(asset), priceForAsset(asset, prices))

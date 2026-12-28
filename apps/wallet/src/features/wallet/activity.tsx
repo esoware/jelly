@@ -1,6 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import type { ReactNode } from "react"
 
 import {
     ConfirmationMark,
@@ -63,7 +64,7 @@ interface TxStream {
     loadMore: () => void
 }
 
-function useTxStream(chain: ChainId, filter: TxFilter): TxStream {
+function useTxStream(chain: ChainId | null, filter: TxFilter): TxStream {
     const query = useInfiniteQuery({
         ...txQueries.stream(txPageQuery({ chain, ...filter })),
         placeholderData: keepPreviousData,
@@ -361,16 +362,11 @@ function subscribeToClock(onTick: () => void): () => void {
 interface TxDayListProps {
     rows: readonly TxEntry[]
     scrollElement: HTMLElement | null
-    shouldShowChain?: boolean | undefined
+    shouldShowChain: boolean
     onOpen: (row: TxEntry) => void
 }
 
-export function TxDayList({
-    rows,
-    scrollElement,
-    shouldShowChain = false,
-    onOpen,
-}: TxDayListProps) {
+function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListProps) {
     const todayMs = useSyncExternalStore(subscribeToClock, () => startOfDayMs(new Date()))
     const entries = useMemo(() => txListEntries(rows, new Date(todayMs)), [rows, todayMs])
     // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries is memoized by hand.
@@ -424,19 +420,13 @@ export function TxDayList({
 
 const SKELETON_ROWS = 4
 
-interface ActivityPanelProps {
-    chain: ChainId
-    onReceive: () => void
+interface ActivityListProps {
+    chain: ChainId | null
+    filter?: TxFilter | undefined
+    emptyAction?: ReactNode | undefined
 }
 
-export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
-    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
-    const addresses = useQuery(addressQueries.list(chain))
-    const isChosenAddressGone =
-        chosenFilter.addressId !== null &&
-        addresses.data !== undefined &&
-        !addresses.data.some((row) => row.id === chosenFilter.addressId)
-    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
+export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
     const feed = useTxStream(chain, filter)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
@@ -460,8 +450,8 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     }, [canLoadMore, loadMore])
 
     const isFiltered = isTxFiltered(filter)
-    const loadingChains = useQuery(chainQueries.loading())
-    const isLoading = loadingChains.data?.includes(chain) ?? false
+    const loadingChains = useQuery(chainQueries.loading()).data ?? []
+    const isLoading = chain === null ? loadingChains.length > 0 : loadingChains.includes(chain)
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
@@ -475,19 +465,7 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     }
 
     return (
-        <Panel className="min-w-0 flex-1">
-            <PanelHeader
-                title="Activity"
-                actions={
-                    <FilterMenu
-                        chain={chain}
-                        addresses={addresses.data ?? []}
-                        filter={filter}
-                        onFilterChange={setChosenFilter}
-                    />
-                }
-            />
-
+        <>
             <PanelBody ref={setScrollArea}>
                 <ListStatus
                     state={feed.state}
@@ -495,19 +473,13 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     errorTitle="Could not load the activity"
                     emptyTitle={emptyTitle}
                     emptyDescription={emptyDescription}
-                    emptyAction={
-                        isFiltered ? undefined : (
-                            <Button size="sm" variant="secondary" onClick={onReceive}>
-                                <Icon name="receive" />
-                                Receive
-                            </Button>
-                        )
-                    }
+                    emptyAction={isFiltered ? undefined : emptyAction}
                     skeletonRowCount={SKELETON_ROWS}
                 >
                     <TxDayList
                         rows={feed.rows}
                         scrollElement={scrollArea}
+                        shouldShowChain={chain === null}
                         onOpen={(row) => {
                             detail.show(row)
                         }}
@@ -527,6 +499,48 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                 {...detail.props}
                 row={detail.payload}
                 addressId={filter.addressId}
+                shouldNameNative={chain === null}
+            />
+        </>
+    )
+}
+
+interface ActivityPanelProps {
+    chain: ChainId
+    onReceive: () => void
+}
+
+export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
+    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
+    const addresses = useQuery(addressQueries.list(chain))
+    const isChosenAddressGone =
+        chosenFilter.addressId !== null &&
+        addresses.data !== undefined &&
+        !addresses.data.some((row) => row.id === chosenFilter.addressId)
+    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
+
+    return (
+        <Panel className="min-w-0 flex-1">
+            <PanelHeader
+                title="Activity"
+                actions={
+                    <FilterMenu
+                        chain={chain}
+                        addresses={addresses.data ?? []}
+                        filter={filter}
+                        onFilterChange={setChosenFilter}
+                    />
+                }
+            />
+            <ActivityList
+                chain={chain}
+                filter={filter}
+                emptyAction={
+                    <Button size="sm" variant="secondary" onClick={onReceive}>
+                        <Icon name="receive" />
+                        Receive
+                    </Button>
+                }
             />
         </Panel>
     )

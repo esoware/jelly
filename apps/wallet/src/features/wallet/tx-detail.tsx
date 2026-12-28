@@ -553,8 +553,8 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
 
 interface TxDetailDialogProps extends DialogStateProps {
     row: TxEntry | null
-    addressId?: number | null | undefined
-    shouldNameNative?: boolean | undefined
+    addressId: number | null
+    shouldNameNative: boolean
 }
 
 export function TxDetailDialog({
@@ -562,8 +562,8 @@ export function TxDetailDialog({
     onOpenChange,
     onOpenChangeComplete,
     row,
-    addressId = null,
-    shouldNameNative = false,
+    addressId,
+    shouldNameNative,
 }: TxDetailDialogProps) {
     if (row === null) {
         return null
