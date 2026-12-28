@@ -67,8 +67,8 @@ impl RpcCall {
     /// Asks an endpoint other than one that has given its word already, unless there is none or the
     /// user pinned one. Goes on the first call of a batch.
     #[must_use]
-    pub(crate) fn but(mut self, endpoint: &EndpointLabel) -> Self {
-        self.but = Some(endpoint.clone());
+    pub(crate) fn but(mut self, endpoint: Option<&EndpointLabel>) -> Self {
+        self.but = endpoint.cloned();
         self
     }
 
@@ -1095,8 +1095,10 @@ mod tests {
         node.take_no_batches();
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
         let tip = Tip { slot: 1_000, block_height: 1_000 };
-        let listing =
-            client.listing(&tracked("sig", 7), tip, 900, Source::Any, &endpoint()).await.unwrap();
+        let listing = client
+            .listing(&tracked("sig", 7), tip, 900, Source::Any, Some(&endpoint()))
+            .await
+            .unwrap();
         assert_eq!(listing.first_slot, Some(500));
     }
 
@@ -1309,6 +1311,9 @@ mod tests {
                 return Err(-32603);
             }
             let slot = word.block_height * 10;
+            if params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > slot) {
+                return Err(MIN_CONTEXT_SLOT_NOT_REACHED);
+            }
             let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
             Ok(match method {
                 "getEpochInfo" => {
@@ -1536,6 +1541,59 @@ mod tests {
             check(9_000, false, true, false),
             check(9_000, false, false, true),
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_dead_payment_settles_once_no_other_endpoint_can_say_for_an_hour() {
+        const NOW: u64 = Word::HEIGHT + 9_000;
+        const INSIDE: u64 = Word::HEIGHT + 100;
+        const FAILED: Option<TxOutcome> = Some(TxOutcome::Failed);
+        const SUCCESS: Option<TxOutcome> = Some(TxOutcome::Success);
+        let status = |failure: Value, commitment: &str| json!({ "slot": 5, "err": failure, "confirmationStatus": commitment });
+        let failed = status(json!("AccountInUse"), "finalized");
+        let unfinished = status(json!("AccountInUse"), "confirmed");
+        let landed = status(Value::Null, "finalized");
+        for (case, first, second, at_once, later) in [
+            ("expired", Value::Null, None, None, FAILED),
+            ("expired, it stopped", Value::Null, Some((Value::Null, INSIDE)), None, FAILED),
+            ("failed", failed.clone(), None, None, FAILED),
+            ("failed, unknown to it", failed.clone(), Some((Value::Null, NOW)), None, FAILED),
+            ("failed, it landed there", failed, Some((landed.clone(), NOW)), SUCCESS, None),
+            ("not final", unfinished, None, None, None),
+            ("landed", landed, None, SUCCESS, None),
+        ] {
+            let payment = Payment::make(&[Reply::Taken; 2], false).await;
+            payment.change(0, |word| {
+                word.block_height = NOW;
+                word.status = first;
+            });
+            payment.change(1, |word| {
+                word.is_down = second.is_none();
+                (word.status, word.block_height) = second.unwrap_or_default();
+            });
+            payment.clock.advance(Duration::from_secs(300));
+            let is_followed = |payment: &Payment| payment.adapter.in_flight() == 1;
+            assert_eq!(payment.outcomes().await.first().copied(), at_once, "{case}");
+            assert_eq!(is_followed(&payment), at_once.is_none(), "{case}");
+
+            payment.clock.advance(Duration::from_secs(3_600));
+            assert_eq!(payment.outcomes().await.first().copied(), later, "{case}, an hour later");
+            let is_over = at_once.or(later).is_some();
+            assert_eq!(is_followed(&payment), !is_over, "{case}, an hour later");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_an_endpoint_that_stopped_does_not_keep_an_expired_payment_pending() {
+        let payment = Payment::make(&[Reply::Taken; 2], false).await;
+        payment.change(0, |word| word.block_height = Word::HEIGHT + 100);
+        assert_eq!(payment.outcomes().await, [], "the first one stops inside the window");
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 9_000);
+        payment.clock.advance(Duration::from_mins(5));
+        assert_eq!(payment.outcomes().await, []);
+        payment.clock.advance(Duration::from_mins(60));
+        assert_eq!(payment.outcomes().await, [TxOutcome::Failed]);
+        assert_eq!(payment.adapter.in_flight(), 0);
     }
 
     async fn taking_everything() -> LoopbackHttp {

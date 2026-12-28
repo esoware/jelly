@@ -151,8 +151,12 @@ impl SolanaClient {
         self.tip_from(&RpcCall::epoch_info(READ_COMMITMENT, least_slot)).await
     }
 
-    pub(crate) async fn finalized_tip(&self, but: &EndpointLabel) -> Result<Tip, SolanaError> {
-        self.tip_from(&RpcCall::epoch_info(HISTORY_COMMITMENT, 0).but(but)).await
+    pub(crate) async fn finalized_tip(
+        &self,
+        least_slot: u64,
+        but: Option<&EndpointLabel>,
+    ) -> Result<Tip, SolanaError> {
+        self.tip_from(&RpcCall::epoch_info(HISTORY_COMMITMENT, least_slot).but(but)).await
     }
 
     async fn tip_from(&self, call: &RpcCall) -> Result<Tip, SolanaError> {
@@ -431,7 +435,7 @@ impl SolanaClient {
         tip: Tip,
         through_slot: u64,
         source: Source,
-        but: &EndpointLabel,
+        but: Option<&EndpointLabel>,
     ) -> Result<Listing, SolanaError> {
         let limit = SolanaConfig::MAX_SIGNATURE_PAGE;
         let calls = [
@@ -479,7 +483,7 @@ impl SolanaClient {
         least_slot: u64,
         but: &EndpointLabel,
     ) -> Result<Option<SignatureStatus>, SolanaError> {
-        let call = statuses_call(&[signature], Some(least_slot)).but(but);
+        let call = statuses_call(&[signature], Some(least_slot)).but(Some(but));
         let read = statuses_at(&self.node.call(&call).await?, 0, 1)?;
         Ok(read.value.into_iter().next().flatten())
     }
