@@ -38,6 +38,9 @@ pub(crate) const TARGET: &str = "jelly::evm::sync";
 
 const SCAN_STREAM: ScanStream = ScanStream::EvmLogScan;
 
+/// Public nodes refuse more receipts than this in one batch.
+const READ_BATCH: usize = 20;
+
 #[derive(Debug)]
 pub(crate) struct PassInputs<'a> {
     pub(crate) params: &'static EvmParams,

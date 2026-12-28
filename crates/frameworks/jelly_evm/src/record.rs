@@ -194,6 +194,13 @@ impl Moved {
         }
     }
 
+    const fn mint(&mut self, value: u128) {
+        match self.received.checked_add(value) {
+            Some(sum) => self.received = sum,
+            None => self.is_too_wide = true,
+        }
+    }
+
     fn record(
         &self,
         (address_id, asset, txid): (i64, AssetId, B256),
@@ -329,17 +336,25 @@ pub(crate) fn of_logs(
     of_moves(moves, tip)
 }
 
+/// What a history service leaves out of its rows on the OP Stack.
+#[derive(Debug, Default)]
+pub(crate) struct NodeFacts {
+    /// With the L1 data fee, which the gas of a row doesn't cover.
+    pub(crate) fee_wei: HashMap<B256, u128>,
+    /// A deposit made directly at the bridge's portal names its own sender on both layers.
+    pub(crate) mint_wei: HashMap<B256, u128>,
+}
+
 /// Drops what a stranger sent that moved nothing, for the reason [`of_logs`] does.
 ///
 /// A transaction's own row and its internal calls share its hash, so they sum into one
-/// record. A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves
-/// out the OP Stack's L1 data fee.
+/// record.
 pub(crate) fn of_native(
     asset: AssetId,
     entry: &Watched,
     rows: &[NativeRow],
     internal: &[InternalRow],
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     tip: u64,
 ) -> Vec<TxRecord> {
     let mut moves = Moves::new();
@@ -363,7 +378,8 @@ pub(crate) fn of_native(
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         moved.is_failed |= row.is_failed;
         if is_from_me && moved.fee.is_none() {
-            moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
+            moved.fee = sender_fee(facts, row.hash, row.gas_price, row.gas_used);
+            moved.mint(facts.mint_wei.get(&row.hash).copied().unwrap_or(0));
         }
     }
     for row in internal {
@@ -431,7 +447,7 @@ pub(crate) fn of_tokens(
     entry: &Watched,
     rows: &[TokenRow],
     native: &[NativeRow],
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     tip: u64,
 ) -> Vec<TxRecord> {
     let sent_by_owner: HashSet<B256> =
@@ -448,19 +464,19 @@ pub(crate) fn of_tokens(
         moved.add(row.from, Some(row.to), row.value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         if sent_by_owner.contains(&row.hash) && moved.fee.is_none() {
-            moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
+            moved.fee = sender_fee(facts, row.hash, row.gas_price, row.gas_used);
         }
     }
     of_moves(moves, tip)
 }
 
 fn sender_fee(
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     txid: B256,
     gas_price: Option<u128>,
     gas_used: Option<u64>,
 ) -> Option<u128> {
-    receipt_fee_wei.get(&txid).copied().or_else(|| gas_price?.checked_mul(u128::from(gas_used?)))
+    facts.fee_wei.get(&txid).copied().or_else(|| gas_price?.checked_mul(u128::from(gas_used?)))
 }
 
 #[cfg(test)]
@@ -539,7 +555,7 @@ mod tests {
 
     fn native_records(rows: &[NativeRow], internal: &[InternalRow]) -> Vec<TxRecord> {
         let asset = AssetId::Native(ChainId::Ethereum);
-        of_native(asset, &watched(1, 1), rows, internal, &HashMap::new(), 100)
+        of_native(asset, &watched(1, 1), rows, internal, &NodeFacts::default(), 100)
     }
 
     fn token_row(hash: u8, from: Address, to: Address) -> TokenRow {
@@ -675,7 +691,7 @@ mod tests {
             &watched(1, 1),
             &[poisoned, inbound],
             from_ref(&own),
-            &HashMap::new(),
+            &NodeFacts::default(),
             100,
         );
         assert!(records.is_empty(), "{records:?}");
@@ -703,7 +719,7 @@ mod tests {
         ];
         let rows = weth9_rows(&token_table(), &watched(1, 1), &native, &internal);
         let records =
-            of_tokens(&token_table(), &watched(1, 1), &rows, &native, &HashMap::new(), 100);
+            of_tokens(&token_table(), &watched(1, 1), &rows, &native, &NodeFacts::default(), 100);
         let moved: Vec<(TxDirection, u128)> =
             records.iter().map(|record| (record.direction, record.amount.base_units())).collect();
         assert_eq!(moved, [(TxDirection::Incoming, 700), (TxDirection::Outgoing, 300)]);
@@ -901,7 +917,7 @@ mod tests {
             &watched(1, 1),
             &[sent, pulled],
             &[own],
-            &HashMap::new(),
+            &NodeFacts::default(),
             100,
         );
         assert_eq!(records.len(), 2);
@@ -952,7 +968,7 @@ mod tests {
                     &watched(1, 1),
                     &[token],
                     &[native],
-                    &HashMap::new(),
+                    &NodeFacts::default(),
                     100,
                 );
                 assert_eq!(native_records.len(), 1);

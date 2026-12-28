@@ -265,6 +265,7 @@ impl FakeNode {
         let node = Arc::new(Self::default());
         node.always(Method::GetTransactionCount, Answer::ok(&quantity(0)));
         node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+        node.always(Method::GetBlockByNumber, Answer::ok("null"));
         node
     }
 

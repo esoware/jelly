@@ -12,7 +12,7 @@ use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
 use crate::params::EvmParams;
 use crate::rpc::{
-    CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, OperatorFee, Receipt,
+    BlockHead, CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, OperatorFee, Receipt,
 };
 use crate::token::{TokenHolding, TokenMeta};
 use crate::units;
@@ -179,6 +179,41 @@ impl EvmClient {
                     }
                     is_asked_for
                 }))
+            })
+            .collect()
+    }
+
+    /// What each transaction minted for its sender, and `None` for one the node doesn't have.
+    pub(crate) async fn mints_wei(&self, txids: &[B256]) -> Result<Vec<Option<u128>>, EvmError> {
+        let calls: Vec<RpcCall> =
+            txids.iter().map(|txid| RpcCall::new(Method::GetTransactionByHash, &(txid,))).collect();
+        let answered = self.node.batch(&calls).await?;
+        (0..)
+            .zip(txids)
+            .map(|(index, txid)| {
+                let known: Option<KnownTx> =
+                    answered.decode_at(index, Method::GetTransactionByHash)?;
+                let known = known.filter(|known| known.hash == Some(*txid));
+                Ok(known.map(|known| known.mint.unwrap_or(0)))
+            })
+            .collect()
+    }
+
+    /// The time of each block, and `None` for one the node doesn't have.
+    pub(crate) async fn block_times(&self, heights: &[u64]) -> Result<Vec<Option<u64>>, EvmError> {
+        let calls: Vec<RpcCall> = heights
+            .iter()
+            .map(|height| {
+                let block = BlockNumberOrTag::Number(*height);
+                RpcCall::new(Method::GetBlockByNumber, &(block, false))
+            })
+            .collect();
+        let answered = self.node.batch(&calls).await?;
+        (0..heights.len())
+            .map(|index| {
+                let head: Option<BlockHead> =
+                    answered.decode_at(index, Method::GetBlockByNumber)?;
+                Ok(head.map(|head| head.timestamp))
             })
             .collect()
     }

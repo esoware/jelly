@@ -1,16 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::WalletEvent;
+use jelly_core::{TxRecord, WalletEvent};
 
 use super::reorg::{drop_reorganized, positions_of};
-use super::{PassInputs, TARGET, name_placeholder};
+use super::{PassInputs, READ_BATCH, TARGET, name_placeholder};
 use crate::abi;
 use crate::cursor::{Frontier, ScanCursor, Window, WindowSize};
 use crate::error::EvmError;
 use crate::params::EvmParams;
 use crate::record;
-use crate::rpc::{LogEntry, LogFilter};
+use crate::rpc::LogFilter;
 use crate::token::TokenTable;
 use crate::watched::Watched;
 
@@ -78,7 +78,6 @@ pub(super) async fn log_history(
 ) -> WindowSize {
     let params = inputs.params;
     let floor = params.backfill_floor;
-    let native = params.has_native_transfer_logs.then(|| params.native());
     for group in groups(watched, cursors) {
         let mut cursor = group.cursor;
         let mut forward_left = inputs.config.max_forward_windows;
@@ -101,23 +100,21 @@ pub(super) async fn log_history(
                 break;
             };
 
-            match read_window(inputs, &group.members, window).await {
+            match read_window(inputs, &group.members, window, tip).await {
                 Ok(None) => {
                     is_clean = false;
                     break;
                 }
-                Ok(Some((logs, reached))) => {
+                Ok(Some((records, reached))) => {
                     tracing::debug!(
                         target: TARGET,
                         from = window.from,
                         to = window.to,
                         blocks = window.blocks(),
-                        found = logs.len(),
+                        found = records.len(),
                         addresses = group.members.len(),
                         "scanned a log window"
                     );
-                    let records =
-                        record::of_logs(inputs.tokens, native, &group.members, &logs, tip);
                     match window.frontier {
                         Frontier::Forward => {
                             for entry in &group.members {
@@ -193,7 +190,8 @@ async fn read_window(
     inputs: &PassInputs<'_>,
     owners: &[Watched],
     window: Window,
-) -> Result<Option<(Vec<LogEntry>, u64)>, EvmError> {
+    tip: u64,
+) -> Result<Option<(Vec<TxRecord>, u64)>, EvmError> {
     let least = match window.frontier {
         Frontier::Forward => window.from,
         Frontier::Backfill => window.to,
@@ -208,7 +206,35 @@ async fn read_window(
         logs.extend(found);
         reached = reached.min(height);
     }
-    Ok(Some((logs, reached)))
+    let native = inputs.params.has_native_transfer_logs.then(|| inputs.params.native());
+    let mut records = record::of_logs(inputs.tokens, native, owners, &logs, tip);
+    // Some nodes leave the time out of a log.
+    let undated: BTreeSet<u64> = records
+        .iter()
+        .filter(|record| record.timestamp.is_none())
+        .filter_map(|record| record.height)
+        .collect();
+    let undated: Vec<u64> = undated.into_iter().collect();
+    for heights in undated.chunks(READ_BATCH) {
+        let Some(read) = inputs.in_time(inputs.client.block_times(heights)).await else {
+            return Ok(None);
+        };
+        let times = match read {
+            Ok(times) => times,
+            Err(error) => {
+                tracing::warn!(target: TARGET, %error, "some transfers have no date");
+                break;
+            }
+        };
+        let times: BTreeMap<u64, Option<u64>> = heights.iter().copied().zip(times).collect();
+        for record in &mut records {
+            let time = record.height.and_then(|height| *times.get(&height)?);
+            if let Some(unix_secs) = time {
+                record.timestamp = i64::try_from(unix_secs).ok();
+            }
+        }
+    }
+    Ok(Some((records, reached)))
 }
 
 #[cfg(test)]

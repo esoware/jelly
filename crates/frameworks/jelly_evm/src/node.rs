@@ -20,7 +20,7 @@ use crate::abi::{self, MULTICALL3};
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
-use crate::rpc::{CallObject, FeeHistory, KnownTx, LogEntry, Receipt};
+use crate::rpc::{BlockHead, CallObject, FeeHistory, KnownTx, LogEntry, Receipt};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -123,6 +123,7 @@ impl RpcCall {
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
             Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
             Method::GetTransactionByHash => reads::<Option<KnownTx>>(answer),
+            Method::GetBlockByNumber => reads::<Option<BlockHead>>(answer),
             // The node has the bytes by now, whatever it answers.
             Method::SendRawTransaction => true,
         }
@@ -295,6 +296,7 @@ impl PooledNode {
             Method::SendRawTransaction => error::classify_broadcast,
             Method::ChainId
             | Method::BlockNumber
+            | Method::GetBlockByNumber
             | Method::GetBalance
             | Method::GetTransactionCount
             | Method::Call

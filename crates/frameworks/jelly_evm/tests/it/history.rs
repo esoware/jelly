@@ -1511,6 +1511,54 @@ async fn base_with_a_long_history(receipt: &str) -> (EvmAdapter, Arc<FakeClock>)
     (adapter, clock)
 }
 
+/// The OP Stack's deposit specification: a deposit an account makes at the portal itself keeps that
+/// account as its sender, mints for it, and then moves the value, at a gas price of zero.
+#[tokio::test]
+async fn bug_coin_bridged_to_oneself_through_the_portal_is_income() {
+    use TxDirection::{Incoming, Outgoing, SelfTransfer};
+    let deposit = format!("0x{}", "5d".repeat(32));
+    for (to, mint_wei, direction, amount) in [
+        (OWNER, Some(ETH), Incoming, ETH),
+        (OWNER, Some(3 * ETH), Incoming, 3 * ETH),
+        (OWNER, None, SelfTransfer, ETH),
+        (PEER, Some(ETH), Outgoing, 0),
+    ] {
+        let txlist = serde_json::json!({"status": "1", "message": "OK", "result": [{
+            "blockNumber": "18000001",
+            "timeStamp": "1692000012",
+            "hash": deposit,
+            "from": OWNER,
+            "to": to,
+            "value": ETH.to_string(),
+            "gasUsed": "21000",
+            "gasPrice": "0",
+            "isError": "0",
+        }]});
+        let history = FakeHistory::new();
+        history.serve(&txlist.to_string(), &fixture("etherscan.json", "empty"));
+        let harness = Harness::new(Setup { history: Some(history), ..Setup::on(BASE) });
+        harness.watch_owner().await.unwrap();
+        harness.node.quiet(&sheets_on(BASE, 1, ETH));
+        let receipt = receipt_for(&deposit, 18_000_001).replace("0x4a817c800", "0x0");
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt));
+        let mint = mint_wei.map_or_else(|| String::from("null"), quantity);
+        harness.node.always(
+            Method::GetTransactionByHash,
+            Answer::ok(&format!(r#"{{"hash":"{deposit}","type":"0x7e","mint":{mint}}}"#)),
+        );
+        harness.sync().await.unwrap();
+
+        let records = harness.records();
+        let [record] = records.as_slice() else { panic!("one row: {records:?}") };
+        assert_eq!(record.direction, direction, "{to} {mint_wei:?}");
+        assert_eq!(record.amount.base_units(), amount, "{to} {mint_wei:?}");
+        assert_eq!(record.fee, Some(Amount::ZERO));
+        harness.clock.advance(Duration::from_secs(60));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.node.calls_to(Method::GetTransactionByHash).len(), 1, "it is read once");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_next_ones() {
     let landed =

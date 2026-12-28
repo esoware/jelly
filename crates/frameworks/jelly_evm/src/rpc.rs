@@ -192,6 +192,15 @@ pub(crate) struct KnownTx {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
+    /// What an OP Stack deposit creates for its sender before it moves the value.
+    #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) mint: Option<u128>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct BlockHead {
+    #[serde(with = "alloy::serde::quantity")]
+    pub(crate) timestamp: u64,
 }
 
 impl Landing {

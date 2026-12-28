@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -155,6 +155,26 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     assert_eq!(delta.amount.base_units(), 2 * ETH);
     assert_eq!(delta.address_id, 7);
     assert!(delta.txid.value().starts_with("delta:"), "{}", delta.txid.value());
+}
+
+#[tokio::test]
+async fn bug_a_transfer_from_a_node_that_leaves_out_the_time_is_dated_by_its_block() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(ETH));
+    let undated = logs("result").replace("blockTimestamp", "someTimestamp");
+    harness.node.on(Method::GetLogs, Answer::ok(&undated));
+    harness.node.always(Method::GetBlockByNumber, Answer::ok(r#"{"timestamp":"0x64d9df00"}"#));
+    harness.sync().await.unwrap();
+
+    let records = harness.records();
+    assert!(!records.is_empty());
+    for record in &records {
+        assert_eq!(record.timestamp, Some(0x64d9_df00), "{record:?}");
+    }
+    let asked = harness.node.calls_to(Method::GetBlockByNumber);
+    let heights: HashSet<Option<u64>> = records.iter().map(|record| record.height).collect();
+    assert_eq!(asked.len(), heights.len(), "each block once: {asked:?}");
 }
 
 #[tokio::test]

@@ -8,11 +8,11 @@ use jelly_core::{
 
 use super::balances::{Explained, Sheet, Sheets};
 use super::reorg::{drop_reorganized, positions_of};
-use super::{PassInputs, TARGET};
+use super::{PassInputs, READ_BATCH, TARGET};
 use crate::cursor::{Frontier, Newest, ScanCursor, Window};
 use crate::error::{EvmError, HistoryFailure};
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
-use crate::record;
+use crate::record::{self, NodeFacts};
 use crate::watched::Watched;
 
 /// Every pass reads the service for this long after a change, however many rows come back. A row
@@ -46,8 +46,8 @@ pub(super) struct Indexing {
     /// records must be emitted again.
     emitted: HashSet<TxRecord>,
     emitted_to: Option<u64>,
-    /// A mined transaction's receipt never changes, so each is read once.
-    receipt_fee_wei: HashMap<B256, u128>,
+    /// Nothing about a mined transaction changes, so each is read once.
+    facts: NodeFacts,
     /// What the service lists at the nonce of a send still followed, once it is deep.
     mined_at_nonce: HashMap<u64, B256>,
 }
@@ -192,7 +192,7 @@ pub(super) async fn indexed_history(
                 native.rows(),
                 internal.rows(),
                 tokens.rows(),
-                &mut state.receipt_fee_wei,
+                &mut state.facts,
                 tip,
             )
             .await?;
@@ -308,9 +308,6 @@ pub(super) async fn indexed_history(
     outcome
 }
 
-/// Public nodes refuse a long history's receipts in one batch.
-const RECEIPT_BATCH: usize = 20;
-
 #[derive(Debug)]
 struct Priced {
     records: Vec<TxRecord>,
@@ -325,7 +322,7 @@ async fn records_of(
     native: &[NativeRow],
     internal: &[InternalRow],
     tokens: &[TokenRow],
-    receipt_fee_wei: &mut HashMap<B256, u128>,
+    facts: &mut NodeFacts,
     tip: u64,
 ) -> Result<Priced, EvmError> {
     let mut unpriced_from = None;
@@ -335,38 +332,52 @@ async fn records_of(
             .filter(|row| row.from == entry.owner)
             .map(|row| (row.hash, row.block_number))
             .collect();
-        receipt_fee_wei.retain(|txid, _| sent.contains_key(txid));
+        facts.fee_wei.retain(|txid, _| sent.contains_key(txid));
+        facts.mint_wei.retain(|txid, _| sent.contains_key(txid));
+        let free: HashSet<B256> =
+            native.iter().filter(|row| row.gas_price == Some(0)).map(|row| row.hash).collect();
         let mut unpriced: Vec<(u64, B256)> = sent
             .into_iter()
-            .filter(|(txid, _)| !receipt_fee_wei.contains_key(txid))
+            .filter(|(txid, _)| !facts.fee_wei.contains_key(txid))
             .map(|(txid, block)| (block, txid))
             .collect();
         unpriced.sort_unstable();
-        for batch in unpriced.chunks(RECEIPT_BATCH) {
+        for batch in unpriced.chunks(READ_BATCH) {
             let txids: Vec<B256> = batch.iter().map(|(_, txid)| *txid).collect();
-            let Some(receipts) = inputs.in_time(inputs.client.receipts(&txids)).await else {
+            // Only a deposit runs at a gas price of zero.
+            let deposits: Vec<B256> =
+                txids.iter().filter(|txid| free.contains(*txid)).copied().collect();
+            let read = async {
+                let mints = if deposits.is_empty() {
+                    Vec::new()
+                } else {
+                    inputs.client.mints_wei(&deposits).await?
+                };
+                Ok::<_, EvmError>((inputs.client.receipts(&txids).await?, mints))
+            };
+            let Some(read) = inputs.in_time(read).await else {
                 unpriced_from = batch.first().map(|(block, _)| *block);
                 break;
             };
-            for (txid, receipt) in txids.iter().zip(receipts?) {
-                if let Some(fee) = receipt.and_then(|receipt| receipt.fee_wei()) {
-                    receipt_fee_wei.insert(*txid, fee);
+            let (receipts, mints) = read?;
+            for (txid, mint) in deposits.iter().zip(mints) {
+                facts.mint_wei.extend(mint.map(|wei| (*txid, wei)));
+            }
+            for (txid, receipt) in txids.iter().zip(receipts) {
+                let is_unknown_deposit = free.contains(txid) && !facts.mint_wei.contains_key(txid);
+                if let Some(fee) = receipt.and_then(|receipt| receipt.fee_wei())
+                    && !is_unknown_deposit
+                {
+                    facts.fee_wei.insert(*txid, fee);
                 }
             }
         }
     }
     let coin = inputs.params.native();
-    let mut records = record::of_native(coin, entry, native, internal, receipt_fee_wei, tip);
+    let mut records = record::of_native(coin, entry, native, internal, facts, tip);
     let mut transfers = record::weth9_rows(inputs.tokens, entry, native, internal);
     transfers.extend_from_slice(tokens);
-    records.extend(record::of_tokens(
-        inputs.tokens,
-        entry,
-        &transfers,
-        native,
-        receipt_fee_wei,
-        tip,
-    ));
+    records.extend(record::of_tokens(inputs.tokens, entry, &transfers, native, facts, tip));
     Ok(Priced { records, unpriced_from })
 }
 
