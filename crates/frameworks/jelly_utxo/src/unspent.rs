@@ -58,6 +58,8 @@ pub(crate) struct Funding<'a> {
     pub(crate) own_scripts: Vec<&'a Script>,
     /// What spends the wallet's coins without its signature, by the height the history gives it.
     pub(crate) unsigned: &'a BTreeMap<Txid, Option<u32>>,
+    /// What this round leaves to the next ones. A coin of it isn't wrong, only unread.
+    pub(crate) later: &'a BTreeSet<Txid>,
 }
 
 impl Funding<'_> {
@@ -85,7 +87,7 @@ pub(crate) fn verified_unspents(
     verified: &[CursorUtxo],
     funding: &Funding<'_>,
 ) -> (Vec<Utxo>, Vec<RefusedUnspent>) {
-    let Funding { params, txs, unsigned, .. } = *funding;
+    let Funding { params, txs, unsigned, later, .. } = *funding;
     let mut coins = Vec::with_capacity(listed.len());
     let mut refused = Vec::new();
     let verified: HashMap<OutPoint, &CursorUtxo> =
@@ -115,7 +117,9 @@ pub(crate) fn verified_unspents(
             continue;
         }
         let Some(&tx) = txs.get(&outpoint.txid) else {
-            refuse(UnspentRefusal::NoFundingTransaction);
+            if !later.contains(&outpoint.txid) {
+                refuse(UnspentRefusal::NoFundingTransaction);
+            }
             continue;
         };
         let Some(txout) = tx.output.get(outpoint.vout as usize) else {
@@ -171,6 +175,7 @@ mod tests {
     const CHANGE_SAT: u64 = 120_000;
 
     static SIGNED: BTreeMap<Txid, Option<u32>> = BTreeMap::new();
+    static NOTHING_LATER: BTreeSet<Txid> = BTreeSet::new();
 
     fn by_txid<'a>(
         txs: impl IntoIterator<Item = &'a Transaction>,
@@ -189,6 +194,7 @@ mod tests {
             prevouts,
             own_scripts: vec![ours.script().script_pubkey()],
             unsigned: &SIGNED,
+            later: &NOTHING_LATER,
         }
     }
 
@@ -258,6 +264,7 @@ mod tests {
             prevouts: &prevouts,
             own_scripts: vec![ours.script_pubkey()],
             unsigned: &SIGNED,
+            later: &NOTHING_LATER,
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
         assert!(kept.is_empty());
@@ -409,6 +416,7 @@ mod tests {
             prevouts: &prevouts,
             own_scripts: own_scripts.clone(),
             unsigned: &SIGNED,
+            later: &NOTHING_LATER,
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &script, &[], &on_bitcoin_cash);
         assert!(refused.is_empty(), "{refused:?}");
@@ -479,6 +487,7 @@ mod tests {
             prevouts: &prevouts,
             own_scripts: vec![script.script_pubkey()],
             unsigned: &SIGNED,
+            later: &NOTHING_LATER,
         };
 
         let (kept, refused) = verified_unspents(&listed, &script, &[], &on_bitcoin_cash);

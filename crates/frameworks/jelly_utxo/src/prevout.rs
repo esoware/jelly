@@ -34,7 +34,6 @@ impl PrevoutMap {
         Self { known: known.collect() }
     }
 
-    #[cfg(test)]
     pub(crate) fn of(spent: impl IntoIterator<Item = (OutPoint, TxOut)>) -> Self {
         Self { known: spent.into_iter().collect() }
     }

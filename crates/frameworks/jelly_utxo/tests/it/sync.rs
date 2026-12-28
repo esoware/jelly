@@ -2253,3 +2253,123 @@ async fn bug_a_pass_asks_only_for_the_histories_that_changed() {
     let request = harness.request(theirs.address(), 5_000, "2");
     harness.adapter.build_tx(&request).await.expect("the coins are as spendable as before");
 }
+
+/// A payout from five parents to address 7, whose first parents pay `senders`.
+struct Payout {
+    parents: Vec<Transaction>,
+    tx: Transaction,
+}
+
+impl Payout {
+    fn new(ours: &TestKey, senders: &[ScriptBuf]) -> Self {
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).script_pubkey();
+        let parents: Vec<Transaction> = (0..5)
+            .map(|index| {
+                let paid = senders.get(index).unwrap_or(&theirs);
+                tx_paying(&vec![(paid.clone(), 10_000); index + 1])
+            })
+            .collect();
+        let spent: Vec<OutPoint> =
+            parents.iter().map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 }).collect();
+        let tx = tx_spending_each(&spent, &[(ours.script_pubkey(), 45_000)]);
+        Self { parents, tx }
+    }
+
+    fn ledger(&self, height: u32) -> Ledger {
+        let known = self.parents.iter().fold(Ledger::new(), Ledger::known);
+        known.confirmed(&self.tx, height).unspent(&self.tx, 0, 45_000, height)
+    }
+}
+
+#[tokio::test]
+async fn a_mined_payout_costs_one_parent_which_names_its_sender() {
+    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+    let [first, second] = [5, 6].map(|seed| test_key(&BITCOIN, ScriptKind::P2wpkh, seed));
+    let unnamed = ScriptBuf::from(vec![0x6a]);
+    let name = |key: &TestKey| Some(key.address().to_owned());
+    for (senders, height, parents, sender) in [
+        (vec![first.script_pubkey()], MINED_AT, 1, name(&first)),
+        (vec![unnamed.clone(), second.script_pubkey()], MINED_AT, 2, name(&second)),
+        (vec![unnamed.clone(), unnamed.clone()], MINED_AT, 2, None),
+        (vec![first.script_pubkey()], 0, 5, name(&first)),
+    ] {
+        let harness = Harness::new(Setup::on(&BITCOIN));
+        let payout = Payout::new(&ours, &senders);
+        payout.ledger(height).serve(&harness);
+        harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        assert_eq!(harness.calls(Method::GetTransaction), 1 + parents, "{height}");
+        let recorded = harness.records();
+        let [record] = recorded.as_slice() else { panic!("{recorded:?}") };
+        assert_eq!((record.direction, record.amount), (TxDirection::Incoming, units(45_000)));
+        assert_eq!((record.counterparty.clone(), record.fee), (sender, None));
+    }
+}
+
+/// A sender without a name is no reason to hold up a payment.
+#[tokio::test]
+async fn a_parent_that_only_names_the_sender_never_holds_an_address_up() {
+    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let payout = Payout::new(&ours, &[]);
+    payout.ledger(MINED_AT).serve(&harness);
+    serve_transactions(&harness.chain, &[&payout.tx], &[(&payout.parents[0], UNKNOWN_TX)]);
+    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete);
+    let recorded = harness.records();
+    assert_eq!((recorded[0].amount, recorded[0].counterparty.as_deref()), (units(45_000), None));
+}
+
+/// The refused address may be the one that paid.
+#[tokio::test]
+async fn a_pass_with_a_refused_address_reads_every_parent() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, busy] = [1, 3].map(|seed| harness.key(ScriptKind::P2wpkh, seed));
+    let payout = Payout::new(&ours, &[]);
+    payout.ledger(MINED_AT).serve(&harness);
+    let listed = format!(r#"[{{"tx_hash":"{}","height":{MINED_AT}}}]"#, payout.tx.compute_txid());
+    let answers = [(&busy, REFUSED_HISTORY), (&ours, listed.as_str())]
+        .map(|(key, json)| (script_hash(&key.script_pubkey()), json.to_owned()));
+    harness.chain.server.always(Method::GetHistory, Answer::Keyed(answers.into()));
+    let addresses = [watched(&BITCOIN, 7, busy.address()), watched(&BITCOIN, 8, ours.address())];
+    harness.watch(&addresses).await.unwrap();
+    harness.sync().await.unwrap();
+    assert_eq!(harness.calls(Method::GetTransaction), 6);
+}
+
+/// The server hides the payment the forged transaction spends, whose first input is a stranger's.
+#[tokio::test]
+async fn a_conflict_whose_hidden_parent_paid_the_wallet_is_still_checked_for_its_signature() {
+    for is_restarted in [false, true] {
+        let (mut harness, wallet) =
+            synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+        let send = wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 170_000)]);
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .mempool(&send)
+            .serve(&harness);
+        harness.sync().await.unwrap();
+        harness.drain();
+        if is_restarted {
+            harness = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+            harness.watch(&[wallet.address()]).await.unwrap();
+        }
+
+        let foreign = tx_paying(&vec![(wallet.theirs.script_pubkey(), 50_000); 2]);
+        let spent =
+            [&foreign, &wallet.payment].map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 });
+        let forged = tx_spending_each(&spent, &[(wallet.ours.script_pubkey(), 200_000)]);
+        Ledger::new()
+            .known(&foreign)
+            .known(&wallet.payment)
+            .known(&wallet.funding)
+            .confirmed(&forged, MINED_LATER)
+            .serve(&harness);
+        for _ in 0..2 {
+            harness.sync().await.unwrap();
+            let (seen, _) = sightings(&harness.drain(), &send);
+            assert!(seen.is_empty(), "the wallet signed only the send: {seen:?}");
+        }
+    }
+}

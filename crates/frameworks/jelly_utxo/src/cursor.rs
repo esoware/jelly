@@ -236,6 +236,13 @@ impl SyncCursor {
             .collect()
     }
 
+    /// Every transaction that this remembers, or that it knows a coin of.
+    pub(crate) fn txids(&self) -> impl Iterator<Item = Txid> {
+        let spent = self.pending.iter().flat_map(|tx| &tx.spends).map(|outpoint| outpoint.txid);
+        let held = self.coins.iter().map(|coin| coin.outpoint.txid);
+        self.seen.keys().copied().chain(spent).chain(held)
+    }
+
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {
         self.seen
             .iter()

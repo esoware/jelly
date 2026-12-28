@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
+use bitcoin::Txid;
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
     WalletEvent,
@@ -20,6 +21,10 @@ const TARGET: &str = "jelly::utxo::sync";
 
 /// The history one round decodes before it saves. A first sync of a busy address takes many.
 const ROUND_TXS: usize = 400;
+
+/// What one round holds in memory, give or take a chunk. A server can serve transactions of any
+/// size as fast as the line allows.
+const ROUND_BYTES: usize = 64 * 1024 * 1024;
 
 const TX_CHUNK: usize = 100;
 const HEADER_CHUNK: usize = 200;
@@ -68,7 +73,7 @@ impl UtxoAdapter {
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
-            if !self.fetch_round(&round, fetched, deadline).await? {
+            if !self.fetch_round(&mut round, fetched, deadline).await? {
                 self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip.height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
@@ -129,9 +134,11 @@ impl UtxoAdapter {
     }
 
     /// False when time ran out first. What it did fetch stays in `fetched`.
+    ///
+    /// Puts off the rest of a round whose transactions take too much memory.
     async fn fetch_round(
         &self,
-        round: &Round,
+        round: &mut Round,
         fetched: &mut Fetched,
         deadline: Deadline,
     ) -> Result<bool, UtxoError> {
@@ -140,12 +147,26 @@ impl UtxoAdapter {
                 return Ok(false);
             }
             self.client.fetch_txs(chunk, fetched).await?;
-        }
-        for chunk in fetched.missing_parents(round).chunks(TX_CHUNK) {
-            if deadline.is_expired(self.clock.as_ref()) {
-                return Ok(false);
+            if fetched.is_full(ROUND_BYTES) {
+                round.put_off(fetched);
+                break;
             }
-            self.client.fetch_txs(chunk, fetched).await?;
+        }
+        let mut asked: BTreeSet<Txid> = BTreeSet::new();
+        loop {
+            let parents = fetched.missing_parents(&self.params, round);
+            let parents: Vec<Txid> = parents.difference(&asked).copied().collect();
+            if parents.is_empty() {
+                break;
+            }
+            for chunk in parents.chunks(TX_CHUNK) {
+                if deadline.is_expired(self.clock.as_ref()) {
+                    return Ok(false);
+                }
+                self.client.fetch_txs(chunk, fetched).await?;
+                fetched.shrink(round, ROUND_BYTES);
+            }
+            asked.extend(parents);
         }
         let missing: Vec<u32> = round
             .heights

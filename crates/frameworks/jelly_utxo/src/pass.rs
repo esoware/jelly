@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::mem::take;
 use std::sync::Arc;
 
-use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, Txid, block};
+use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid, block};
 use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxOutcome, TxRecord, WalletEvent,
     confirmations,
@@ -21,6 +22,9 @@ use crate::utxo::Utxo;
 use crate::verify::{Commitment, is_signed};
 
 pub(crate) const CONFIRMATION_WATCH_DEPTH: u32 = 6;
+
+/// The first input names the sender, unless nothing can say an address for what it spends.
+const NAMING_INPUTS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WatchedScript<'a> {
@@ -279,6 +283,16 @@ impl Snapshot {
         }
     }
 
+    /// The transactions that could have paid the wallet, by all that any server ever listed. The
+    /// server's own histories don't settle it, since it can leave one out.
+    ///
+    /// `None` when an address was refused, as what paid that one is unknown.
+    fn payers(&self, watched: &[WatchedScript<'_>]) -> Option<HashSet<Txid>> {
+        let listed = self.histories.iter().flatten().map(|item| item.txid);
+        let cursors = watched.iter().filter_map(|entry| entry.cursor.as_ref());
+        self.refused.is_empty().then(|| listed.chain(cursors.flat_map(SyncCursor::txids)).collect())
+    }
+
     /// Every unverified coin comes first, since a balance and a send need them all, then up to
     /// `limit` of the newest undecoded history.
     pub(crate) fn next_round(
@@ -312,6 +326,9 @@ impl Snapshot {
         let mut newest_first = newest_first.into_iter().map(|(txid, _)| txid);
         txids.extend(newest_first.by_ref().take(limit));
         let later = newest_first.collect();
+        let known = heights_of(&self.histories);
+        let is_mined = |txid: &&Txid| known.get(*txid).is_some_and(Option::is_some);
+        let mined = txids.iter().filter(is_mined).copied().collect();
 
         let mut heights: BTreeSet<u32> = BTreeSet::new();
         for &index in self.unspents.keys() {
@@ -322,7 +339,7 @@ impl Snapshot {
                 }
             }
         }
-        Round { txids, heights, later }
+        Round { txids, heights, later, mined, payers: self.payers(watched) }
     }
 }
 
@@ -373,9 +390,28 @@ pub(crate) struct Round {
     pub(crate) heights: BTreeSet<u32>,
     /// Undecoded history left for the next rounds.
     later: BTreeSet<Txid>,
+    /// Those of `txids` in a block.
+    mined: BTreeSet<Txid>,
+    payers: Option<HashSet<Txid>>,
 }
 
 impl Round {
+    /// Whether any input of `tx` could spend a coin of the wallet, or its fee could still matter.
+    /// Then only its parents say who has to have signed it.
+    fn needs_parents(&self, txid: &Txid, tx: &Transaction) -> bool {
+        let could_pay = |payers: &HashSet<Txid>| {
+            tx.input.iter().any(|txin| payers.contains(&txin.previous_output.txid))
+        };
+        !self.mined.contains(txid) || self.payers.as_ref().is_none_or(could_pay)
+    }
+
+    /// Leaves what `fetched` doesn't hold yet for the next rounds.
+    pub(crate) fn put_off(&mut self, fetched: &Fetched) {
+        let (read, unread) = take(&mut self.txids).into_iter().partition(|txid| fetched.has(txid));
+        self.txids = read;
+        self.later.extend::<BTreeSet<Txid>>(unread);
+    }
+
     pub(crate) fn leave_out(&mut self, unread: &BTreeSet<Txid>) {
         self.txids.retain(|txid| !unread.contains(txid));
     }
@@ -388,6 +424,9 @@ impl Round {
 #[derive(Debug, Default)]
 pub(crate) struct Fetched {
     txs: BTreeMap<Txid, Transaction>,
+    /// What a round needs of the parents that it doesn't decode. A payout by an exchange has a
+    /// hundred kilobytes of others. `None` when the parent has no such output.
+    spent: HashMap<OutPoint, Option<TxOut>>,
     pub(crate) headers: BTreeMap<u32, block::Header>,
     /// Lasts the session, so what confirms isn't fetched twice.
     pub(crate) decoded: BTreeMap<Txid, Arc<Decoded>>,
@@ -417,27 +456,82 @@ impl Fetched {
         self.lacking(&round.txids)
     }
 
-    /// Call once the round itself has been asked for.
-    pub(crate) fn missing_parents(&self, round: &Round) -> Vec<Txid> {
-        let read = round.txids.iter().filter_map(|txid| self.txs.get(txid));
-        let parents: BTreeSet<Txid> = read.flat_map(|tx| self.lacking_parents(tx)).collect();
-        parents.into_iter().collect()
+    /// Call once the round itself has been asked for, and again for each answer, since a sender
+    /// without an address takes a second look.
+    pub(crate) fn missing_parents(&self, params: &UtxoParams, round: &Round) -> BTreeSet<Txid> {
+        let read = round.txids.iter().filter_map(|txid| Some((txid, self.txs.get(txid)?)));
+        read.flat_map(|(txid, tx)| {
+            if round.needs_parents(txid, tx) {
+                self.lacking_parents(tx).collect()
+            } else {
+                Vec::from_iter(self.unnamed_sender(params, tx))
+            }
+        })
+        .collect()
     }
 
     fn lacking_parents<'a>(&'a self, tx: &'a Transaction) -> impl Iterator<Item = Txid> + 'a {
         tx.input
             .iter()
             .filter(|_| !tx.is_coinbase())
-            .map(|txin| txin.previous_output.txid)
-            .filter(|parent| !self.has(parent))
+            .map(|txin| txin.previous_output)
+            .filter(|spent| !self.has(&spent.txid) && !self.spent.contains_key(spent))
+            .map(|spent| spent.txid)
     }
 
-    /// What of the round no server returned, or not with all of its parents. Without those nothing
-    /// can say who signed it.
+    /// The parent that would name who sent a payment to the wallet, which is all its record takes
+    /// from one.
+    fn unnamed_sender(&self, params: &UtxoParams, tx: &Transaction) -> Option<Txid> {
+        if tx.is_coinbase() || params.is_hogex(tx) {
+            return None;
+        }
+        for txin in tx.input.iter().take(NAMING_INPUTS) {
+            let spent = txin.previous_output;
+            let known = match self.spent.get(&spent) {
+                Some(known) => known.as_ref(),
+                None => match self.txs.get(&spent.txid) {
+                    Some(parent) => parent.output.get(spent.vout as usize),
+                    None => return Some(spent.txid),
+                },
+            };
+            if known.is_some_and(|txout| params.address_of(&txout.script_pubkey).is_some()) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn size_bytes(&self) -> usize {
+        self.txs.values().map(Transaction::total_size).sum()
+    }
+
+    pub(crate) fn is_full(&self, limit_bytes: usize) -> bool {
+        self.size_bytes() > limit_bytes
+    }
+
+    /// Keeps only the spent outputs of what the round doesn't decode. A later round fetches again
+    /// what no longer fits.
+    pub(crate) fn shrink(&mut self, round: &Round, limit_bytes: usize) {
+        let Self { txs, spent, .. } = self;
+        for txin in round.txids.iter().filter_map(|txid| txs.get(txid)).flat_map(|tx| &tx.input) {
+            let outpoint = txin.previous_output;
+            if let Some(parent) = txs.get(&outpoint.txid) {
+                spent.insert(outpoint, parent.output.get(outpoint.vout as usize).cloned());
+            }
+        }
+        txs.retain(|txid, _| round.txids.contains(txid) || round.later.contains(txid));
+        if self.is_full(limit_bytes) {
+            self.txs.retain(|txid, _| round.txids.contains(txid));
+        }
+    }
+
+    /// What of the round no server returned, or not with the parents it needs. Without those
+    /// nothing can say who signed it.
     pub(crate) fn unread(&self, round: &Round) -> BTreeSet<Txid> {
         let is_read = |txid: &Txid| {
-            let has_parents = |tx| self.lacking_parents(tx).next().is_none();
-            self.decoded.contains_key(txid) || self.txs.get(txid).is_some_and(has_parents)
+            let is_whole =
+                |tx| !round.needs_parents(txid, tx) || self.lacking_parents(tx).next().is_none();
+            self.decoded.contains_key(txid) || self.txs.get(txid).is_some_and(is_whole)
         };
         round.txids.iter().filter(|txid| !is_read(txid)).copied().collect()
     }
@@ -447,6 +541,9 @@ impl Fetched {
             self.decoded.iter().map(|(txid, decoded)| (*txid, &decoded.tx)).collect();
         txs.extend(self.txs.iter().map(|(txid, tx)| (*txid, tx)));
         let mut prevouts = PrevoutMap::index(txs.values().copied());
+        prevouts.extend(&PrevoutMap::of(
+            self.spent.iter().filter_map(|(spent, txout)| Some((*spent, txout.clone()?))),
+        ));
         for decoded in self.decoded.values() {
             prevouts.extend(&decoded.prevouts);
         }
@@ -457,6 +554,7 @@ impl Fetched {
     pub(crate) fn keep_later(&mut self, round: &Round, decoded: BTreeMap<Txid, Arc<Decoded>>) {
         self.decoded = decoded;
         self.txs.retain(|txid, _| round.later.contains(txid));
+        self.spent.clear();
         self.headers.clear();
     }
 }
@@ -487,6 +585,7 @@ pub(crate) fn reconcile(
         prevouts: &prevouts,
         own_scripts,
         unsigned: &snapshot.unsigned,
+        later: &round.later,
     };
     let settled = settled_pending(watched, &heights, round, &funding, snapshot.tip.height);
     let read = Read {
@@ -661,7 +760,8 @@ fn refreshed(
         .filter(|txid| !heights.contains_key(txid) || unsigned.get(txid) == Some(&None))
         .collect();
 
-    let build = if read_history.len() < history.len() {
+    let has_unread_coins = coins.len() + refused.len() < listed.len();
+    let build = if read_history.len() < history.len() || has_unread_coins {
         SyncCursor::partial
     } else if refused.is_empty() {
         SyncCursor::new
@@ -777,7 +877,7 @@ mod tests {
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
     use crate::test_util::{
         BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, signed_by, test_key, tx_paying,
-        tx_spending, units,
+        tx_spending, tx_spending_each, units,
     };
 
     const SENT_SAT: u64 = 50_000;
@@ -848,7 +948,8 @@ mod tests {
         let watched = watched.as_slice();
         let round = snapshot.next_round(watched, fetched, usize::MAX);
         fetched.add(client.txs(&fetched.missing(&round)).await?.into_iter().flatten());
-        fetched.add(client.txs(&fetched.missing_parents(&round)).await?.into_iter().flatten());
+        let parents: Vec<Txid> = fetched.missing_parents(&BITCOIN, &round).into_iter().collect();
+        fetched.add(client.txs(&parents).await?.into_iter().flatten());
         assert!(fetched.unread(&round).is_empty());
         let heights: Vec<u32> = round.heights.iter().copied().collect();
         let headers = client.block_headers(&heights).await?;
@@ -954,6 +1055,8 @@ mod tests {
             txids: txs.keys().copied().collect(),
             heights: BTreeSet::new(),
             later: BTreeSet::new(),
+            mined: BTreeSet::new(),
+            payers: None,
         };
         let (unsigned, prevouts) = (BTreeMap::new(), PrevoutMap::index([&replacement]));
         let settled = |txs: &BTreeMap<Txid, &Transaction>| {
@@ -963,6 +1066,7 @@ mod tests {
                 prevouts: &prevouts,
                 own_scripts: Vec::new(),
                 unsigned: &unsigned,
+                later: &round.later,
             };
             settled_pending(&watched, &heights, &round, &funding, TIP)
         };
@@ -1167,5 +1271,77 @@ mod tests {
         assert_eq!(last.addresses[0].records.len(), 1, "nothing is reported twice");
         assert_eq!(last.addresses[0].cursor.balance(), units(RECEIVED_SAT));
         assert!(last.addresses[0].cursor.matches(&snapshot.histories[0]));
+    }
+
+    #[tokio::test]
+    async fn a_coin_a_full_round_puts_off_is_neither_lost_nor_called_wrong() {
+        let chain = chain();
+        let second = tx_paying(&[(chain.ours.script_pubkey(), SENT_SAT)]);
+        let listed =
+            [(chain.payment.compute_txid(), RECEIVED_SAT), (second.compute_txid(), SENT_SAT)];
+        let height = i32::try_from(MINED_AT).unwrap();
+        chain.fake.history(&listed.map(|(txid, _)| (txid, height)));
+        chain.fake.unspent(&listed.map(|(txid, sat)| (txid, 0, sat, MINED_AT)));
+        let client = chain.client().await;
+        let events = FakeEventSink::new();
+        let mut fetched = Fetched::default();
+        let mut watched = chain.watched(None);
+        let mut snapshot = Snapshot::fetch(&client, &watched, TIP_NOW, &fetched).await.unwrap();
+        let mut balances = Vec::new();
+        for tx in [&chain.payment, &second] {
+            let mut round = snapshot.next_round(&watched, &fetched, usize::MAX);
+            assert!(round.txids.contains(&tx.compute_txid()));
+            fetched.add([tx.clone(), chain.funding.clone()]);
+            assert!(fetched.is_full(1) && !fetched.is_full(1_000_000));
+            round.put_off(&fetched);
+            assert_eq!(round.txids, BTreeSet::from([tx.compute_txid()]));
+            let outcome = reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
+            fetched.keep_later(&round, outcome.decoded.clone());
+            let [address] = <[AddressPass; 1]>::try_from(outcome.addresses).unwrap();
+            assert!(address.refused.is_empty(), "{:?}", address.refused);
+            assert_eq!(address.records.len(), 1);
+            balances.push((Utxo::total(&address.coins), outcome.is_caught_up));
+            watched = chain.watched(Some(address.cursor));
+        }
+        let whole = units(RECEIVED_SAT + SENT_SAT);
+        assert_eq!(balances, [(units(RECEIVED_SAT), false), (whole, true)]);
+        assert!(watched[0].cursor.as_ref().unwrap().matches(&snapshot.histories[0]));
+    }
+
+    #[test]
+    fn a_parent_is_kept_as_the_outputs_the_round_spends() {
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).script_pubkey();
+        let batch = tx_paying(&vec![(theirs.clone(), 1_000); 500]);
+        let spent = [3, 9_999].map(|vout| OutPoint { txid: batch.compute_txid(), vout });
+        let tx = tx_spending_each(&spent, &[(theirs, 900)]);
+        let later = tx_paying(&[(ScriptBuf::new(), 1)]);
+        let round = Round {
+            txids: BTreeSet::from([tx.compute_txid()]),
+            heights: BTreeSet::new(),
+            later: BTreeSet::from([later.compute_txid()]),
+            mined: BTreeSet::new(),
+            payers: None,
+        };
+        let mut fetched = Fetched::default();
+        fetched.add([tx.clone()]);
+        assert_eq!(fetched.missing_parents(&BITCOIN, &round), [batch.compute_txid()].into());
+        assert_eq!(fetched.unread(&round), round.txids);
+        fetched.add([batch.clone(), later.clone()]);
+        fetched.shrink(&round, usize::MAX);
+
+        assert!(fetched.missing_parents(&BITCOIN, &round).is_empty());
+        assert!(fetched.unread(&round).is_empty(), "nobody can have output 9,999");
+        assert_eq!(fetched.size_bytes(), tx.total_size() + later.total_size());
+        let (_, prevouts) = fetched.known();
+        assert_eq!(prevouts.get(spent[0]), Some(&batch.output[3]));
+        assert_eq!(prevouts.get(spent[1]), None);
+
+        // Another output of the same parent takes another look at it.
+        let other = tx_spending(&batch, 4, &[(ScriptBuf::new(), 900)]);
+        let round = Round { txids: BTreeSet::from([other.compute_txid()]), ..round };
+        fetched.add([other]);
+        assert_eq!(fetched.missing_parents(&BITCOIN, &round), [batch.compute_txid()].into());
+        fetched.shrink(&round, 0);
+        assert!(!fetched.has(&later.compute_txid()), "it is fetched again in its own round");
     }
 }
