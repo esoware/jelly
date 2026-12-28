@@ -48,7 +48,7 @@ pub struct EvmAdapter {
     /// Held for a whole build, so the next build sees this build's nonce in the ledger.
     building: AsyncMutex<()>,
     /// Keeps a slow write of an older sent set from overwriting a newer one.
-    writing: AsyncMutex<()>,
+    writing: AsyncMutex<sent_set::Stored>,
     /// Notified when a payment goes out.
     sent: Notify,
     early_wakes_left: AtomicU8,
@@ -225,7 +225,7 @@ impl EvmAdapterBuilder {
             ledger: Mutex::new(Ledger::new()),
             pass: AsyncMutex::new(carried),
             building: AsyncMutex::new(()),
-            writing: AsyncMutex::new(()),
+            writing: AsyncMutex::default(),
             sent: Notify::new(),
             early_wakes_left: AtomicU8::new(0),
             is_blocked: AtomicBool::new(false),

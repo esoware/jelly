@@ -6,6 +6,7 @@ use jelly_core::{TxId, TxRecord, WalletEvent};
 
 use super::{PassInputs, TARGET};
 use crate::cursor::{Newest, ScanCursor};
+use crate::rpc::Receipt;
 
 pub(super) fn positions_of<'a>(records: impl Iterator<Item = &'a TxRecord>) -> Vec<Newest> {
     records
@@ -31,9 +32,16 @@ pub(super) async fn drop_reorganized(
     let mut removed = Vec::new();
     if let Some(highest) = missing.iter().map(|known| known.height).max() {
         let txids: Vec<B256> = missing.iter().map(|known| known.txid).collect();
-        match inputs.in_time(inputs.client.unmined(&txids, highest)).await {
+        match inputs.in_time(inputs.client.receipts(&txids, highest)).await {
             None => {}
-            Some(Ok(unmined)) => removed = unmined,
+            Some(Ok(receipts)) => {
+                let has_block = |receipt: &Receipt| receipt.landing().is_some();
+                let found = txids.into_iter().zip(receipts);
+                removed = found
+                    .filter(|(_, receipt)| !receipt.as_ref().is_some_and(has_block))
+                    .map(|(txid, _)| txid)
+                    .collect();
+            }
             Some(Err(error)) => tracing::warn!(
                 target: TARGET,
                 %error,

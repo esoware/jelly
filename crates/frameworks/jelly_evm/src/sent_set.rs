@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::{Address, B256, Bytes, keccak256};
 use jelly_core::{
@@ -176,20 +176,26 @@ impl TryFrom<StoredSend> for Tracked {
     }
 }
 
+/// The set each address has in the store, as far as this adapter wrote it.
+pub(crate) type Stored = HashMap<i64, Vec<u8>>;
+
 /// Takes only the ports it uses, because a broadcast writes it outside any pass.
 pub(crate) async fn store(
     cursors: &dyn CursorStore,
     ledger: &Mutex<Ledger>,
-    writing: &AsyncMutex<()>,
+    writing: &AsyncMutex<Stored>,
     watched: &[Watched],
     owner: Address,
 ) -> Result<(), EvmError> {
-    let _writing = writing.lock().await;
+    let mut stored = writing.lock().await;
     let Some(address_id) = address_of(watched, owner) else {
         return Ok(());
     };
-    let set = SentSet::of(&ledger.lock(), owner);
-    write(cursors, address_id, &set).await
+    let set = SentSet::of(&ledger.lock(), owner).encode();
+    if stored.get(&address_id) == Some(&set) {
+        return Ok(());
+    }
+    write(cursors, &mut stored, address_id, set).await
 }
 
 /// Saves a send before marking it as sent, so nothing sends it while a failed write or a crash
@@ -198,11 +204,11 @@ pub(crate) async fn store(
 pub(crate) async fn reserve(
     cursors: &dyn CursorStore,
     ledger: &Mutex<Ledger>,
-    writing: &AsyncMutex<()>,
+    writing: &AsyncMutex<Stored>,
     watched: &[Watched],
     txid: B256,
 ) -> Result<(), EvmError> {
-    let _writing = writing.lock().await;
+    let mut stored = writing.lock().await;
     let not_ours = || EvmError::NotOurs { txid: txid.to_string() };
     let (address_id, set) = {
         let ledger = ledger.lock();
@@ -210,7 +216,7 @@ pub(crate) async fn reserve(
         let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
         (address_id, SentSet::with(&ledger, owner, Some(txid)))
     };
-    let written = write(cursors, address_id, &set).await;
+    let written = write(cursors, &mut stored, address_id, set.encode()).await;
     let mut ledger = ledger.lock();
     if written.is_err() && !ledger.entry(txid).is_some_and(Tracked::is_sent) {
         ledger.release(txid);
@@ -219,11 +225,19 @@ pub(crate) async fn reserve(
     if ledger.mark_sent(txid) { Ok(()) } else { Err(not_ours()) }
 }
 
-async fn write(cursors: &dyn CursorStore, address_id: i64, set: &SentSet) -> Result<(), EvmError> {
-    cursors
-        .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(set.encode()))
-        .await
-        .map_err(EvmError::Cursor)
+/// A failed write leaves the store in doubt, so the next one goes out whatever it holds.
+async fn write(
+    cursors: &dyn CursorStore,
+    stored: &mut Stored,
+    address_id: i64,
+    set: Vec<u8>,
+) -> Result<(), EvmError> {
+    stored.remove(&address_id);
+    let scope = CursorScope::Address(address_id);
+    let bytes = CursorBytes::new(set.clone());
+    cursors.reserve(scope, SENDS_SLOT, bytes).await.map_err(EvmError::Cursor)?;
+    stored.insert(address_id, set);
+    Ok(())
 }
 
 /// `watched` is the watch set the ledger will have, and `scans` holds the cursors of `address_ids`.
@@ -329,7 +343,7 @@ mod tests {
     fn a_settled_nonce_is_restored_only_as_far_as_the_chain_still_counts() {
         let owner = address(1);
         let mut ledger = sent_ledger(6);
-        ledger.retire(txid_of(6), None, 0).expect("nonce 5 settles");
+        ledger.retire(txid_of(6), None, 0);
         ledger.acknowledge(owner, 1, Some(6), |_| true);
         let stored = SentSet::of(&ledger, owner).encode();
         for (judged, next) in [(6, 6), (9, 6), (5, 5), (0, 5)] {

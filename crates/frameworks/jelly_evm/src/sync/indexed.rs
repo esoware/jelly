@@ -317,6 +317,7 @@ async fn records_of(
         unpriced.sort_unstable();
         for batch in unpriced.chunks(READ_BATCH) {
             let txids: Vec<B256> = batch.iter().map(|(_, txid)| *txid).collect();
+            let newest = batch.last().map_or(0, |(block, _)| *block);
             // Only a deposit runs at a gas price of zero.
             let deposits: Vec<B256> =
                 txids.iter().filter(|txid| free.contains(*txid)).copied().collect();
@@ -326,7 +327,7 @@ async fn records_of(
                 } else {
                     inputs.client.mints_wei(&deposits).await?
                 };
-                Ok::<_, EvmError>((inputs.client.receipts(&txids).await?, mints))
+                Ok::<_, EvmError>((inputs.client.receipts(&txids, newest).await?, mints))
             };
             let Some(read) = inputs.in_time(read).await else {
                 unpriced_from = batch.first().map(|(block, _)| *block);

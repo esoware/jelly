@@ -325,16 +325,11 @@ impl Ledger {
     }
 
     /// The nonce is spent with or without `receipt`.
-    pub(crate) fn retire(
-        &mut self,
-        txid: B256,
-        receipt: Option<Receipt>,
-        committed: u64,
-    ) -> Result<(), EvmError> {
+    pub(crate) fn retire(&mut self, txid: B256, receipt: Option<Receipt>, committed: u64) {
         let Some((index, tracked)) =
             self.entries.iter().enumerate().find(|(_, entry)| entry.txid() == Some(txid))
         else {
-            return Ok(());
+            return;
         };
         let from = tracked.from;
         let checkpoint = self
@@ -343,11 +338,9 @@ impl Ledger {
             .filter(|entry| entry.tracked.from == from)
             .map(|entry| entry.checkpoint)
             .fold(committed, u64::max)
-            .checked_add(1)
-            .ok_or(EvmError::UnreadableState)?;
+            .saturating_add(1);
         let tracked = self.entries.remove(index);
         self.settle(Settled { tracked, txid, receipt, checkpoint });
-        Ok(())
     }
 
     fn settle(&mut self, entry: Settled) {
@@ -773,7 +766,7 @@ mod tests {
             ledger.record_signed(signed(owner, nonce, 1_000, seed));
             ledger.mark_sent(txid_of(seed));
         }
-        ledger.retire(txid_of(1), None, 0).unwrap();
+        ledger.retire(txid_of(1), None, 0);
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger.settled.len(), 1);
         assert_eq!(ledger.next_nonce(owner, at(5)), 7, "another transaction took nonce five");
@@ -784,7 +777,7 @@ mod tests {
         let owner = address(1);
         let mut ledger = sent_ledger(8);
         let receipt = receipt_at(Landing { height: 20, block_hash: None });
-        ledger.retire(txid_of(8), Some(receipt), 4).unwrap();
+        ledger.retire(txid_of(8), Some(receipt), 4);
         assert_eq!(ledger.settlements()[0].checkpoint, 5);
         assert!(!ledger.acknowledge(owner, 4, Some(6), |_| true));
         assert!(!ledger.acknowledge(address(2), 5, Some(6), |_| true));
@@ -796,19 +789,8 @@ mod tests {
 
         ledger.record_signed(signed(owner, 6, 1_000, 9));
         ledger.mark_sent(txid_of(9));
-        ledger.retire(txid_of(9), None, 5).unwrap();
+        ledger.retire(txid_of(9), None, 5);
         assert!(ledger.acknowledge(owner, 6, None, |_| true), "a replaced send spent nothing");
-    }
-
-    #[test]
-    fn a_checkpoint_that_cannot_advance_leaves_the_send_watched() {
-        let mut ledger = sent_ledger(8);
-        ledger.retire(txid_of(8), None, u64::MAX - 1).unwrap();
-        ledger.record_signed(signed(address(1), 6, 1_000, 9));
-        ledger.mark_sent(txid_of(9));
-        assert!(matches!(ledger.retire(txid_of(9), None, 0), Err(EvmError::UnreadableState)));
-        assert_eq!(ledger.watching(), vec![InFlight { txid: txid_of(9), from: address(1) }]);
-        assert_eq!(ledger.settlements()[0].checkpoint, u64::MAX);
     }
 
     #[test]

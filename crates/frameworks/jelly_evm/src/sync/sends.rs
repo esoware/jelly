@@ -6,7 +6,7 @@ use jelly_core::{AssetId, Deadline, TxId, TxRecord, TxRetraction, WalletEvent, c
 
 use super::balances::Explained;
 use super::{Carried, PassInputs, TARGET, name_placeholder, store_cursor};
-use crate::client::{Place, Recheck};
+use crate::client::{Found, Place};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::ledger::{InFlight, Observation, Tracked};
@@ -36,14 +36,12 @@ pub(super) struct TakenNonce {
 
 impl TakenNonce {
     /// A node that trails the first one still counts the nonce as free, which says nothing.
-    const fn is_disproved(
-        self,
-        found: &Recheck,
-        place: Option<Place>,
-        is_nonce_taken: bool,
-    ) -> bool {
-        matches!(place, None | Some(Place::Block(_)))
-            || (!is_nonce_taken && found.at_block >= self.at_block)
+    const fn is_disproved(self, at_block: u64, place: &Place, is_nonce_taken: bool) -> bool {
+        match place {
+            Place::Unknown => false,
+            Place::Block(_) | Place::Mined(_) => true,
+            Place::Nowhere | Place::Mempool => !is_nonce_taken && at_block >= self.at_block,
+        }
     }
 }
 
@@ -188,8 +186,7 @@ pub(super) async fn poll_sends(
     }
     let in_flight = inputs.ledger.lock().watching();
     carried.taken_nonces.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
-    let polled = poll(inputs, &in_flight, tip).await;
-    let recheck = polled.as_ref().and_then(|(_, recheck)| recheck.as_ref());
+    let found = find(inputs, &in_flight, tip).await;
     let Verdicts {
         spends,
         credits: new_credits,
@@ -202,8 +199,8 @@ pub(super) async fn poll_sends(
         retired,
         mut resends,
         unmined,
-    } = match &polled {
-        Some((receipts, _)) => judge(inputs, watched, cursors, receipts, recheck, carried, tip),
+    } = match &found {
+        Some(found) => judge(inputs, watched, cursors, &in_flight, found, carried, tip),
         None => unjudged(inputs, watched, &in_flight),
     };
     credits.extend(new_credits);
@@ -241,15 +238,15 @@ pub(super) async fn poll_sends(
         for (txid, landing) in landings {
             ledger.land(txid, landing);
         }
-        if let Some(found) = recheck {
+        if let Some(found) = &found {
             let step_blocks = inputs.params.blocks_in(UNMINED_STEP_SECS);
-            for txid in unmined {
+            for (txid, is_in_mempool) in unmined {
                 let marked = ledger.mark_unmined(txid, found.at_block, step_blocks);
                 let Some((owner, was_marked)) = marked else { continue };
                 touched.insert(owner);
                 // A rollup's replica keeps a copy of what it passed on, even once its sequencer
                 // lost it.
-                if was_marked && found.place_of(txid) == Some(Place::Mempool) {
+                if was_marked && is_in_mempool {
                     resends.push(txid);
                 }
             }
@@ -258,7 +255,7 @@ pub(super) async fn poll_sends(
             let Some(tracked) = ledger.entry(txid) else { continue };
             let Some(address_id) = address_of(watched, tracked.from) else { continue };
             let committed = cursors.get(&address_id).map_or(0, |cursor| cursor.settled_through);
-            ledger.retire(txid, receipt, committed)?;
+            ledger.retire(txid, receipt, committed);
         }
         for entry in ledger.settlements() {
             if let Some(address_id) = address_of(watched, entry.tracked.from) {
@@ -279,39 +276,46 @@ pub(super) async fn poll_sends(
     Ok(Polled { spends: recovered_spends, credits })
 }
 
-type Receipts = Vec<(InFlight, Option<Receipt>)>;
-
-/// `None` when no endpoint gives the receipts, which must not cost the pass its balances.
-async fn poll(
-    inputs: &PassInputs<'_>,
-    in_flight: &[InFlight],
-    tip: u64,
-) -> Option<(Receipts, Option<Recheck>)> {
+/// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
+/// receipt would have retired the send that took it.
+///
+/// `None` when no endpoint gives even the receipts, which must not cost the pass its balances.
+async fn find(inputs: &PassInputs<'_>, in_flight: &[InFlight], tip: u64) -> Option<Found> {
+    if in_flight.is_empty() {
+        return None;
+    }
+    let owners: BTreeSet<Address> = in_flight.iter().map(|entry| entry.from).collect();
+    let owners: Vec<Address> = owners.into_iter().collect();
     let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
-    let mut receipts = inputs
-        .client
-        .receipts(&txids)
-        .await
-        .inspect_err(|error| {
+    let target = u64::from(inputs.params.confirmations_target.max(1));
+    let at_block = tip.saturating_sub(target - 1);
+    let mut found = match inputs.client.find(&owners, at_block, &txids).await {
+        Ok(found) => found,
+        Err(error) => {
             tracing::warn!(
                 target: TARGET,
                 %error,
-                "the receipts of the pending sends could not be read; they stay as they are"
+                "the pending sends could not be looked up; those without a receipt stay as they are"
             );
-        })
-        .ok()?;
-    let recheck = recheck(inputs, in_flight, &receipts, tip).await;
-    if let Some(found) = &recheck {
-        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
-            if let Some(Place::Block(landing)) = found.place_of(entry.txid)
-                && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
-            {
-                let found = inputs.client.old_receipt(entry.txid).await;
-                *receipt = Some(found.unwrap_or_else(|_| Receipt::unstated(entry.txid, landing)));
-            }
+            let receipts = inputs.client.receipts(&txids, 0).await.ok()?;
+            let place_of = |receipt: Option<Receipt>| {
+                let mined = receipt.filter(|receipt| receipt.landing().is_some());
+                mined.map_or(Place::Unknown, |receipt| Place::Mined(Box::new(receipt)))
+            };
+            let places = receipts.into_iter().map(place_of).collect();
+            Found { at_block, nonces: Vec::new(), places }
+        }
+    };
+    for (txid, place) in txids.iter().zip(&mut found.places) {
+        if let Place::Block(landing) = *place
+            && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
+        {
+            let receipt = inputs.client.old_receipt(*txid).await;
+            let receipt = receipt.unwrap_or_else(|_| Receipt::unstated(*txid, landing));
+            *place = Place::Mined(Box::new(receipt));
         }
     }
-    Some((in_flight.iter().copied().zip(receipts).collect(), recheck))
+    Some(found)
 }
 
 /// Defers the judgment of a balance that already counts one of the sends.
@@ -322,42 +326,6 @@ fn unjudged(inputs: &PassInputs<'_>, watched: &[Watched], in_flight: &[InFlight]
         Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce, spent: None })
     });
     Verdicts { spends: spends.collect(), ..Verdicts::default() }
-}
-
-/// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
-/// receipt would have retired the send that took it.
-async fn recheck(
-    inputs: &PassInputs<'_>,
-    in_flight: &[InFlight],
-    receipts: &[Option<Receipt>],
-    tip: u64,
-) -> Option<Recheck> {
-    let unresolved: Vec<InFlight> = in_flight
-        .iter()
-        .zip(receipts)
-        .filter(|(_, receipt)| receipt.as_ref().and_then(Receipt::landing).is_none())
-        .map(|(entry, _)| *entry)
-        .collect();
-    if unresolved.is_empty() {
-        return None;
-    }
-    let mut owners: Vec<Address> = unresolved.iter().map(|entry| entry.from).collect();
-    owners.sort_unstable();
-    owners.dedup();
-    let txids: Vec<B256> = unresolved.iter().map(|entry| entry.txid).collect();
-    let target = u64::from(inputs.params.confirmations_target.max(1));
-    let at_block = tip.saturating_sub(target - 1);
-    match inputs.client.recheck(&owners, at_block, &txids).await {
-        Ok(found) => Some(found),
-        Err(error) => {
-            tracing::warn!(
-                target: TARGET,
-                %error,
-                "the unresolved sends could not be rechecked; they stay pending this pass"
-            );
-            None
-        }
-    }
 }
 
 /// A refusal is expected once another transaction took the nonce. The next pass
@@ -395,7 +363,8 @@ struct Verdicts {
     landings: Vec<(B256, Option<Landing>)>,
     retired: Vec<(B256, Option<Receipt>)>,
     resends: Vec<B256>,
-    unmined: Vec<B256>,
+    /// Each with whether a node still holds it.
+    unmined: Vec<(B256, bool)>,
 }
 
 fn has_reverted(receipt: &Receipt) -> bool {
@@ -429,8 +398,8 @@ fn judge(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
-    polled: &[(InFlight, Option<Receipt>)],
-    recheck: Option<&Recheck>,
+    in_flight: &[InFlight],
+    found: &Found,
     carried: &mut Carried,
     tip: u64,
 ) -> Verdicts {
@@ -439,19 +408,24 @@ fn judge(
     let target = inputs.params.confirmations_target;
     let unix_secs = inputs.clock.now_secs().ok();
     let ledger = inputs.ledger.lock();
-    let landed_deep: BTreeSet<(Address, u64)> = polled
-        .iter()
-        .filter_map(|(entry, receipt)| {
-            let height = receipt.as_ref()?.landing()?.height;
+    let polled = || in_flight.iter().zip(&found.places);
+    let landed_deep: BTreeSet<(Address, u64)> = polled()
+        .filter_map(|(entry, place)| {
+            let Place::Mined(receipt) = place else { return None };
+            let height = receipt.landing()?.height;
             let tracked = ledger.entry(entry.txid)?;
             (confirmations(Some(height), tip) >= target).then_some((tracked.from, tracked.nonce))
         })
         .collect();
     let mut verdicts = Verdicts::default();
-    for (entry, receipt) in polled {
+    for (entry, place) in polled() {
         let Some(address_id) = address_of(watched, entry.from) else { continue };
         let Some(tracked) = ledger.entry(entry.txid) else { continue };
-        let observed = tracked.observe(receipt.as_ref());
+        let receipt = match place {
+            Place::Mined(receipt) => Some(receipt.as_ref()),
+            Place::Unknown | Place::Nowhere | Place::Mempool | Place::Block(_) => None,
+        };
+        let observed = tracked.observe(receipt);
         if let Observation::Landed { receipt, landing, should_report } = observed {
             taken_nonces.remove(&entry.txid);
             let depth = confirmations(Some(landing.height), tip);
@@ -480,13 +454,10 @@ fn judge(
             });
             continue;
         }
-        let place = recheck.and_then(|found| found.place_of(entry.txid));
-        let is_nonce_taken = recheck
-            .and_then(|found| found.nonce_of(tracked.from))
-            .is_some_and(|nonce| nonce > tracked.nonce);
-        if let Some(found) = recheck
-            && let Some(taken) = taken_nonces.get(&entry.txid)
-            && taken.is_disproved(found, place, is_nonce_taken)
+        let is_nonce_taken =
+            found.nonce_of(tracked.from).is_some_and(|nonce| nonce > tracked.nonce);
+        if let Some(taken) = taken_nonces.get(&entry.txid)
+            && taken.is_disproved(found.at_block, place, is_nonce_taken)
         {
             taken_nonces.remove(&entry.txid);
         }
@@ -494,8 +465,8 @@ fn judge(
             || would_be_found(tracked, inputs.params, unix_secs, tip),
             |taken| taken.can_be_found,
         );
-        let is_forgotten = is_nonce_taken && place == Some(Place::Nowhere) && !can_be_found;
-        let is_still_mined = is_forgotten || matches!(place, Some(Place::Block(_)));
+        let is_forgotten = is_nonce_taken && *place == Place::Nowhere && !can_be_found;
+        let is_still_mined = is_forgotten || matches!(place, Place::Block(_));
         if observed == Observation::Unlanded && !is_still_mined {
             tracing::warn!(
                 target: TARGET,
@@ -507,11 +478,7 @@ fn judge(
             verdicts.touched.insert(entry.from);
         }
         let mut is_replaced = landed_deep.contains(&(tracked.from, tracked.nonce));
-        if let Some(found) = recheck
-            && is_nonce_taken
-            && place.is_some()
-            && !is_still_mined
-        {
+        if is_nonce_taken && !is_still_mined {
             let taken = taken_nonces.entry(entry.txid).or_insert_with(|| TakenNonce {
                 replaced_at: inputs.clock.deadline_in(REPLACED_AFTER),
                 at_block: found.at_block,
@@ -532,9 +499,9 @@ fn judge(
             verdicts.touched.insert(entry.from);
             continue;
         }
-        if !is_nonce_taken && recheck.is_some() {
-            verdicts.unmined.push(entry.txid);
-            if place == Some(Place::Nowhere) {
+        if !is_nonce_taken && *place != Place::Unknown {
+            verdicts.unmined.push((entry.txid, *place == Place::Mempool));
+            if *place == Place::Nowhere {
                 verdicts.resends.push(entry.txid);
             }
         }

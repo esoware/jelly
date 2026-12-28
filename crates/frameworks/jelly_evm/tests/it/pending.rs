@@ -121,7 +121,7 @@ async fn a_receipt_whose_checkpoint_was_lost_is_reported_again_after_a_restart()
 async fn outstanding_batch_loss(should_restart: bool, is_replaced: bool) {
     let harness = Harness::signer(Setup::default().one_window(), 12).await;
     harness.node.quiet(&sheet(10 * ETH));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    known(&harness);
     harness.sync().await.expect("the first pass syncs");
     let first = harness.send(&payment(PEER, 12)).await;
     let second = harness.send(&payment(PEER, 13)).await;
@@ -381,6 +381,7 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
     let harness = Harness::sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
     harness.node.quiet(&sheet(4 * ETH));
     harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
+    known(&harness);
 
     harness.node.on(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.sync().await.unwrap();
@@ -426,6 +427,45 @@ async fn a_send_no_receipt_answers_for_is_watched_however_long_that_takes() {
         records.iter().all(|record| record.outcome != TxOutcome::Replaced),
         "nothing took its nonce: {records:?}"
     );
+}
+
+#[tokio::test]
+async fn a_pending_send_costs_a_pass_one_request() {
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.sync().await.unwrap();
+    let quiet = harness.node.batch_count();
+    harness.sync().await.unwrap();
+    let quiet = harness.node.batch_count() - quiet;
+
+    let signed = harness.send(&payment(PEER, 12)).await;
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    known(&harness);
+    let before = harness.node.batch_count();
+    harness.sync().await.unwrap();
+    assert_eq!(harness.node.batch_count() - before, quiet + 1);
+    assert_eq!(harness.adapter.in_flight(), 1);
+
+    // Nodes that keep no old state, or refuse to say who sent what, still give its receipt.
+    harness.node.always(Method::GetTransactionByHash, Answer::refused("the method is not served"));
+    let landed = receipt_for(signed.txid.value(), TIP - 1);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+    assert!(harness.records().iter().any(|record| record.txid == signed.txid));
+}
+
+#[tokio::test]
+async fn a_landed_send_is_stored_once_until_something_about_it_changes() {
+    let harness = Harness::sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
+    harness.sync().await.unwrap();
+    let stored = harness.cursors.reserve_count();
+    for _ in 0..3 {
+        harness.sync().await.unwrap();
+    }
+    assert_eq!(harness.cursors.reserve_count(), stored, "the same bytes again");
+    assert_eq!(harness.adapter.in_flight(), 1);
 }
 
 /// A rollup's replica keeps a copy of what it passed on, even when its sequencer lost it.

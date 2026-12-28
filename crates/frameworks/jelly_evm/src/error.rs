@@ -8,7 +8,7 @@ use jelly_core::{
 };
 use jelly_net::{NetError, Outcome};
 
-use crate::broadcast::BroadcastRefusal;
+use crate::broadcast;
 use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
 use crate::units;
@@ -191,11 +191,10 @@ impl EvmError {
     }
 
     fn from_rpc(method: Method, endpoint: EndpointLabel, code: i64, message: String) -> Self {
-        if method == Method::SendRawTransaction {
-            let rejection = BroadcastRefusal::classify(&message);
-            if rejection != BroadcastRefusal::Unclassified {
-                return Self::Rejected(rejection.into_rejection(&message));
-            }
+        if method == Method::SendRawTransaction
+            && let Some((kind, retry)) = broadcast::classify(&message)
+        {
+            return Self::Rejected(Rejection::new(kind, retry, message.trim()));
         }
         if method == Method::GetLogs && is_range_complaint(&message) {
             return Self::LogWindowTooWide { endpoint };
@@ -424,7 +423,7 @@ pub(crate) fn is_window_complaint(error: &NetError) -> bool {
 pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } => {
-            if BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified {
+            if broadcast::classify(message).is_none() {
                 Outcome::Rotate
             } else {
                 Outcome::Accept
@@ -452,7 +451,7 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
 /// `jelly_net` can't do this for every chain, because Solana's nodes answer `-32005` when behind.
 pub(crate) fn unsent_when_limited(error: NetError) -> NetError {
     if let NetError::Rpc { endpoint, code: LIMIT_CODE | POCKET_LIMIT_CODE, message } = &error
-        && BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified
+        && broadcast::classify(message).is_none()
     {
         return NetError::rate_limited(endpoint);
     }

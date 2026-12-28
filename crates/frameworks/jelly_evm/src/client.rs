@@ -63,28 +63,28 @@ pub(crate) struct Tip {
 /// A gateway can give each call of the batch to a node of its own, so a nonce may come from one
 /// that is ahead of those that looked for the transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Recheck {
+pub(crate) struct Found {
     pub(crate) at_block: u64,
     pub(crate) nonces: Vec<(Address, u64)>,
-    /// Leaves out a transaction whose receipt names its block.
-    pub(crate) places: Vec<(B256, Place)>,
+    /// One for each transaction asked about.
+    pub(crate) places: Vec<Place>,
 }
 
-impl Recheck {
+impl Found {
     pub(crate) fn nonce_of(&self, owner: Address) -> Option<u64> {
         self.nonces.iter().find(|(known, _)| *known == owner).map(|(_, nonce)| *nonce)
     }
-
-    pub(crate) fn place_of(&self, txid: B256) -> Option<Place> {
-        self.places.iter().find(|(known, _)| *known == txid).map(|(_, place)| *place)
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Place {
+    /// No node said.
+    Unknown,
     Nowhere,
     Mempool,
+    /// Without a receipt, which nodes forget sooner.
     Block(Landing),
+    Mined(Box<Receipt>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,35 +135,21 @@ impl EvmClient {
         Ok((logs, height))
     }
 
-    pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {
+    /// From a node that has the block `least`. `None` for both a pending and an evicted transaction.
+    pub(crate) async fn receipts(
+        &self,
+        txids: &[B256],
+        least: u64,
+    ) -> Result<Vec<Option<Receipt>>, EvmError> {
+        if txids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut calls = vec![RpcCall::height(least)];
         calls
             .extend(txids.iter().map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,))));
         let answered = self.node.batch(&calls).await?;
-        let mut unmined = Vec::new();
-        for (index, txid) in (1..).zip(txids) {
-            let receipt: Option<Receipt> =
-                answered.decode_at(index, Method::GetTransactionReceipt)?;
-            if receipt.is_none_or(|receipt| receipt.landing().is_none()) {
-                unmined.push(*txid);
-            }
-        }
-        Ok(unmined)
-    }
-
-    /// `None` for both a pending and an evicted transaction.
-    pub(crate) async fn receipts(&self, txids: &[B256]) -> Result<Vec<Option<Receipt>>, EvmError> {
-        if txids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let calls: Vec<RpcCall> = txids
-            .iter()
-            .map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,)))
-            .collect();
-        let answered = self.node.batch(&calls).await?;
-        txids
-            .iter()
-            .enumerate()
+        (1..)
+            .zip(txids)
             .map(|(index, txid)| {
                 let receipt: Option<Receipt> =
                     answered.decode_at(index, Method::GetTransactionReceipt)?;
@@ -229,35 +215,33 @@ impl EvmClient {
         Err(EvmError::answer(answered.endpoint(), Method::GetTransactionReceipt, detail))
     }
 
-    pub(crate) async fn recheck(
+    /// Reads the nonces as of the block `at`.
+    pub(crate) async fn find(
         &self,
         owners: &[Address],
         at_block: u64,
         txids: &[B256],
-    ) -> Result<Recheck, EvmError> {
-        let mut calls = Vec::with_capacity(owners.len() + txids.len() * 2);
-        for owner in owners {
-            calls.push(RpcCall::new(
-                Method::GetTransactionCount,
-                &(owner, BlockNumberOrTag::Number(at_block)),
-            ));
-        }
+    ) -> Result<Found, EvmError> {
+        let mut calls: Vec<RpcCall> = owners
+            .iter()
+            .map(|owner| BalanceRead::Nonce { owner: *owner }.call(block_of(Some(at_block))))
+            .collect();
         for txid in txids {
             calls.push(RpcCall::new(Method::GetTransactionReceipt, &(txid,)));
             calls.push(RpcCall::new(Method::GetTransactionByHash, &(txid,)));
         }
         let answered = self.node.batch(&calls).await?;
         let mut nonces = Vec::with_capacity(owners.len());
-        for (position, owner) in owners.iter().enumerate() {
-            let nonce: U256 = answered.decode_at(position, Method::GetTransactionCount)?;
+        for (index, owner) in owners.iter().enumerate() {
+            let nonce = BalanceRead::Nonce { owner: *owner }.decode(&answered, index)?;
             nonces.push((*owner, units::to_u64("account nonce", nonce)?));
         }
         let mut places = Vec::with_capacity(txids.len());
-        for (index, txid) in txids.iter().enumerate() {
-            let at = owners.len() + index * 2;
-            let receipt: Option<Receipt> = answered.decode_at(at, Method::GetTransactionReceipt)?;
+        for (index, txid) in (owners.len()..).step_by(2).zip(txids) {
+            let receipt: Option<Receipt> =
+                answered.decode_at(index, Method::GetTransactionReceipt)?;
             let known: Option<KnownTx> =
-                answered.decode_at(at + 1, Method::GetTransactionByHash)?;
+                answered.decode_at(index + 1, Method::GetTransactionByHash)?;
             let is_foreign = receipt.as_ref().is_some_and(|found| found.transaction_hash != *txid)
                 || known.and_then(|found| found.hash).is_some_and(|hash| hash != *txid);
             if is_foreign {
@@ -267,24 +251,22 @@ impl EvmClient {
                     "it names another transaction",
                 ));
             }
-            if receipt.is_some_and(|receipt| receipt.landing().is_some()) {
-                continue;
-            }
-            let place = match known {
-                None => Place::Nowhere,
-                Some(KnownTx { block_number: None, .. }) => Place::Mempool,
-                Some(KnownTx { block_number: Some(height), block_hash, .. }) => {
+            let mined = receipt.filter(|receipt| receipt.landing().is_some());
+            places.push(match (mined, known) {
+                (Some(receipt), _) => Place::Mined(Box::new(receipt)),
+                (None, None) => Place::Nowhere,
+                (None, Some(KnownTx { block_number: None, .. })) => Place::Mempool,
+                (None, Some(KnownTx { block_number: Some(height), block_hash, .. })) => {
                     Place::Block(Landing { height, block_hash })
                 }
-            };
-            places.push((*txid, place));
+            });
         }
-        Ok(Recheck { at_block, nonces, places })
+        Ok(Found { at_block, nonces, places })
     }
 
     pub(crate) async fn is_mined(&self, txid: B256) -> Result<bool, EvmError> {
-        let found = self.recheck(&[], 0, &[txid]).await?;
-        Ok(matches!(found.place_of(txid), None | Some(Place::Block(_))))
+        let found = self.find(&[], 0, &[txid]).await?;
+        Ok(matches!(found.places.as_slice(), [Place::Block(_) | Place::Mined(_)]))
     }
 
     /// At the block `at`, or at the newest one of the node that answers.

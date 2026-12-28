@@ -365,7 +365,7 @@ async fn paid_to_own_address_after_balances_at(height: u64) -> (Harness, String)
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.node.always(Method::GetTransactionByHash, Answer::ok(r#"{"blockNumber":null}"#));
     harness.node.always(Method::Call, own_sheets(5 * ETH, ETH));
     harness.sync().await.expect("the pass succeeds");
     harness.drain();
@@ -1024,25 +1024,28 @@ async fn bug_the_newest_logs_are_read_first_after_time_away() {
 /// Nothing else reads the blocks from before the gap again.
 #[tokio::test]
 async fn a_transfer_reorganized_away_while_the_wallet_was_closed_is_dropped() {
-    let harness = Harness::ethereum();
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(ETH));
-    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
-    let mut transfer = recorded[0].clone();
-    transfer["blockNumber"] = serde_json::json!(format!("{:#x}", TIP - 1));
-    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([transfer]).to_string()));
-    harness.sync().await.unwrap();
-    let records = harness.records();
-    assert_eq!(records.len(), 1, "{records:?}");
+    let another = receipt_for(&format!("0x{}", "77".repeat(32)), TIP - 1);
+    for receipt in ["null", &another] {
+        let harness = Harness::ethereum();
+        harness.watch_owner().await.unwrap();
+        harness.node.quiet(&sheet(ETH));
+        let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+        let mut transfer = recorded[0].clone();
+        transfer["blockNumber"] = serde_json::json!(format!("{:#x}", TIP - 1));
+        harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([transfer]).to_string()));
+        harness.sync().await.unwrap();
+        let records = harness.records();
+        assert_eq!(records.len(), 1, "{records:?}");
 
-    move_tip(&harness, TIP + 5_000);
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.sync().await.unwrap();
-    let dropped = harness
-        .drain()
-        .into_iter()
-        .any(|event| matches!(event, WalletEvent::TxDropped(txid) if txid == records[0].txid));
-    assert!(dropped, "its block is read again though the walk skipped ahead");
+        move_tip(&harness, TIP + 5_000);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(receipt));
+        harness.sync().await.unwrap();
+        let dropped = harness
+            .drain()
+            .into_iter()
+            .any(|event| matches!(event, WalletEvent::TxDropped(txid) if txid == records[0].txid));
+        assert!(dropped, "its block is read again though the walk skipped ahead: {receipt}");
+    }
 }
 
 /// The oldest token Jelly lists says nothing about one the user added.

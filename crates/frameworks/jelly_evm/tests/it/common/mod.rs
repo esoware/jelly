@@ -266,6 +266,7 @@ impl FakeNode {
         node.always(Method::GetTransactionCount, Answer::ok(&quantity(0)));
         node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
         node.always(Method::GetBlockByNumber, Answer::ok("null"));
+        node.always(Method::GetTransactionByHash, Answer::ok("null"));
         node
     }
 

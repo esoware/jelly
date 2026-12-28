@@ -31,9 +31,9 @@ use crate::history::HistoryApi;
 use crate::ledger::Ledger;
 use crate::node::{self, REQUEST_TIMEOUT};
 use crate::params::EvmParams;
-use crate::record;
 use crate::token::TokenTable;
 use crate::watched::Watched;
+use crate::{record, sent_set};
 
 pub(crate) const TARGET: &str = "jelly::evm::sync";
 
@@ -52,7 +52,7 @@ pub(crate) struct PassInputs<'a> {
     pub(crate) cursors: &'a dyn CursorStore,
     pub(crate) clock: &'a dyn Clock,
     pub(crate) ledger: &'a Mutex<Ledger>,
-    pub(crate) writing: &'a AsyncMutex<()>,
+    pub(crate) writing: &'a AsyncMutex<sent_set::Stored>,
     pub(crate) events: &'a dyn EventSink,
     pub(crate) deadline: Deadline,
 }
