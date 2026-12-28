@@ -79,6 +79,8 @@ pub enum SolanaError {
     NewAccountBelowRent { lamports: u64, minimum: u64 },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
+    #[error("The issuer has paused transfers of this token. Try again later.")]
+    TokenPaused,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
     UnreadableTokenAccount { token: Token },
     #[error(
@@ -229,6 +231,7 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
+            | Self::TokenPaused
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
@@ -275,6 +278,7 @@ impl SolanaError {
             | Self::Untracked
             | Self::SignatureEcho { .. }
             | Self::TokenConfiguration
+            | Self::TokenPaused
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
@@ -360,6 +364,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::PriorityFeeAboveMaximum
             | SolanaError::TransactionTooLarge { .. }
             | SolanaError::TokenConfiguration
+            | SolanaError::TokenPaused
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
