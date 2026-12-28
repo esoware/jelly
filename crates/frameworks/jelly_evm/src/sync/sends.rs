@@ -54,8 +54,12 @@ fn spent_by(tracked: &Tracked, receipt: &Receipt) -> Explained {
         Execution::Unknown => return Explained::Wholly,
         Execution::Reverted => 0,
         Execution::Succeeded => {
-            let is_native = matches!(tracked.asset, AssetId::Native(_));
-            if is_native && tracked.to != tracked.from { tracked.amount.base_units() } else { 0 }
+            let is_native = matches!(tracked.intent().asset, AssetId::Native(_));
+            if is_native && tracked.intent().to != tracked.intent().from {
+                tracked.intent().amount.base_units()
+            } else {
+                0
+            }
         }
     };
     fee.checked_add(value).map_or(Explained::Wholly, Explained::Spent)
@@ -79,14 +83,14 @@ pub(super) struct Credit {
 impl Credit {
     fn of(watched: &[Watched], tracked: &Tracked, receipt: &Receipt) -> Option<Self> {
         if receipt.execution() != Execution::Succeeded
-            || !matches!(tracked.asset, AssetId::Native(_))
-            || tracked.to == tracked.from
+            || !matches!(tracked.intent().asset, AssetId::Native(_))
+            || tracked.intent().to == tracked.intent().from
         {
             return None;
         }
         Some(Self {
-            address_id: address_of(watched, tracked.to)?,
-            wei: tracked.amount.base_units(),
+            address_id: address_of(watched, tracked.intent().to)?,
+            wei: tracked.intent().amount.base_units(),
             txid: receipt.transaction_hash,
         })
     }
@@ -134,7 +138,7 @@ pub(super) async fn poll_sends(
     let recovery = {
         let mut ledger = inputs.ledger.lock();
         let owners: BTreeSet<Address> =
-            ledger.settlements().iter().map(|entry| entry.tracked.from).collect();
+            ledger.settlements().iter().map(|entry| entry.tracked.intent().from).collect();
         for owner in owners {
             let committed = address_of(watched, owner).and_then(|id| cursors.get(&id));
             if let Some(cursor) = committed
@@ -154,15 +158,15 @@ pub(super) async fn poll_sends(
     let mut recovered_income = Vec::new();
     let mut credits = Vec::new();
     for entry in recovery {
-        changed.insert(entry.tracked.from);
-        let Some(address_id) = address_of(watched, entry.tracked.from) else { continue };
+        changed.insert(entry.tracked.intent().from);
+        let Some(address_id) = address_of(watched, entry.tracked.intent().from) else { continue };
         let cursor = cursors.entry(address_id).or_default();
         if cursor.settled_through < entry.checkpoint {
             let mut record = match &entry.receipt {
                 Some(receipt) => record::of_receipt(&entry.tracked, address_id, receipt, tip),
                 None => record::of_replaced(&entry.tracked, address_id, entry.txid),
             };
-            cursor.claim(entry.tracked.from, &mut record);
+            cursor.claim(entry.tracked.intent().from, &mut record);
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
             if entry.receipt.as_ref().is_none_or(has_reverted)
                 && let Some(retraction) = income_retraction(watched, &entry.tracked, entry.txid)
@@ -173,7 +177,7 @@ pub(super) async fn poll_sends(
         if let Some(receipt) = &entry.receipt {
             recovered_spends.push(Spend {
                 address_id,
-                nonce: entry.tracked.nonce,
+                nonce: entry.tracked.nonce(),
                 spent: Some(spent_by(&entry.tracked, receipt)),
             });
             if let Some(credit) = Credit::of(watched, &entry.tracked, receipt)
@@ -253,12 +257,12 @@ pub(super) async fn poll_sends(
         }
         for (txid, receipt) in retired {
             let Some(tracked) = ledger.entry(txid) else { continue };
-            let Some(address_id) = address_of(watched, tracked.from) else { continue };
+            let Some(address_id) = address_of(watched, tracked.intent().from) else { continue };
             let committed = cursors.get(&address_id).map_or(0, |cursor| cursor.settled_through);
             ledger.retire(txid, receipt, committed);
         }
         for entry in ledger.settlements() {
-            if let Some(address_id) = address_of(watched, entry.tracked.from) {
+            if let Some(address_id) = address_of(watched, entry.tracked.intent().from) {
                 let cursor = cursors.entry(address_id).or_default();
                 cursor.settled_through = cursor.settled_through.max(entry.checkpoint);
             }
@@ -323,7 +327,7 @@ fn unjudged(inputs: &PassInputs<'_>, watched: &[Watched], in_flight: &[InFlight]
     let ledger = inputs.ledger.lock();
     let spends = in_flight.iter().filter_map(|entry| {
         let address_id = address_of(watched, entry.from)?;
-        Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce, spent: None })
+        Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce(), spent: None })
     });
     Verdicts { spends: spends.collect(), ..Verdicts::default() }
 }
@@ -373,11 +377,16 @@ fn has_reverted(receipt: &Receipt) -> bool {
 
 /// Takes back the row [`record::of_own_income`] made for a payment that never arrived.
 fn income_retraction(watched: &[Watched], tracked: &Tracked, txid: B256) -> Option<TxRetraction> {
-    if !matches!(tracked.asset, AssetId::Native(_)) || tracked.to == tracked.from {
+    if !matches!(tracked.intent().asset, AssetId::Native(_))
+        || tracked.intent().to == tracked.intent().from
+    {
         return None;
     }
-    let address_id = address_of(watched, tracked.to)?;
-    Some(TxRetraction { address_id, txid: TxId::new(tracked.asset.chain(), txid.to_string()) })
+    let address_id = address_of(watched, tracked.intent().to)?;
+    Some(TxRetraction {
+        address_id,
+        txid: TxId::new(tracked.intent().asset.chain(), txid.to_string()),
+    })
 }
 
 fn would_be_found(
@@ -414,7 +423,8 @@ fn judge(
             let Place::Mined(receipt) = place else { return None };
             let height = receipt.landing()?.height;
             let tracked = ledger.entry(entry.txid)?;
-            (confirmations(Some(height), tip) >= target).then_some((tracked.from, tracked.nonce))
+            (confirmations(Some(height), tip) >= target)
+                .then_some((tracked.intent().from, tracked.nonce()))
         })
         .collect();
     let mut verdicts = Verdicts::default();
@@ -449,13 +459,13 @@ fn judge(
             verdicts.touched.insert(entry.from);
             verdicts.spends.push(Spend {
                 address_id,
-                nonce: tracked.nonce,
+                nonce: tracked.nonce(),
                 spent: Some(spent_by(tracked, receipt)),
             });
             continue;
         }
         let is_nonce_taken =
-            found.nonce_of(tracked.from).is_some_and(|nonce| nonce > tracked.nonce);
+            found.nonce_of(tracked.intent().from).is_some_and(|nonce| nonce > tracked.nonce());
         if let Some(taken) = taken_nonces.get(&entry.txid)
             && taken.is_disproved(found.at_block, place, is_nonce_taken)
         {
@@ -477,7 +487,7 @@ fn judge(
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }
-        let mut is_replaced = landed_deep.contains(&(tracked.from, tracked.nonce));
+        let mut is_replaced = landed_deep.contains(&(tracked.intent().from, tracked.nonce()));
         if is_nonce_taken && !is_still_mined {
             let taken = taken_nonces.entry(entry.txid).or_insert_with(|| TakenNonce {
                 replaced_at: inputs.clock.deadline_in(REPLACED_AFTER),
@@ -489,7 +499,7 @@ fn judge(
         if is_forgotten {
             let mined = indexing_by_address
                 .get(&address_id)
-                .and_then(|state| state.mined_at(tracked.nonce));
+                .and_then(|state| state.mined_at(tracked.nonce()));
             is_replaced |= mined.is_some_and(|txid| txid != entry.txid);
         }
         if is_replaced {
@@ -507,26 +517,26 @@ fn judge(
         }
         // The balance reflects whatever took the nonce, and no node may ever say what that was.
         let spent = is_forgotten.then_some(Explained::Wholly);
-        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce, spent });
+        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce(), spent });
     }
     verdicts
 }
 
 #[cfg(test)]
 mod tests {
+    use alloy::consensus::TxEip1559;
     use jelly_core::{Amount, ChainId, TokenId};
 
     use super::*;
-    use crate::fee::FeePair;
     use crate::fixtures::address;
-    use crate::payload::Intent;
+    use crate::payload::{EvmPayload, Intent};
 
     #[test]
     fn a_landing_accounts_for_its_fee_and_only_the_native_value_it_paid_away() {
         let send = |asset: AssetId, to: Address| {
             let amount = Amount::from_base_units(1_000);
             let intent = Intent { from: address(1), asset, to, amount, is_send_max: false };
-            Tracked::held(intent, 0, FeePair::new(0, 0).expect("a pair"), 0)
+            Tracked::held(EvmPayload::new(TxEip1559::default(), intent), 0)
         };
         let receipt = |status: Option<u8>| Receipt {
             status,

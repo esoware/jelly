@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, B256, Bytes};
-use jelly_core::{Amount, AssetId, RetryPolicy};
+use jelly_core::{AssetId, RetryPolicy};
 
 use crate::error::EvmError;
 use crate::fee::FeePair;
-use crate::payload::Intent;
+use crate::payload::{EvmPayload, Intent};
 use crate::rpc::{Landing, Receipt};
 use crate::sign::Envelope;
 
@@ -24,16 +24,7 @@ pub(crate) enum State {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tracked {
-    pub(crate) from: Address,
-    pub(crate) nonce: u64,
-    pub(crate) asset: AssetId,
-    pub(crate) amount: Amount,
-    pub(crate) is_send_max: bool,
-    /// The recipient the user named, not the token contract.
-    pub(crate) to: Address,
-    pub(crate) fee: FeePair,
-    /// Filled in at signing.
-    pub(crate) calldata: Option<Bytes>,
+    pub(crate) payload: EvmPayload,
     pub(crate) signed_unix_secs: Option<i64>,
     /// A height at which its nonce was still free.
     pub(crate) unmined_height: Option<u64>,
@@ -44,17 +35,9 @@ pub(crate) struct Tracked {
 }
 
 impl Tracked {
-    pub(crate) const fn held(intent: Intent, nonce: u64, fee: FeePair, now_millis: u64) -> Self {
-        let Intent { from, asset, to, amount, is_send_max } = intent;
+    pub(crate) const fn held(payload: EvmPayload, now_millis: u64) -> Self {
         Self {
-            from,
-            nonce,
-            asset,
-            amount,
-            is_send_max,
-            to,
-            fee,
-            calldata: None,
+            payload,
             signed_unix_secs: None,
             unmined_height: None,
             state: State::Held { since_millis: now_millis },
@@ -63,15 +46,20 @@ impl Tracked {
     }
 
     pub(crate) fn signed(
-        intent: Intent,
-        nonce: u64,
-        fee: FeePair,
-        calldata: Option<Bytes>,
+        payload: EvmPayload,
         signed_unix_secs: Option<i64>,
         envelope: Envelope,
     ) -> Self {
         let state = State::Signed { envelope, attempts: 0 };
-        Self { calldata, signed_unix_secs, state, ..Self::held(intent, nonce, fee, 0) }
+        Self { signed_unix_secs, state, ..Self::held(payload, 0) }
+    }
+
+    pub(crate) const fn intent(&self) -> Intent {
+        self.payload.intent()
+    }
+
+    pub(crate) const fn nonce(&self) -> u64 {
+        self.payload.tx().nonce
     }
 
     pub(crate) const fn txid(&self) -> Option<B256> {
@@ -93,7 +81,7 @@ impl Tracked {
     }
 
     fn holds(&self, from: Address, nonce: u64) -> bool {
-        self.from == from && self.nonce == nonce
+        self.intent().from == from && self.nonce() == nonce
     }
 
     /// Changes nothing. The caller records the result with [`Ledger::land`] only once
@@ -203,10 +191,10 @@ impl Ledger {
             is_used: nonce < unused,
             gap: Some(self.first_free(from, mined)).filter(|gap| *gap < nonce),
             earlier: sent()
-                .filter(|entry| (unused..nonce).contains(&entry.nonce) && entry.landing.is_none())
-                .min_by_key(|entry| entry.nonce)
-                .map(|entry| (entry.nonce, entry.to)),
-            later: sent().map(|entry| entry.nonce).filter(|later| *later > nonce).min(),
+                .filter(|entry| (unused..nonce).contains(&entry.nonce()) && entry.landing.is_none())
+                .min_by_key(|entry| entry.nonce())
+                .map(|entry| (entry.nonce(), entry.intent().to)),
+            later: sent().map(Tracked::nonce).filter(|later| *later > nonce).min(),
         }
     }
 
@@ -227,19 +215,19 @@ impl Ledger {
             hole = self.first_free(from, nonce.saturating_add(1));
         }
         let mut by_nonce: BTreeMap<u64, (u128, u128)> = BTreeMap::new();
-        for (entry, envelope) in self.outbound(from, None) {
-            if entry.nonce < counts.mined || entry.nonce == nonce || entry.nonce > hole {
+        for (entry, _) in self.outbound(from, None) {
+            if entry.nonce() < counts.mined || entry.nonce() == nonce || entry.nonce() > hole {
                 continue;
             }
-            let is_payment = entry.calldata.is_none() && entry.to != from;
+            let is_payment = entry.payload.calldata().is_none() && entry.intent().to != from;
             let token_units = match asset {
-                AssetId::Token(_) if is_payment && entry.asset == asset => {
-                    entry.amount.base_units()
+                AssetId::Token(_) if is_payment && entry.intent().asset == asset => {
+                    entry.intent().amount.base_units()
                 }
                 AssetId::Native(_) | AssetId::Token(_) => 0,
             };
-            let (dearest_wei, most_units) = by_nonce.entry(entry.nonce).or_default();
-            *dearest_wei = envelope.max_cost_wei()?.max(*dearest_wei);
+            let (dearest_wei, most_units) = by_nonce.entry(entry.nonce()).or_default();
+            *dearest_wei = entry.payload.max_cost_wei()?.max(*dearest_wei);
             *most_units = token_units.max(*most_units);
         }
         Ok(by_nonce.into_values().fold(Outgoing::default(), |total, (native_wei, token_units)| {
@@ -258,7 +246,7 @@ impl Ledger {
     ) -> Result<Option<FeePair>, EvmError> {
         let mut floor: Option<FeePair> = None;
         for entry in self.entries.iter().filter(|pending| pending.holds(from, nonce)) {
-            let candidate = entry.fee.replacement_floor()?;
+            let candidate = entry.payload.fee()?.replacement_floor()?;
             floor = Some(match floor {
                 None => candidate,
                 Some(current) => current.raised_to(candidate),
@@ -274,9 +262,11 @@ impl Ledger {
     /// Takes a fresh slot when the reservation expired, because a signed transaction is
     /// about to be sent and must be watched.
     pub(crate) fn record_signed(&mut self, signed: Tracked) {
-        if let Some(existing) = self.entries.iter_mut().find(|entry| {
-            !entry.is_sent() && entry.holds(signed.from, signed.nonce) && entry.fee == signed.fee
-        }) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|entry| !entry.is_sent() && entry.payload == signed.payload)
+        {
             *existing = signed;
             return;
         }
@@ -298,7 +288,10 @@ impl Ledger {
         let index = self.entries.iter().position(|entry| entry.txid() == Some(txid))?;
         let (entry, later) = self.entries[index..].split_first()?;
         let raw = entry.sent()?.raw.clone();
-        if later.iter().any(|other| other.is_sent() && other.holds(entry.from, entry.nonce)) {
+        if later
+            .iter()
+            .any(|other| other.is_sent() && other.holds(entry.intent().from, entry.nonce()))
+        {
             return None;
         }
         self.mark_sent(txid).then_some(raw)
@@ -331,11 +324,11 @@ impl Ledger {
         else {
             return;
         };
-        let from = tracked.from;
+        let from = tracked.intent().from;
         let checkpoint = self
             .settled
             .iter()
-            .filter(|entry| entry.tracked.from == from)
+            .filter(|entry| entry.tracked.intent().from == from)
             .map(|entry| entry.checkpoint)
             .fold(committed, u64::max)
             .saturating_add(1);
@@ -344,8 +337,8 @@ impl Ledger {
     }
 
     fn settle(&mut self, entry: Settled) {
-        let settled_to = self.settled_to.entry(entry.tracked.from).or_default();
-        *settled_to = entry.tracked.nonce.saturating_add(1).max(*settled_to);
+        let settled_to = self.settled_to.entry(entry.tracked.intent().from).or_default();
+        *settled_to = entry.tracked.nonce().saturating_add(1).max(*settled_to);
         self.settled.push(entry);
     }
 
@@ -364,10 +357,10 @@ impl Ledger {
     ) -> bool {
         let before = self.settled.len();
         self.settled.retain(|entry| {
-            entry.tracked.from != from
+            entry.tracked.intent().from != from
                 || entry.checkpoint > committed
                 || (entry.receipt.is_some()
-                    && native_nonce.is_none_or(|nonce| nonce <= entry.tracked.nonce))
+                    && native_nonce.is_none_or(|nonce| nonce <= entry.tracked.nonce()))
                 || !is_income_stored(entry)
         });
         self.settled.len() < before
@@ -386,8 +379,8 @@ impl Ledger {
     }
 
     pub(crate) fn retain_senders(&mut self, senders: &[Address]) {
-        self.entries.retain(|entry| senders.contains(&entry.from));
-        self.settled.retain(|entry| senders.contains(&entry.tracked.from));
+        self.entries.retain(|entry| senders.contains(&entry.intent().from));
+        self.settled.retain(|entry| senders.contains(&entry.tracked.intent().from));
         self.settled_to.retain(|sender, _| senders.contains(sender));
     }
 
@@ -395,7 +388,9 @@ impl Ledger {
         self.entries
             .iter()
             .filter_map(|entry| {
-                entry.sent().map(|envelope| InFlight { txid: envelope.txid, from: entry.from })
+                entry
+                    .sent()
+                    .map(|envelope| InFlight { txid: envelope.txid, from: entry.intent().from })
             })
             .collect()
     }
@@ -432,7 +427,7 @@ impl Ledger {
             return None;
         }
         let was_marked = entry.unmined_height.replace(height).is_some();
-        Some((entry.from, was_marked))
+        Some((entry.intent().from, was_marked))
     }
 
     pub(crate) fn outbound(
@@ -440,16 +435,16 @@ impl Ledger {
         from: Address,
         reserving: Option<B256>,
     ) -> impl Iterator<Item = (&Tracked, &Envelope)> {
-        self.entries.iter().filter(move |entry| entry.from == from).filter_map(move |entry| {
-            match entry.state {
+        self.entries.iter().filter(move |entry| entry.intent().from == from).filter_map(
+            move |entry| match entry.state {
                 State::Signed { ref envelope, .. }
                     if entry.is_sent() || reserving == Some(envelope.txid) =>
                 {
                     Some((entry, envelope))
                 }
                 State::Held { .. } | State::Signed { .. } => None,
-            }
-        })
+            },
+        )
     }
 
     pub(crate) fn restore(&mut self, Restored { entries, settled, settled_to }: Restored) {
@@ -489,7 +484,7 @@ pub(crate) struct Settled {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{address, held, payment, sent_ledger, signed, txid_of};
+    use crate::fixtures::{address, held, payload, payment, sent_ledger, signed, txid_of};
 
     fn receipt_at(landing: Landing) -> Receipt {
         Receipt { status: Some(1), ..Receipt::unstated(B256::ZERO, landing) }
@@ -625,7 +620,7 @@ mod tests {
         let owner = address(1);
         for (cap, tip) in [(2_000, 10), (1_000, 500)] {
             let fee = FeePair::new(cap, tip).expect("a pair");
-            ledger.hold(Tracked::held(payment(owner, owner), 5, fee, 0));
+            ledger.hold(Tracked::held(payload(payment(owner, owner), 5, fee), 0));
         }
 
         let floor = ledger.replacement_floor(owner, 5).expect("a floor").expect("occupied");

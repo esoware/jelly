@@ -17,7 +17,6 @@ use crate::watched;
 struct Replacing {
     from_address_id: i64,
     original: Tracked,
-    gas_limit: u64,
 }
 
 impl EvmAdapter {
@@ -35,35 +34,36 @@ impl EvmAdapter {
             return Err(EvmError::AlreadyConfirmed { txid: txid.value().to_owned() });
         }
         let from_address_id =
-            watched::address_of(&self.watch_set(), original.from).ok_or_else(not_ours)?;
-        let gas_limit = original.sent().ok_or_else(not_ours)?.gas_limit()?;
-        Ok(Replacing { from_address_id, original, gas_limit })
+            watched::address_of(&self.watch_set(), original.intent().from).ok_or_else(not_ours)?;
+        Ok(Replacing { from_address_id, original })
     }
 }
 
 impl Replacing {
     fn price(&self, fee: &FeeSelection) -> Result<Overrides, EvmError> {
-        Ok(Overrides { nonce: Some(self.original.nonce), ..Overrides::price_of(fee)? })
+        Ok(Overrides { nonce: Some(self.original.nonce()), ..Overrides::price_of(fee)? })
     }
 
     fn speed_up(self, tokens: &TokenTable, fee: &FeeSelection) -> Result<Draft, EvmError> {
         // Version 0.5.0 could send one. Rebuilt from its parts, it would pay the recipient.
-        if matches!(self.original.asset, AssetId::Token(_)) && self.original.calldata.is_some() {
+        if matches!(self.original.intent().asset, AssetId::Token(_))
+            && self.original.payload.calldata().is_some()
+        {
             return Err(EvmError::OldTokenCall);
         }
         let price = self.price(fee)?;
-        let paid = self.original.amount;
-        let is_send_max = self.original.is_send_max;
+        let paid = self.original.intent().amount;
+        let is_send_max = self.original.intent().is_send_max;
         Ok(Draft {
             from_address_id: self.from_address_id,
-            to: Ok(self.original.to),
-            asset: self.original.asset,
-            token: tokens.of_sent(self.original.asset)?,
+            to: Ok(self.original.intent().to),
+            asset: self.original.intent().asset,
+            token: tokens.of_sent(self.original.intent().asset)?,
             amount: if is_send_max { SendAmount::Max } else { SendAmount::Exact { value: paid } },
             at_most: is_send_max.then_some(paid),
-            overrides: Overrides { calldata: self.original.calldata, ..price },
+            overrides: Overrides { calldata: self.original.payload.calldata(), ..price },
             purpose: Purpose::SpeedUp,
-            original_gas_limit: Some(self.gas_limit),
+            original_gas_limit: Some(self.original.payload.tx().gas_limit),
         })
     }
 
@@ -72,14 +72,14 @@ impl Replacing {
     fn cancel(self, native: AssetId, fee: &FeeSelection) -> Result<Draft, EvmError> {
         Ok(Draft {
             from_address_id: self.from_address_id,
-            to: Ok(self.original.from),
+            to: Ok(self.original.intent().from),
             asset: native,
             token: None,
             amount: SendAmount::Exact { value: Amount::ZERO },
             at_most: None,
             overrides: self.price(fee)?,
             purpose: Purpose::Cancel,
-            original_gas_limit: Some(self.gas_limit),
+            original_gas_limit: Some(self.original.payload.tx().gas_limit),
         })
     }
 }

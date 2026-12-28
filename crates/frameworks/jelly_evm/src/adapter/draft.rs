@@ -299,13 +299,8 @@ impl EvmAdapter {
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {
         let _building = self.building.lock().await;
         let plan = self.resolve(draft).await?;
-        let unsigned = send::build(&plan, &self.tokens)?;
-        self.ledger.lock().hold(Tracked::held(
-            plan.intent(),
-            plan.nonce,
-            plan.fee,
-            self.clock.elapsed_millis(),
-        ));
+        let (unsigned, payload) = send::build(&plan, &self.tokens)?;
+        self.ledger.lock().hold(Tracked::held(payload, self.clock.elapsed_millis()));
         Ok(unsigned)
     }
 }

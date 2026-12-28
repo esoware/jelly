@@ -19,25 +19,28 @@ pub(crate) fn of_receipt(
     receipt: &Receipt,
     tip: u64,
 ) -> TxRecord {
-    let is_payment = matches!(tracked.asset, AssetId::Token(_)) && tracked.calldata.is_none();
+    let is_payment =
+        matches!(tracked.intent().asset, AssetId::Token(_)) && tracked.payload.calldata().is_none();
     let outcome = match receipt.execution() {
         // Some tokens, such as BAT, answer a transfer they refuse with `false` instead of a revert.
-        Execution::Succeeded if is_payment && !receipt.can_have_paid_tokens(tracked.from) => {
+        Execution::Succeeded
+            if is_payment && !receipt.can_have_paid_tokens(tracked.intent().from) =>
+        {
             TxOutcome::Failed
         }
         Execution::Succeeded => TxOutcome::Success,
         Execution::Reverted => TxOutcome::Failed,
         Execution::Unknown => TxOutcome::Unknown,
     };
-    let moved = if outcome == TxOutcome::Failed { Amount::ZERO } else { tracked.amount };
+    let moved = if outcome == TxOutcome::Failed { Amount::ZERO } else { tracked.intent().amount };
     let mut record = TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxId::new(tracked.intent().asset.chain(), receipt.transaction_hash.to_string()),
         sent_direction(tracked),
         moved,
     )
-    .counterparty(tracked.to.to_string())
+    .counterparty(tracked.intent().to.to_string())
     .outcome(outcome);
     if let Some(fee) = receipt.fee_wei() {
         record = record.fee(Amount::from_base_units(fee));
@@ -45,7 +48,7 @@ pub(crate) fn of_receipt(
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, None, tip);
     }
-    if matches!(tracked.asset, AssetId::Token(_)) {
+    if matches!(tracked.intent().asset, AssetId::Token(_)) {
         record = record.read_from_call();
     }
     record.build()
@@ -61,13 +64,13 @@ pub(crate) fn of_own_income(
     tip: u64,
 ) -> TxRecord {
     let mut record = TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxId::new(tracked.intent().asset.chain(), receipt.transaction_hash.to_string()),
         TxDirection::Incoming,
-        tracked.amount,
+        tracked.intent().amount,
     )
-    .counterparty(tracked.from.to_string());
+    .counterparty(tracked.intent().from.to_string());
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, unix_secs, tip);
     }
@@ -78,20 +81,24 @@ pub(crate) fn of_own_income(
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
     TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), txid.to_string()),
+        TxId::new(tracked.intent().asset.chain(), txid.to_string()),
         sent_direction(tracked),
         Amount::ZERO,
     )
-    .counterparty(tracked.to.to_string())
+    .counterparty(tracked.intent().to.to_string())
     .outcome(TxOutcome::Replaced)
     .fee(Amount::ZERO)
     .build()
 }
 
 fn sent_direction(tracked: &Tracked) -> TxDirection {
-    if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
+    if tracked.intent().to == tracked.intent().from {
+        TxDirection::SelfTransfer
+    } else {
+        TxDirection::Outgoing
+    }
 }
 
 /// The unknown outcome marks it as a placeholder, which the store drops once a transaction
@@ -487,7 +494,8 @@ mod tests {
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
-    use crate::fixtures::{POLYGON, address, held, token_table, watched};
+    use crate::fixtures::{POLYGON, address, held, pair, payload, token_table, watched};
+    use crate::payload::Intent;
     use crate::rpc::Landing;
 
     fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
@@ -581,7 +589,9 @@ mod tests {
             ..Receipt::unstated(B256::ZERO, Landing { height: 100, block_hash: None })
         };
         let native = held(address(1), 0, 1_000);
-        let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };
+        let asset = AssetId::Token(TokenId::LinkErc20.into());
+        let intent = Intent { asset, ..native.intent() };
+        let token = Tracked::held(payload(intent, 0, pair(1_000)), 0);
         assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
         assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
     }

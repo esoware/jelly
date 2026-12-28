@@ -325,16 +325,8 @@ impl ChainAdapter for EvmAdapter {
             raw: RawTx::from_bytes(envelope.raw.to_vec()),
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
-        let (intent, fee, calldata) = (payload.intent(), payload.fee()?, payload.calldata());
         let signed_unix_secs = self.clock.now_secs().ok();
-        self.ledger.lock().record_signed(Tracked::signed(
-            intent,
-            payload.tx().nonce,
-            fee,
-            calldata,
-            signed_unix_secs,
-            envelope,
-        ));
+        self.ledger.lock().record_signed(Tracked::signed(payload, signed_unix_secs, envelope));
         Ok(signed)
     }
 
@@ -372,7 +364,7 @@ impl ChainAdapter for EvmAdapter {
                 let Some(released) = released else {
                     return Err(ChainError::unresolved(refused));
                 };
-                if let Err(error) = self.store_sent_set(released.from).await {
+                if let Err(error) = self.store_sent_set(released.intent().from).await {
                     // The stored set still holds it, so a pass after a restart would send it.
                     let entries = vec![released];
                     self.ledger.lock().restore(Restored { entries, ..Restored::default() });

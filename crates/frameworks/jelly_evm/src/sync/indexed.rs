@@ -62,7 +62,7 @@ impl Indexing {
         for row in rows.iter().filter(|row| row.from == owner) {
             if let Some(nonce) = row.nonce
                 && confirmations(Some(row.block_number), tip) >= target
-                && ledger.outbound(owner, None).any(|(sent, _)| sent.nonce == nonce)
+                && ledger.outbound(owner, None).any(|(sent, _)| sent.nonce() == nonce)
             {
                 self.mined_at_nonce.insert(nonce, row.hash);
             }

@@ -154,7 +154,10 @@ fn reserved_wei(
         .ok_or(EvmError::FeeOverflow { field: "max total fee" })
 }
 
-pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmError> {
+pub(crate) fn build(
+    plan: &Plan,
+    tokens: &TokenTable,
+) -> Result<(UnsignedTx, EvmPayload), EvmError> {
     let worst_case_fee_wei = plan.worst_case_fee_wei()?;
     check_funding(plan)?;
 
@@ -163,7 +166,7 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
-    Ok(UnsignedTx { preview, payload: built.encode() })
+    Ok((UnsignedTx { preview, payload: built.encode() }, built))
 }
 
 fn check_funding(plan: &Plan) -> Result<(), EvmError> {

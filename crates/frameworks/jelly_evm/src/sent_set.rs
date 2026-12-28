@@ -1,17 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::{Address, B256, Bytes, keccak256};
-use jelly_core::{
-    Amount, AssetId, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot,
-};
+use jelly_core::{Amount, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
-use crate::fee::FeePair;
 use crate::ledger::{Ledger, Restored, Settled, State, Tracked};
+use crate::payload::{EvmPayload, Intent};
 use crate::rpc::{Landing, Receipt};
 use crate::sign::Envelope;
 use crate::watched::{Watched, address_of};
@@ -49,7 +47,7 @@ impl SentSet {
             settled: ledger
                 .settlements()
                 .iter()
-                .filter(|entry| entry.tracked.from == from)
+                .filter(|entry| entry.tracked.intent().from == from)
                 .filter_map(|entry| {
                     Some(StoredSettlement {
                         tracked: StoredSend::of(&entry.tracked, entry.tracked.sent()?),
@@ -82,7 +80,8 @@ impl SentSet {
             .settled
             .into_iter()
             .map(|entry| {
-                let txid = entry.tracked.txid;
+                let tracked = Tracked::try_from(entry.tracked)?;
+                let txid = tracked.txid().ok_or(EvmError::UnreadableState)?;
                 if entry.checkpoint == 0
                     || entry.receipt.as_ref().is_some_and(|receipt| {
                         receipt.transaction_hash != txid || receipt.landing().is_none()
@@ -90,57 +89,50 @@ impl SentSet {
                 {
                     return Err(EvmError::UnreadableState);
                 }
-                Ok(Settled {
-                    tracked: entry.tracked.try_into()?,
-                    txid,
-                    receipt: entry.receipt,
-                    checkpoint: entry.checkpoint,
-                })
+                Ok(Settled { tracked, txid, receipt: entry.receipt, checkpoint: entry.checkpoint })
             })
             .collect::<Result<_, _>>()?;
         Ok(Restored { entries, settled, settled_to })
     }
 }
 
+/// `raw` says what was signed, and only the intent needs a copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSend {
-    from: Address,
-    nonce: u64,
-    txid: B256,
-    asset: AssetId,
-    amount: Amount,
-    #[serde(default)]
-    is_send_max: bool,
-    to: Address,
-    /// Decimal strings, so the numbers a replacement must beat survive a restart exactly.
-    max_fee_per_gas: Amount,
-    max_priority_fee_per_gas: Amount,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    calldata: Option<Bytes>,
+    #[serde(flatten)]
+    intent: Intent,
+    raw: Bytes,
     signed_unix_secs: Option<i64>,
     unmined_height: Option<u64>,
-    raw: Bytes,
     landing: Option<Landing>,
+    #[serde(default)]
+    txid: Option<B256>,
+    /// Version 0.5.0 can't open the wallet's sends without this and the two fees.
+    #[serde(skip_deserializing)]
+    nonce: u64,
+    #[serde(skip_deserializing)]
+    max_fee_per_gas: Amount,
+    #[serde(skip_deserializing)]
+    max_priority_fee_per_gas: Amount,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    calldata: Option<Bytes>,
 }
 
 impl StoredSend {
     fn of(entry: &Tracked, envelope: &Envelope) -> Self {
+        let tx = entry.payload.tx();
         Self {
-            from: entry.from,
-            nonce: entry.nonce,
-            txid: envelope.txid,
-            asset: entry.asset,
-            amount: entry.amount,
-            is_send_max: entry.is_send_max,
-            to: entry.to,
-            max_fee_per_gas: Amount::from_base_units(entry.fee.max_fee_per_gas()),
-            max_priority_fee_per_gas: Amount::from_base_units(entry.fee.max_priority_fee_per_gas()),
-            calldata: entry.calldata.clone(),
+            intent: entry.intent(),
+            raw: envelope.raw.clone(),
             signed_unix_secs: entry.signed_unix_secs,
             unmined_height: entry.unmined_height,
-            raw: envelope.raw.clone(),
             landing: entry.landing,
+            txid: Some(envelope.txid),
+            nonce: tx.nonce,
+            max_fee_per_gas: Amount::from_base_units(tx.max_fee_per_gas),
+            max_priority_fee_per_gas: Amount::from_base_units(tx.max_priority_fee_per_gas),
+            calldata: entry.payload.calldata(),
         }
     }
 }
@@ -149,28 +141,18 @@ impl TryFrom<StoredSend> for Tracked {
     type Error = EvmError;
 
     fn try_from(stored: StoredSend) -> Result<Self, Self::Error> {
-        if keccak256(&stored.raw) != stored.txid {
+        let envelope = Envelope { txid: keccak256(&stored.raw), raw: stored.raw };
+        if stored.txid.is_some_and(|txid| txid != envelope.txid) {
             return Err(EvmError::UnreadableState);
         }
-        let fee = FeePair::new(
-            stored.max_fee_per_gas.base_units(),
-            stored.max_priority_fee_per_gas.base_units(),
-        )?;
+        let tx = envelope.tx().ok_or(EvmError::UnreadableState)?;
+        let payload = EvmPayload::new(tx, stored.intent);
+        payload.fee()?;
         Ok(Self {
-            from: stored.from,
-            nonce: stored.nonce,
-            asset: stored.asset,
-            amount: stored.amount,
-            is_send_max: stored.is_send_max,
-            to: stored.to,
-            fee,
-            calldata: stored.calldata,
+            payload,
             signed_unix_secs: stored.signed_unix_secs,
             unmined_height: stored.unmined_height,
-            state: State::Signed {
-                envelope: Envelope { txid: stored.txid, raw: stored.raw },
-                attempts: 1,
-            },
+            state: State::Signed { envelope, attempts: 1 },
             landing: stored.landing,
         })
     }
@@ -212,7 +194,7 @@ pub(crate) async fn reserve(
     let not_ours = || EvmError::NotOurs { txid: txid.to_string() };
     let (address_id, set) = {
         let ledger = ledger.lock();
-        let owner = ledger.entry(txid).ok_or_else(not_ours)?.from;
+        let owner = ledger.entry(txid).ok_or_else(not_ours)?.intent().from;
         let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
         (address_id, SentSet::with(&ledger, owner, Some(txid)))
     };
@@ -264,11 +246,12 @@ pub(crate) async fn load(
             .with_bytes(SentSet::decode)
             .and_then(|set| set.into_entries(owner, judged).ok())
             .filter(|found| {
-                found
-                    .entries
-                    .iter()
-                    .chain(found.settled.iter().map(|entry| &entry.tracked))
-                    .all(|tracked| tracked.asset.chain() == chain && tracked.from == owner)
+                found.entries.iter().chain(found.settled.iter().map(|entry| &entry.tracked)).all(
+                    |tracked| {
+                        let intent = tracked.intent();
+                        intent.asset.chain() == chain && intent.from == owner
+                    },
+                )
             })
             .ok_or(EvmError::UnreadableState)?;
         restored.entries.extend(found.entries);
@@ -280,34 +263,46 @@ pub(crate) async fn load(
 
 #[cfg(test)]
 mod tests {
+    use alloy::consensus::SignableTransaction as _;
+    use alloy::eips::eip2718::Encodable2718 as _;
+    use alloy::primitives::Signature;
+    use serde_json::Value;
+
     use super::*;
-    use crate::fixtures::{address, held, sent_ledger, signed, txid_of};
+    use crate::fixtures::{ETHEREUM, address, held, pair, payload, payment};
     use crate::ledger::Counts;
+    use crate::payload::{self, Shape};
+
+    /// Signed for real, because a restored send is read from its bytes.
+    fn sent(ledger: &mut Ledger, payload: EvmPayload) -> B256 {
+        let signed = payload.tx().clone().into_signed(Signature::test_signature());
+        let envelope = Envelope { txid: *signed.hash(), raw: signed.encoded_2718().into() };
+        let txid = envelope.txid;
+        ledger.record_signed(Tracked::signed(payload, Some(1_700_000_000), envelope));
+        assert!(ledger.mark_sent(txid));
+        txid
+    }
+
+    fn payment_at(nonce: u64) -> EvmPayload {
+        payload(payment(address(1), address(9)), nonce, pair(1_000))
+    }
 
     #[test]
     fn only_sent_transactions_are_stored_and_a_restore_does_not_duplicate_them() {
         let mut ledger = Ledger::new();
         let owner = address(1);
-        let txid = txid_of(2);
         ledger.hold(held(owner, 5, 1_000));
-        ledger.record_signed(signed(owner, 6, 1_000, 2));
-        ledger.mark_sent(txid);
+        let txid = sent(&mut ledger, payment_at(6));
         ledger.land(txid, Some(Landing { height: 31, block_hash: None }));
 
         let stored = SentSet::of(&ledger, owner);
         assert_eq!(stored.entries.len(), 1, "a held slot is not persisted");
         let read = SentSet::decode(&stored.encode()).expect("it decodes");
-        assert_eq!(read, stored);
-
         let mut fresh = Ledger::new();
         fresh.restore(read.clone().into_entries(owner, 0).unwrap());
         fresh.restore(read.into_entries(owner, 0).unwrap());
         assert_eq!(fresh.len(), 1, "restoring twice does not duplicate");
-        let entry = fresh.entry(txid).expect("the entry");
-        assert!(entry.is_sent());
-        assert_eq!(entry.landing.map(|landing| landing.height), Some(31));
-        assert_eq!(entry.fee.max_fee_per_gas(), 1_000);
-        assert_eq!(entry.calldata, None);
+        assert_eq!(fresh.entry(txid), ledger.entry(txid));
         assert_eq!(fresh.next_nonce(owner, Counts { pending: 6, mined: 6 }), 7);
     }
 
@@ -315,35 +310,74 @@ mod tests {
     fn a_sent_call_keeps_its_calldata_through_signing_and_a_restore() {
         let mut ledger = Ledger::new();
         let owner = address(1);
-        let txid = txid_of(5);
         let deposit = Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]);
-        ledger.hold(held(owner, 4, 1_000));
-        let mut call = signed(owner, 4, 1_000, 5);
-        call.calldata = Some(deposit.clone());
-        ledger.record_signed(call);
-        ledger.mark_sent(txid);
+        let shape = Shape::of(None, address(9), 1, Some(&deposit));
+        let tx = payload::transaction(&ETHEREUM, 4, 60_000, pair(1_000), &shape);
+        let call = EvmPayload::new(tx, payment(owner, address(9)));
+        ledger.hold(Tracked::held(call.clone(), 0));
+        let txid = sent(&mut ledger, call);
         assert_eq!(ledger.len(), 1, "the build's slot was filled in");
 
         let mut fresh = Ledger::new();
         fresh.restore(SentSet::of(&ledger, owner).into_entries(owner, 0).unwrap());
         let entry = fresh.entry(txid).expect("the entry");
-        assert_eq!(entry.calldata, Some(deposit));
+        assert_eq!(entry.payload.calldata(), Some(deposit));
+    }
+
+    fn restored(stored: &Value) -> Result<Restored, EvmError> {
+        let bytes = serde_json::to_vec(stored).expect("it encodes");
+        SentSet::decode(&bytes).expect("it decodes").into_entries(address(1), 0)
     }
 
     #[test]
     fn stored_bytes_that_do_not_hash_to_their_txid_are_refused() {
-        let ledger = sent_ledger(6);
+        let mut ledger = Ledger::new();
+        sent(&mut ledger, payment_at(6));
         let mut stored = serde_json::to_value(SentSet::of(&ledger, address(1))).unwrap();
+        let mut other = Ledger::new();
+        sent(&mut other, payment_at(7));
+        let other = serde_json::to_value(SentSet::of(&other, address(1))).unwrap();
+        restored(&stored).unwrap();
+        stored["entries"][0]["raw"] = other["entries"][0]["raw"].clone();
+        assert!(matches!(restored(&stored), Err(EvmError::UnreadableState)));
+        stored["entries"][0]["txid"] = Value::Null;
+        restored(&stored).unwrap();
         stored["entries"][0]["raw"] = serde_json::json!("0x0207");
-        let set = SentSet::decode(&serde_json::to_vec(&stored).unwrap()).expect("it decodes");
-        assert!(matches!(set.into_entries(address(1), 0), Err(EvmError::UnreadableState)));
+        assert!(matches!(restored(&stored), Err(EvmError::UnreadableState)), "no transaction");
+    }
+
+    #[test]
+    fn a_stored_send_is_what_its_bytes_say() {
+        let owner = address(1);
+        let mut ledger = Ledger::new();
+        let txid = sent(&mut ledger, payment_at(6));
+        let stored = serde_json::to_value(SentSet::of(&ledger, owner)).unwrap();
+        assert_eq!(stored["entries"][0]["maxFeePerGas"], "1000", "version 0.5.0 reads it");
+        assert_eq!(stored["entries"][0]["nonce"], 6);
+
+        let mut wrong = stored.clone();
+        wrong["entries"][0]["maxFeePerGas"] = serde_json::json!("100");
+        wrong["entries"][0]["nonce"] = serde_json::json!(9);
+        let mut bare = stored;
+        let row = bare["entries"][0].as_object_mut().expect("a row");
+        for copy in ["txid", "nonce", "maxFeePerGas", "maxPriorityFeePerGas"] {
+            row.remove(copy).expect(copy);
+        }
+        for stored in [wrong, bare] {
+            let mut fresh = Ledger::new();
+            fresh.restore(restored(&stored).unwrap());
+            assert_eq!(fresh.entry(txid), ledger.entry(txid));
+            let floor = fresh.replacement_floor(owner, 6).unwrap().expect("a send to replace");
+            assert_eq!(floor.max_fee_per_gas(), 1_100, "a tenth above what was signed");
+        }
     }
 
     #[test]
     fn a_settled_nonce_is_restored_only_as_far_as_the_chain_still_counts() {
         let owner = address(1);
-        let mut ledger = sent_ledger(6);
-        ledger.retire(txid_of(6), None, 0);
+        let mut ledger = Ledger::new();
+        let txid = sent(&mut ledger, payment_at(5));
+        ledger.retire(txid, None, 0);
         ledger.acknowledge(owner, 1, Some(6), |_| true);
         let stored = SentSet::of(&ledger, owner).encode();
         for (judged, next) in [(6, 6), (9, 6), (5, 5), (0, 5)] {

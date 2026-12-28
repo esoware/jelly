@@ -6,7 +6,6 @@ use jelly_keypair::Secp256k1Key;
 
 use crate::error::EvmError;
 use crate::payload::EvmPayload;
-use crate::units;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Envelope {
@@ -15,23 +14,14 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
-    fn tx(&self) -> Result<TxEip1559, EvmError> {
-        match TxEnvelope::decode_2718_exact(&self.raw) {
-            Ok(TxEnvelope::Eip1559(signed)) => Ok(signed.strip_signature()),
-            _ => Err(EvmError::UnreadableState),
+    pub(crate) fn tx(&self) -> Option<TxEip1559> {
+        match TxEnvelope::decode_2718_exact(&self.raw).ok()? {
+            TxEnvelope::Eip1559(signed) => Some(signed.strip_signature()),
+            TxEnvelope::Legacy(_)
+            | TxEnvelope::Eip2930(_)
+            | TxEnvelope::Eip4844(_)
+            | TxEnvelope::Eip7702(_) => None,
         }
-    }
-
-    pub(crate) fn gas_limit(&self) -> Result<u64, EvmError> {
-        Ok(self.tx()?.gas_limit)
-    }
-
-    /// What the network sets aside until it is mined.
-    pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
-        let tx = self.tx()?;
-        units::cost("max fee", tx.max_fee_per_gas, tx.gas_limit)?
-            .checked_add(units::to_u128("value", tx.value)?)
-            .ok_or(EvmError::FeeOverflow { field: "total cost" })
     }
 }
 

@@ -9,6 +9,7 @@ use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::params::EvmParams;
 use crate::token::TokenMeta;
+use crate::units;
 
 /// Every consensus field lives in one [`TxEip1559`], so the preview, the signature
 /// hash, and the broadcast bytes can't disagree.
@@ -29,6 +30,7 @@ pub(crate) struct Intent {
     pub(crate) to: Address,
     pub(crate) amount: Amount,
     /// The coin was sent whole, so a dearer replacement pays its fee out of the amount.
+    #[serde(default)]
     pub(crate) is_send_max: bool,
 }
 
@@ -51,6 +53,13 @@ impl EvmPayload {
 
     pub(crate) const fn fee(&self) -> Result<FeePair, EvmError> {
         FeePair::new(self.tx.max_fee_per_gas, self.tx.max_priority_fee_per_gas)
+    }
+
+    /// What the network sets aside until it is mined.
+    pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
+        units::cost("max fee", self.tx.max_fee_per_gas, self.tx.gas_limit)?
+            .checked_add(units::to_u128("value", self.tx.value)?)
+            .ok_or(EvmError::FeeOverflow { field: "total cost" })
     }
 
     pub(crate) fn calldata(&self) -> Option<Bytes> {
