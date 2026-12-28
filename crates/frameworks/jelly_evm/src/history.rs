@@ -94,6 +94,8 @@ pub struct NativeRow {
     pub gas_price: Option<u128>,
     #[serde(rename = "isError", default, deserialize_with = "text::flag")]
     pub is_failed: bool,
+    #[serde(default, deserialize_with = "text::optional_decimal")]
+    pub nonce: Option<u64>,
 }
 
 impl HistoryRow for NativeRow {

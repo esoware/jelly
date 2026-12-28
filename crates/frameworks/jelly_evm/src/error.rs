@@ -1,14 +1,28 @@
+use std::time::Duration;
+
 use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
     KeyKind, Rejection,
 };
-use jelly_net::{NetError, Outcome, json_rpc_outcome};
+use jelly_net::{NetError, Outcome};
 
-use crate::broadcast::BroadcastRefusal;
+use crate::broadcast;
 use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
+use crate::units;
+
+const HISTORY_OUTAGE: Duration = Duration::from_hours(1);
+
+/// What a failed read says of a history service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryFailure {
+    Passing,
+    /// It won't serve this network for that long.
+    Outage(Duration),
+    OneAddress,
+}
 
 /// No variant carries key material, a URL or a query string, so `Debug` output is
 /// safe to log.
@@ -49,12 +63,29 @@ pub enum EvmError {
     /// The codec's refusal never quotes its input.
     #[error("Enter a valid EVM address. {0}")]
     InvalidAddress(AddressError),
+    #[error(
+        "This address is the token's own contract, and tokens sent to it would be lost. Paste the recipient's address instead."
+    )]
+    OwnContract,
+    #[error(
+        "Custom data cannot go with a token. To call a contract, choose {} and enter the contract as the recipient.",
+        chain.coin().symbol()
+    )]
+    DataWithToken { chain: ChainId },
+    #[error(
+        "This contract call was sent by an older version of Jelly, which cannot be sped up. You can still cancel it."
+    )]
+    OldTokenCall,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
     NotOurs { txid: String },
     #[error("Transaction {txid} is already confirmed and cannot be replaced.")]
     AlreadyConfirmed { txid: String },
+    #[error(
+        "Nonce {nonce} has already been used, so this transaction can no longer be replaced. Activity will show what became of it."
+    )]
+    NonceUsed { nonce: u64 },
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
@@ -69,15 +100,24 @@ pub enum EvmError {
     #[error("The gas limit of {gas_limit} exceeds the network maximum of {cap_gas}.")]
     GasAboveCap { gas_limit: u64, cap_gas: u64 },
     #[error(
-        "The priority fee of {tip_wei_per_gas} wei per gas exceeds the maximum fee of {cap_wei_per_gas} wei per gas."
+        "The priority fee of {} per gas exceeds the maximum fee of {} per gas.",
+        units::gwei(*tip_wei_per_gas),
+        units::gwei(*cap_wei_per_gas)
     )]
     TipAboveCap { tip_wei_per_gas: u128, cap_wei_per_gas: u128 },
     #[error("The value for {field} is too large to calculate the fee.")]
     FeeOverflow { field: &'static str },
     #[error(
-        "To replace nonce {nonce}, set at least {min_max_fee_per_gas} wei per gas for the maximum fee and {min_priority_fee_per_gas} wei per gas for the priority fee."
+        "To replace nonce {nonce}, set a max fee of at least {} and a priority fee of at least {}.",
+        units::gwei(*min_max_fee_per_gas),
+        units::gwei(*min_priority_fee_per_gas)
     )]
     ReplacementUnderpriced { nonce: u64, min_max_fee_per_gas: u128, min_priority_fee_per_gas: u128 },
+    #[error(
+        "To replace nonce {nonce}, set a gas price of at least {}.",
+        units::gwei(*min_gas_price_wei)
+    )]
+    GasPriceUnderpriced { nonce: u64, min_gas_price_wei: u128 },
     #[error(
         "The network expects this transaction to fail, so Jelly will not send it. Check the recipient, the amount, and any custom data."
     )]
@@ -151,16 +191,15 @@ impl EvmError {
     }
 
     fn from_rpc(method: Method, endpoint: EndpointLabel, code: i64, message: String) -> Self {
-        if method == Method::SendRawTransaction {
-            let rejection = BroadcastRefusal::classify(&message);
-            if rejection != BroadcastRefusal::Unclassified {
-                return Self::Rejected(rejection.into_rejection(&message));
-            }
+        if method == Method::SendRawTransaction
+            && let Some((kind, retry)) = broadcast::classify(&message)
+        {
+            return Self::Rejected(Rejection::new(kind, retry, message.trim()));
         }
         if method == Method::GetLogs && is_range_complaint(&message) {
             return Self::LogWindowTooWide { endpoint };
         }
-        if is_revert(&message) {
+        if is_revert(code, &message) {
             return Self::Reverted { endpoint, method, message };
         }
         Self::Rpc { endpoint, method, code, message }
@@ -170,16 +209,22 @@ impl EvmError {
         matches!(*self, Self::LogWindowTooWide { .. })
     }
 
-    pub(crate) const fn is_transient(&self) -> bool {
+    pub(crate) const fn history_failure(&self) -> HistoryFailure {
         match *self {
-            Self::Net(NetError::Status { status, .. }) => status >= 500,
-            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => true,
-            Self::HistoryRefused(
-                HistoryRefusal::InvalidKey
-                | HistoryRefusal::ChainNotCovered
-                | HistoryRefusal::BadQuery
-                | HistoryRefusal::Unclassified,
-            )
+            // A bot filter answers a proxy or Tor address with HTTP 403.
+            Self::Net(NetError::Status { status, .. }) if status < 500 => {
+                HistoryFailure::Outage(HISTORY_OUTAGE)
+            }
+            Self::HistoryRefused(HistoryRefusal::QuotaSpent | HistoryRefusal::Unclassified) => {
+                HistoryFailure::Outage(HISTORY_OUTAGE)
+            }
+            Self::HistoryRefused(HistoryRefusal::InvalidKey | HistoryRefusal::ChainNotCovered) => {
+                HistoryFailure::Outage(Duration::MAX)
+            }
+            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => {
+                HistoryFailure::Passing
+            }
+            Self::HistoryRefused(HistoryRefusal::BadQuery)
             | Self::Rejected(_)
             | Self::Rpc { .. }
             | Self::Reverted { .. }
@@ -195,9 +240,13 @@ impl EvmError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::InvalidAddress(_)
+            | Self::OwnContract
+            | Self::DataWithToken { .. }
+            | Self::OldTokenCall
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
+            | Self::NonceUsed { .. }
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::NotHex { .. }
@@ -207,6 +256,7 @@ impl EvmError {
             | Self::TipAboveCap { .. }
             | Self::FeeOverflow { .. }
             | Self::ReplacementUnderpriced { .. }
+            | Self::GasPriceUnderpriced { .. }
             | Self::WouldFail
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
@@ -215,7 +265,7 @@ impl EvmError {
             | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
-            | Self::UnencodableRecovery { .. } => false,
+            | Self::UnencodableRecovery { .. } => HistoryFailure::OneAddress,
         }
     }
 }
@@ -250,9 +300,13 @@ impl From<EvmError> for ChainError {
 
             error @ (EvmError::NotWatched { .. }
             | EvmError::NotOneSource
+            | EvmError::OwnContract
+            | EvmError::DataWithToken { .. }
+            | EvmError::OldTokenCall
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }
+            | EvmError::NonceUsed { .. }
             | EvmError::NotAnInteger { .. }
             | EvmError::NotHex { .. }
             | EvmError::IntegerTooWide { .. }
@@ -260,6 +314,7 @@ impl From<EvmError> for ChainError {
             | EvmError::TipAboveCap { .. }
             | EvmError::FeeOverflow { .. }
             | EvmError::ReplacementUnderpriced { .. }
+            | EvmError::GasPriceUnderpriced { .. }
             | EvmError::WouldFail) => Self::invalid_input(error),
 
             error @ (EvmError::WrongKeyKind { .. }
@@ -275,13 +330,21 @@ impl From<EvmError> for ChainError {
 }
 
 /// For idempotent reads.
+///
+/// Every node runs a call the same way, so a revert is final. The requests themselves are known to
+/// be valid, so a refusal of one describes the host, which stays up for what it does serve.
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { code, ref message, .. } => {
-            if code == GETH_REVERT_CODE || is_revert(message) {
+            if is_revert(code, message) {
                 Outcome::Fail
+            } else if matches!(
+                code,
+                INVALID_REQUEST_CODE | METHOD_NOT_FOUND_CODE | INVALID_PARAMS_CODE
+            ) {
+                Outcome::Skip
             } else {
-                json_rpc_outcome(code)
+                Outcome::Rotate
             }
         }
         NetError::Endpoint { .. }
@@ -300,32 +363,58 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// A window complaint or an oversized answer fails at once so the window shrinks, instead of
-/// costing a request per endpoint. OP Labs and `QuickNode` complain with HTTP 413.
-///
-/// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
-/// that follow. Hosts also word limits of their own as invalid params.
+/// `PublicNode` refuses every receipt with HTTP 403 and serves the balance reads that follow. Any
+/// other read refused that way counts against the host, or one whose key was revoked would stay
+/// first.
+pub(crate) fn classify_receipts(error: &NetError) -> Outcome {
+    if matches!(*error, NetError::Status { status: 403, .. }) {
+        return Outcome::Skip;
+    }
+    classify(error)
+}
+
+/// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
+/// stays up for the balance reads that follow.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
-    match *error {
-        NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
-        NetError::Rpc { ref message, .. } if is_log_refusal(message) => Outcome::Skip,
-        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => Outcome::Fail,
-        NetError::Rpc { code: INVALID_PARAMS_CODE, .. } | NetError::Status { status: 403, .. } => {
-            Outcome::Skip
-        }
+    let is_log_refusal = match error {
+        NetError::Rpc { message, .. } => is_log_refusal(message),
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
+        | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
-        | NetError::Rpc { .. }
         | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Config { .. } => classify(error),
+        | NetError::Config { .. } => false,
+    };
+    if is_log_refusal || is_window_complaint(error) {
+        return Outcome::Skip;
+    }
+    classify_receipts(error)
+}
+
+/// OP Labs and `QuickNode` complain with HTTP 413.
+pub(crate) fn is_window_complaint(error: &NetError) -> bool {
+    match error {
+        NetError::Rpc { message, .. } => is_range_complaint(message),
+        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => true,
+        NetError::Endpoint { .. }
+        | NetError::Timeout { .. }
+        | NetError::Protocol { .. }
+        | NetError::Status { .. }
+        | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
+        | NetError::WrongNetwork { .. }
+        | NetError::NoEndpoints { .. }
+        | NetError::NoneReady { .. }
+        | NetError::AllFailed { .. }
+        | NetError::InvalidUrl { .. }
+        | NetError::Config { .. } => false,
     }
 }
 
@@ -334,7 +423,7 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
 pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } => {
-            if BroadcastRefusal::classify(message) == BroadcastRefusal::Unclassified {
+            if broadcast::classify(message).is_none() {
                 Outcome::Rotate
             } else {
                 Outcome::Accept
@@ -354,6 +443,19 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
         | NetError::InvalidUrl { .. }
         | NetError::Config { .. } => Outcome::Rotate,
     }
+}
+
+/// For a host over its rate limit that says so in a JSON-RPC error. It never passed the bytes on,
+/// so another host may take them.
+///
+/// `jelly_net` can't do this for every chain, because Solana's nodes answer `-32005` when behind.
+pub(crate) fn unsent_when_limited(error: NetError) -> NetError {
+    if let NetError::Rpc { endpoint, code: LIMIT_CODE | POCKET_LIMIT_CODE, message } = &error
+        && broadcast::classify(message).is_none()
+    {
+        return NetError::rate_limited(endpoint);
+    }
+    error
 }
 
 /// No provider gives this a code. A bare `limit exceeded` doesn't count, because the
@@ -380,7 +482,14 @@ fn is_range_complaint(message: &str) -> bool {
 /// below the history it keeps.
 fn is_log_refusal(message: &str) -> bool {
     let text = message.trim().to_ascii_lowercase();
-    text == "limit exceeded" || text.contains("header not found") || is_behind_head(&text)
+    text == "limit exceeded" || is_unknown_block(&text) || is_behind_head(&text)
+}
+
+/// In geth's, reth's and Erigon's, and Nitro's words.
+pub(crate) fn is_unknown_block(lowercase: &str) -> bool {
+    ["header not found", "block not found", "unsupported block number"]
+        .iter()
+        .any(|needle| lowercase.contains(needle))
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
@@ -390,7 +499,7 @@ fn is_behind_head(lowercase: &str) -> bool {
 }
 
 /// Contracts older than `REVERT` fail on `INVALID` or a bad jump, in geth's or reth's wording.
-fn is_revert(message: &str) -> bool {
+fn is_revert(code: i64, message: &str) -> bool {
     const NEEDLES: [&str; 6] = [
         "execution reverted",
         "gas required exceeds allowance",
@@ -400,12 +509,19 @@ fn is_revert(message: &str) -> bool {
         "evm error: invalidjump",
     ];
     let text = message.to_ascii_lowercase();
-    NEEDLES.iter().any(|needle| text.contains(needle))
+    code == GETH_REVERT_CODE || NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
 
+const INVALID_REQUEST_CODE: i64 = -32_600;
+const METHOD_NOT_FOUND_CODE: i64 = -32_601;
 const INVALID_PARAMS_CODE: i64 = -32_602;
+
+/// EIP-1474's `limit exceeded`.
+const LIMIT_CODE: i64 = -32_005;
+
+const POCKET_LIMIT_CODE: i64 = -32_097;
 
 #[cfg(test)]
 mod tests {
@@ -453,6 +569,14 @@ mod tests {
     }
 
     #[test]
+    fn bug_a_revert_is_known_by_its_code_whatever_its_text() {
+        let own_words = rpc(3, "VM Exception while processing transaction");
+        assert_eq!(classify(&own_words), Outcome::Fail);
+        let error = EvmError::from_net(Method::EstimateGas, own_words);
+        assert!(matches!(error, EvmError::Reverted { .. }), "{error:?}");
+    }
+
+    #[test]
     fn an_unclassified_send_refusal_keeps_its_code_and_rotates() {
         let error =
             EvmError::from_net(Method::SendRawTransaction, rpc(-32099, "brand new wording"));
@@ -462,11 +586,12 @@ mod tests {
     }
 
     #[test]
-    fn the_standard_codes_and_a_revert_stop_a_read_and_anything_else_rotates() {
-        for code in [-32700, -32600, -32601, -32602, 3] {
-            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
+    fn a_revert_stops_a_read_a_refused_request_skips_the_host_and_anything_else_rotates() {
+        assert_eq!(classify(&rpc(3, "whatever")), Outcome::Fail);
+        for code in [-32600, -32601, -32602] {
+            assert_eq!(classify(&rpc(code, "whatever")), Outcome::Skip, "{code}");
         }
-        for code in [-32000, -32005, -32010, -32603, 0] {
+        for code in [-32700, -32000, -32005, -32010, -32603, 0] {
             assert_eq!(classify(&rpc(code, "internal error")), Outcome::Rotate, "{code}");
         }
         assert_eq!(classify(&rpc(-32000, "execution reverted")), Outcome::Fail);
@@ -474,16 +599,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_log_classifier_stops_the_walk_on_a_window_complaint() {
+    fn only_the_log_classifier_skips_a_host_for_a_window_complaint() {
         let error = rpc(-32005, "query returned more than 10000 results");
         assert_eq!(classify(&error), Outcome::Rotate);
-        assert_eq!(classify_logs(&error), Outcome::Fail);
+        assert_eq!(classify_logs(&error), Outcome::Skip);
+        assert!(is_window_complaint(&error));
     }
 
     #[test]
     fn an_answer_past_the_size_cap_narrows_a_log_window_and_rotates_any_other_read() {
         let oversized = || NetError::TooLarge { endpoint: endpoint(), max_bytes: 1024 };
-        assert_eq!(classify_logs(&oversized()), Outcome::Fail);
+        assert_eq!(classify_logs(&oversized()), Outcome::Skip);
+        assert!(is_window_complaint(&oversized()));
         assert!(EvmError::from_net(Method::GetLogs, oversized()).is_window_too_wide());
 
         assert_eq!(classify(&oversized()), Outcome::Rotate);
@@ -516,6 +643,7 @@ mod tests {
     fn a_host_without_the_history_a_log_query_needs_is_skipped() {
         let archive = NetError::Status { endpoint: endpoint(), status: 403 };
         assert_eq!(classify_logs(&archive), Outcome::Skip);
+        assert_eq!(classify_receipts(&archive), Outcome::Skip);
         assert_eq!(classify(&archive), Outcome::Rotate);
         assert_eq!(classify_logs(&rpc(-32000, "header not found")), Outcome::Skip);
         assert_eq!(classify_logs(&rpc(-32000, "rate limit exceeded")), Outcome::Rotate);
@@ -539,9 +667,9 @@ mod tests {
 
     #[test]
     fn a_revert_is_read_from_its_wording() {
-        assert!(is_revert("execution reverted: ERC20: insufficient allowance"));
-        assert!(is_revert("gas required exceeds allowance (30000000)"));
-        assert!(!is_revert("nonce too low"));
+        assert!(is_revert(-32_000, "execution reverted: ERC20: insufficient allowance"));
+        assert!(is_revert(-32_000, "gas required exceeds allowance (30000000)"));
+        assert!(!is_revert(-32_000, "nonce too low"));
     }
 
     #[test]
@@ -551,7 +679,8 @@ mod tests {
             EvmError::from_net(Method::GetLogs, refusal()).is_window_too_wide(),
             "the log walk halves its window only for this error"
         );
-        assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
+        assert_eq!(classify_logs(&refusal()), Outcome::Skip, "another host may serve it");
+        assert!(is_window_complaint(&refusal()));
     }
 
     /// How 48 Club's and Tenderly's public nodes word their own limits.

@@ -19,7 +19,8 @@ pub async fn build(
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let chain = params.chain;
     let pool = network.primary_pool(spec, rpc_connector(network, params))?;
-    let node = PooledNode::new(params, pool).map_err(ChainError::from)?;
+    let node =
+        PooledNode::new(params, pool, Arc::clone(network.clock())).map_err(ChainError::from)?;
 
     let mut builder = EvmAdapter::builder(
         params,
