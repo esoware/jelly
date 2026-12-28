@@ -36,10 +36,13 @@ impl Fetch for Network {
         };
         let request = request.with_headers(HEADERS).with_max_bytes(MAX_ANSWER_BYTES);
         let label = EndpointLabel::new("https", host, None);
-        self.http().send_to(&label, &format!("https://{host}{path}"), request).await?.into_body()
+        self.token_search_http()
+            .send_to(&label, &format!("https://{host}{path}"), request)
+            .await?
+            .into_body()
     }
 
     async fn image(&self, link: &PublicLink) -> Result<Vec<u8>, NetError> {
-        self.http().fetch(link, TIMEOUT, MAX_IMAGE_BYTES).await
+        self.token_search_http().fetch(link, TIMEOUT, MAX_IMAGE_BYTES).await
     }
 }

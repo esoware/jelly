@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use jelly_core::{ChainId, EndpointLabel, FailureKind, PinStore, SpkiPin};
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
+use rustls::client::{Resumption, VerifierBuilderError, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::{
@@ -50,10 +50,12 @@ fn ca_verifier() -> Result<Arc<WebPkiServerVerifier>, NetError> {
 pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError> {
     static CELL: OnceLock<Result<Arc<ClientConfig>, rustls::Error>> = OnceLock::new();
     CELL.get_or_init(|| {
-        let config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(Arc::clone(roots()))
             .with_no_client_auth();
+        // A session ticket would tell a server that a client behind Tor is one it met before.
+        config.resumption = Resumption::disabled();
         Ok(Arc::new(config))
     })
     .clone()

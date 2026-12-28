@@ -103,6 +103,7 @@ async fn build(
     network: &Network,
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
+    let network = &network.for_chain(chain)?;
     match chain {
         ChainId::Bitcoin => jelly_bitcoin::build(network, request).await,
         ChainId::Litecoin => jelly_litecoin::build(network, request).await,

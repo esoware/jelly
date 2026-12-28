@@ -261,6 +261,22 @@ async fn a_build_with_its_own_proxy_leaves_process_egress_alone() {
 }
 
 #[tokio::test]
+async fn an_onion_endpoint_is_left_out_while_the_route_is_direct() {
+    let harness = Harness::new();
+    let mut rows = harness.disabled_defaults(&[ChainId::Bitcoin], |_| true);
+    rows.push((ChainId::Bitcoin, EndpointOverride::new("tcp://example.onion:50001")));
+    harness.network.registry().load_overrides(rows);
+
+    let set = harness.build(&[ChainId::Bitcoin]).await;
+    assert_eq!(skipped(&set), vec![(ChainId::Bitcoin, SkipReason::NoEndpoints)]);
+    let request = BuildRequest {
+        proxy: Some(ProxySetting::Tor { url: "127.0.0.1:9050".to_owned() }),
+        ..harness.request(&[ChainId::Bitcoin])
+    };
+    assert_eq!(harness.factory.build(&request).await.built(), vec![ChainId::Bitcoin]);
+}
+
+#[tokio::test]
 async fn an_egress_route_the_client_refuses_costs_every_chain() {
     let harness = Harness::new();
     let request = BuildRequest {

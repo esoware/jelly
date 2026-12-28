@@ -219,8 +219,15 @@ impl Services {
         &self,
         chain: ChainId,
         url: &str,
-        plaintext: PlaintextPolicy,
+        should_allow_insecure: bool,
     ) -> Result<(), IpcError> {
+        let plaintext = if should_allow_insecure {
+            PlaintextPolicy::Allowed
+        } else if self.network.is_tor() {
+            PlaintextPolicy::LoopbackOrHiddenService
+        } else {
+            PlaintextPolicy::LoopbackOnly
+        };
         let endpoint =
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
@@ -391,11 +398,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_onion_host_needs_no_permission_for_plaintext_only_behind_tor() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "tcp://example.onion:50001";
+        let refused = services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap_err();
+        assert_eq!(refused.message, UrlRejection::PlaintextNotAllowed.message());
+
+        let tor = ProxySetting::Tor { url: "127.0.0.1:9050".to_owned() };
+        services.set_proxy(Some(tor)).await.unwrap();
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        services.add_endpoint(ChainId::Bitcoin, "tcp://10.0.0.1:50001", false).await.unwrap_err();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn bug_a_deleted_endpoint_leaves_no_health_record_in_the_database() {
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
         let url = "https://rpc.example.test/v2?api_key=PRIVATEKEY";
-        services.add_endpoint(ChainId::Ethereum, url, PlaintextPolicy::LoopbackOnly).await.unwrap();
+        services.add_endpoint(ChainId::Ethereum, url, false).await.unwrap();
         let endpoint = services.find_listed(ChainId::Ethereum, url).unwrap();
         services.network.health().record_success(&endpoint, Duration::from_millis(120));
         let saved_by_an_earlier_run = services.network.health().touched();

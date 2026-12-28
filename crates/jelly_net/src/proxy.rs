@@ -1,12 +1,12 @@
 use std::io;
 use std::net::Ipv6Addr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use hyper_util::client::proxy::matcher::Matcher;
-use jelly_core::{EndpointLabel, FailureKind, ProxySetting, wire_enum};
+use jelly_core::{ChainId, EndpointLabel, FailureKind, ProxySetting, random_bytes, wire_enum};
 use reqwest::ClientBuilder;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::credentials::Credentials;
 use crate::dialer::Socket;
-use crate::endpoint::{Endpoint, dns_host, is_loopback};
+use crate::endpoint::{Endpoint, dns_host, is_hidden_service, is_loopback};
 use crate::error::NetError;
 use crate::tls;
 
@@ -38,6 +38,32 @@ const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
 /// The Connection Attempt Delay of RFC 8305, section 5.
 const NEXT_ADDRESS_DELAY: Duration = Duration::from_millis(250);
+
+/// What a connection is for. Behind Tor, each has a circuit of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Chain(ChainId),
+    Prices,
+    TokenSearch,
+}
+
+impl Purpose {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chain(chain) => chain.as_str(),
+            Self::Prices => "prices",
+            Self::TokenSearch => "token_search",
+        }
+    }
+
+    /// Tor takes any credentials and keeps streams with different ones apart.
+    fn credentials(self) -> Credentials {
+        static SESSION: OnceLock<String> = OnceLock::new();
+        let password = SESSION
+            .get_or_init(|| random_bytes::<16>().map_or_default(|bytes| hex::encode(*bytes)));
+        Credentials { username: self.as_str().to_owned(), password: password.clone() }
+    }
+}
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -89,11 +115,14 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    pub(crate) fn of(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
+    pub(crate) fn of(
+        proxy: Option<&ProxySetting>,
+        purpose: Option<Purpose>,
+    ) -> Result<Self, NetError> {
         let Some(proxy) = proxy else {
             return Ok(Self::Direct);
         };
-        Ok(match named_url(proxy)? {
+        Ok(match named_url(proxy, purpose)? {
             Some(url) => Self::Named(url),
             None => Self::System(Arc::new(system_matcher())),
         })
@@ -128,6 +157,24 @@ impl Route {
         }
     }
 
+    /// RFC 7686, section 2: a name only Tor resolves stays out of DNS.
+    pub(crate) fn refuse_lookup(
+        &self,
+        label: &EndpointLabel,
+        target: &Url,
+    ) -> Result<(), NetError> {
+        if is_hidden_service(target.host_str().unwrap_or_default()) && self.is_direct(target) {
+            let refused = io::Error::other("this host is reached only through a proxy");
+            return Err(NetError::endpoint(label, FailureKind::Connect, refused));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_reach(&self, endpoint: &Endpoint) -> bool {
+        socket_target(endpoint)
+            .is_ok_and(|target| self.refuse_lookup(endpoint.label(), &target).is_ok())
+    }
+
     pub(crate) fn connect_timeout(&self) -> Duration {
         let is_direct = SystemRoute { tls: RouteKind::Direct, plaintext: RouteKind::Direct }
             == SystemRoute::of(self);
@@ -140,7 +187,9 @@ impl Route {
 
     /// Asks about TLS as `https` and about plaintext as `http`.
     pub(crate) fn socket_hop(&self, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
-        self.proxy_for(&socket_target(endpoint)?)?.map(|proxy| socket_route(&proxy)).transpose()
+        let target = socket_target(endpoint)?;
+        self.refuse_lookup(endpoint.label(), &target)?;
+        self.proxy_for(&target)?.map(|proxy| socket_route(&proxy)).transpose()
     }
 }
 
@@ -191,17 +240,20 @@ fn system_proxy(matcher: &Matcher, target: &Url) -> Result<Option<Url>, NetError
 ///
 /// reqwest skips a proxy whose scheme it can't speak and connects directly, so an HTTP
 /// address must be `http` or `https`.
-fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
+fn named_url(proxy: &ProxySetting, purpose: Option<Purpose>) -> Result<Option<Url>, NetError> {
     let unusable = |source| NetError::config(UNUSABLE, source);
     let parsed = match proxy {
         ProxySetting::System => return Ok(None),
-        ProxySetting::Socks5h { url } => {
+        ProxySetting::Tor { url } | ProxySetting::Socks5h { url } => {
             let trimmed = url.trim();
             let unschemed = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
             let mut parsed = Url::parse(&format!("socks5h://{unschemed}")).map_err(unusable)?;
             let host =
                 dns_host(parsed.host_str().unwrap_or_default()).map_err(unusable)?.into_owned();
             parsed.set_host(Some(&host)).map_err(unusable)?;
+            if let (ProxySetting::Tor { .. }, Some(purpose)) = (proxy, purpose) {
+                purpose.credentials().write_to(&mut parsed);
+            }
             parsed
         }
         ProxySetting::Http { url } => {
@@ -504,7 +556,7 @@ async fn read_exact(
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Transport};
+    use jelly_core::Transport;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
@@ -537,7 +589,7 @@ mod tests {
         proxy: &ProxySetting,
         endpoint: &Endpoint,
     ) -> Result<Option<ProxyRoute>, NetError> {
-        Route::of(Some(proxy))?.socket_hop(endpoint)
+        Route::of(Some(proxy), None)?.socket_hop(endpoint)
     }
 
     fn system(all_proxy: &str) -> Result<Option<ProxyRoute>, NetError> {
@@ -608,7 +660,7 @@ mod tests {
             (Route::Direct, 5),
             (system(Matcher::builder().build()), 5),
             (system(Matcher::builder().https("http://proxy.example:3128").build()), 10),
-            (Route::of(Some(&socks)).expect("a route"), 10),
+            (Route::of(Some(&socks), None).expect("a route"), 10),
         ] {
             assert_eq!(route.connect_timeout(), Duration::from_secs(seconds));
         }
@@ -748,7 +800,7 @@ mod tests {
                 ProxySetting::Socks5h { url: format!("socks5h://{host}:9050") },
                 ProxySetting::Http { url: format!("http://{host}:8080") },
             ] {
-                assert!(Route::of(Some(&named)).is_err(), "{named:?}");
+                assert!(Route::of(Some(&named), None).is_err(), "{named:?}");
                 proxy_route(&named, &tls_endpoint()).expect_err(host);
             }
         }
@@ -799,7 +851,7 @@ mod tests {
         for url in ["htpp://proxy.example", "socks5://proxy.example:1080", "ftp://proxy.example"] {
             let named = ProxySetting::Http { url: url.to_owned() };
             proxy_route(&named, &tls_endpoint()).expect_err(url);
-            assert!(Route::of(Some(&named)).is_err(), "{url}");
+            assert!(Route::of(Some(&named), None).is_err(), "{url}");
         }
     }
 }

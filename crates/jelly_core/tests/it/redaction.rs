@@ -120,6 +120,7 @@ fn an_at_sign_in_the_query_is_not_read_as_userinfo() {
 fn a_proxy_prints_its_host_and_never_its_credentials() {
     for proxy in [
         ProxySetting::Socks5h { url: format!("socks5h://user:{MARKER}@proxy.test:1080") },
+        ProxySetting::Tor { url: format!("socks5h://user:{MARKER}@proxy.test:9050") },
         ProxySetting::Http { url: format!("http://user:{MARKER}@proxy.test:8080") },
     ] {
         let debug = format!("{proxy:?}");

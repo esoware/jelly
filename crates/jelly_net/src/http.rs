@@ -18,7 +18,7 @@ use crate::error::NetError;
 use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
 };
-use crate::proxy::{DIRECT_CONNECT_TIMEOUT, Route};
+use crate::proxy::{DIRECT_CONNECT_TIMEOUT, Purpose, Route};
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
@@ -47,7 +47,10 @@ impl HttpClient {
         clippy::disallowed_methods,
         reason = "the one place the workspace builds a reqwest client"
     )]
-    fn builder(route: &Route) -> Result<reqwest::ClientBuilder, NetError> {
+    fn builder(
+        route: &Route,
+        user_agent: Option<&'static str>,
+    ) -> Result<reqwest::ClientBuilder, NetError> {
         let config = tls::ca_validated_client_config()?;
         // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
@@ -58,29 +61,47 @@ impl HttpClient {
                 .is_some_and(|first| first.origin() == attempt.url().origin());
             if is_same_origin { hop_limit.redirect(attempt) } else { attempt.stop() }
         });
-        Ok(reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
-            .user_agent(USER_AGENT)
             .connect_timeout(route.connect_timeout())
-            .redirect(redirect))
+            .redirect(redirect);
+        Ok(match user_agent {
+            Some(name) => builder.user_agent(name),
+            None => builder,
+        })
     }
 
     pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
-        Self::routed(Route::of(proxy)?)
+        Self::for_purpose(proxy, None)
     }
 
+    /// Behind Tor a request leaves its client unnamed, except to the token indexes, since
+    /// `CoinGecko` refuses one without a name.
+    pub(crate) fn for_purpose(
+        proxy: Option<&ProxySetting>,
+        purpose: Option<Purpose>,
+    ) -> Result<Self, NetError> {
+        let is_unnamed = matches!(proxy, Some(ProxySetting::Tor { .. }))
+            && purpose != Some(Purpose::TokenSearch);
+        Self::build(Route::of(proxy, purpose)?, (!is_unnamed).then_some(USER_AGENT))
+    }
+
+    #[cfg(test)]
     pub(crate) fn routed(route: Route) -> Result<Self, NetError> {
+        Self::build(route, Some(USER_AGENT))
+    }
+
+    fn build(route: Route, user_agent: Option<&'static str>) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = route.apply(Self::builder(&route)?).build().map_err(unbuilt)?;
+        let inner = route.apply(Self::builder(&route, user_agent)?).build().map_err(unbuilt)?;
         let public = Route::Direct
-            .apply(Self::builder(&Route::Direct)?)
+            .apply(Self::builder(&Route::Direct, user_agent)?)
             .dns_resolver(PublicResolver)
             .build()
             .map_err(unbuilt)?;
         Ok(Self { inner, public, route })
     }
 
-    #[cfg(test)]
     pub(crate) const fn route(&self) -> &Route {
         &self.route
     }
@@ -103,6 +124,9 @@ impl HttpClient {
         url: &str,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
+        if let Ok(target) = Url::parse(url) {
+            self.route.refuse_lookup(label, &target)?;
+        }
         send_with(&self.inner, label, url, self.allowed(request)).await
     }
 

@@ -48,7 +48,7 @@ async fn get(
     max_bytes: usize,
 ) -> Result<String, PriceError> {
     let request = HttpRequest::get(REQUEST_TIMEOUT).with_headers(HEADERS).with_max_bytes(max_bytes);
-    Ok(network.http().send_to(label, url, request).await?.into_body()?)
+    Ok(network.prices_http().send_to(label, url, request).await?.into_body()?)
 }
 
 /// A provider's rate limit doesn't know which loop asked.
