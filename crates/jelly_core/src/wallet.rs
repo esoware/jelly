@@ -32,7 +32,7 @@ impl WalletColor {
     }
 }
 
-#[cfg(feature = "test-util")]
+/// A neutral gray, for a wallet whose color was lost.
 impl Default for WalletColor {
     fn default() -> Self {
         Self(String::from("#71717a"))
