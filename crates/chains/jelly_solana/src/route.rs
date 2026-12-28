@@ -10,7 +10,7 @@ use spl_token_2022_interface::extension::transfer_fee::instruction::transfer_che
 use spl_token_interface::instruction::transfer_checked;
 
 use crate::config::NATIVE;
-use crate::fee::ComputeUnits;
+use crate::fee::Budget;
 use crate::token::SolanaToken;
 
 #[derive(Debug, Clone, Copy)]
@@ -80,18 +80,17 @@ impl Route {
     }
 
     /// Idempotent creation makes a recipient account that appears before landing a no-op.
-    /// Both compute-budget instructions are present at any price, so the simulation measures
-    /// the transaction that gets sent.
-    fn instructions(
-        &self,
-        amount: u64,
-        units: ComputeUnits,
-        micro_lamports_per_unit: u64,
-    ) -> Vec<Instruction> {
-        let mut instructions = Vec::with_capacity(4);
+    /// The price instruction is present at any price, so the simulation measures the transaction
+    /// that gets sent.
+    fn instructions(&self, amount: u64, budget: Budget) -> Vec<Instruction> {
+        let Budget { units, micro_lamports_per_unit, loaded_data_bytes } = budget;
+        let mut instructions = Vec::with_capacity(5);
         instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units.limit()));
         instructions
             .push(ComputeBudgetInstruction::set_compute_unit_price(micro_lamports_per_unit));
+        instructions.extend(
+            loaded_data_bytes.map(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit),
+        );
         match self.leg {
             Leg::Native => {
                 instructions.push(system_instruction::transfer(
@@ -141,14 +140,8 @@ impl Route {
         instructions
     }
 
-    pub(crate) fn compile(
-        &self,
-        amount: u64,
-        units: ComputeUnits,
-        micro_lamports_per_unit: u64,
-        blockhash: Hash,
-    ) -> VersionedMessage {
-        let instructions = self.instructions(amount, units, micro_lamports_per_unit);
+    pub(crate) fn compile(&self, amount: u64, budget: Budget, blockhash: Hash) -> VersionedMessage {
+        let instructions = self.instructions(amount, budget);
         let message = Message::new_with_blockhash(&instructions, Some(&self.payer), &blockhash);
         VersionedMessage::Legacy(message)
     }
@@ -176,12 +169,13 @@ mod tests {
     use spl_token_2022_interface::instruction::TokenInstruction;
 
     use super::*;
-    use crate::fee::UnitSource;
+    use crate::fee::{ComputeUnits, UnitSource};
     use crate::fixtures::{OWNER, PEER, listed, usdc};
     use crate::program;
 
-    fn units(limit: u32) -> ComputeUnits {
-        ComputeUnits::new(limit, UnitSource::Simulated)
+    fn budget(limit: u32) -> Budget {
+        let units = ComputeUnits::new(limit, UnitSource::Simulated);
+        Budget { units, micro_lamports_per_unit: 0, loaded_data_bytes: None }
     }
 
     #[test]
@@ -190,7 +184,7 @@ mod tests {
         assert!(!route.is_account_creation(), "a native transfer never creates a token account");
         assert_eq!(route.writable_accounts(), vec![OWNER.to_string(), PEER.to_string()]);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Native, is_account_creation: false });
-        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
+        assert_eq!(route.instructions(1, budget(500)).len(), 3);
     }
 
     #[test]
@@ -200,11 +194,11 @@ mod tests {
         assert_eq!(writable.len(), 3);
         assert!(!writable.contains(&PEER.to_string()), "{writable:?}");
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: true });
-        let instructions = route.instructions(1, units(500), 0);
+        let instructions = route.instructions(1, budget(500));
         assert_eq!(instructions.len(), 4, "creation is included");
 
         route.has_destination_account = true;
-        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
+        assert_eq!(route.instructions(1, budget(500)).len(), 3);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: false });
     }
 
@@ -218,7 +212,7 @@ mod tests {
         );
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
-            let instructions = route.instructions(2_500_000, units(80_000), 0);
+            let instructions = route.instructions(2_500_000, budget(80_000));
             let transfer = instructions.last().unwrap();
             assert_eq!(transfer.program_id, token.program());
             assert!(matches!(
@@ -236,7 +230,7 @@ mod tests {
             assert_eq!(transfer.accounts[0].pubkey, token.account_of(&OWNER));
             assert_eq!(transfer.accounts[2].pubkey, token.account_of(&PEER));
             assert_eq!(instructions.len(), if has_destination { 3 } else { 4 });
-            let message = route.compile(2_500_000, units(80_000), 0, Hash::default());
+            let message = route.compile(2_500_000, budget(80_000), Hash::default());
             let decoded = program::decode_message(&message);
             let last = decoded.last().unwrap();
             assert_eq!(last.program, "Token-2022");
@@ -249,7 +243,8 @@ mod tests {
     fn the_compute_budget_instructions_are_there_at_any_price() {
         let route = Route::native(OWNER, PEER);
         for price in [0, 1, u64::MAX] {
-            let instructions = route.instructions(1, units(500), price);
+            let instructions =
+                route.instructions(1, Budget { micro_lamports_per_unit: price, ..budget(500) });
             assert_eq!(instructions.len(), 3, "{price}");
             let programs: Vec<Pubkey> = instructions.iter().map(|entry| entry.program_id).collect();
             assert_eq!(

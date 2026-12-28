@@ -7,7 +7,7 @@ use solana_pubkey::Pubkey;
 use crate::client::{Balances, Simulated, SolanaClient};
 use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::{self, ComputeUnits, Pricing};
+use crate::fee::{self, Budget, ComputeUnits, Pricing};
 use crate::payload::SolanaPayload;
 use crate::rent::{RentCache, RentQuote};
 use crate::route::{Leg, Route};
@@ -95,7 +95,12 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         .map(|token| rent.minimum(token.account_bytes()));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    let Measured { units, has_failed } = measure(inputs.client, &route, probe).await;
+    let measured = measure(inputs.client, &route, probe).await;
+    let units = measured.units;
+    // The node that simulated may not have seen what the recipient's account holds by now.
+    let loaded_data_limit = measured
+        .loaded_data_bytes
+        .map(|seen| fee::loaded_data_limit(seen.max(reads.recipient_data_bytes)));
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
             &optional.fee_samples,
@@ -120,7 +125,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         amount,
         should_send_max: request.amount == SendAmount::Max,
         units,
-        has_failed_simulation: has_failed,
+        loaded_data_limit,
+        has_failed_simulation: measured.has_failed,
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
@@ -165,6 +171,7 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
 #[derive(Debug, Clone, Copy)]
 struct Measured {
     units: ComputeUnits,
+    loaded_data_bytes: Option<u32>,
     has_failed: bool,
 }
 
@@ -172,10 +179,10 @@ struct Measured {
 async fn measure(client: &SolanaClient, route: &Route, probe: u64) -> Measured {
     let compiled = ComputeUnits::compiled(route.shape());
     // The simulation replaces the blockhash, so the probe carries none.
-    let message = route.compile(probe, ComputeUnits::MAXIMUM, 0, Hash::default());
-    let (units, has_failed) = match client.simulate(&message).await {
-        Ok(Simulated::Ran { units }) => (units, false),
-        Ok(Simulated::Failed) => (None, true),
+    let message = route.compile(probe, Budget::PROBE, Hash::default());
+    let (units, loaded_data_bytes, has_failed) = match client.simulate(&message).await {
+        Ok(Simulated::Ran { units, loaded_data_bytes }) => (units, loaded_data_bytes, false),
+        Ok(Simulated::Failed) => (None, None, true),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -183,15 +190,15 @@ async fn measure(client: &SolanaClient, route: &Route, probe: u64) -> Measured {
                 "no endpoint simulated a transfer; the compiled limit is used and the preview \
                  says so"
             );
-            (None, false)
+            (None, None, false)
         }
     };
     let units = units.and_then(|units| ComputeUnits::measured(units).ok()).unwrap_or(compiled);
-    Measured { units, has_failed }
+    Measured { units, loaded_data_bytes, has_failed }
 }
 
-/// The amount of the payment, so that a failure is about the payment. One that overdraws an account or
-/// leaves one below the rent minimum fails too, and the build says so by itself.
+/// The amount of the payment, so that a failure is about the payment. One that overdraws an account
+/// or leaves one below the rent minimum fails too, and the build says so by itself.
 ///
 /// Pending sends haven't landed in it, so a native send-max is simulated at the whole balance.
 fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) -> u64 {
@@ -211,6 +218,7 @@ pub(crate) struct Plan {
     pub(crate) amount: u64,
     pub(crate) should_send_max: bool,
     pub(crate) units: ComputeUnits,
+    pub(crate) loaded_data_limit: Option<u32>,
     pub(crate) has_failed_simulation: bool,
     pub(crate) pricing: Pricing,
     /// In [`FeeLevel::ALL`] order.
@@ -295,12 +303,12 @@ impl Plan {
     }
 
     fn payload(&self) -> SolanaPayload {
-        let message = self.route.compile(
-            self.amount,
-            self.units,
-            self.pricing.micro_lamports_per_unit,
-            self.blockhash,
-        );
+        let budget = Budget {
+            units: self.units,
+            micro_lamports_per_unit: self.pricing.micro_lamports_per_unit,
+            loaded_data_bytes: self.loaded_data_limit,
+        };
+        let message = self.route.compile(self.amount, budget, self.blockhash);
         SolanaPayload::new(
             message,
             self.route.payer,

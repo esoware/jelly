@@ -11,7 +11,11 @@ use crate::rpc::PrioritizationFee;
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
-const COMPUTE_UNIT_MARGIN_PERMILLE: u64 = 200;
+/// The network's default for a transaction that names no limit.
+const MAX_LOADED_DATA_BYTES: u32 = 64 * 1024 * 1024;
+/// Loaded account data is charged by the page.
+const LOADED_DATA_PAGE_BYTES: u64 = 32 * 1024;
+const MARGIN_PERMILLE: u64 = 200;
 const MICRO_LAMPORTS_PER_LAMPORT: u128 = 1_000_000;
 
 /// Rounds up, as the runtime does.
@@ -99,6 +103,29 @@ impl Pricing {
     }
 }
 
+/// A transaction that loads more than its limit fails and still pays its fee.
+pub(crate) fn loaded_data_limit(seen_bytes: u32) -> u32 {
+    let widened = (u64::from(seen_bytes) * (1_000 + MARGIN_PERMILLE)).div_ceil(1_000);
+    let paged = widened.next_multiple_of(LOADED_DATA_PAGE_BYTES);
+    u32::try_from(paged).map_or(MAX_LOADED_DATA_BYTES, |bytes| bytes.min(MAX_LOADED_DATA_BYTES))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Budget {
+    pub(crate) units: ComputeUnits,
+    pub(crate) micro_lamports_per_unit: u64,
+    pub(crate) loaded_data_bytes: Option<u32>,
+}
+
+impl Budget {
+    /// For the simulation, so that no limit of ours can fail it.
+    pub(crate) const PROBE: Self = Self {
+        units: ComputeUnits::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled),
+        micro_lamports_per_unit: 0,
+        loaded_data_bytes: Some(MAX_LOADED_DATA_BYTES),
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitSource {
     Simulated,
@@ -121,16 +148,13 @@ impl ComputeUnits {
     /// since running out of compute units still charges the fee.
     pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
         let widened = consumed
-            .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
+            .checked_mul(1_000 + MARGIN_PERMILLE)
             .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?
             .div_ceil(1_000);
         let limit = u32::try_from(widened.min(u64::from(MAX_COMPUTE_UNIT_LIMIT)))
             .expect("the cap is a u32");
         Ok(Self::new(limit, UnitSource::Simulated))
     }
-
-    /// For the simulation itself, so that it can't fail by a limit of ours.
-    pub(crate) const MAXIMUM: Self = Self::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled);
 
     /// Each is a ceiling over what the shape consumes on mainnet.
     pub(crate) const fn compiled(shape: Shape) -> Self {

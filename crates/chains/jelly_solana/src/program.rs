@@ -148,6 +148,9 @@ fn decode_compute_budget(data: &[u8]) -> String {
         Ok(ComputeBudgetInstruction::SetComputeUnitPrice(price)) => {
             format!("set compute unit price to {price} micro-lamports per compute unit")
         }
+        Ok(ComputeBudgetInstruction::SetLoadedAccountsDataSizeLimit(bytes)) => {
+            format!("limit loaded account data to {bytes} bytes")
+        }
         Ok(ComputeBudgetInstruction::Unused) | Err(_) => {
             format!("unreadable compute budget instruction 0x{}", hex::encode(data))
         }

@@ -118,6 +118,7 @@ pub(crate) struct BuildReads {
     /// Less what the sends the balances don't show yet will take.
     pub(crate) available: Balances,
     pub(crate) recipient_program: Option<Pubkey>,
+    pub(crate) recipient_data_bytes: u32,
     pub(crate) destination: Option<Destination>,
 }
 
@@ -126,6 +127,7 @@ pub(crate) enum Simulated {
     /// With what it used, so far as the node says.
     Ran {
         units: Option<u64>,
+        loaded_data_bytes: Option<u32>,
     },
     Failed,
 }
@@ -332,7 +334,10 @@ impl SolanaClient {
             blockhash: blockhash.value,
             lamports,
             available: Balances { lamports: available_lamports, spendable },
-            recipient_program: recipient.map(|account| account.owner),
+            recipient_program: recipient.as_ref().map(|account| account.owner),
+            recipient_data_bytes: recipient
+                .and_then(|account| u32::try_from(account.data?.len()).ok())
+                .unwrap_or(0),
             destination,
         })
     }
@@ -386,7 +391,10 @@ impl SolanaClient {
         if result.value.err.is_some() {
             return Ok(Simulated::Failed);
         }
-        Ok(Simulated::Ran { units: result.value.units_consumed.filter(|units| *units > 0) })
+        Ok(Simulated::Ran {
+            units: result.value.units_consumed.filter(|units| *units > 0),
+            loaded_data_bytes: result.value.loaded_accounts_data_size.filter(|bytes| *bytes > 0),
+        })
     }
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.

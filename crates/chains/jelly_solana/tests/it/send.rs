@@ -458,6 +458,53 @@ mod rent_and_warnings {
         }
     }
 
+    /// `04` and four bytes, little endian. Without the instruction the network charges for 64 MiB.
+    #[tokio::test]
+    async fn a_transfer_asks_for_no_more_account_data_than_it_was_seen_to_load() {
+        const EVERYTHING: u32 = 64 * 1024 * 1024;
+        let limit_data = |bytes: u32| format!("04{}", hex::encode(bytes.to_le_bytes()));
+        for (loaded, recipient_bytes, limit) in [
+            (json!(270), 0, Some(32_768)),
+            (json!(27_306), 0, Some(32_768)),
+            (json!(27_307), 0, Some(65_536)),
+            (json!(1_360_000), 0, Some(1_638_400)),
+            (json!(EVERYTHING), 0, Some(EVERYTHING)),
+            // The node that ran it had not seen how much the recipient holds.
+            (json!(270), 40_000, Some(65_536)),
+            (json!(0), 0, None),
+            (json!(null), 40_000, None),
+        ] {
+            let harness = Harness::priced().await;
+            let mut recipient = wallet_account(5_000_000);
+            recipient["value"]["data"] = json!([BASE64.encode(vec![0; recipient_bytes]), "base64"]);
+            harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&recipient));
+            let ran =
+                json!({ "err": null, "unitsConsumed": 600, "loadedAccountsDataSize": loaded });
+            harness.node.always(Method::SimulateTransaction, Answer::ok(&common::contextual(&ran)));
+            let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+
+            let simulated = harness.node.first_params(Method::SimulateTransaction).remove(0);
+            let simulated = BASE64.decode(simulated).unwrap();
+            let simulated = common::instructions(&wincode::deserialize_exact(&simulated).unwrap());
+            assert_eq!(simulated.len(), 4, "it runs with every instruction the transfer can have");
+            assert_eq!(simulated[2].1, limit_data(EVERYTHING));
+
+            let signed = harness.adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
+            let sent = common::instructions(&common::wire(&signed));
+            let limits: Vec<&String> =
+                sent.iter().map(|(_, data)| data).filter(|data| data.starts_with("04")).collect();
+            let expected: Vec<String> = limit.into_iter().map(limit_data).collect();
+            assert_eq!(limits, expected.iter().collect::<Vec<_>>(), "{loaded}, {recipient_bytes}");
+            assert_eq!(
+                detail(&unsigned.preview.details, "Instruction 2")
+                    .filter(|text| text.starts_with("Compute budget")),
+                limit.map(|bytes| {
+                    format!("Compute budget: limit loaded account data to {bytes} bytes")
+                })
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_measured_limit_carries_the_margin() {
         let harness = Harness::priced().await;
