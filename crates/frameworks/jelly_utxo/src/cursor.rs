@@ -136,7 +136,7 @@ enum Coverage {
 /// count     u32
 /// shared    count * { txid [u8; 32], address id i64 }
 /// count     u32
-/// rereads   count * { txid [u8; 32], reads left u8 }
+/// reads     count * { txid [u8; 32], left u8 }
 /// ```
 ///
 /// Coin flag bits are 0 for confirmed, 1 for coinbase, 2 for peg-out, 3 for the wallet's
@@ -154,10 +154,10 @@ pub(crate) struct SyncCursor {
     /// The wallet's other addresses in each seen transaction when it was read. They decide what
     /// this address's record says it moved and paid.
     shared: BTreeSet<(Txid, i64)>,
-    /// How many more passes read a mined transaction again although it is listed as before. Its
-    /// witness failed the check, a version that didn't check stored it, or it is in another block
-    /// now.
-    rereads: BTreeMap<Txid, u8>,
+    /// How many more passes read a mined transaction although it is listed as before. All of
+    /// [`MAX_READS`] when an older version stored it unchecked or another block has it now, and
+    /// fewer once its signature failed the check.
+    reads_left: BTreeMap<Txid, u8>,
 }
 
 impl SyncCursor {
@@ -181,7 +181,7 @@ impl SyncCursor {
             seen: history.iter().map(|item| (item.txid, item.height)).collect(),
             pending,
             shared: BTreeSet::new(),
-            rereads: BTreeMap::new(),
+            reads_left: BTreeMap::new(),
         }
     }
 
@@ -258,22 +258,21 @@ impl SyncCursor {
 
     /// Whether no pass has to read `item` any more.
     pub(crate) fn is_seen(&self, item: &HistoryEntry) -> bool {
-        self.has_listed(item) && !self.rereads.contains_key(&item.txid)
+        self.has_listed(item) && self.reads_left(&item.txid).is_none_or(|left| left == 0)
     }
 
     pub(crate) fn recheck(&mut self, txids: &BTreeSet<Txid>) {
         for txid in txids.iter().filter(|txid| self.seen.contains_key(*txid)) {
-            self.rereads.entry(*txid).or_insert(MAX_READS);
+            self.reads_left.entry(*txid).or_insert(MAX_READS);
         }
     }
 
     pub(crate) fn reads_left(&self, txid: &Txid) -> Option<u8> {
-        self.rereads.get(txid).copied()
+        self.reads_left.get(txid).copied()
     }
 
     pub(crate) fn read_again(&mut self, reads_left: BTreeMap<Txid, u8>) {
-        self.rereads = reads_left;
-        self.rereads.retain(|_, left| *left > 0);
+        self.reads_left = reads_left;
     }
 
     /// Notes which pending transactions no history of the wallet lists, as `heights` has them all.
@@ -296,7 +295,8 @@ impl SyncCursor {
         self.seen.iter().filter_map(|(txid, height)| Some((*txid, (*height)?)))
     }
 
-    /// The settled transactions that `history` doesn't call mined.
+    /// The settled transactions that `history` doesn't call mined. One that nobody signed was never
+    /// settled.
     pub(crate) fn unsettled_by(&self, history: &[HistoryEntry], tip_height: u32) -> BTreeSet<Txid> {
         let mined: HashSet<Txid> =
             history.iter().filter(|item| item.height.is_some()).map(|item| item.txid).collect();
@@ -305,6 +305,7 @@ impl SyncCursor {
                 confirmations(Some(u64::from(*height)), u64::from(tip_height))
                     >= CONFIRMATION_WATCH_DEPTH
                     && !mined.contains(txid)
+                    && self.reads_left(txid).is_none_or(|left| left == MAX_READS)
             })
             .map(|(txid, _)| txid)
             .collect()
@@ -444,10 +445,10 @@ impl SyncCursor {
             encoded.extend_from_slice(&txid.to_byte_array());
             encoded.extend_from_slice(&address_id.to_le_bytes());
         }
-        encoded.extend_from_slice(&count(self.rereads.len()).to_le_bytes());
-        for (txid, reads_left) in &self.rereads {
+        encoded.extend_from_slice(&count(self.reads_left.len()).to_le_bytes());
+        for (txid, left) in &self.reads_left {
             encoded.extend_from_slice(&txid.to_byte_array());
-            encoded.push(*reads_left);
+            encoded.push(*left);
         }
         encoded
     }
@@ -571,23 +572,23 @@ impl SyncCursor {
                 }
             }
         }
-        let mut rereads = BTreeMap::new();
+        let mut reads_left = BTreeMap::new();
         if version == CURSOR_VERSION {
             for _ in 0..u32::from_le_bytes(reader.take::<4>()?) {
                 let txid = Txid::from_byte_array(reader.take::<32>()?);
-                let [reads_left] = reader.take::<1>()?;
-                if rereads.insert(txid, reads_left).is_some() {
+                let [left] = reader.take::<1>()?;
+                if reads_left.insert(txid, left).is_some() {
                     return None;
                 }
             }
         } else {
             let mined = pending.iter().filter(|tx| tx.height.is_some());
-            rereads.extend(mined.map(|tx| (tx.txid, MAX_READS)));
+            reads_left.extend(mined.map(|tx| (tx.txid, MAX_READS)));
         }
         if reader.remaining() != 0 {
             return None;
         }
-        Some(Self { coverage, coins, seen, pending, shared, rereads })
+        Some(Self { coverage, coins, seen, pending, shared, reads_left })
     }
 }
 
@@ -849,7 +850,9 @@ mod tests {
         assert_eq!(history.map(|item| stored.is_seen(&item)), [false, true, false]);
         assert!(history.iter().all(|item| stored.has_listed(item)) && !stored.matches(&history));
         let left = [3, 4, 5, 6].map(|seed| stored.reads_left(&fixture_txid(seed)));
-        assert_eq!(left, [Some(1), None, Some(MAX_READS), None]);
+        assert_eq!(left, [Some(1), Some(0), Some(MAX_READS), None]);
+        let gone = stored.unsettled_by(&[], TIP + CONFIRMATION_WATCH_DEPTH);
+        assert_eq!(gone, [fixture_txid(5)].into(), "the other two failed the check");
     }
 
     #[test]

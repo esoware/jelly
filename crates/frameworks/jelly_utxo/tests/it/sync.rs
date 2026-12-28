@@ -35,9 +35,9 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, REFUSED_HISTORY,
-    ScriptLedger, Setup, Wallet, checkpoint_header, coinbase_paying, decode, drain, genesis_header,
-    kind_of, payload, quoted, serve_transactions, synced, watched,
+    BITCOIN, BITCOIN_CASH, CHAINS, DOGECOIN, Harness, LITECOIN, Ledger, MINED_LATER,
+    REFUSED_HISTORY, ScriptLedger, Setup, Wallet, checkpoint_header, coinbase_paying, decode,
+    drain, genesis_header, kind_of, payload, quoted, serve_transactions, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -1710,6 +1710,97 @@ async fn bug_only_the_server_that_listed_a_transaction_nobody_has_loses_its_plac
         let asked = [first, second].map(|chain| chain.server.has_been_called(Method::GetHistory));
         assert_eq!(asked, [is_known_elsewhere, !is_known_elsewhere]);
     }
+}
+
+/// Runs a pass and says which server's histories it read, and the wallet's balance.
+async fn led_by(harness: &Harness) -> (Vec<usize>, Amount) {
+    forget_calls_everywhere(harness);
+    harness.sync().await.expect("a server answers");
+    let (_, _, balance) = *balances(&harness.drain()).last().expect("every pass reports one");
+    (servers_asked(harness, Method::GetHistory), balance)
+}
+
+#[tokio::test]
+async fn bug_a_server_with_a_bad_copy_is_left_for_one_without_it() {
+    let pay = |wallet: &Wallet| {
+        [(wallet.theirs.script_pubkey(), 50_000), (wallet.ours.script_pubkey(), 130_000)]
+    };
+    let real = |wallet: &Wallet| wallet.spending(&wallet.payment, 0, &pay(wallet));
+    let forged = |wallet: &Wallet| tx_spending(&wallet.payment, 0, &pay(wallet));
+    for (what, params, kind, height, is_real) in [
+        ("a real send without its witness", BITCOIN, ScriptKind::P2wpkh, 0, true),
+        ("a mined one without its witness", LITECOIN, ScriptKind::P2shP2wpkh, MINED_LATER, true),
+        ("a spend it made up", BITCOIN, ScriptKind::P2wpkh, 0, false),
+        ("one it calls mined", DOGECOIN, ScriptKind::P2pkh, MINED_LATER, false),
+    ] {
+        let harness = Harness::new(Setup { other_servers: 2, ..Setup::on(&params) });
+        let wallet = Wallet::new(&params, kind, &[FUNDING_SAT]);
+        let listing = |tx: &Transaction| {
+            Ledger::new()
+                .known(&wallet.funding)
+                .confirmed(&wallet.payment, MINED_AT)
+                .confirmed(tx, height)
+                .unspent(tx, 1, 130_000, height)
+        };
+        let bad = if is_real { without_witness(&real(&wallet)) } else { forged(&wallet) };
+        listing(&bad).serve_on(&harness.chain);
+        for chain in &harness.others {
+            if is_real { listing(&real(&wallet)) } else { wallet.ledger() }.serve_on(chain);
+        }
+        harness.watch(&[wallet.address()]).await.unwrap();
+        assert_eq!(led_by(&harness).await.0, [0], "{what}");
+        let expected = units(if is_real { 130_000 } else { FUNDING_SAT });
+        for _ in 0..3 {
+            assert_eq!(led_by(&harness).await, (vec![1], expected), "{what}");
+        }
+    }
+}
+
+/// Every server has them alike, so none of them did anything wrong.
+#[tokio::test]
+async fn odd_signatures_of_mined_sends_never_push_back_one_server_after_the_other() {
+    for (params, kind) in [(DOGECOIN, ScriptKind::P2pkh), (LITECOIN, ScriptKind::P2wpkh)] {
+        let harness = Harness::new(Setup { other_servers: 2, ..Setup::on(&params) });
+        let wallet = Wallet::new(&params, kind, &[60_000, 70_000, 80_000]);
+        let odd = [0, 1, 2].map(|vout| {
+            let outputs = [(wallet.theirs.script_pubkey(), 50_000)];
+            let signed = wallet.spending(&wallet.payment, vout, &outputs);
+            if kind == ScriptKind::P2pkh {
+                with_high_s(&signed)
+            } else {
+                with_high_s_in_the_witness(&signed)
+            }
+        });
+        harness.watch(&[wallet.address()]).await.unwrap();
+        let mut ledger = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+        let mut led = Vec::new();
+        for (height, tx) in (MINED_LATER..).zip(&odd) {
+            ledger = ledger.confirmed(tx, height);
+            harness.servers().for_each(|chain| ledger.serve_on(chain));
+            for _ in 0..2 {
+                led.extend(led_by(&harness).await.0);
+            }
+        }
+        assert_eq!(led, [0, 1, 1, 1, 1, 1], "{}", params.chain);
+    }
+}
+
+/// The first server lists an old odd send as unconfirmed, and leaves it to the next to serve it.
+#[tokio::test]
+async fn a_server_that_has_another_serve_a_bad_copy_loses_its_place_too() {
+    let harness = Harness::new(Setup { other_servers: 2, ..Setup::on(&BITCOIN) });
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2pkh, &[FUNDING_SAT]);
+    let outputs = [(wallet.theirs.script_pubkey(), 50_000)];
+    let odd = with_high_s(&wallet.spending(&wallet.payment, 0, &outputs));
+    let mined = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    let mined = mined.confirmed(&odd, MINED_LATER);
+    harness.others.iter().for_each(|chain| mined.serve_on(chain));
+    wallet.ledger().mempool(&odd).serve_on(&harness.chain);
+    let known = [&wallet.funding, &wallet.payment];
+    serve_transactions(&harness.chain, &known, &[(&odd, UNKNOWN_TX)]);
+    harness.watch(&[wallet.address()]).await.unwrap();
+    assert_eq!(led_by(&harness).await.0, [0]);
+    assert_eq!(led_by(&harness).await, (vec![2], Amount::ZERO));
 }
 
 /// Serves `ledger` from each server, whose tip is as many hours old as `ages` says and whose height

@@ -14,7 +14,7 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, Round, Snapshot, WatchedScript};
+use crate::pass::{self, AddressPass, Blame, Failed, Fetched, Round, Snapshot, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -87,13 +87,18 @@ impl UtxoAdapter {
             }
             round.leave_out(&unread);
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
-            for txid in &outcome.failed {
+            for Failed { txid, servers, blame } in &outcome.failed {
                 tracing::warn!(
                     target: TARGET,
                     chain = params.chain.as_str(),
                     %txid,
                     "a transaction the server listed spends the wallet's coins without its signature"
                 );
+                match blame {
+                    Blame::Servers => servers.iter().for_each(|server| self.client.demote(server)),
+                    Blame::Unclear => servers.iter().for_each(|server| self.client.suspect(server)),
+                    Blame::Nobody => {}
+                }
             }
 
             let progress = outcome.progress(params);
