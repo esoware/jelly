@@ -162,7 +162,7 @@ async fn bid(
 
     // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
     // wallet picks the mode the same way.
-    let mode = if params.bump_method == Some(BumpMethod::Replace) {
+    let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
         EstimationMode::Economical
     } else {
         EstimationMode::Conservative

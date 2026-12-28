@@ -99,7 +99,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Core 28 replaces a payment whether or not it signals. Signaling lets older nodes
     // take the user's own bump.
     should_signal_replacement: true,
-    bump_method: Some(BumpMethod::Replace),
+    // What nodes from before Core 29.1 want a replacement to add.
+    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(250) }),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,

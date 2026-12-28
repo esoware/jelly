@@ -79,7 +79,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     fee_market: FeeMarket::Flat,
     // Dogecoin Core 1.14 relays BIP-125 replacements by default.
     should_signal_replacement: true,
-    bump_method: Some(BumpMethod::Replace),
+    // Dogecoin Core's `WALLET_INCREMENTAL_RELAY_FEE`, ten times what its node asks for.
+    bump_method: Some(BumpMethod::Replace { level_step: FeeRate::from_sat_per_kwu(25_000) }),
     has_height_locktime: true,
     has_fork_id: false,
     has_cash_tokens: false,

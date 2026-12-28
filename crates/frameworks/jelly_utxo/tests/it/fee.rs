@@ -121,7 +121,7 @@ async fn a_silent_fee_service_falls_through_to_the_server_estimator() {
         assert_eq!(quoted_rate(&quote), kwu(3_750), "{}", params.chain);
         assert_eq!(api.calls(), 1);
 
-        let mode = if params.bump_method == Some(BumpMethod::Replace) {
+        let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
             "ECONOMICAL"
         } else {
             "CONSERVATIVE"

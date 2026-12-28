@@ -164,6 +164,34 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
     assert!(after.fee >= units(FEE_KOINU), "{}", after.fee);
 }
 
+/// Dogecoin Core's wallet adds 100 koinu/B, ten times what its node asks for.
+#[tokio::test]
+async fn bug_bumping_a_payment_at_the_normal_rate_moves_it_by_a_useful_step() {
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
+    let request = harness.request(wallet.theirs.address(), PAYMENT_KOINU, "1000");
+    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let serve_original = || {
+        harness.queue_transactions(from_ref(&decode(signed.raw.as_bytes())));
+        harness.queue_transactions(from_ref(&wallet.payment));
+    };
+
+    let bump = harness.adapter.fee_bump().expect("dogecoin replaces");
+    serve_original();
+    let quote = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    serve_original();
+    let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    assert!(replacement.preview.fee >= units(226 * 1_100), "{}", replacement.preview.fee);
+    assert_eq!(quote.fee, replacement.preview.fee);
+    assert!(quote.levels.iter().all(|row| row.fee == quote.fee), "{:?}", quote.levels);
+
+    // The node takes less, so the user can still choose it.
+    let least = FeeSelection::Rate { rate: "1011".to_owned() };
+    serve_original();
+    let replacement = bump.build_bump(&signed.txid, &least).await.unwrap();
+    assert!(replacement.preview.fee < units(226 * 1_020), "{}", replacement.preview.fee);
+}
+
 /// A float holds no odd number of koinu above 2^53, about 90 million DOGE.
 #[tokio::test]
 async fn an_amount_above_what_a_float_holds_stays_exact() {

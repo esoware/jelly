@@ -186,7 +186,7 @@ impl UtxoAdapter {
         let conflicts = plan.unsettled().conflicts(owner, &outpoints);
         let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
-        self.claims.claim(owner, &outpoints)?;
+        self.claims.claim(owner, &outpoints, built.payload.fee())?;
         self.claims.evict(owner, plan.unsettled().spenders(&outpoints));
         Ok(unsigned)
     }
@@ -195,7 +195,7 @@ impl UtxoAdapter {
         self.ensure_readable()?;
         let payload = send::payload_of(&self.params, tx)?;
         let Signed { raw, txid } = send::sign(&self.params, tx, &payload, keys)?;
-        self.claims.spare(payload.unsigned_txid(), txid);
+        self.claims.sign(payload.unsigned_txid(), txid);
         Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
     }
 
@@ -372,7 +372,7 @@ mod tests {
         let script = ours.script().clone();
         let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
         adapter.state.write().record(7, vec![coin], &[], Arc::default());
-        adapter.claims.claim(txid, &[spent]).unwrap();
+        adapter.claims.claim(txid, &[spent], units(1_000)).unwrap();
 
         let adapter = Arc::new(adapter);
         let passing = Arc::clone(&adapter);

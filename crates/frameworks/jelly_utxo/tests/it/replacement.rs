@@ -746,6 +746,26 @@ async fn bug_an_old_servers_relay_fee_is_the_least_a_send_pays_and_a_replacement
 }
 
 #[tokio::test]
+async fn bug_a_replacement_at_a_level_adds_what_nodes_before_core_29_1_ask_for() {
+    let sent = sent(&BITCOIN).await;
+    sent.harness.clock.advance(Duration::from_secs(60));
+    sent.harness.serve(
+        Method::MempoolInfo,
+        r#"{"mempoolminfee":0.000001,"minrelaytxfee":0.000001,"incrementalrelayfee":0.000001}"#,
+    );
+    sent.harness.serve(Method::EstimateFee, "0.00001");
+    let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
+    let old_fee = payload(&sent.unsigned).fee;
+    let least = old_fee.checked_add(units(141)).unwrap();
+    assert!(quote.fee >= least, "{} adds less than 1 sat/vB to {old_fee}", quote.fee);
+    assert!(quote.levels.iter().all(|row| row.fee >= least), "{:?}", quote.levels);
+
+    // This server's node takes less, so the user can still choose it.
+    let least = FeeSelection::Rate { rate: "4.2".to_owned() };
+    assert!(sent.quote(&least).await.unwrap().fee < quote.fee);
+}
+
+#[tokio::test]
 async fn a_replacement_at_a_level_pays_the_higher_of_the_estimate_and_the_floor() {
     let sent = sent(&BITCOIN).await;
     let floor = quoted_rate(&sent.quote(&FeeSelection::NORMAL).await.unwrap());
@@ -929,6 +949,36 @@ async fn a_replacement_pays_for_the_descendants_it_evicts() {
             .any(|warning| warning.message.contains("also cancels a later")),
         "{:?}",
         replacement.preview.warnings
+    );
+}
+
+#[tokio::test]
+async fn bug_a_replacement_pays_for_a_payment_no_pass_has_seen() {
+    let sent = sent(&BITCOIN).await;
+    sent.listing(&sent.original).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let alone = sent.quote(&FeeSelection::NORMAL).await.unwrap().fee;
+
+    let adapter = &sent.harness.adapter;
+    let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, "10");
+    let later = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(payload(&later).tx.input[0].previous_output.txid, sent.original.compute_txid());
+    let prepared = sent.quote(&FeeSelection::NORMAL).await.unwrap().fee;
+    assert_eq!(prepared, alone, "a payment nobody signed is in no mempool");
+
+    sent.sign(&later);
+    let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
+    sent.serve_original();
+    let bump = adapter.fee_bump().expect("the adapter can replace a transaction");
+    let replacement = bump.build_bump(&sent.signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    let paid = replacement.preview.fee;
+    let evicted = payload(&sent.unsigned).fee.checked_add(later.preview.fee).unwrap();
+    assert!(paid > evicted, "{paid} doesn't outbid the {evicted} it evicts");
+    assert_eq!(quote.fee, paid);
+    let warnings = &replacement.preview.warnings;
+    assert!(
+        warnings.iter().any(|warning| warning.message.contains("also cancels a later")),
+        "{warnings:?}"
     );
 }
 

@@ -71,7 +71,10 @@ pub struct KnownBlock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpMethod {
-    Replace,
+    Replace {
+        /// The least a fee level adds to the rate of what it replaces.
+        level_step: FeeRate,
+    },
     ChildPaysForParent,
 }
 

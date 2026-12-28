@@ -101,7 +101,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         should_signal_replacement,
         bump_method: bump_method.map(|method| match method {
-            jelly_utxo::BumpMethod::Replace => BumpMethod::Replace,
+            jelly_utxo::BumpMethod::Replace { level_step } => BumpMethod::Replace { level_step },
             jelly_utxo::BumpMethod::ChildPaysForParent => BumpMethod::ChildPaysForParent,
         }),
         has_height_locktime,
