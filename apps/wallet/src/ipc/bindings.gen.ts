@@ -9,6 +9,8 @@ export const commands = {
 	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput) => typedError<CreatedWallet, IpcError>(__TAURI_INVOKE("create_seed_wallet", { name, color, password, words, passphrase })),
 	/**  Answers with the chain whose own wallets could have made the phrase too. */
 	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput) => typedError<"bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase })),
+	/**  The user has confirmed that the new wallet's phrase is written down. */
+	finishBackup: () => typedError<null, IpcError>(__TAURI_INVOKE("finish_backup")),
 	/**  Locks any wallet already open first, since the engine holds one session. */
 	unlockWallet: (walletId: number, password: string, passphrase: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("unlock_wallet", { walletId, password, passphrase })),
 	lockWallet: () => typedError<null, IpcError>(__TAURI_INVOKE("lock_wallet")),
@@ -47,6 +49,8 @@ export const commands = {
 	/**  `key_password` is the keystore-v3 password. Every other format ignores it. */
 	importPrivateKey: (chain: ChainId, input: string, keyPassword: string | null, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("import_private_key", { chain, input, keyPassword, script, label })),
 	setAddressLabel: (addressId: number, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_address_label", { addressId, label })),
+	/**  Whether a payment from any of these addresses has not settled yet. */
+	hasPendingSends: (addressIds: number[]) => typedError<boolean, IpcError>(__TAURI_INVOKE("has_pending_sends", { addressIds })),
 	/**  Refused for the last address on a standalone key, which only `delete_key` removes. */
 	deleteAddress: (addressId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId })),
 	deleteKey: (addressId: number, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_key", { addressId, password, confirmation })),
@@ -952,6 +956,13 @@ export type WalletRecord = {
 	restoreHeights: Partial<{ [key in ChainId]: number }>,
 	pollSecs: Partial<{ [key in ChainId]: number }>,
 	enabledChains: ChainId[],
+	/**
+	 *  False only for a wallet that Jelly made and whose phrase nobody has confirmed or exported
+	 *  since.
+	 */
+	isBackedUp: boolean,
+	/**  Keys that the seed phrase does not restore. */
+	standaloneKeyCount: number,
 };
 
 export type WalletTokens = {

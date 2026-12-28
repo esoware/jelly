@@ -90,6 +90,8 @@ forward! { read =>
 
     fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount, reference: String) -> bool =
         |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount, &reference);
+    fn has_pending_send_from(address_id: i64) -> bool =
+        |reader| reader.has_pending_send_from(address_id);
     fn has_paid(wallet_id: i64, chain: ChainId, address: String) -> bool =
         |reader| reader.has_paid(wallet_id, chain, &address);
 

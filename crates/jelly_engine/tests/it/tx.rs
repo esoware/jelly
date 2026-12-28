@@ -673,6 +673,26 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
 }
 
 #[tokio::test]
+async fn an_address_has_a_pending_send_until_a_block_takes_it() {
+    let (harness, from) = ready().await;
+    let idle = add_synced_address(&harness, CHAIN).await.id;
+    let has_pending = async |ids: &[i64]| harness.engine.has_pending_sends(ids).await.unwrap();
+    assert!(!has_pending(&[from, idle]).await);
+    let sent = send(&harness, request(from)).await;
+    assert!(has_pending(&[idle, from]).await);
+    assert!(!has_pending(&[idle]).await);
+
+    let amount = Amount::from_base_units(10_000);
+    let mined =
+        TxRecord::builder(AssetId::Native(CHAIN), from, sent, TxDirection::Outgoing, amount)
+            .confirmed_at(100, Some(1_700_000_000), 100)
+            .build();
+    test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(mined)).await;
+    test_util::settled(&harness.engine).await;
+    assert!(!has_pending(&[idle, from]).await);
+}
+
+#[tokio::test]
 async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);

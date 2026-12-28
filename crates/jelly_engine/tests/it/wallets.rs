@@ -53,6 +53,43 @@ async fn a_new_seed_wallet_opens_and_reopens() {
 }
 
 #[tokio::test]
+async fn a_new_wallet_counts_as_backed_up_once_its_phrase_is_confirmed_or_exported() {
+    let harness = harness().await;
+    let engine = &harness.engine;
+    let is_backed_up = async |wallet_id: i64| {
+        let wallets = engine.list_wallets().await.unwrap();
+        wallets.iter().find(|wallet| wallet.id == wallet_id).unwrap().is_backed_up
+    };
+    let confirmed = harness.seed_wallet("confirmed").await.wallet;
+    assert!(!confirmed.is_backed_up);
+    engine.finish_backup().await.unwrap();
+    assert!(is_backed_up(confirmed.id).await);
+
+    let exported = harness.seed_wallet("exported").await;
+    engine.export_seed_phrase(secret(OTHER_PASSWORD)).await.unwrap_err();
+    engine.export_seed_passphrase(secret(PASSWORD)).await.unwrap_err();
+    assert!(!is_backed_up(exported.wallet.id).await);
+    engine.export_seed_phrase(secret(PASSWORD)).await.unwrap();
+    assert!(is_backed_up(exported.wallet.id).await);
+
+    let hex = harness.seed_wallet("hex").await.wallet;
+    engine.export_seed_entropy_hex(secret(PASSWORD)).await.unwrap();
+    assert!(is_backed_up(hex.id).await);
+
+    let (name, color) = ("restored", WalletColor::default());
+    let phrase = SecretText::new(exported.phrase.to_string());
+    let restored = engine.import_seed_wallet(
+        name,
+        color,
+        secret(PASSWORD),
+        phrase,
+        PassphraseInput::None,
+        None,
+    );
+    assert!(restored.await.unwrap().is_backed_up);
+}
+
+#[tokio::test]
 async fn bug_a_crash_during_creation_never_leaves_a_seed_without_its_verifier() {
     let harness = harness().await;
     let path = test_util::vault_path(harness.scratch.path(), 1);

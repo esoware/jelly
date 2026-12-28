@@ -275,3 +275,26 @@ async fn bug_a_check_that_failed_or_hung_runs_again_at_the_next_unlock() {
         assert_eq!(state.probes.lock().len(), checks, "{ending:?}: a finished check asks no more");
     }
 }
+
+#[tokio::test]
+async fn a_wallet_says_how_many_keys_its_phrase_does_not_restore() {
+    let harness = harness().await;
+    ton_wallet(&harness).await;
+    let engine = &harness.engine;
+    let count = async || engine.list_wallets().await.unwrap()[0].standalone_key_count;
+    engine.add_address(ChainId::Ton, None, None).await.unwrap();
+    assert_eq!(count().await, 0);
+
+    harness.builder.state(ChainId::Ton).used_addresses.lock().push(TON_SEED_V4R2.to_owned());
+    let seed = SecretText::new(TON_SEED.to_owned());
+    let added = engine.import_private_key(ChainId::Ton, seed, None, None, None).await.unwrap();
+    assert_eq!(engine.list_addresses(None).await.unwrap().len(), 3);
+    assert_eq!(count().await, 1, "two addresses of one key");
+    engine.lock_wallet().await;
+    assert_eq!(count().await, 1);
+
+    let wallet_id = engine.list_wallets().await.unwrap()[0].id;
+    engine.unlock_wallet(wallet_id, secret(PASSWORD), None).await.unwrap();
+    engine.delete_key(added.id, secret(PASSWORD), "DELETE").await.unwrap();
+    assert_eq!(count().await, 0);
+}

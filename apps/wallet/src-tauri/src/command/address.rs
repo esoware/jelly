@@ -152,6 +152,16 @@ pub(crate) async fn set_address_label(
     .await
 }
 
+/// Whether a payment from any of these addresses has not settled yet.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn has_pending_sends(
+    state: State<'_, AppState>,
+    address_ids: Vec<i64>,
+) -> Result<bool, IpcError> {
+    with_engine(&state, async move |engine| engine.has_pending_sends(&address_ids).await).await
+}
+
 /// Refused for the last address on a standalone key, which only `delete_key` removes.
 #[tauri::command]
 #[specta::specta]

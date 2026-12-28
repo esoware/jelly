@@ -141,6 +141,13 @@ statements! {
              ORDER BY t.id ASC",
         );
 
+    HAS_PENDING_SEND_FROM =
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM txs t WHERE t.address_id = ?1 AND ",
+            is_pending_send!(),
+            ")",
+        );
+
     HAS_PAID =
         "SELECT EXISTS (SELECT 1 FROM txs \
            WHERE wallet_id = ?1 AND chain = ?2 AND counterparty = ?3 AND direction = 'outgoing' \
@@ -398,6 +405,16 @@ impl Reader<'_> {
             self.connection,
             HAS_PENDING_SEND,
             params![wallet_id, asset.key(), recipient, amount, reference],
+            |row| row.get(0).map_err(StoreError::from),
+            "an existence check returned no row",
+        )
+    }
+
+    pub(crate) fn has_pending_send_from(&self, address_id: i64) -> Result<bool, StoreError> {
+        sql::required(
+            self.connection,
+            HAS_PENDING_SEND_FROM,
+            params![address_id],
             |row| row.get(0).map_err(StoreError::from),
             "an existence check returned no row",
         )

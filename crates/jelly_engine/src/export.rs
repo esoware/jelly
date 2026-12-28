@@ -46,6 +46,7 @@ impl WalletEngine {
         })
         .await?;
         tracing::warn!(target: TARGET, "seed phrase exported");
+        self.note_backup().await;
         Ok(phrase)
     }
 
@@ -65,6 +66,7 @@ impl WalletEngine {
     ) -> Result<Zeroizing<String>, CoreError> {
         let entropy = self.reauthed_export(password, BlobKind::SeedEntropy).await?;
         tracing::warn!(target: TARGET, "seed entropy exported");
+        self.note_backup().await;
         Ok(entropy.with_bytes(|bytes| Zeroizing::new(hex::encode(bytes))))
     }
 
@@ -141,6 +143,13 @@ impl WalletEngine {
                 .map_err(|error| CoreError::storage("the contact export", error))
         })
         .await
+    }
+
+    /// Logged and not reported, since the secret is shown either way.
+    async fn note_backup(&self) {
+        if let Err(error) = self.finish_backup().await {
+            tracing::warn!(target: TARGET, %error, "could not store that the wallet is backed up");
+        }
     }
 
     /// The vault checks the password itself, so a caller can't skip it.

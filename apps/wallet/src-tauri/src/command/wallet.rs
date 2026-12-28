@@ -67,6 +67,13 @@ pub(crate) async fn import_seed_wallet(
     .await
 }
 
+/// The user has confirmed that the new wallet's phrase is written down.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn finish_backup(state: State<'_, AppState>) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.finish_backup().await).await
+}
+
 /// Locks any wallet already open first, since the engine holds one session.
 #[tauri::command]
 #[specta::specta]
@@ -181,6 +188,8 @@ mod tests {
                 restore_heights: BTreeMap::new(),
                 poll_secs: BTreeMap::new(),
                 enabled_chains: Vec::new(),
+                is_backed_up: false,
+                standalone_key_count: 0,
             },
             phrase: Zeroizing::new(String::from(MARKER_PHRASE)),
         }

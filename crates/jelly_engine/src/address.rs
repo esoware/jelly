@@ -381,6 +381,19 @@ impl WalletEngine {
         Ok(AddressRecord::from(row))
     }
 
+    /// Whether a payment from any of these addresses can still fail and return its funds there, or
+    /// needs Jelly to follow it.
+    pub async fn has_pending_sends(&self, address_ids: &[i64]) -> Result<bool, CoreError> {
+        let session = self.require_session().await?;
+        for &address_id in address_ids {
+            let row = self.require_row(session.wallet_id(), address_id).await?;
+            if self.inner.store.has_pending_send_from(row.id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Refuses the last address of a standalone key, so deleting an address never loses a
     /// key. A row whose key isn't its own can go, and whatever key it names stays.
     pub async fn delete_address(&self, address_id: i64) -> Result<(), CoreError> {
