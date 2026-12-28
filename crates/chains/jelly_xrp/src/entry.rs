@@ -30,6 +30,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "xrpl",
+    address_family: CHAIN,
+    address_prefixes: &["r"],
     explorer_tx_url: Some("https://livenet.xrpl.org/transactions/{txid}"),
     explorer_address_url: Some("https://livenet.xrpl.org/accounts/{address}"),
     transports: &[Transport::HttpJsonrpc],

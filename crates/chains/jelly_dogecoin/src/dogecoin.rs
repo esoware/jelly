@@ -33,6 +33,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "dogecoin",
+    address_family: ChainId::Dogecoin,
+    address_prefixes: &["D", "9", "A"],
     explorer_tx_url: Some("https://dogechain.com/tx/{txid}"),
     explorer_address_url: Some("https://dogechain.com/address/{address}"),
     transports: &[Transport::ElectrumSsl],

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as Slot;
 
 use jelly_core::{
     Amount, AssetId, ChainId, ChainTable, CoreError, TxDetection, TxDirection, TxId, TxOutcome,
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
 use crate::contact::trimmed_note;
+use crate::party::KnownParty;
 
 /// Naming an address lists its own share of each transaction. Naming none lists each
 /// transaction once, as the wallet's addresses together saw it.
@@ -49,6 +51,11 @@ pub struct TxEntry {
     pub rent: Option<Amount>,
     /// For a self-transfer, the address it went to.
     pub counterparty: Option<String>,
+    /// Whose address `counterparty` is.
+    pub party: Option<KnownParty>,
+    /// Another address that the sender of an incoming payment can be taken for, so it may be a trap
+    /// for whoever copies it from the history.
+    pub lookalike_of: Option<String>,
     /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
     /// The txid of the pending transaction it was sent to take the place of. While neither has
@@ -143,21 +150,44 @@ impl WalletEngine {
             .into_iter()
             .map(|entry| entry.into_entry(&tips))
             .collect::<Result<Vec<_>, _>>()?;
-        for entry in &mut rows {
-            if entry.direction == TxDirection::Incoming
-                && entry.reference.as_deref().is_some_and(has_link)
-                && !self.has_paid(wallet_id, entry).await?
-            {
-                entry.reference = None;
-            }
-        }
+        self.name_parties(wallet_id, &mut rows).await?;
         self.mark_unseen(&mut rows);
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }
 
-    async fn has_paid(&self, wallet_id: i64, entry: &TxEntry) -> Result<bool, CoreError> {
-        let Some(sender) = entry.counterparty.clone() else { return Ok(false) };
-        Ok(self.inner.store.has_paid(wallet_id, entry.asset.chain(), sender).await?)
+    async fn name_parties(&self, wallet_id: i64, rows: &mut [TxEntry]) -> Result<(), CoreError> {
+        let parties = self.parties(wallet_id).await?;
+        let mut originals = BTreeMap::new();
+        for entry in rows {
+            let is_incoming = entry.direction == TxDirection::Incoming;
+            let chain = entry.asset.chain();
+            let Some(address) = entry.counterparty.clone() else {
+                if is_incoming {
+                    entry.reference = entry.reference.take().filter(|text| !has_link(text));
+                }
+                continue;
+            };
+            // The reference of an incoming payment is for the wallet.
+            let reference = entry.reference.as_deref().filter(|_| !is_incoming);
+            entry.party = parties.known(chain, &address, reference);
+            if !is_incoming {
+                continue;
+            }
+            if entry.reference.as_deref().is_some_and(has_link)
+                && !parties.has_sent_to(chain, &address).await?
+            {
+                entry.reference = None;
+            }
+            let original = match originals.entry((chain, address)) {
+                Slot::Occupied(known) => known.into_mut(),
+                Slot::Vacant(open) => {
+                    let original = parties.original_of(chain, &open.key().1, false).await?;
+                    open.insert(original.map(|original| original.address))
+                }
+            };
+            entry.lookalike_of.clone_from(original);
+        }
+        Ok(())
     }
 
     /// `None` or an empty text takes the note away.
@@ -175,9 +205,7 @@ fn search_text(table: &ChainTable, chain: Option<ChainId>, text: &str) -> Option
     }
     let listed = chain.and_then(|chain| {
         let address = table.payment_request(chain, text).ok()?.address;
-        let entry = table.entry(chain);
-        let listed = entry.script_pubkey(&address).and_then(|script| entry.address_of(&script));
-        Some(listed.unwrap_or(address))
+        Some(table.entry(chain).listed_spelling(&address))
     });
     Some(listed.unwrap_or_else(|| text.to_owned()))
 }
@@ -232,6 +260,8 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         fee: row.fee,
         rent: row.rent.filter(|rent| !rent.is_zero()),
         counterparty: row.counterparty,
+        party: None,
+        lookalike_of: None,
         pays_for: row.pays_for,
         replaced_txid: row.replaced_txid,
         reference: row.reference,
@@ -338,6 +368,8 @@ pub(crate) fn entry_of_group(
         fee,
         rent,
         counterparty,
+        party: None,
+        lookalike_of: None,
         pays_for,
         replaced_txid,
         reference,

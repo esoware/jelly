@@ -58,6 +58,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "bitcoin",
+    address_family: ChainId::Bitcoin,
+    address_prefixes: &["bc1q", "bc1p", "1", "3"],
     explorer_tx_url: Some("https://mempool.space/tx/{txid}"),
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],

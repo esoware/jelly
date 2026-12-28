@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{TonDestination, master_address};
+use crate::address::{TonDestination, master_address, non_bounceable};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -46,6 +46,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "ton",
+    address_family: CHAIN,
+    address_prefixes: &["UQ", "EQ", "Uf", "Ef"],
     explorer_tx_url: Some("https://tonviewer.com/transaction/{txid}"),
     explorer_address_url: Some("https://tonviewer.com/{address}"),
     transports: &[Transport::HttpJsonrpc],
@@ -77,6 +79,11 @@ impl ChainEntry for TonEntry {
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         TonDestination::parse(value).map(TonDestination::request)
+    }
+
+    fn listed_spelling(&self, address: &str) -> String {
+        TonDestination::parse(address)
+            .map_or_else(|_| address.to_owned(), |destination| non_bounceable(&destination.address))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

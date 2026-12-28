@@ -78,6 +78,15 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         None
     }
 
+    /// How history spells `address`, which can be a form of it that no server lists.
+    fn listed_spelling(&self, address: &str) -> String {
+        let Ok(address) = self.validate_address(address).map(Address::into_value) else {
+            return address.to_owned();
+        };
+        let listed = self.script_pubkey(&address).and_then(|script| self.address_of(&script));
+        listed.unwrap_or(address)
+    }
+
     /// The one spelling of a token's contract. Refuses one that is the native coin.
     fn token_contract(&self, _value: &str) -> Result<String, AddressError> {
         Err(AddressError::NoTokens { chain: self.spec().chain })

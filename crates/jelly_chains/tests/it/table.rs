@@ -251,3 +251,21 @@ fn a_plain_address_asks_for_no_asset_on_any_chain() {
         assert_eq!(read, PaymentRequest::to(address), "{chain:?}");
     }
 }
+
+/// A lookalike is found by what comes after the prefix, on every chain whose addresses it can be
+/// one of.
+#[test]
+fn every_chain_says_what_its_addresses_start_with_and_who_shares_them() {
+    let table = chains();
+    for chain in ChainId::ALL {
+        let (spec, address) = (table.spec(chain), default_address(chain).unwrap());
+        let has_prefix = spec.address_prefixes.iter().any(|prefix| address.starts_with(prefix));
+        assert_eq!(has_prefix, chain != ChainId::Solana, "{address}");
+        assert_eq!(table.entry(chain).listed_spelling(&address), address, "{chain:?}");
+        for other in ChainId::ALL {
+            let is_shared = table.entry(other).validate_address(&address).is_ok();
+            let is_same_family = spec.address_family == table.spec(other).address_family;
+            assert_eq!(is_shared, is_same_family, "{address} on {other:?}");
+        }
+    }
+}

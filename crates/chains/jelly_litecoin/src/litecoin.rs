@@ -49,6 +49,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "litecoin",
+    address_family: ChainId::Litecoin,
+    address_prefixes: &["ltc1q", "ltc1p", "L", "M"],
     explorer_tx_url: Some("https://litecoinblockexplorer.net/tx/{txid}"),
     explorer_address_url: Some("https://litecoinblockexplorer.net/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],

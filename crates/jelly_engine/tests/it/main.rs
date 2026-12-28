@@ -13,6 +13,7 @@ mod flavors;
 mod history;
 mod imports;
 mod message;
+mod parties;
 mod passphrase;
 mod resend;
 mod search;

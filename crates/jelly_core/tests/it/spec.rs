@@ -25,6 +25,8 @@ const UTXO: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "bitcoin",
+    address_family: ChainId::Bitcoin,
+    address_prefixes: &["bc1q"],
     explorer_tx_url: None,
     explorer_address_url: None,
     transports: &[Transport::ElectrumSsl],

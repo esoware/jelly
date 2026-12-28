@@ -210,10 +210,17 @@ statements! {
             ")",
         );
 
-    HAS_PAID =
-        "SELECT EXISTS (SELECT 1 FROM txs \
-           WHERE wallet_id = ?1 AND chain = ?2 AND counterparty = ?3 AND direction = 'outgoing' \
-             AND amount <> ?4)";
+    /// A transfer of nothing proves nothing, since anyone can log one from any address.
+    SEEN_PARTIES =
+        "SELECT t.chain AS chain, t.counterparty AS address, \
+           MIN(CASE WHEN t.height IS NOT NULL THEN t.sort_time END) AS first_mined, \
+           MAX(t.direction = 'outgoing' AND t.height IS NOT NULL) AS is_paid, \
+           MAX(t.direction = 'outgoing') AS has_been_sent_to \
+         FROM txs t INDEXED BY idx_txs_party \
+         WHERE t.wallet_id = ?1 AND lower(substr(t.counterparty, -4)) = lower(substr(?2, -4)) \
+           AND t.counterparty IS NOT NULL AND t.amount <> ?3 \
+           AND t.outcome IN ('success','unknown') \
+         GROUP BY t.counterparty, t.chain";
 
     HAS_PENDING_SEND =
         concat!(
@@ -300,6 +307,17 @@ pub struct TxGroupFilter {
     /// Any part of the txid or of a row's counterparty, in either case.
     pub search: Option<String>,
     pub cursor: Option<PageCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenParty {
+    pub chain: ChainId,
+    pub address: String,
+    pub first_mined_unix_secs: Option<i64>,
+    /// A payment to it is mined.
+    pub is_paid: bool,
+    /// It can still be pending.
+    pub has_been_sent_to: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,21 +504,23 @@ impl Reader<'_> {
         )
     }
 
-    /// Whether the wallet ever sent anything of value to `address`.
-    pub(crate) fn has_paid(
+    /// The other side of each payment that moved something, where the last characters of the address
+    /// are those of `address` in either case.
+    pub(crate) fn seen_parties(
         &self,
         wallet_id: i64,
-        chain: ChainId,
         address: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Vec<SeenParty>, StoreError> {
         let nothing = codec::amount_to_blob(Amount::ZERO);
-        sql::required(
-            self.connection,
-            HAS_PAID,
-            params![wallet_id, chain.as_str(), address, nothing],
-            |row| row.get(0).map_err(StoreError::from),
-            "an existence check returned no row",
-        )
+        sql::all(self.connection, SEEN_PARTIES, params![wallet_id, address, nothing], |row| {
+            Ok(SeenParty {
+                chain: codec::wire(row, CHAIN, ChainId::parse)?,
+                address: row.get("address")?,
+                first_mined_unix_secs: row.get("first_mined")?,
+                is_paid: row.get("is_paid")?,
+                has_been_sent_to: row.get("has_been_sent_to")?,
+            })
+        })
     }
 
     /// Both statements must select `sort_time` and `id`, and bind the position and limit after

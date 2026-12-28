@@ -140,6 +140,10 @@ CREATE TABLE txs (
 
 CREATE INDEX idx_txs_chain_txid ON txs (chain, txid);
 
+CREATE INDEX idx_txs_party
+  ON txs (wallet_id, lower(substr(counterparty, -4)), counterparty, chain)
+  WHERE counterparty IS NOT NULL;
+
 CREATE INDEX idx_txs_pending ON txs (wallet_id, sort_time DESC, id DESC) WHERE height IS NULL;
 
 CREATE INDEX idx_txs_replaced ON txs (wallet_id, chain, replaced_txid)

@@ -41,6 +41,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "zcash",
+    address_family: CHAIN,
+    address_prefixes: &["t1", "t3"],
     explorer_tx_url: Some("https://blockbook.zec.zelcore.io/tx/{txid}"),
     explorer_address_url: Some("https://blockbook.zec.zelcore.io/address/{address}"),
     transports: &[Transport::Blockbook],

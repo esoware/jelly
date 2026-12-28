@@ -32,6 +32,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "tron",
+    address_family: CHAIN,
+    address_prefixes: &["T"],
     explorer_tx_url: Some("https://tronscan.org/#/transaction/{txid}"),
     explorer_address_url: Some("https://tronscan.org/#/address/{address}"),
     transports: &[Transport::TronHttp],

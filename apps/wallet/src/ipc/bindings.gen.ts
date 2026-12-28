@@ -603,6 +603,13 @@ export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; neede
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 
+/**  A contact, or an address of the wallet itself. */
+export type KnownParty = {
+	/**  Of the contact, or else the label of the wallet's own address. */
+	name: string | null,
+	isOwn: boolean,
+};
+
 export type LevelFee = {
 	level: FeeLevel,
 	fee: Amount,
@@ -673,6 +680,13 @@ export type PhraseLength = "twelve" | "twenty_four";
 export type PreparedTx = {
 	id: PendingTxId,
 	preview: TxPreview,
+	/**
+	 *  Whose address the preview's `to` is. Beside the preview, because a contact that is renamed
+	 *  changes nothing about the payment.
+	 */
+	payee: KnownParty | null,
+	/**  The wallet's whole history is known, and nothing in it went to this address. */
+	isFirstPayment: boolean,
 };
 
 export type Price = string;
@@ -878,6 +892,13 @@ export type TxEntry = {
 	rent: Amount | null,
 	/**  For a self-transfer, the address it went to. */
 	counterparty: string | null,
+	/**  Whose address `counterparty` is. */
+	party: KnownParty | null,
+	/**
+	 *  Another address that the sender of an incoming payment can be taken for, so it may be a trap
+	 *  for whoever copies it from the history.
+	 */
+	lookalikeOf: string | null,
 	/**  The parent txid of a child-pays-for-parent bump. */
 	paysFor: string | null,
 	/**

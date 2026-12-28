@@ -30,6 +30,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "monero",
+    address_family: CHAIN,
+    address_prefixes: &["4", "8"],
     explorer_tx_url: Some("https://xmrchain.net/tx/{txid}"),
     explorer_address_url: None,
     transports: &[Transport::MoneroRpc],

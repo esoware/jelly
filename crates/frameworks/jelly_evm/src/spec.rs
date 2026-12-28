@@ -50,6 +50,8 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         can_carry_data: true,
         // EIP-681 names every EVM network `ethereum` and tells them apart by chain id.
         uri_scheme: "ethereum",
+        address_family: ChainId::Ethereum,
+        address_prefixes: &["0x"],
         explorer_tx_url: Some(explorer_tx_url),
         explorer_address_url: Some(explorer_address_url),
         transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],

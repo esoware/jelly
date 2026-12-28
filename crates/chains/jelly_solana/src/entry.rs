@@ -38,6 +38,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "solana",
+    address_family: CHAIN,
+    address_prefixes: &[],
     explorer_tx_url: Some("https://solscan.io/tx/{txid}"),
     explorer_address_url: Some("https://solscan.io/account/{address}"),
     transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc],

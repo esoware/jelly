@@ -54,6 +54,12 @@ pub struct ChainSpec {
     pub can_carry_data: bool,
     #[serde(skip)]
     pub uri_scheme: &'static str,
+    /// The first chain whose addresses are the same as this one's.
+    #[serde(skip)]
+    pub address_family: ChainId,
+    /// What addresses start with, whoever they belong to.
+    #[serde(skip)]
+    pub address_prefixes: &'static [&'static str],
     pub explorer_tx_url: Option<&'static str>,
     pub explorer_address_url: Option<&'static str>,
     /// [`ChainSpec::primary_transport`] first. The endpoint registry refuses an endpoint on
