@@ -39,6 +39,12 @@ pub enum ZcashError {
         zec(*amount_zat)
     )]
     Unconfirmed { amount_zat: u64 },
+    #[error(
+        "{} of the balance is mining rewards, which Jelly cannot send. To move them, restore this \
+         wallet in one that can shield coins.",
+        zec(*amount_zat)
+    )]
+    MiningRewards { amount_zat: u64 },
     #[error("Zcash key operation failed")]
     Key(#[from] KeyError),
     #[error("Zcash state storage failed")]
@@ -64,7 +70,8 @@ impl From<ZcashError> for ChainError {
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
             | ZcashError::FeeAboveMaximum { .. }
-            | ZcashError::Unconfirmed { .. }) => Self::invalid_input(error),
+            | ZcashError::Unconfirmed { .. }
+            | ZcashError::MiningRewards { .. }) => Self::invalid_input(error),
             error @ ZcashError::Protocol => Self::rpc(error),
             ZcashError::Funds { needed_zat, available_zat } => Self::InsufficientFunds {
                 asset: AssetId::Native(CHAIN),

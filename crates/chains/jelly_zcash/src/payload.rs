@@ -55,6 +55,23 @@ pub(crate) struct Payment {
     pub(crate) fee_zat: u64,
     /// Change too small to keep, which `fee_zat` includes.
     pub(crate) dropped_change_zat: u64,
+    #[serde(default, skip_serializing_if = "LeftOut::is_empty")]
+    pub(crate) left_out: LeftOut,
+}
+
+/// What a payment of the maximum leaves in the wallet. Stored inside `Payment`, so field names are a
+/// disk format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LeftOut {
+    pub(crate) unconfirmed_zat: u64,
+    pub(crate) rewards_zat: u64,
+}
+
+impl LeftOut {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Payment {
@@ -210,6 +227,7 @@ mod tests {
                 change_zat: 0,
                 fee_zat: 10_000,
                 dropped_change_zat: 0,
+                left_out: LeftOut::default(),
             };
             assert_eq!(
                 (payment.validate().is_ok(), payment.validate_stored().is_ok()),

@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxPayload,
+    Amount, ChainAdapter as _, ChainError, Deadline, FeeLevel, FeeSelection, SendAmount, TxPayload,
     TxRequest, TxWarningKind,
-    test_util::{FakeClock, MemoryCursorStore, assert_refused},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
@@ -18,6 +18,9 @@ use super::common::{
     HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, document, key, pay_to_owner_pubkey, request,
     transaction, watched,
 };
+
+const REWARDS_ONLY: &str = "0.01 ZEC of the balance is mining rewards, which Jelly cannot send. To \
+                            move them, restore this wallet in one that can shield coins.";
 
 #[tokio::test]
 async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
@@ -160,8 +163,7 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     node.state.lock().transactions.insert(txid.clone(), document(&reward, Some(1)));
     node.state.lock().coins =
         json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":HEIGHT}]);
-    let error = adapter.quote_fee(&request).await.unwrap_err();
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
+    assert_refused(&adapter.quote_fee(&request).await.unwrap_err(), REWARDS_ONLY);
 }
 
 #[tokio::test]
@@ -240,12 +242,12 @@ async fn signing_refuses_a_changed_preview_payload_or_key() {
 }
 
 #[tokio::test]
-async fn false_prevout_values_and_duplicate_outpoints_are_refused() {
+async fn a_false_coin_value_is_corrected_and_a_duplicate_outpoint_is_refused() {
     let node = Node::new();
     let adapter = node.adapter().await;
     node.state.lock().coins[0]["value"] = "1000001".into();
-    let error = adapter.quote_fee(&request()).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
+    assert_eq!(quote.max_amount.unwrap().base_units(), 990_000);
     {
         let mut state = node.state.lock();
         state.coins[0]["value"] = "1000000".into();
@@ -353,7 +355,8 @@ async fn bug_a_server_that_keeps_counting_up_does_not_hold_up_a_send_for_good() 
 
 #[tokio::test]
 async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
-    for (has_history_txs, single_reads) in [(true, 0), (false, 40)] {
+    // The six coins the payment spends are read, and the others are not.
+    for (has_history_txs, single_reads) in [(true, 0), (false, 6)] {
         let node = Node::new();
         {
             let mut state = node.state.lock();
@@ -544,4 +547,135 @@ async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
         assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{third_zat}");
         adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     }
+}
+
+/// The values of the coins the next payment of `amount_zat` spends.
+async fn spent(adapter: &ZcashAdapter, amount_zat: u128) -> Vec<u64> {
+    let unsigned = adapter.build_tx(&paying(exactly(amount_zat))).await.expect("a payment builds");
+    let payload: Value =
+        serde_json::from_slice(unsigned.payload.as_bytes()).expect("the payload is JSON");
+    adapter.pending_tracker().expect("a tracker").discard(&unsigned).await.expect("a discard");
+    let inputs = payload["inputs"].as_array().expect("the payment has inputs");
+    inputs.iter().filter_map(|input| input["value_zat"].as_u64()).collect()
+}
+
+#[tokio::test]
+async fn bug_settled_coins_are_spent_before_fresh_ones() {
+    let node = Node::new();
+    seed_coins(&node, &[1_000_000, 1_100_000, 600]);
+    node.state.lock().coins[0]["confirmations"] = 60.into();
+    node.state.lock().coins[1]["confirmations"] = 1.into();
+    let adapter = node.adapter().await;
+    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
+    assert_eq!(spent(&adapter, 1_500_000).await, [1_000_000, 1_100_000], "the 600 adds nothing");
+}
+
+#[tokio::test]
+async fn bug_unconfirmed_change_is_spent_last() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    seed_coins(&node, &[200_000]);
+    {
+        let mut state = node.state.lock();
+        let txid = signed.txid.value().to_owned();
+        let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        state.transactions.insert(txid.clone(), document(&sent, None));
+        state.coins[0]["confirmations"] = 1.into();
+        let change = json!({"txid":txid,"vout":1,"value":"490000","confirmations":0});
+        state.coins.as_array_mut().unwrap().push(change);
+    }
+    assert_eq!(spent(&adapter, 100_000).await, [200_000]);
+    assert_eq!(spent(&adapter, 300_000).await, [200_000, 490_000]);
+}
+
+#[tokio::test]
+async fn bug_a_payment_reads_only_the_transactions_of_the_coins_it_spends() {
+    let node = Node::new();
+    seed_coins(&node, &[1_000_000; 20]);
+    node.state.lock().has_history_txs = false;
+    let adapter = node.adapter().await;
+    assert_eq!(spent(&adapter, 1_500_000).await, [1_000_000, 1_000_000]);
+    assert_eq!(node.state.lock().single_reads, 2);
+}
+
+#[tokio::test]
+async fn mining_rewards_a_sync_found_are_named_and_never_read_for_a_payment() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        for value_zat in 2_000_000..2_000_120 {
+            let reward = transaction(OutPoint::NULL, OWNER, value_zat);
+            let txid = reward.txid().to_string();
+            state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 200)));
+            state.coins.as_array_mut().unwrap().push(json!({"txid":txid,"vout":0,
+                "value":value_zat.to_string(),"confirmations":201}));
+            state.history.push(txid);
+        }
+    }
+    let adapter = node.adapter().await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    // A restart leaves only the stored history to tell them from other coins.
+    let adapter = node.adapter().await;
+    node.state.lock().height += 20;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    node.state.lock().has_history_txs = false;
+    node.state.lock().single_reads = 0;
+    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
+    assert_eq!(node.state.lock().single_reads, 1);
+
+    let refused = adapter.build_tx(&paying(exactly(3_000_000))).await.unwrap_err();
+    assert_refused(
+        &refused,
+        "2.4000714 ZEC of the balance is mining rewards, which Jelly cannot send. To move them, \
+         restore this wallet in one that can shield coins.",
+    );
+    let refused = adapter.build_tx(&paying(exactly(300_000_000))).await.unwrap_err();
+    assert!(matches!(refused, ChainError::InsufficientFunds { .. }), "{refused:?}");
+    let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+    assert_eq!(unsigned.preview.amount.base_units(), 990_000);
+    assert!(
+        unsigned.preview.warnings.iter().any(|warning| warning.message
+            == "This leaves out 2.4000714 ZEC of mining rewards, which Jelly cannot send. To move \
+                them, restore this wallet in one that can shield coins."),
+        "{:?}",
+        unsigned.preview.warnings
+    );
+    adapter.sign_tx(&unsigned, &[key()]).unwrap();
+}
+
+#[tokio::test]
+async fn mining_rewards_no_sync_has_found_yet_are_passed_over_a_page_at_a_time() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        for value_zat in 2_000_000..2_000_090 {
+            let reward = transaction(OutPoint::NULL, OWNER, value_zat);
+            let txid = reward.txid().to_string();
+            state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 200)));
+            state.coins.as_array_mut().unwrap().push(json!({"txid":txid,"vout":0,
+                "value":value_zat.to_string(),"confirmations":201}));
+            state.history.push(txid);
+        }
+        state.coins[0]["confirmations"] = 201.into();
+    }
+    let adapter = node.adapter().await;
+    assert_eq!(spent(&adapter, 500_000).await, [1_000_000]);
+    let single_reads = node.state.lock().single_reads;
+    assert!(single_reads <= 2, "{single_reads} of 90 rewards were read on their own");
+}
+
+#[tokio::test]
+async fn a_payment_of_the_maximum_names_what_is_not_confirmed_yet() {
+    let node = Node::new();
+    seed_coins(&node, &[1_000_000, 300_000]);
+    node.state.lock().coins[1]["confirmations"] = 0.into();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+    assert_eq!(unsigned.preview.amount.base_units(), 990_000);
+    let expected = "This leaves out 0.003 ZEC from payments that are not confirmed yet. Send it \
+                    once they confirm.";
+    assert!(unsigned.preview.warnings.iter().any(|warning| warning.message == expected));
 }

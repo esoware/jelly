@@ -3,6 +3,7 @@
 mod adapter;
 mod address;
 mod client;
+mod coins;
 mod config;
 mod cursor;
 mod entry;

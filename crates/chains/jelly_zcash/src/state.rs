@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,11 +85,19 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Vec<HeldSend<Payment>>>>,
+    /// The mining rewards the cursor of each address names. A send reads them here, since a read of
+    /// the cursor itself would tell the store that the running pass starts over from it.
+    rewards: RwLock<BTreeMap<i64, BTreeSet<String>>>,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
-        Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
+        Self {
+            cursors,
+            is_blocked: AtomicBool::new(false),
+            pending: RwLock::default(),
+            rewards: RwLock::default(),
+        }
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), ZcashError> {
@@ -127,16 +135,23 @@ impl States {
             .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
             .await?;
         let Some(stored) = stored else { return Ok(Cursor::default()) };
-        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+        let cursor = stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
             tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
             Cursor::default()
-        }))
+        });
+        self.rewards.write().insert(address_id, cursor.rewards());
+        Ok(cursor)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::ZcashTransactions, cursor.encode()).await?;
+        self.rewards.write().insert(address_id, cursor.rewards());
         Ok(())
+    }
+
+    pub(crate) fn is_reward(&self, address_id: i64, txid: &str) -> bool {
+        self.rewards.read().get(&address_id).is_some_and(|rewards| rewards.contains(txid))
     }
 
     pub(crate) fn held(&self, address_id: i64) -> Vec<HeldSend<Payment>> {

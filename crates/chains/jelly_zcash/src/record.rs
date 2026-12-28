@@ -29,9 +29,19 @@ pub(crate) struct Record {
     /// The last block that can hold the transaction. `None` when it never expires, or was read
     /// before this was kept.
     expiry_height: Option<u32>,
+    /// `None` when it was read before this was kept.
+    #[serde(default)]
+    pub(crate) is_reward: Option<bool>,
 }
 
 impl Record {
+    /// A reward comes in with no sender, so any other record can't be one.
+    pub(crate) fn rule_out_reward(&mut self) {
+        if self.direction != TxDirection::Incoming || self.counterparty.is_some() {
+            self.is_reward = Some(false);
+        }
+    }
+
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
         let recipient = script(&payment.to);
         let is_self = payment.sources.iter().any(|source| script(&source.address) == recipient);
@@ -48,6 +58,7 @@ impl Record {
             height: None,
             timestamp: None,
             expiry_height: Some(payment.expiry_height),
+            is_reward: Some(false),
         }
     }
 
@@ -216,6 +227,7 @@ pub(crate) fn summarize(
         height: info.height,
         timestamp: info.block_unix_secs,
         expiry_height: Some(u32::from(info.tx.expiry_height())).filter(|height| *height > 0),
+        is_reward: Some(is_coinbase(&info.tx)),
     })
 }
 

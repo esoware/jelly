@@ -20,13 +20,10 @@ use crate::node::{ZcashNode, block_hash_of};
 use crate::payload::{Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
-use crate::state::States;
 use crate::status::Status;
 use crate::zat::{add, zatoshis};
 
 const MAX_DECODED_TXS: usize = 5_000;
-const SINGLE_READS: usize = 2;
-const MAX_FUNDING_PAGES: usize = 10;
 // Half of the 3,000 seconds a payment lives, which is 40 blocks of 75 seconds, or 120 of 25 since
 // NU7. The lead allows for a local clock that runs behind.
 const MAX_NODE_LAG_SECONDS: i64 = 1_500;
@@ -175,18 +172,24 @@ impl History {
 }
 
 #[derive(Debug, Deserialize)]
-struct Unspent {
-    txid: String,
-    vout: u32,
+pub(crate) struct Unspent {
+    pub(crate) txid: String,
+    pub(crate) vout: u32,
     value: String,
-    confirmations: u32,
+    pub(crate) confirmations: u32,
+}
+
+impl Unspent {
+    pub(crate) fn value_zat(&self) -> Result<u64, ZcashError> {
+        decimal_zat(&self.value)
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct Coins {
-    pub(crate) spendable: Vec<Utxo>,
-    /// Paid by someone else and still in the mempool, where the payment can expire.
-    pub(crate) unconfirmed_zat: u64,
+pub(crate) enum Paid {
+    KeyHash(u64),
+    PubKey,
+    Reward(u64),
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ZcashError> {
@@ -370,7 +373,7 @@ impl ZcashClient {
         Ok(info)
     }
 
-    async fn read_tx(&self, txid: &str) -> Result<TxInfo, ZcashError> {
+    pub(crate) async fn read_tx(&self, txid: &str) -> Result<TxInfo, ZcashError> {
         hash_bytes(txid)?;
         let info = tx_info(&self.node.get(Route::Tx(txid)).await?, txid)?;
         self.remember([(txid, info.tx.as_ref())]);
@@ -385,67 +388,39 @@ impl ZcashClient {
         decoded.extend(txs.into_iter().map(|(txid, tx)| (txid.to_owned(), Funding::of(tx))));
     }
 
-    pub(crate) async fn coins(&self, address: &str, states: &States) -> Result<Coins, ZcashError> {
+    pub(crate) async fn unspent(&self, address: &str) -> Result<Vec<Unspent>, ZcashError> {
         let rows: Vec<Unspent> = decode(self.node.get(Route::Unspent(address)).await?)?;
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
-        let (unconfirmed, rows): (Vec<Unspent>, Vec<Unspent>) = rows
-            .into_iter()
-            .partition(|row| row.confirmations == 0 && !states.is_own_send(&row.txid));
-        let mut unconfirmed_zat = 0;
-        for row in unconfirmed {
-            unconfirmed_zat = add(unconfirmed_zat, decimal_zat(&row.value)?)?;
+        Ok(rows)
+    }
+
+    pub(crate) fn has_decoded(&self, txid: &str) -> bool {
+        self.decoded.lock().contains_key(txid)
+    }
+
+    /// What the transaction that paid `coin` says of it, or `None` while that is unread.
+    pub(crate) fn paid(&self, coin: &Utxo) -> Result<Option<Paid>, ZcashError> {
+        let Some(funding) = self.decoded.lock().get(&coin.txid).cloned() else {
+            return Ok(None);
+        };
+        let output = usize::try_from(coin.index)
+            .ok()
+            .and_then(|index| funding.legacy_outputs.get(index))
+            .ok_or(ZcashError::Protocol)?;
+        let is_key_hash = output.script_pubkey() == &script(&coin.address);
+        if !is_key_hash && !is_pay_to_pubkey(output, &coin.address) {
+            return Err(ZcashError::Protocol);
         }
-        let owned_script = script(address);
-        // A page holds fifty transactions and a read takes two seconds, so past a few coins the
-        // history's pages are quicker than one read per coin. What they miss is read on its own.
-        for page in 1..=MAX_FUNDING_PAGES {
-            let missing = {
-                let decoded = self.decoded.lock();
-                rows.iter().filter(|row| !decoded.contains_key(&row.txid)).count()
-            };
-            if missing <= SINGLE_READS
-                || !self.history_txs(address, page).await.is_ok_and(|listed| !listed.is_empty())
-            {
-                break;
-            }
-        }
-        let mut points = BTreeSet::new();
-        let mut spendable = Vec::with_capacity(rows.len());
-        for row in rows {
-            if !points.insert((row.txid.clone(), row.vout)) {
-                return Err(ZcashError::Protocol);
-            }
-            let decoded = self.decoded.lock().get(&row.txid).cloned();
-            let funding = match decoded {
-                Some(funding) => funding,
-                None => Funding::of(&self.read_tx(&row.txid).await?.tx),
-            };
-            let output = usize::try_from(row.vout)
-                .ok()
-                .and_then(|index| funding.legacy_outputs.get(index))
-                .ok_or(ZcashError::Protocol)?;
-            let value_zat = decimal_zat(&row.value)?;
-            let is_key_hash = output.script_pubkey() == &owned_script;
-            if (!is_key_hash && !is_pay_to_pubkey(output, address))
-                || u64::from(output.value()) != value_zat
-            {
-                return Err(ZcashError::Protocol);
-            }
-            // Zcash forbids transparent outputs in a transaction that spends a coinbase, and
-            // every payment built here has one. A pay-to-pubkey output needs an unlocking
-            // script this adapter never signs.
-            if is_key_hash && !funding.is_coinbase && value_zat > 0 {
-                spendable.push(Utxo {
-                    txid: row.txid,
-                    index: row.vout,
-                    value_zat,
-                    address: address.to_owned(),
-                });
-            }
-        }
-        Ok(Coins { spendable, unconfirmed_zat })
+        let value_zat = u64::from(output.value());
+        Ok(Some(if funding.is_coinbase {
+            Paid::Reward(value_zat)
+        } else if is_key_hash {
+            Paid::KeyHash(value_zat)
+        } else {
+            Paid::PubKey
+        }))
     }
 
     pub(crate) async fn history_page(

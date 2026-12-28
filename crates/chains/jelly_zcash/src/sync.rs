@@ -237,7 +237,9 @@ impl Pass<'_> {
         let mut read_pages = BTreeSet::new();
         let mut has_unreadable = false;
         for (position, txid) in history.txids.iter().enumerate() {
-            if draft.records.get(txid).is_some_and(|record| record.is_settled(tip.height)) {
+            let is_final =
+                |record: &Record| record.is_settled(tip.height) && record.is_reward.is_some();
+            if draft.records.get(txid).is_some_and(is_final) {
                 draft.unverified.remove(txid);
                 continue;
             }

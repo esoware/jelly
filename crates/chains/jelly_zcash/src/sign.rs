@@ -207,7 +207,7 @@ mod tests {
     use crate::config::expiry_at;
     use crate::entry::ENTRY;
     use crate::fixtures::{RECIPIENT, key, key_address};
-    use crate::payload::{Source, Utxo};
+    use crate::payload::{LeftOut, Source, Utxo};
 
     #[derive(Deserialize)]
     struct Vector {
@@ -275,6 +275,7 @@ mod tests {
             change_zat: 35_000,
             fee_zat: 15_000,
             dropped_change_zat: 0,
+            left_out: LeftOut::default(),
         };
         payment.validate().unwrap();
         let approved = preview::of(&payment);
@@ -375,6 +376,7 @@ mod tests {
                 change_zat: expected.change_zat,
                 fee_zat: expected.fee_zat,
                 dropped_change_zat: 0,
+                left_out: LeftOut::default(),
             };
             payment.validate().unwrap();
             let signed = sign(&payment, &preview::of(&payment), slice::from_ref(&key)).unwrap();
