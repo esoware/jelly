@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{
-    ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxDirection, TxId, UnsignedTx,
+    Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxDirection, TxId, UnsignedTx,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -16,7 +16,7 @@ use crate::adapter::replacing::Replacing;
 use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
-use crate::cpfp::Unconfirmed;
+use crate::cpfp::{Unconfirmed, Waiting, shortfall};
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::original::Original;
@@ -37,6 +37,8 @@ enum Bumping {
 
 struct ResolvedBump {
     bumping: Bumping,
+    /// What a replacement waits for. A child pays for its own.
+    ancestors: Option<Vec<Unconfirmed>>,
     coins: Vec<Utxo>,
     fee_context: FeeContext,
     tip_height: u32,
@@ -47,13 +49,27 @@ struct ResolvedBump {
 }
 
 impl ResolvedBump {
-    fn build(&self, params: &UtxoParams, rate: FeeRate) -> Result<BuiltTx, UtxoError> {
+    fn build(&self, params: &UtxoParams, rate: FeeRate) -> Result<(BuiltTx, Waiting), UtxoError> {
+        let Self { ref fee_context, ref coins, tip_height, .. } = *self;
         match self.bumping {
             Bumping::Replace(ref replacing) => {
-                replacing.build(params, &self.fee_context, &self.coins, self.tip_height, rate)
+                let ancestors = self.ancestors.as_deref();
+                let lift = ancestors.map_or(Amount::ZERO, |known| shortfall(known, rate));
+                let build =
+                    |lift| replacing.build(params, fee_context, coins, tip_height, rate, lift);
+                let (built, lift) = match build(lift) {
+                    // Half a bump is better than none.
+                    Err(UtxoError::InsufficientFunds { .. }) if !lift.is_zero() => {
+                        (build(Amount::ZERO)?, Amount::ZERO)
+                    }
+                    built => (built?, lift),
+                };
+                let waiting = Waiting::of(&built.payload, ancestors, rate, lift);
+                Ok((built, waiting))
             }
             Bumping::Child(ref child) => {
-                child.build(params, &self.fee_context, &self.coins, self.tip_height, rate)
+                let built = child.build(params, fee_context, coins, tip_height, rate)?;
+                Ok((built, Waiting::Nothing))
             }
         }
     }
@@ -94,7 +110,7 @@ impl UtxoAdapter {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let original = self.pending_original(txid).await?;
-        let (bumping, evicted, stepped) = match method {
+        let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
                 let unsettled = self.unsettled().await?;
                 let decoded = self.state.read().decoded();
@@ -106,15 +122,17 @@ impl UtxoAdapter {
                 let evicted = eviction.signed.len() - 1 + unseen;
                 let stepped =
                     original.rate().sat_per_kwu().saturating_add(level_step.sat_per_kwu());
+                let ancestors = self.ancestors(&unsettled, &original.spends());
                 let replacing =
                     Replacing::resolve(&self.params, &self.watch_set(), original, eviction)?;
-                (Bumping::Replace(replacing), evicted, FeeRate::from_sat_per_kwu(stepped))
+                let stepped = FeeRate::from_sat_per_kwu(stepped);
+                (Bumping::Replace(replacing), ancestors, evicted, stepped)
             }
             BumpMethod::ChildPaysForParent => {
                 let watched = self.watch_set();
                 let ancestors = self.unconfirmed_ancestors(&watched, &original).await?;
                 let child = ChildPaying::resolve(&watched, &original, ancestors)?;
-                (Bumping::Child(child), 0, FeeRate::ZERO)
+                (Bumping::Child(child), None, 0, FeeRate::ZERO)
             }
         };
         let fee_context = self.fee_context().await;
@@ -137,6 +155,7 @@ impl UtxoAdapter {
         let tip_height = send::tip_height(&self.client, tip).await?;
         Ok(ResolvedBump {
             bumping,
+            ancestors,
             coins,
             fee_context,
             tip_height,
@@ -149,9 +168,10 @@ impl UtxoAdapter {
     async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
-        let built = resolved.build(&self.params, rate)?;
+        let (built, _) = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            Ok(resolved.build(&self.params, level_rate.max(resolved.level_floor))?.payload.fee())
+            let (built, _) = resolved.build(&self.params, level_rate.max(resolved.level_floor))?;
+            Ok(built.payload.fee())
         });
         Ok(FeeQuote {
             fee: built.payload.fee(),
@@ -164,10 +184,10 @@ impl UtxoAdapter {
     async fn prepare_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
-        let built = resolved.build(&self.params, rate)?;
+        let (built, waiting) = resolved.build(&self.params, rate)?;
         let payload = &built.payload;
         let mut unsigned =
-            send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted)?;
+            send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted, waiting)?;
         match resolved.bumping {
             Bumping::Replace(ref replacing) => {
                 let owner = payload.unsigned_txid();
@@ -199,6 +219,32 @@ impl UtxoAdapter {
             }
         }
         Ok(unsigned)
+    }
+
+    /// The pending transactions that `spends` waits for, or `None` when this session hasn't read one
+    /// of them. A padded witness would raise what a bump pays for them, so an unsigned one is
+    /// unknown too.
+    pub(super) fn ancestors(
+        &self,
+        unsettled: &Unsettled,
+        spends: &[OutPoint],
+    ) -> Option<Vec<Unconfirmed>> {
+        let decoded = self.state.read().decoded();
+        unsettled
+            .ancestors(spends)
+            .into_iter()
+            .map(|tx| {
+                let read = decoded.get(&tx.txid)?;
+                // Bitcoin Cash has no bump, and a warning needs no exact size.
+                let is_exact = self.params.has_fork_id
+                    || is_descendant_signed(tx, Some(read.as_ref()), &tx.spends);
+                is_exact.then_some(Unconfirmed {
+                    txid: tx.txid,
+                    fee: tx.fee?,
+                    weight: read.tx.weight(),
+                })
+            })
+            .collect()
     }
 
     /// Every input's funding paid the wallet, so the last pass knows whether each

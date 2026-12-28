@@ -6,6 +6,7 @@ use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
 
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{
@@ -36,6 +37,7 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     slow_market: ONE_PER_VB,
     is_market_read: true,
     evicted: 0,
+    waiting: Waiting::Nothing,
     left_out: LeftOut {
         held: HeldCoins {
             unconfirmed: Amount::ZERO,

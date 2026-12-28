@@ -982,6 +982,44 @@ async fn bug_a_replacement_pays_for_a_payment_no_pass_has_seen() {
     );
 }
 
+#[tokio::test]
+async fn bug_a_bump_also_pays_for_the_slower_transaction_it_waits_on() {
+    let sent = sent(&BITCOIN).await;
+    let ledger = sent.listing(&sent.original);
+    ledger.serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let adapter = &sent.harness.adapter;
+    let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, "10");
+    let later = adapter.build_tx(&request).await.unwrap();
+    let signed = sent.sign(&later);
+    let tx = decode(signed.raw.as_bytes());
+    ledger.mempool(&tx).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+
+    let bump = adapter.fee_bump().expect("the adapter can replace a transaction");
+    let rate = FeeRate::from_sat_per_kwu(7_500);
+    let serve = || {
+        sent.harness.queue_transactions(from_ref(&tx));
+        sent.harness.queue_transactions(from_ref(&sent.original));
+    };
+    serve();
+    let quote = bump.quote_bump(&signed.txid, &at(rate)).await.unwrap();
+    serve();
+    let replacement = bump.build_bump(&signed.txid, &at(rate)).await.unwrap();
+    let paid = replacement.preview.fee;
+    assert_eq!(quote.fee, paid);
+    let both = paid.checked_add(payload(&sent.unsigned).fee).unwrap();
+    assert_eq!(both, units(30 * (141 + 141)), "both transactions together pay the rate");
+    let lift = units(30 * 141 - 4 * 141);
+    let note = format!(
+        "This includes {} for an earlier unconfirmed transaction that it waits for, so that both \
+         confirm at the rate you chose.",
+        BITCOIN.chain.format_amount(lift)
+    );
+    let warnings = &replacement.preview.warnings;
+    assert!(warnings.iter().any(|warning| warning.message == note), "{warnings:?}");
+}
+
 /// What a server can list on top of a send without the recipient's key.
 fn made_up_descendants(sent: &Sent) -> Vec<(&'static str, Vec<Transaction>)> {
     let scale = scale_of(&sent.harness.params);

@@ -3,6 +3,7 @@ use jelly_core::{
     Amount, AssetId, FeeRate, ScriptKind, TxDetail, TxPreview, TxWarning, TxWarningKind,
 };
 
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::fee::rate_for;
 use crate::params::UtxoParams;
@@ -20,6 +21,7 @@ pub(crate) struct PreviewQuote {
     pub(crate) slow_market: FeeRate,
     pub(crate) is_market_read: bool,
     pub(crate) evicted: usize,
+    pub(crate) waiting: Waiting,
     pub(crate) left_out: LeftOut,
 }
 
@@ -199,6 +201,7 @@ fn warnings(
     }
 
     warnings.extend(rate_warning(params, decoded, quote, intent.pays_for.is_some()));
+    warnings.extend(waiting_warning(params, decoded, quote.waiting));
 
     if let Some(replaced) = intent.replaces {
         warnings.push(TxWarning::new(
@@ -290,6 +293,34 @@ fn rate_warning(
         ));
     }
     None
+}
+
+fn waiting_warning(
+    params: &UtxoParams,
+    decoded: &DecodedTx<'_>,
+    waiting: Waiting,
+) -> Option<TxWarning> {
+    let message = match waiting {
+        Waiting::Nothing => return None,
+        Waiting::Slower { rate } => {
+            let advice = if params.bump_method.is_some() {
+                " Speed up the earlier one first."
+            } else {
+                ""
+            };
+            format!(
+                "This waits for an earlier unconfirmed transaction that pays a lower fee. Together they pay {}, so it confirms later than {} would.{advice}",
+                params.format_rate(rate),
+                params.format_rate(decoded.rate)
+            )
+        }
+        Waiting::Lifting { fee } => format!(
+            "This includes {} for an earlier unconfirmed transaction that it waits for, so that both confirm at the rate you chose.",
+            params.chain.format_amount(fee)
+        ),
+        Waiting::Unknown => "This waits for an earlier unconfirmed transaction, so it can take longer if that one pays a lower fee.".to_owned(),
+    };
+    Some(TxWarning::new(TxWarningKind::Other, message))
 }
 
 fn flatten(

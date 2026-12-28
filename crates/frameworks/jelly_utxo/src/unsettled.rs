@@ -86,6 +86,20 @@ impl Unsettled {
         }
     }
 
+    /// The pending ones that `spends` builds on, however far back.
+    pub(crate) fn ancestors(&self, spends: &[OutPoint]) -> Vec<&CursorPending> {
+        let mut found: BTreeMap<Txid, &CursorPending> = BTreeMap::new();
+        let mut waiting: Vec<Txid> = spends.iter().map(|outpoint| outpoint.txid).collect();
+        while let Some(txid) = waiting.pop() {
+            if let Some(tx) = self.txs.get(&txid).filter(|tx| tx.height.is_none())
+                && found.insert(txid, tx).is_none()
+            {
+                waiting.extend(tx.spends.iter().map(|outpoint| outpoint.txid));
+            }
+        }
+        found.into_values().collect()
+    }
+
     /// `owner` can be a payment built again. What spends that one's outputs stays valid.
     pub(crate) fn conflicts(&self, owner: Txid, spends: &[OutPoint]) -> BTreeSet<Txid> {
         let mut spenders = self.spenders(spends);

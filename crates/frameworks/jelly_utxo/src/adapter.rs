@@ -18,9 +18,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::Txid;
 use jelly_core::{
-    AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxId, TxRequest, UnsignedTx,
-    WatchedAddress,
+    Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline,
+    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxId, TxRequest,
+    UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -34,6 +34,7 @@ use crate::adapter::send::Plan;
 use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
@@ -184,7 +185,9 @@ impl UtxoAdapter {
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
         let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
         let conflicts = plan.unsettled().conflicts(owner, &outpoints);
-        let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0)?;
+        let ancestors = self.ancestors(plan.unsettled(), &outpoints);
+        let waiting = Waiting::of(&built.payload, ancestors.as_deref(), rate, Amount::ZERO);
+        let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0, waiting)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
         self.claims.claim(owner, &outpoints, built.payload.fee())?;
         self.claims.evict(owner, plan.unsettled().spenders(&outpoints));

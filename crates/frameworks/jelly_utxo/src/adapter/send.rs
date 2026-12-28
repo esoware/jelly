@@ -12,6 +12,7 @@ use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
 use crate::build::{BuildRequest, BuiltTx, build_tx};
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
@@ -120,12 +121,14 @@ pub(super) fn unsigned(
     built: &BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
+    waiting: Waiting,
 ) -> Result<UnsignedTx, UtxoError> {
     let quote = PreviewQuote {
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
         is_market_read: fee_context.is_market_read,
         evicted,
+        waiting,
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;

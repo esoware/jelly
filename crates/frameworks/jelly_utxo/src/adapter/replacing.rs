@@ -116,6 +116,7 @@ impl Replacing {
         extras: &[Utxo],
         tip_height: u32,
         rate: FeeRate,
+        lift: Amount,
     ) -> Result<BuiltTx, UtxoError> {
         if rate > self.original.rate() {
             let incremental = fee_context.incremental_relay_fee;
@@ -131,6 +132,7 @@ impl Replacing {
             tip_height,
             descendant_fee: self.eviction.descendant_fee,
             incremental_relay_fee: fee_context.incremental_relay_fee,
+            lift,
         };
         build_replacement(params, &self.original, &request)
     }

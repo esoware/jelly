@@ -20,8 +20,8 @@ use jelly_utxo::{
 
 use crate::common::{
     BITCOIN, BITCOIN_CASH, CHAINS, CHANGE_VOUT, DOGECOIN, Harness, LITECOIN, Ledger,
-    RECIPIENT_VOUT, ScriptLedger, Setup, Wallet, coinbase_paying, drain, kind_of, payload, quoted,
-    synced, watched,
+    RECIPIENT_VOUT, ScriptLedger, Setup, Wallet, coinbase_paying, decode, drain, kind_of, payload,
+    quoted, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -308,6 +308,48 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn bug_a_payment_on_top_of_a_slower_one_says_when_it_will_confirm() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+    let to = wallet.theirs.address();
+    let slow = harness.adapter.build_tx(&harness.request(to, PAYMENT_SAT, "1")).await.unwrap();
+    let signed = harness.adapter.sign_tx(&slow, &[wallet.ours.material()]).unwrap();
+    let slow = decode(signed.raw.as_bytes());
+    let change = slow.output[CHANGE_VOUT as usize].value.to_sat();
+    let ledger = Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&slow)
+        .unconfirmed(&slow, CHANGE_VOUT, change);
+    ledger.serve(&harness);
+    harness.sync().await.unwrap();
+
+    let waits = async |harness: &Harness, rate: &str| {
+        let request = harness.request(to, PAYMENT_SAT, rate);
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+        let warnings = unsigned.preview.warnings.into_iter().map(|warning| warning.message);
+        warnings.filter(|message| message.contains("waits for")).collect::<Vec<String>>()
+    };
+    assert_eq!(
+        waits(&harness, "20").await,
+        ["This waits for an earlier unconfirmed transaction that pays a lower fee. Together they \
+          pay 10.5 sat/vB, so it confirms later than 20 sat/vB would. Speed up the earlier one \
+          first."]
+    );
+    assert!(waits(&harness, "1").await.is_empty(), "both pay the same");
+
+    // The cursor doesn't say what the earlier one weighs.
+    let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+    restarted.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    restarted.watch(&[wallet.address()]).await.unwrap();
+    assert_eq!(
+        waits(&restarted, "20").await,
+        ["This waits for an earlier unconfirmed transaction, so it can take longer if that one \
+          pays a lower fee."]
+    );
 }
 
 /// Another wallet on the same seed can spend a stranger's payment before it confirms.

@@ -17,6 +17,9 @@ use crate::select::{Eligible, LeftOut, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out};
 use crate::{fee, weight};
 
+/// A payment this close to the rate the user chose needs no warning.
+const SLOWER_PERCENT: u64 = 75;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unconfirmed {
     pub(crate) txid: Txid,
@@ -71,6 +74,52 @@ impl Package {
         }
         rate
     }
+}
+
+/// What a payment that spends unconfirmed change waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    Nothing,
+    /// Miners take it with the earlier ones, at this rate.
+    Slower {
+        rate: FeeRate,
+    },
+    /// Its fee holds this much for the earlier ones.
+    Lifting {
+        fee: Amount,
+    },
+    /// This session hasn't read what the earlier ones pay.
+    Unknown,
+}
+
+impl Waiting {
+    /// `ancestors` is `None` when one of them is unknown.
+    pub(crate) fn of(
+        payload: &UtxoPayload,
+        ancestors: Option<&[Unconfirmed]>,
+        rate: FeeRate,
+        lift: Amount,
+    ) -> Self {
+        let Some(ancestors) = ancestors else { return Self::Unknown };
+        if !lift.is_zero() {
+            return Self::Lifting { fee: lift };
+        }
+        let payment = Unconfirmed {
+            txid: payload.unsigned_txid(),
+            fee: payload.fee(),
+            weight: payload.predicted_weight(),
+        };
+        let mined = Package::new(payment, ancestors.to_vec()).rate();
+        let is_far_slower = u128::from(mined.sat_per_kwu()) * 100
+            < u128::from(rate.sat_per_kwu()) * u128::from(SLOWER_PERCENT);
+        if is_far_slower { Self::Slower { rate: mined } } else { Self::Nothing }
+    }
+}
+
+/// What the ancestors that pay less than `rate` lack to reach it.
+pub(crate) fn shortfall(ancestors: &[Unconfirmed], rate: FeeRate) -> Amount {
+    let lifted = Lifted::of(ancestors.iter().filter(|ancestor| ancestor.rate() < rate));
+    fee::fee_for(rate, Weight::from_vb_unwrap(lifted.vsize)).saturating_sub(lifted.fee)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -275,6 +324,14 @@ mod tests {
                 relay_floor: self.scene.params.min_relay_fee,
             }
         }
+    }
+
+    #[test]
+    fn only_the_ancestors_below_the_rate_leave_a_shortfall() {
+        let ancestors = [pending(1, 200, 200), pending(2, 3_000, 150)];
+        assert_eq!(shortfall(&ancestors, TEN_PER_VB), units(1_800));
+        assert_eq!(shortfall(&ancestors, ONE_PER_VB), Amount::ZERO);
+        assert_eq!(shortfall(&[], TEN_PER_VB), Amount::ZERO);
     }
 
     #[test]
