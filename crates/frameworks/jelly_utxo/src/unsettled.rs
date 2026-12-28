@@ -27,8 +27,8 @@ impl Unsettled {
         for tx in txs {
             let known = self.txs.entry(tx.txid).or_insert_with(|| tx.clone());
             known.fee = known.fee.or(tx.fee);
-            known.unlisted_since =
-                known.unlisted_since.zip(tx.unlisted_since).map(|(a, b)| a.max(b));
+            let both = known.unlisted.zip(tx.unlisted);
+            known.unlisted = both.map(|(a, b)| if a.blocks < b.blocks { a } else { b });
             // An address that only gets the change records a send as incoming.
             if known.direction == TxDirection::Incoming {
                 known.direction = tx.direction;
@@ -54,14 +54,9 @@ impl Unsettled {
             .collect()
     }
 
-    pub(crate) fn strangers_unlisted_for(
-        &self,
-        blocks: u32,
-        tip_height: u32,
-    ) -> impl Iterator<Item = Txid> {
+    pub(crate) fn strangers_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
         self.strangers().into_iter().filter(move |txid| {
-            let since = self.txs[txid].unlisted_since;
-            since.is_some_and(|since| tip_height.saturating_sub(since) >= blocks)
+            self.txs[txid].unlisted.is_some_and(|unlisted| unlisted.blocks >= blocks)
         })
     }
 
@@ -179,7 +174,7 @@ mod tests {
             fee: Some(units(10_u64.pow(u32::try_from(seed).unwrap()))),
             height: None,
             block: None,
-            unlisted_since: None,
+            unlisted: None,
         }
     }
 

@@ -10,7 +10,7 @@ use jelly_core::{
 };
 use jelly_electrum::{ElectrumClient, HistoryEntry, Tip, Unspent};
 
-use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
+use crate::cursor::{CursorPending, CursorUtxo, SyncCursor, Unlisted};
 use crate::error::UtxoError;
 use crate::params::{BumpMethod, UtxoParams};
 use crate::prevout::PrevoutMap;
@@ -333,6 +333,24 @@ impl Snapshot {
         let listed = self.histories.iter().flatten().map(|item| item.txid);
         let cursors = watched.iter().filter_map(|entry| entry.cursor.as_ref());
         self.refused.is_empty().then(|| listed.chain(cursors.flat_map(SyncCursor::txids)).collect())
+    }
+
+    /// What the cursors remember and no history lists, after this pass.
+    fn gone(
+        &self,
+        watched: &[WatchedScript<'_>],
+        heights: &HashMap<Txid, Option<u32>>,
+    ) -> Unsettled {
+        let mut gone = Unsettled::default();
+        for (index, entry) in watched.iter().enumerate() {
+            let is_refused = self.refused.contains(&index);
+            let known = entry.cursor.iter().flat_map(SyncCursor::pending);
+            for tx in known.filter(|tx| !heights.contains_key(&tx.txid)) {
+                let unlisted = Unlisted::after(tx.unlisted, self.tip.height, is_refused);
+                gone.extend([&CursorPending { unlisted, ..tx.clone() }]);
+            }
+        }
+        gone
     }
 
     /// Every unverified coin comes first, since a balance and a send need them all, then up to
@@ -684,7 +702,8 @@ pub(crate) fn reconcile(
         later: &round.later,
         heights: &heights,
     };
-    let settled = settled_pending(watched, &heights, round, &funding, snapshot.tip.height);
+    let gone = snapshot.gone(watched, &heights);
+    let settled = settled_pending(watched, &gone, &heights, round, &funding);
     let read = Read {
         tip_height: snapshot.tip.height,
         round,
@@ -704,7 +723,10 @@ pub(crate) fn reconcile(
                 address.cursor.share(&snapshot.shared[index]);
                 addresses.push(address);
             }
-            (None, Some(cursor)) => addresses.push(restored(params, index, entry, cursor, &read)),
+            (None, Some(cursor)) => {
+                let is_refused = snapshot.refused.contains(&index);
+                addresses.push(restored(params, index, entry, cursor, is_refused, &read));
+            }
             (None, None) => {}
         }
     }
@@ -740,6 +762,7 @@ fn restored(
     index: usize,
     entry: &WatchedScript<'_>,
     cursor: &SyncCursor,
+    is_refused: bool,
     read: &Read<'_>,
 ) -> AddressPass {
     let records: Vec<TxRecord> = cursor
@@ -751,7 +774,7 @@ fn restored(
     let mut cursor = cursor.clone();
     cursor.settle(read.settled);
     cursor.disown(read.funding.unsigned);
-    cursor.note_listed(read.heights, read.tip_height);
+    cursor.note_listed(read.heights, read.tip_height, is_refused);
     AddressPass {
         index,
         address_id: entry.address_id,
@@ -832,7 +855,7 @@ fn refreshed(
                 block: block
                     .filter(|_| params.block_proof.is_some())
                     .map(block::Header::block_hash),
-                unlisted_since: None,
+                unlisted: None,
             });
             records.push(record);
         } else {
@@ -870,7 +893,7 @@ fn refreshed(
         SyncCursor::misstated
     };
     let mut cursor = build(&coins, &read_history, remembered);
-    cursor.note_listed(heights, tip_height);
+    cursor.note_listed(heights, tip_height, false);
     AddressPass {
         index,
         address_id: entry.address_id,
@@ -907,29 +930,21 @@ impl Rival {
 /// Only one gone from every history counts. A server that still lists one hasn't seen it replaced.
 fn settled_pending(
     watched: &[WatchedScript<'_>],
+    gone: &Unsettled,
     heights: &HashMap<Txid, Option<u32>>,
     round: &Round,
     funding: &Funding<'_>,
-    tip_height: u32,
 ) -> BTreeSet<Txid> {
     let Funding { params, txs, prevouts, unsigned, .. } = *funding;
     let is_mined = |txid: &Txid| heights.get(txid).is_some_and(Option::is_some);
     // An older version stored forged ones, so one a cursor remembers waits for its round.
     let can_settle = |txid: &Txid| !unsigned.contains_key(txid) && !round.later.contains(txid);
-    let mut gone = Unsettled::default();
-    let mut rivals: Vec<Rival> = Vec::new();
     let known = watched.iter().filter_map(|entry| entry.cursor.as_ref());
-    for tx in known.flat_map(SyncCursor::pending) {
-        if !heights.contains_key(&tx.txid) {
-            gone.extend([tx]);
-        } else if can_settle(&tx.txid) {
-            rivals.push(Rival {
-                spends: tx.spends.clone(),
-                is_mined: is_mined(&tx.txid),
-                fee: tx.fee,
-            });
-        }
-    }
+    let mut rivals: Vec<Rival> = known
+        .flat_map(SyncCursor::pending)
+        .filter(|tx| heights.contains_key(&tx.txid) && can_settle(&tx.txid))
+        .map(|tx| Rival { spends: tx.spends.clone(), is_mined: is_mined(&tx.txid), fee: tx.fee })
+        .collect();
     let read = txs.iter().filter(|(txid, _)| {
         round.txids.contains(*txid) && !gone.contains(txid) && can_settle(txid)
     });
@@ -946,7 +961,7 @@ fn settled_pending(
     let mut settled = gone.with_descendants(replaced);
     // Whoever sent one can replace it with a payment to somebody else, which no history here ever
     // shows. What the wallet sent on top of it stays, since a wrong guess would invite paying twice.
-    settled.extend(gone.strangers_unlisted_for(CONFIRMATION_WATCH_DEPTH, tip_height));
+    settled.extend(gone.strangers_unlisted_for(CONFIRMATION_WATCH_DEPTH));
     settled
 }
 
@@ -1138,7 +1153,7 @@ mod tests {
             fee: None,
             height: None,
             block: None,
-            unlisted_since: Some(0),
+            unlisted: None,
         };
         let sent = [&original, &later].map(|tx| pending(tx, TxDirection::Outgoing)).to_vec();
         let received = vec![pending(&later, TxDirection::Incoming)];
@@ -1149,6 +1164,10 @@ mod tests {
                 cursor: Some(SyncCursor::new(&[], &[], pending)),
                 has_listed_coins: true,
             },
+        );
+        let mut gone = Unsettled::default();
+        gone.extend(
+            watched.iter().flat_map(|entry| entry.cursor.iter()).flat_map(SyncCursor::pending),
         );
         let mined = HistoryEntry { txid: replacement.compute_txid(), height: Some(MINED_AT) };
         let heights = heights_of(&[vec![mined], Vec::new()]);
@@ -1172,7 +1191,7 @@ mod tests {
                 later: &round.later,
                 heights: &heights,
             };
-            settled_pending(&watched, &heights, &round, &funding, TIP)
+            settled_pending(&watched, &gone, &heights, &round, &funding)
         };
         assert_eq!(settled(&txs), [&original, &later].map(Transaction::compute_txid).into());
         assert!(
@@ -1298,7 +1317,7 @@ mod tests {
             fee: Some(units(fee)),
             height: None,
             block: None,
-            unlisted_since: None,
+            unlisted: None,
         };
         let kept = remembered(send, 1_000);
         let pending =
@@ -1329,7 +1348,8 @@ mod tests {
         }
         assert!(!cursor.is_partial(), "each round of one takes the next, not a forged one again");
         assert_eq!(decoded, [BITCOIN.txid(chain.payment.compute_txid())]);
-        let unlisted = CursorPending { unlisted_since: Some(TIP), ..kept };
+        let unlisted =
+            CursorPending { unlisted: Some(Unlisted { blocks: 0, tip_height: TIP }), ..kept };
         assert_eq!(cursor.pending(), [unlisted], "no server lists the send");
     }
 

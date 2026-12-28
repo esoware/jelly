@@ -2038,6 +2038,43 @@ async fn an_incoming_payment_one_server_misses_for_a_while_stays_pending() {
     }
 }
 
+/// Nobody could say anything about the payment in those blocks.
+#[tokio::test]
+async fn bug_blocks_in_which_every_server_refused_the_address_never_end_an_incoming_payment() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, other, theirs] = [1, 3, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&[(theirs.script_pubkey(), 510_000)]);
+    let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), 500_000)]);
+    let keys = [&ours, &other];
+    let addresses = [(7, &ours), (8, &other)].map(|(id, key)| watched(&BITCOIN, id, key.address()));
+    harness.watch(&addresses).await.unwrap();
+    let listed =
+        ScriptLedger::new().known(&funding).pending(&payment, &[&ours]).unspent(&payment, 0, 0);
+    listed.serve(&harness, &keys);
+    assert_eq!(outcomes_at(&harness, TIP, &payment).await, [TxOutcome::Success]);
+    ScriptLedger::new().serve(&harness, &keys);
+    assert_eq!(outcomes_at(&harness, TIP, &payment).await, []);
+
+    harness.chain.server.always(
+        Method::GetHistory,
+        Answer::Keyed(BTreeMap::from([
+            (script_hash(&ours.script_pubkey()), REFUSED_HISTORY.to_owned()),
+            (script_hash(&other.script_pubkey()), "[]".to_owned()),
+        ])),
+    );
+    for passed in 1..=8 {
+        harness.chain.tip(TIP + passed, BLOCK_UNIX_SECONDS);
+        harness.sync().await.unwrap();
+        assert_eq!(sightings(&harness.drain(), &payment).0, [], "{passed}");
+    }
+
+    ScriptLedger::new().serve(&harness, &keys);
+    for passed in 9..=13 {
+        assert_eq!(outcomes_at(&harness, TIP + passed, &payment).await, [], "{passed}");
+    }
+    assert_eq!(outcomes_at(&harness, TIP + 14, &payment).await, [TxOutcome::Replaced]);
+}
+
 /// `BIP-30` aside, no mempool ever holds one, so it can't come back once its block is gone.
 #[tokio::test]
 async fn bug_a_block_reward_a_reorg_took_back_stops_being_pending() {
