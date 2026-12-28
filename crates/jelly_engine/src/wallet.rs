@@ -330,6 +330,7 @@ impl WalletEngine {
         }
         let handle = self.vault_handle(wallet_id);
         blocking(move || handle.destroy()).await?;
+        self.inner.store.delete_copies().await?;
         self.inner.store.delete_wallet(wallet_id).await?;
         tracing::warn!(target: TARGET, wallet_id, "wallet deleted");
         Ok(())

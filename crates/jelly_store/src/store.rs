@@ -111,6 +111,7 @@ forward! { transact =>
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
     fn set_wallet_backed_up(wallet_id: i64) -> () = |writer| writer.set_wallet_backed_up(wallet_id);
+    fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
     fn set_chain_enabled(wallet_id: i64, chain: ChainId, is_enabled: bool) -> () =
         |writer| writer.set_chain_enabled(wallet_id, chain, is_enabled);
     fn set_poll_secs(wallet_id: i64, chain: ChainId, poll_secs: Option<u32>) -> () =
@@ -227,11 +228,10 @@ impl Store {
         .await
     }
 
-    /// The copies an update left keep the wallet too, so they go first.
-    pub async fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
+    /// Deletes the copies that an update left, which hold every wallet of that time.
+    pub async fn delete_copies(&self) -> Result<(), StoreError> {
         let readers = Arc::clone(&self.readers);
-        blocking(move || db::remove_backups(readers.directory())).await?;
-        self.transact(move |writer| writer.delete_wallet(wallet_id)).await
+        blocking(move || db::remove_backups(readers.directory())).await
     }
 
     /// One transaction for the whole set, because this runs on exit and `synchronous = FULL`
