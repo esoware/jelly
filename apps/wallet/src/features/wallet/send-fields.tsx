@@ -11,7 +11,7 @@ import {
     chainMeta,
     nativeAsset,
 } from "@/lib/chain.ts"
-import { CURRENCIES, PRICE_DECIMALS } from "@/lib/fiat.ts"
+import { CURRENCIES, fiatInputText } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { useVisibleAssets } from "@/query/token.ts"
@@ -333,13 +333,7 @@ export function AmountField({
 
     let shown = amount
     if (shouldSendMax && entry === "fiat") {
-        shown =
-            maxFiat === null
-                ? ""
-                : formatAmount(maxFiat, PRICE_DECIMALS, {
-                      maxFractionDigits: CURRENCIES[currency].fractionDigits,
-                      shouldGroup: false,
-                  })
+        shown = maxFiat === null ? "" : fiatInputText(maxFiat, currency)
     } else if (shouldSendMax) {
         shown =
             maxAmount === null
