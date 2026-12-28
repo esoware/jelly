@@ -9,8 +9,8 @@ use alloy::sol_types::SolCall;
 use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel};
 use jelly_net::{
-    BestAnswer, Endpoint, HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool,
-    Standing,
+    BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError,
+    Outcome, Pool, Standing,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -53,6 +53,7 @@ pub struct RpcCall {
     can_be_unknown: bool,
     must_exist: bool,
     bar: Bar,
+    but: Option<EndpointLabel>,
 }
 
 impl RpcCall {
@@ -66,6 +67,7 @@ impl RpcCall {
             can_be_unknown: false,
             must_exist: false,
             bar: Bar::None,
+            but: None,
         }
     }
 
@@ -104,6 +106,13 @@ impl RpcCall {
         Self { must_exist: true, ..self }
     }
 
+    /// Asks another endpoint than this one, unless there is none or the user pinned one. A batch
+    /// goes by its first call.
+    #[must_use]
+    pub(crate) fn but(self, endpoint: Option<&EndpointLabel>) -> Self {
+        Self { but: endpoint.cloned(), ..self }
+    }
+
     pub const fn method(&self) -> Method {
         self.method
     }
@@ -123,7 +132,7 @@ impl RpcCall {
             | Method::GetTransactionCount
             | Method::EstimateGas => reads::<U256>(answer),
             Method::BlockNumber => quantity_of(answer).is_some(),
-            Method::Call => reads::<Bytes>(answer),
+            Method::Call | Method::GetCode => reads::<Bytes>(answer),
             Method::FeeHistory => reads::<FeeHistory>(answer),
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
             Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
@@ -262,6 +271,24 @@ impl PooledNode {
         if is_as_new_as_any { Standing::Preferred } else { Standing::Fallback }
     }
 
+    /// How to rank the endpoints for `call`.
+    fn ranking<'a>(&'a self, call: &'a RpcCall) -> impl Fn(&Endpoint) -> Standing + 'a {
+        let endpoints = self.pool.endpoints();
+        let is_pinned =
+            endpoints.iter().any(|endpoint| endpoint.origin() == EndpointOrigin::Pinned);
+        let left_out = call
+            .but
+            .as_ref()
+            .filter(|but| !is_pinned && endpoints.iter().any(|endpoint| endpoint.label() != *but));
+        move |endpoint| {
+            if left_out == Some(endpoint.label()) {
+                Standing::Excluded
+            } else {
+                self.standing(endpoint.label())
+            }
+        }
+    }
+
     /// How good the answers are where another endpoint may have better ones.
     fn shortfall(&self, calls: &[RpcCall], answered: &Answered) -> Option<u64> {
         let endpoint = answered.endpoint();
@@ -298,6 +325,7 @@ impl PooledNode {
         match method {
             Method::GetLogs => error::classify_logs,
             Method::GetTransactionReceipt => error::classify_receipts,
+            Method::GetCode => error::classify_codes,
             Method::SendRawTransaction => error::classify_broadcast,
             Method::ChainId
             | Method::BlockNumber
@@ -315,7 +343,7 @@ impl PooledNode {
         let method = call.method();
         let request = document(1, call)?;
         let classify = Self::classifier(method);
-        let standing = |endpoint: &Endpoint| self.standing(endpoint.label());
+        let standing = self.ranking(call);
         let run = move |endpoint: Arc<HttpEndpoint>| {
             let request = request.clone();
             async move {
@@ -366,6 +394,8 @@ impl EvmNode for PooledNode {
             (Method::GetLogs, error::classify_logs)
         } else if asks_for(Method::GetTransactionReceipt) {
             (calls[0].method(), error::classify_receipts)
+        } else if asks_for(Method::GetCode) {
+            (Method::GetCode, error::classify_codes)
         } else {
             (calls[0].method(), classify_batch)
         };
@@ -376,7 +406,7 @@ impl EvmNode for PooledNode {
             .call_ranked(
                 method.as_str(),
                 classify,
-                |endpoint| self.standing(endpoint.label()),
+                self.ranking(&calls[0]),
                 |endpoint: Arc<HttpEndpoint>| {
                     let (batch, best, complained) = (&batch, &best, &complained);
                     async move {

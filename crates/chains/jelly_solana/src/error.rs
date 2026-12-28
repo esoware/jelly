@@ -473,12 +473,12 @@ mod tests {
 
     #[test]
     fn a_typed_failure_survives_a_round_trip_through_the_pool() {
-        let net = NetError::from(unreadable(Method::GetBalance, 1, 9));
-        let recovered = SolanaError::from_net(Method::GetBalance, net);
+        let net = NetError::from(unreadable(Method::GetAccountInfo, 1, 9));
+        let recovered = SolanaError::from_net(Method::GetAccountInfo, net);
         assert!(
             matches!(
                 recovered,
-                SolanaError::Answer { method: Method::GetBalance, line: 1, column: 9, .. }
+                SolanaError::Answer { method: Method::GetAccountInfo, line: 1, column: 9, .. }
             ),
             "{recovered:?}"
         );

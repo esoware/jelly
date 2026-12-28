@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, ErrorCode, TxDirection,
-    TxHeight, TxId, TxOutcome, TxRecord, TxSource, WalletEvent,
+    AddressControl, Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _,
+    ControlUpdate, ErrorCode, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxSource,
+    WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
@@ -80,6 +81,7 @@ async fn next_sightings(
                 sightings.push(("updated", record.txid.value().to_owned()));
             }
             WalletEvent::BalanceChanged(_)
+            | WalletEvent::ControlChanged(_)
             | WalletEvent::TxConfirmed(_)
             | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
@@ -373,4 +375,30 @@ async fn rows_refused_for_what_they_hold_say_nothing_about_the_disk() {
     sink.emit(WalletEvent::TxDetected(unstorable)).await;
     test_util::settled(&harness.engine).await;
     assert!(harness.engine.stale_chains().borrow().is_empty());
+}
+
+#[tokio::test]
+async fn who_can_move_an_address_is_listed_with_it_until_the_wallet_locks() {
+    let harness = harness().await;
+    harness.seed_wallet("shared").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let sink = test_util::event_sink(&harness.engine);
+    let mut controls = harness.engine.address_controls();
+    let told = async |control: AddressControl| {
+        let update = ControlUpdate { chain: CHAIN, address_id: added.id, control };
+        sink.emit(WalletEvent::ControlChanged(update)).await;
+        test_util::settled(&harness.engine).await;
+        let listed = harness.engine.list_addresses(Some(CHAIN)).await.unwrap();
+        let listed = listed.iter().find(|record| record.id == added.id).unwrap().control;
+        (listed, controls.has_changed().unwrap())
+    };
+    assert_eq!(told(AddressControl::Sole).await, (AddressControl::Sole, false));
+    assert_eq!(told(AddressControl::Shared).await, (AddressControl::Shared, true));
+    assert_eq!(told(AddressControl::Sole).await, (AddressControl::Sole, true));
+    assert_eq!(told(AddressControl::Lost).await, (AddressControl::Lost, true));
+
+    assert_eq!(controls.borrow_and_update().len(), 1);
+    harness.engine.lock_wallet().await;
+    assert!(controls.has_changed().unwrap());
+    assert!(controls.borrow().is_empty());
 }

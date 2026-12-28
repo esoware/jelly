@@ -159,6 +159,7 @@ async fn emit_balances(
                 NATIVE,
                 Amount::from(holdings.lamports),
             )));
+            observe_control(inputs, entry, &holdings, least_slot, events).await;
             for holding in &holdings.tokens {
                 events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
                     entry.address_id,
@@ -170,6 +171,31 @@ async fn emit_balances(
         }
     }
     Ok(())
+}
+
+async fn observe_control(
+    inputs: &PassInputs<'_>,
+    entry: &Watched,
+    holdings: &Holdings,
+    least_slot: u64,
+    events: &dyn EventSink,
+) {
+    let PassInputs { client, states, clock, .. } = *inputs;
+    let second = async {
+        client
+            .control_from_another(&entry.owner, least_slot, &holdings.endpoint)
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(
+                    target: TARGET,
+                    address_id = entry.address_id,
+                    %error,
+                    "no second endpoint said which program owns an account"
+                );
+            })
+            .ok()?
+    };
+    states.control.observe(entry.address_id, holdings.control, second, clock, events).await;
 }
 
 async fn follow_up(

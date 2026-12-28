@@ -9,7 +9,8 @@ use crate::cursor::{Stream, StreamCursor};
 use crate::rpc::TransactionInfo;
 
 /// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
-/// unexplained for longer may never be a transfer, such as staking, so the rereads take over.
+/// unexplained for longer may never be a transfer, such as a voting reward, so the rereads take
+/// over.
 const NEWS_WINDOW: Duration = Duration::from_secs(60);
 
 /// The wait doubles from here up to the sweep.

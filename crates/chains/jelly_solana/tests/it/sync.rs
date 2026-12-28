@@ -65,14 +65,14 @@ mod balances {
     async fn a_recorded_balance_reads_back_exactly() {
         let harness = Harness::new();
         harness.node.quiet();
-        harness.node.at(Method::GetBalance, OWNER, Answer::raw(common::BALANCE_BODY));
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::raw(common::WALLET_BODY));
         harness.watch_owner().await.unwrap();
         harness.sync().await.unwrap();
         assert!(
             harness.balances().contains(&(
                 7,
                 native(),
-                Amount::from_base_units(9_755_444_179_483_239)
+                Amount::from_base_units(8_690_003_444_321_948)
             )),
             "the recorded figure"
         );
@@ -902,7 +902,7 @@ mod walking {
                 call.params
             );
         }
-        for call in harness.node.calls_to(Method::GetBalance) {
+        for call in harness.node.calls_to(Method::GetAccountInfo) {
             assert!(call.contains("confirmed"), "{}", call.params);
         }
     }
@@ -1352,7 +1352,7 @@ mod budget {
             if pass == 1 {
                 let calls = node.calls();
                 let first = |method| calls.iter().position(|call| call.method == method);
-                assert!(first(Method::GetSignatureStatuses) < first(Method::GetBalance));
+                assert!(first(Method::GetSignatureStatuses) < first(Method::GetAccountInfo));
                 assert!(recorded.contains(&signed.txid), "the payment settles");
                 assert_eq!(adapter.in_flight(), 0);
                 assert!(!progress.is_history_complete, "most addresses are still to be read");
@@ -1487,7 +1487,7 @@ mod budget {
         let max_batch = u32::try_from(ACCOUNTS_PER_OWNER).unwrap();
         let harness = Harness::with(SolanaConfig { max_batch, ..SolanaConfig::default() });
         harness.node.quiet();
-        harness.node.at(Method::GetBalance, PEER, Answer::Unreachable);
+        harness.node.at(Method::GetAccountInfo, PEER, Answer::Unreachable);
         harness.watch(&[watched(7, OWNER), watched(8, PEER)]).await.unwrap();
         let _outcome = harness.sync().await;
         let balances = harness.balances();
@@ -1588,7 +1588,7 @@ mod budget {
     async fn a_read_no_endpoint_could_answer_fails_the_pass() {
         let harness = Harness::new();
         harness.node.quiet();
-        harness.node.always(Method::GetBalance, Answer::Unreachable);
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::Unreachable);
         harness.watch_owner().await.unwrap();
         let error = harness.sync().await.unwrap_err();
         assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
@@ -1611,7 +1611,7 @@ mod budget {
 
         async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
             let is_balance_read =
-                calls.first().is_some_and(|call| call.method() == Method::GetBalance);
+                calls.first().is_some_and(|call| call.method() == Method::GetAccountInfo);
             if is_balance_read && self.is_armed.swap(false, Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;

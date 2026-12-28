@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
-    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanStream,
-    SendBook, SignedTx, TxId,
+    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot,
+    ScanStream, SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,7 @@ impl Turn {
 #[derive(Debug)]
 pub(crate) struct States {
     pub(crate) sends: SendBook<Tracked>,
+    pub(crate) control: ControlWatch,
     cursors: Arc<dyn CursorStore>,
     streams: Mutex<BTreeMap<i64, StreamCursors>>,
     custom_tokens: Vec<String>,
@@ -187,6 +188,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>, tokens: &TokenTable) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
+            control: ControlWatch::new(CHAIN),
             cursors,
             streams: Mutex::default(),
             custom_tokens: tokens.custom_keys(),

@@ -72,7 +72,7 @@ pub(crate) const SOLANA_TOKEN_IDS: [TokenId; 12] = [
 pub(crate) const ACCOUNTS_PER_OWNER: usize = SOLANA_TOKEN_IDS.len() + 1;
 
 // Recorded mainnet answers.
-pub(crate) const BALANCE_BODY: &str = include_str!("../../fixtures/get_balance.json");
+pub(crate) const WALLET_BODY: &str = include_str!("../../fixtures/get_account.json");
 /// [`RECORDED`]'s associated USDC account, read by address.
 pub(crate) const TOKEN_ACCOUNT_USDC: &str = include_str!("../../fixtures/token_account_usdc.json");
 pub(crate) const TX_NATIVE_TRANSFER: &str = include_str!("../../fixtures/tx_native_transfer.json");
@@ -239,9 +239,9 @@ impl FakeNode {
     pub(crate) fn quiet(&self) -> &Self {
         self.set_slot(SLOT);
         self.set_block_height(BLOCK_HEIGHT);
-        self.always(Method::GetBalance, Answer::ok(&contextual(&json!(BALANCE_LAMPORTS))));
         self.always(Method::GetSignaturesForAddress, Answer::ok(&json!([])));
         for owner in [OWNER, RECORDED, PEER] {
+            self.at(Method::GetAccountInfo, owner, Answer::ok(&system_account()));
             for token in SOLANA_TOKEN_IDS {
                 let account = token_account_address(owner, token);
                 self.at(Method::GetAccountInfo, &account, Answer::ok(&missing_account()));

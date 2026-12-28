@@ -344,7 +344,8 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
             | WalletEvent::TxDetected(_)
             | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => None,
+            | WalletEvent::SyncProgress(_)
+            | WalletEvent::ControlChanged(_) => None,
         })
         .expect("a confirmation");
     assert_eq!(*confirmed, record.txid);

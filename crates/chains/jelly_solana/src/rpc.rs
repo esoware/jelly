@@ -54,6 +54,14 @@ pub(crate) struct AccountQuery {
     pub(crate) commitment: Commitment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) min_context_slot: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) data_slice: Option<DataSlice>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct DataSlice {
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

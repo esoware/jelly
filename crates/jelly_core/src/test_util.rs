@@ -20,6 +20,7 @@ use crate::asset::AssetId;
 use crate::build::BuildRequest;
 use crate::chain::ChainId;
 use crate::clock::{Clock, ClockError, duration_millis};
+use crate::control::AddressControl;
 use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
@@ -89,6 +90,19 @@ pub fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
         .filter_map(|event| {
             if let WalletEvent::BalanceChanged(update) = event {
                 Some(update.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn controls(events: &[WalletEvent]) -> Vec<(i64, AddressControl)> {
+    events
+        .iter()
+        .filter_map(|event| {
+            if let WalletEvent::ControlChanged(update) = event {
+                Some((update.address_id, update.control))
             } else {
                 None
             }
