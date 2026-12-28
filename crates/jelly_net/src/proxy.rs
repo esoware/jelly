@@ -774,7 +774,11 @@ mod tests {
                 Ok::<Vec<u8>, io::Error>(request[..read].to_vec())
             };
             let (sent, asked) = tokio::join!(
-                client.send_to(&label, "https://node.example", HttpRequest::get(limit)),
+                client.send_to(
+                    &label,
+                    "https://node.example",
+                    HttpRequest::get().with_timeout(limit)
+                ),
                 timeout(limit, asked),
             );
             sent.expect_err("the fake proxy hangs up");

@@ -65,8 +65,10 @@ pub trait Fetch: Send + Sync + fmt::Debug {
 impl Fetch for Network {
     async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
         let PriceRequest { provider, url, max_bytes } = request;
-        let get =
-            HttpRequest::get(REQUEST_TIMEOUT).with_headers(HEADERS).with_max_bytes(*max_bytes);
+        let get = HttpRequest::get()
+            .with_timeout(REQUEST_TIMEOUT)
+            .with_headers(HEADERS)
+            .with_max_bytes(*max_bytes);
         Ok(self.prices_http().send_to(&provider.label(), url, get).await?.into_body()?)
     }
 }

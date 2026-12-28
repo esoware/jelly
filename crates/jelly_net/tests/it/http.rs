@@ -62,7 +62,7 @@ async fn a_redirect_to_a_plaintext_remote_host_is_not_followed() {
 
     let sent = timeout(
         Duration::from_secs(10),
-        http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))),
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(5))),
     )
     .await;
     server.abort();
@@ -91,7 +91,8 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
 
-    let sent = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    let sent =
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(5))).await;
     server.abort();
     let refused = sent.expect("an answer").into_body().expect_err("a 503 is no success");
 
@@ -118,7 +119,9 @@ async fn a_connection_the_server_gave_up_on_is_replaced() {
     .expect("a loopback server");
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
-    let ask = async |budget: Duration| http.send(&endpoint, "", HttpRequest::get(budget)).await;
+    let ask = async |budget: Duration| {
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(budget)).await
+    };
 
     ask(Duration::from_secs(5)).await.expect("the first answer");
     let ignored = ask(Duration::from_millis(200)).await.expect_err("the server went silent");
@@ -140,7 +143,8 @@ async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unre
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
 
-    let cut = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    let cut =
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(5))).await;
     server.abort();
     assert_eq!(cut.expect_err("half an answer").kind(), FailureKind::Transport);
 }
@@ -160,7 +164,7 @@ async fn the_body_of_a_failed_answer_is_kept_unless_the_request_was_turned_away(
         let endpoint = endpoint(server.url()).expect("a loopback endpoint");
         let http = HttpClient::new(None).expect("the client builds");
         let response = http
-            .send(&endpoint, "", HttpRequest::get(Duration::from_secs(5)))
+            .send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(5)))
             .await
             .expect("an answer");
         let answer = response.into_answer().map_err(|error| error.kind());
@@ -187,7 +191,8 @@ async fn a_request_without_its_own_cap_still_refuses_an_endless_body() {
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
 
-    let sent = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(30))).await;
+    let sent =
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(30))).await;
     server.abort();
 
     assert!(
@@ -219,10 +224,16 @@ async fn a_gzip_body_is_decoded_and_capped_at_its_decoded_size() {
     let http = HttpClient::new(None).expect("the client builds");
     let budget = Duration::from_secs(5);
 
-    let refused =
-        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES - 1)).await;
-    let fitting =
-        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES)).await;
+    let refused = http
+        .send(
+            &endpoint,
+            "",
+            HttpRequest::get().with_timeout(budget).with_max_bytes(DECODED_BYTES - 1),
+        )
+        .await;
+    let fitting = http
+        .send(&endpoint, "", HttpRequest::get().with_timeout(budget).with_max_bytes(DECODED_BYTES))
+        .await;
     server.abort();
 
     assert!(matches!(refused, Err(NetError::TooLarge { .. })), "{refused:?}");

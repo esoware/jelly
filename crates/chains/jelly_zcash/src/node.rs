@@ -20,7 +20,6 @@ use crate::status::Status;
 
 const READ: &str = "Zcash read";
 const BROADCAST: &str = "Zcash broadcast";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REFUSAL_CHARS: usize = 300;
 // Zelcore's public Blockbook returns HTTP 429 after about forty reads half a second apart,
 // and keeps up with about thirty a minute.
@@ -108,7 +107,7 @@ impl PooledNode {
     async fn submit(&self, endpoint: &HttpEndpoint, raw_hex: &str) -> Result<Value, NetError> {
         // An endpoint stuck on an old block would keep the payment from every other node.
         self.require_view(endpoint).await.map_err(|_| behind(endpoint))?;
-        let request = HttpRequest::post_bytes("text/plain", raw_hex.as_bytes(), REQUEST_TIMEOUT);
+        let request = HttpRequest::post_bytes("text/plain", raw_hex.as_bytes());
         fetch(endpoint, "api/v2/sendtx/", "", request).await
     }
 
@@ -120,7 +119,7 @@ impl PooledNode {
         let answered = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                let document = read(&endpoint, Route::Status, REQUEST_TIMEOUT).await?;
+                let document = read(&endpoint, Route::Status, None).await?;
                 let height = Status::read(&document).ok().map(|status| status.height);
                 let answer = (height, endpoint.label().clone(), document);
                 if height.is_some_and(|height| height >= expected_height) {
@@ -160,7 +159,7 @@ impl PooledNode {
                     }
                     None => self.require_view(&endpoint).await?,
                 }
-                let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
+                let value = read(&endpoint, route, None).await?;
                 if matches!(route, Route::BlockHash(_)) && is_missing(&value) {
                     return Err(behind(&endpoint));
                 }
@@ -193,7 +192,7 @@ impl PooledNode {
                 _ => return Ok(()),
             }
         };
-        let answer = read(endpoint, Route::BlockHash(height), REQUEST_TIMEOUT).await?;
+        let answer = read(endpoint, Route::BlockHash(height), None).await?;
         if hash_of(&answer) != Some(hash.as_str()) {
             return Err(behind(endpoint));
         }
@@ -216,17 +215,17 @@ fn is_missing(answer: &Value) -> bool {
 }
 
 async fn require_block(endpoint: &HttpEndpoint, height: u32) -> Result<(), NetError> {
-    let answer = read(endpoint, Route::BlockHash(height), REQUEST_TIMEOUT).await?;
+    let answer = read(endpoint, Route::BlockHash(height), None).await?;
     if is_missing(&answer) { Err(behind(endpoint)) } else { Ok(()) }
 }
 
 pub(crate) async fn read(
     endpoint: &HttpEndpoint,
     route: Route<'_>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
     let (path, query) = route.path_and_query();
-    fetch(endpoint, &path, &query, HttpRequest::get(timeout)).await
+    fetch(endpoint, &path, &query, HttpRequest::get().with_timeout(timeout)).await
 }
 
 async fn fetch(

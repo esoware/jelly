@@ -127,7 +127,8 @@ impl HttpClient {
         }
         // A request's timeout covers connecting, so a proxy adds the time it may take longer.
         let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
-        let request = HttpRequest { timeout: request.timeout + extra, ..request };
+        let timeout = request.timeout.map(|timeout| timeout + extra);
+        let request = HttpRequest { timeout, ..request };
         send_with(&self.inner, label, url, request).await
     }
 
@@ -166,11 +167,11 @@ async fn send_with(
     for (name, value) in request.headers {
         builder = builder.header(*name, *value);
     }
-    let response = builder
-        .timeout(request.timeout)
-        .send()
-        .await
-        .map_err(|source| transport_error(label, request.timeout, source))?;
+    if let Some(timeout) = request.timeout {
+        builder = builder.timeout(timeout);
+    }
+    let response =
+        builder.send().await.map_err(|source| transport_error(label, request.timeout, source))?;
 
     let status = response.status().as_u16();
     let retry_after = RetryAfter::of(response.headers());
@@ -181,7 +182,7 @@ async fn send_with(
 async fn read_body(
     label: &EndpointLabel,
     mut response: reqwest::Response,
-    timeout: Duration,
+    timeout: Option<Duration>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, NetError> {
     let mut body: Vec<u8> = Vec::new();
@@ -213,7 +214,7 @@ pub struct HttpRequest<'a> {
     method: HttpMethod,
     body: Option<HttpBody<'a>>,
     headers: &'a [(&'a str, &'a str)],
-    timeout: Duration,
+    timeout: Option<Duration>,
     max_bytes: usize,
 }
 
@@ -230,29 +231,36 @@ impl fmt::Debug for HttpRequest<'_> {
     }
 }
 
+/// Only the pool ends a request without a timeout.
 impl<'a> HttpRequest<'a> {
-    pub const fn get(timeout: Duration) -> Self {
+    pub const fn get() -> Self {
         Self {
             method: HttpMethod::Get,
             body: None,
             headers: &[],
-            timeout,
+            timeout: None,
             max_bytes: DEFAULT_MAX_BYTES,
         }
     }
 
-    pub const fn post_json(body: &'a str, timeout: Duration) -> Self {
-        Self::post_bytes("application/json", body.as_bytes(), timeout)
+    pub const fn post_json(body: &'a str) -> Self {
+        Self::post_bytes("application/json", body.as_bytes())
     }
 
-    pub const fn post_bytes(content_type: &'static str, body: &'a [u8], timeout: Duration) -> Self {
+    pub const fn post_bytes(content_type: &'static str, body: &'a [u8]) -> Self {
         Self {
             method: HttpMethod::Post,
             body: Some(HttpBody { content_type, bytes: body }),
             headers: &[],
-            timeout,
+            timeout: None,
             max_bytes: DEFAULT_MAX_BYTES,
         }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.timeout = timeout.into();
+        self
     }
 
     #[must_use]
@@ -360,10 +368,10 @@ impl HttpEndpoint {
     pub async fn rpc<T: DeserializeOwned>(
         &self,
         request: &JsonRpcRequest,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<T, NetError> {
         let body = self
-            .send("", HttpRequest::post_json(request.as_str(), timeout))
+            .send("", HttpRequest::post_json(request.as_str()).with_timeout(timeout))
             .await?
             .into_rpc_body()?;
         json_rpc_decode(self.label(), &body)
@@ -374,10 +382,10 @@ impl HttpEndpoint {
     pub async fn rpc_batch(
         &self,
         batch: &JsonRpcBatch,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
         let body = self
-            .send("", HttpRequest::post_json(batch.as_str(), timeout))
+            .send("", HttpRequest::post_json(batch.as_str()).with_timeout(timeout))
             .await?
             .into_rpc_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
@@ -417,11 +425,17 @@ impl Connect<HttpEndpoint> for HttpConnector {
 }
 
 /// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
-fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
+fn transport_error(
+    label: &EndpointLabel,
+    timeout: Option<Duration>,
+    source: reqwest::Error,
+) -> NetError {
     let kind = if source.is_connect() {
         // reqwest reports a failed TLS handshake as a connect failure.
         tls::failure_kind(&source).unwrap_or(FailureKind::Connect)
-    } else if source.is_timeout() {
+    } else if let Some(timeout) = timeout
+        && source.is_timeout()
+    {
         return NetError::timed_out(label, timeout);
     } else {
         FailureKind::Transport

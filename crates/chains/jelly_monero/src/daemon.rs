@@ -95,7 +95,8 @@ impl HttpTransport for JellyTransport {
             let is_binary = route.ends_with(".bin");
             let content_type =
                 if is_binary { "application/octet-stream" } else { "application/json" };
-            let mut request = HttpRequest::post_bytes(content_type, &body, self.timeout);
+            let mut request =
+                HttpRequest::post_bytes(content_type, &body).with_timeout(self.timeout);
             if let Some(limit) = response_size_limit {
                 request = request.with_max_bytes(limit);
             }

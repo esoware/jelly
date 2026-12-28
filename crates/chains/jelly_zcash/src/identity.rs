@@ -19,8 +19,8 @@ impl IdentityCheck<HttpEndpoint> for ZcashIdentity {
         _endpoint: &Endpoint,
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
-        let status = read(connection, Route::Status, IDENTITY_TIMEOUT).await?;
-        let genesis = read(connection, Route::BlockHash(0), IDENTITY_TIMEOUT).await?;
+        let status = read(connection, Route::Status, Some(IDENTITY_TIMEOUT)).await?;
+        let genesis = read(connection, Route::BlockHash(0), Some(IDENTITY_TIMEOUT)).await?;
         if is_mainnet_status(&status)
             && genesis.get("blockHash").and_then(Value::as_str) == Some(MAINNET_GENESIS_HASH)
         {

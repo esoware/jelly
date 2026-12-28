@@ -29,7 +29,6 @@ use crate::rpc::{
 };
 
 const TARGET: &str = "jelly::solana::node";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Agave reports its local ledger's first slot while its long-term storage fails, so an archive
 /// can pass for a pruned node for a while.
@@ -242,11 +241,10 @@ impl PooledNode {
                 move |endpoint: Arc<HttpEndpoint>| {
                     let (request, height_request) = (request.clone(), height_request.clone());
                     async move {
-                        let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
+                        let answer = endpoint.rpc(&request, None).await;
                         let result = usable(endpoint.label(), call, answer)?;
                         if let Some(height_request) = height_request {
-                            let block_height =
-                                endpoint.rpc(&height_request, REQUEST_TIMEOUT).await?;
+                            let block_height = endpoint.rpc(&height_request, None).await?;
                             check_expiry(endpoint.label(), &result, block_height)?;
                         }
                         let slot = (method == Method::GetEpochInfo)
@@ -288,7 +286,7 @@ impl PooledNode {
         let answers = if items.len() < 2 || self.takes_no_batch(endpoint.label()) {
             answer_each(endpoint, items).await?
         } else {
-            let answered = endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await;
+            let answered = endpoint.rpc_batch(&JsonRpcBatch::new(items), None).await;
             if is_batch_refused(&answered) {
                 let (first, rest) = items.split_first().expect("a batch carries at least one call");
                 let mut answers = answer_each(endpoint, from_ref(first)).await?;
@@ -404,7 +402,7 @@ impl SolanaNode for PooledNode {
                 let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
-                    let first_slot: u64 = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
+                    let first_slot: u64 = endpoint.rpc(&first_block, None).await?;
                     if first_slot > 0 {
                         let recheck_at = clock.deadline_in(PRUNED_RECHECK);
                         ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
@@ -444,7 +442,7 @@ impl SolanaNode for PooledNode {
                     async move {
                         let label = endpoint.label();
                         let body = endpoint
-                            .send("", HttpRequest::post_json(request.as_str(), REQUEST_TIMEOUT))
+                            .send("", HttpRequest::post_json(request.as_str()))
                             .await?
                             .into_body()?;
                         match BroadcastReply::read(label, &body) {
@@ -558,7 +556,7 @@ async fn answer_each(
 ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
     let mut answers = Vec::with_capacity(items.len());
     for item in items {
-        answers.push(match endpoint.rpc::<Box<RawValue>>(item, REQUEST_TIMEOUT).await {
+        answers.push(match endpoint.rpc::<Box<RawValue>>(item, None).await {
             Err(error @ NetError::Rpc { .. }) => Err(error),
             answer => Ok(answer?),
         });

@@ -20,7 +20,8 @@ impl IdentityCheck<HttpEndpoint> for TonIdentity {
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
         let params = json!({});
-        let asked = request(connection, Method::GetMasterchainInfo, &params, IDENTITY_TIMEOUT);
+        let asked =
+            request(connection, Method::GetMasterchainInfo, &params, Some(IDENTITY_TIMEOUT));
         let result = self.0.run(endpoint, asked).await?;
         let Some(is_mainnet) = is_mainnet(&result) else {
             return Err(NetError::protocol(connection.label(), "missing TON network identity"));

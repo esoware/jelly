@@ -113,7 +113,8 @@ pub async fn probe_reachable(
     endpoint: &Endpoint,
 ) -> ProbeReport {
     let started_millis = clock.elapsed_millis();
-    let request = HttpRequest::get(attempt_budget(endpoint)).with_max_bytes(MAX_PROBE_BYTES);
+    let request =
+        HttpRequest::get().with_timeout(attempt_budget(endpoint)).with_max_bytes(MAX_PROBE_BYTES);
     let outcome = match http.send(endpoint, "", request).await {
         Ok(response) if response.status() < 500 => Ok(Identity::Unchecked),
         Ok(response) => {

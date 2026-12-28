@@ -243,7 +243,9 @@ impl EtherscanHistory {
                         .send_query(
                             "",
                             &query,
-                            HttpRequest::get(REQUEST_TIMEOUT).with_max_bytes(MAX_PAGE_BYTES),
+                            HttpRequest::get()
+                                .with_timeout(REQUEST_TIMEOUT)
+                                .with_max_bytes(MAX_PAGE_BYTES),
                         )
                         .await?
                         .into_body()?;

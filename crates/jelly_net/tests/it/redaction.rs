@@ -30,7 +30,8 @@ fn a_label_keeps_the_host_and_drops_everything_else() {
 fn a_request_names_its_headers_and_never_their_values() {
     let headers = [("TRON-PRO-API-KEY", SECRET)];
     let body = format!(r#"{{"api_key":"{SECRET}"}}"#);
-    let request = HttpRequest::post_json(&body, Duration::from_secs(5)).with_headers(&headers);
+    let request =
+        HttpRequest::post_json(&body).with_timeout(Duration::from_secs(5)).with_headers(&headers);
 
     let rendered = format!("{request:?}");
     assert!(rendered.contains("TRON-PRO-API-KEY"), "{rendered}");

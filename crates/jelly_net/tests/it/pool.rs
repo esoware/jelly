@@ -926,7 +926,7 @@ async fn bug_a_broadcast_answered_with_503_is_not_repeated_elsewhere() {
 
     let sent = pool
         .broadcast_once("broadcast", rotate, async |node: Arc<HttpEndpoint>| {
-            let request = HttpRequest::post_json("{}", Duration::from_secs(5));
+            let request = HttpRequest::post_json("{}").with_timeout(Duration::from_secs(5));
             node.send("", request).await?.into_body()
         })
         .await;
@@ -955,7 +955,7 @@ async fn ask_twice_over(
     let pool =
         http_pool(ChainId::Ton, Transport::HttpJsonrpc, Arc::new(SystemClock), &[server.url()]);
     let ask = async |node: Arc<HttpEndpoint>| {
-        node.send("", HttpRequest::get(Duration::from_secs(5))).await?.into_body()
+        node.send("", HttpRequest::get().with_timeout(Duration::from_secs(5))).await?.into_body()
     };
     let started_millis = SystemClock.elapsed_millis();
     let answered = if is_broadcast {

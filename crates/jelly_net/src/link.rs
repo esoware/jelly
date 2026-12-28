@@ -55,7 +55,7 @@ impl HttpClient {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Vec<u8>, NetError> {
-        let request = HttpRequest::get(timeout).with_max_bytes(max_bytes);
+        let request = HttpRequest::get().with_timeout(timeout).with_max_bytes(max_bytes);
         self.send_public(&link.label, &link.url, request).await?.into_bytes()
     }
 }

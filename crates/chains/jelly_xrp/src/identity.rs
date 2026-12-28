@@ -16,7 +16,7 @@ pub(crate) struct XrpIdentity;
 
 async fn holds_old_ledger(connection: &HttpEndpoint) -> Result<bool, NetError> {
     let params = json!({"index": OLD_LEDGER_HASHES, "ledger_index": "validated"});
-    let entry = request(connection, Method::LedgerEntry, &params, IDENTITY_TIMEOUT).await?;
+    let entry = request(connection, Method::LedgerEntry, &params, Some(IDENTITY_TIMEOUT)).await?;
     if entry["validated"] != true {
         return Err(NetError::protocol(connection.label(), "missing XRP network identity"));
     }
@@ -32,7 +32,8 @@ impl IdentityCheck<HttpEndpoint> for XrpIdentity {
         _endpoint: &Endpoint,
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
-        let info = request(connection, Method::ServerInfo, &json!({}), IDENTITY_TIMEOUT).await?;
+        let info =
+            request(connection, Method::ServerInfo, &json!({}), Some(IDENTITY_TIMEOUT)).await?;
         let found = match info.pointer("/info/network_id").and_then(Value::as_u64) {
             Some(0) => None,
             Some(network_id) => Some(format!("network {network_id}")),

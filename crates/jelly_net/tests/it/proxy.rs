@@ -219,7 +219,7 @@ async fn a_socks5h_route_spelled_socks5_leaves_name_resolution_to_the_proxy() {
     let endpoint = endpoint("https://node.example:8545").expect("an endpoint");
     let sent = timeout(
         Duration::from_secs(10),
-        http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))),
+        http.send(&endpoint, "", HttpRequest::get().with_timeout(Duration::from_secs(5))),
     )
     .await;
     let refused = sent
@@ -359,7 +359,7 @@ async fn bug_an_endpoint_on_this_machine_is_never_asked_through_the_proxy() {
         assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
 
         let web = endpoint(&format!("https://{host}:9")).expect(host);
-        let _ = timeout(budget, http.send(&web, "", HttpRequest::get(budget))).await;
+        let _ = timeout(budget, http.send(&web, "", HttpRequest::get().with_timeout(budget))).await;
         assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
     }
     proxy_task.abort();
@@ -419,7 +419,7 @@ async fn behind_tor_every_purpose_has_credentials_of_its_own_and_no_client_name(
 
     let label = EndpointLabel::new("http", "plain.example", None);
     let ask = async |http: HttpClient| {
-        let budget = HttpRequest::get(Duration::from_secs(5));
+        let budget = HttpRequest::get().with_timeout(Duration::from_secs(5));
         let _ = http.send_to(&label, "http://plain.example/", budget).await;
     };
     for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
@@ -464,7 +464,8 @@ async fn an_onion_host_is_never_looked_up_without_a_proxy() {
 
     let web = endpoint("https://jellyjellyjellyjelly.onion").expect("an endpoint");
     let http = HttpClient::new(None).expect("the client builds");
-    let refused = http.send(&web, "", HttpRequest::get(Duration::from_secs(5))).await;
+    let refused =
+        http.send(&web, "", HttpRequest::get().with_timeout(Duration::from_secs(5))).await;
     let refused = refused.expect_err("no route");
     assert_eq!(refused.kind(), FailureKind::Connect);
     assert!(format!("{refused:?}").contains("only through a proxy"), "{refused:?}");

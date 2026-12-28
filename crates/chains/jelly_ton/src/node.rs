@@ -15,7 +15,8 @@ use crate::error::TonError;
 use crate::method::Method;
 use crate::spacing::Spacing;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A link names a host outside the pool.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 /// Long enough for the exit code in a refusal of a message.
@@ -65,7 +66,7 @@ impl PooledNode {
         method: Method,
         params: &Value,
     ) -> Result<Value, NetError> {
-        let asked = request(endpoint, method, params, REQUEST_TIMEOUT);
+        let asked = request(endpoint, method, params, None);
         self.spacing.run(endpoint.endpoint(), asked).await
     }
 
@@ -116,12 +117,17 @@ pub(crate) async fn request(
     endpoint: &HttpEndpoint,
     method: Method,
     params: &Value,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
     let document =
         json!({"jsonrpc": "2.0", "id": 1, "method": method.as_str(), "params": params}).to_string();
     let (status, body) = endpoint
-        .send("", HttpRequest::post_json(&document, timeout).with_max_bytes(MAX_RESPONSE_BYTES))
+        .send(
+            "",
+            HttpRequest::post_json(&document)
+                .with_timeout(timeout)
+                .with_max_bytes(MAX_RESPONSE_BYTES),
+        )
         .await?
         .into_answer()?;
     let label = endpoint.label();
@@ -186,7 +192,7 @@ impl TonNode for PooledNode {
     }
 
     async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError> {
-        Ok(self.http.fetch(link, REQUEST_TIMEOUT, MAX_METADATA_BYTES).await?)
+        Ok(self.http.fetch(link, METADATA_TIMEOUT, MAX_METADATA_BYTES).await?)
     }
 }
 

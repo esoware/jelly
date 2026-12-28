@@ -16,7 +16,6 @@ use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::xrp::node";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_CODE_BYTES: usize = 64;
 const MAX_NODE_LAG_SECONDS: i64 = 120;
@@ -53,7 +52,7 @@ impl PooledNode {
         let answered = self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                let result = request(&endpoint, method, params, REQUEST_TIMEOUT).await?;
+                let result = request(&endpoint, method, params, None).await?;
                 if !is_readable(method, params, &result) {
                     return Err(NetError::protocol(endpoint.label(), "unusable XRP answer"));
                 }
@@ -168,14 +167,19 @@ pub(crate) async fn request(
     endpoint: &HttpEndpoint,
     method: Method,
     params: &Value,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
     let mut params = params.clone();
     // Unnamed, it is the server's choice, and version 2 lays rows out in another way.
     params["api_version"] = json!(1);
     let document = json!({"method": method.as_str(), "params": [params]}).to_string();
     let (status, body) = endpoint
-        .send("", HttpRequest::post_json(&document, timeout).with_max_bytes(MAX_RESPONSE_BYTES))
+        .send(
+            "",
+            HttpRequest::post_json(&document)
+                .with_timeout(timeout)
+                .with_max_bytes(MAX_RESPONSE_BYTES),
+        )
         .await?
         .into_answer()?;
     let label = endpoint.label();
@@ -284,8 +288,7 @@ impl XrpNode for PooledNode {
                 Method::Submit.as_str(),
                 classify,
                 async |endpoint: Arc<HttpEndpoint>| {
-                    let result =
-                        request(&endpoint, Method::Submit, &params, REQUEST_TIMEOUT).await?;
+                    let result = request(&endpoint, Method::Submit, &params, None).await?;
                     // A local refusal. Without `fail_hard`, rippled still tries the transaction
                     // again on the next ledgers and relays it if it then applies.
                     match result["engine_result"].as_str() {

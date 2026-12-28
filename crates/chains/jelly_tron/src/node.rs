@@ -1,7 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, RetryPolicy, SecretText};
@@ -18,8 +17,6 @@ use crate::route::{Request, Route, Wanted};
 use crate::rpc::{ConstantCall, NowBlock, is_readable};
 
 const MAX_REFUSAL_CHARS: usize = 300;
-
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const API_KEY_HEADER: &str = "TRON-PRO-API-KEY";
 
@@ -237,8 +234,8 @@ impl PooledNode {
         let key_header = key.as_deref().map(|key| (API_KEY_HEADER, key.as_str()));
         let route = request.route();
         let http = match request.body() {
-            Some(body) => HttpRequest::post_json(body, REQUEST_TIMEOUT),
-            None => HttpRequest::get(REQUEST_TIMEOUT),
+            Some(body) => HttpRequest::post_json(body),
+            None => HttpRequest::get(),
         };
         // The only form that keeps a query already in the endpoint's URL.
         let (status, body) = endpoint
