@@ -218,7 +218,9 @@ impl ChainAdapter for SolanaAdapter {
             .iter()
             .find(|entry| entry.owner == payer)
             .map(|entry| entry.address_id)
-            .ok_or(SolanaError::PayerNotWatched)?;
+            .ok_or(SolanaError::Invalid(
+                "The sending address is no longer available in this wallet.",
+            ))?;
         let send = Tracked {
             signature: signed.txid.value().to_owned(),
             address_id,

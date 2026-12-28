@@ -595,7 +595,9 @@ fn payer_lamports(account: Option<&RawAccount>) -> Result<u64, SolanaError> {
     let Some(account) = account else { return Ok(0) };
     let has_data = account.data.as_ref().is_some_and(|data| !data.is_empty());
     if account.owner != SYSTEM_PROGRAM || has_data {
-        return Err(SolanaError::PayerNotAWallet);
+        return Err(SolanaError::Invalid(
+            "This address now belongs to a program, so it cannot send or pay a network fee.",
+        ));
     }
     Ok(account.lamports)
 }

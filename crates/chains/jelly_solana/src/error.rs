@@ -27,6 +27,8 @@ pub enum SolanaError {
     Net(#[from] NetError),
     #[error("{0}")]
     Rejected(Rejection),
+    #[error("{0}")]
+    Invalid(&'static str),
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
@@ -37,22 +39,10 @@ pub enum SolanaError {
     ForeignAsset { asset: AssetId },
     #[error("that fee selection does not belong to solana")]
     ForeignFeeSelection,
-    #[error("This address is no longer available in this wallet.")]
-    NotWatched { address_id: i64 },
-    #[error("Choose one address to send from.")]
-    NotOneSource,
-    #[error("The sending address is no longer available in this wallet.")]
-    PayerNotWatched,
-    #[error("This address now belongs to a program, so it cannot send or pay a network fee.")]
-    PayerNotAWallet,
     /// Safe to show, since the codec's messages never quote their input.
     #[error("Enter a valid Solana address for {field}. {reason}")]
     InvalidAddress { field: &'static str, reason: AddressError },
 
-    #[error("Enter an amount above zero.")]
-    AmountZero,
-    #[error("The amount exceeds Solana's limit.")]
-    AmountTooLarge,
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error(
@@ -88,10 +78,6 @@ pub enum SolanaError {
         ticker(*token)
     )]
     MemoRequired { token: Token },
-    #[error("The payment request already includes a comment. Clear this field to use it.")]
-    TwoMemos,
-    #[error("This address is a token account for a different token.")]
-    ForeignMint,
     #[error(
         "This address belongs to a program, not a wallet. Paste the recipient's {}token account address instead.",
         ticker(*token)
@@ -106,8 +92,6 @@ pub enum SolanaError {
         ticker(*token)
     )]
     ProgramRecipient { token: Token },
-    #[error("This address is a token record such as a mint, not a wallet or a token account.")]
-    NotARecipient,
     #[error(
         "The recipient's {}token account belongs to another address. Tokens sent to it would not reach the recipient.",
         ticker(*token)
@@ -195,12 +179,7 @@ impl From<SolanaError> for ChainError {
 
             error @ SolanaError::InvalidAddress { .. } => Self::invalid_address(error),
 
-            error @ (SolanaError::NotWatched { .. }
-            | SolanaError::NotOneSource
-            | SolanaError::PayerNotWatched
-            | SolanaError::PayerNotAWallet
-            | SolanaError::AmountZero
-            | SolanaError::AmountTooLarge
+            error @ (SolanaError::Invalid(_)
             | SolanaError::LeftoverBelowRent { .. }
             | SolanaError::NewAccountBelowRent { .. }
             | SolanaError::NotAnInteger { .. }
@@ -212,12 +191,9 @@ impl From<SolanaError> for ChainError {
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
-            | SolanaError::TwoMemos
-            | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
             | SolanaError::MissingVault
             | SolanaError::ProgramRecipient { .. }
-            | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),
 
             error @ (SolanaError::Payload
@@ -253,7 +229,7 @@ mod tests {
     #[test]
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
-            ChainError::from(SolanaError::PayerNotWatched),
+            ChainError::from(SolanaError::PriorityFeeAboveMaximum),
             ChainError::InvalidInput { .. }
         ));
         let unreadable = SolanaError::Net(NetError::protocol(&endpoint(), "not json"));

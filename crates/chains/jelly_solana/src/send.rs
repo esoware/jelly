@@ -59,13 +59,16 @@ pub(crate) struct Inputs<'a> {
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
     let token = inputs.tokens.of_asset(inputs.client, request.asset).await?;
     let chosen_fee = chosen_priority_fee(&request.fee)?;
-    let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
+    let address_id =
+        request.sole_source().ok_or(SolanaError::Invalid("Choose one address to send from."))?;
     let payer = sender(inputs, address_id)?;
     let Payment { recipient, memo: requested_memo, .. } = Payment::parse(&request.to)
         .map_err(|reason| SolanaError::InvalidAddress { field: "recipient", reason })?;
     let comment = request.comment.clone().filter(|comment| !comment.is_empty());
     if requested_memo.is_some() && comment.is_some() {
-        return Err(SolanaError::TwoMemos);
+        return Err(SolanaError::Invalid(
+            "The payment request already includes a comment. Clear this field to use it.",
+        ));
     }
 
     let mut route = match token {
@@ -128,9 +131,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     };
     let amount = match request.amount {
         SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
-        SendAmount::Exact { value } => {
-            u64::try_from(value.base_units()).map_err(|_| SolanaError::AmountTooLarge)?
-        }
+        SendAmount::Exact { value } => u64::try_from(value.base_units())
+            .map_err(|_| SolanaError::Invalid("The amount exceeds Solana's limit."))?,
     };
 
     Ok(Plan {
@@ -179,7 +181,7 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
         .iter()
         .find(|entry| entry.address_id == address_id)
         .map(|entry| entry.owner)
-        .ok_or(SolanaError::NotWatched { address_id })
+        .ok_or(SolanaError::Invalid("This address is no longer available in this wallet."))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -345,7 +347,7 @@ impl Plan {
 
 fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
     if plan.amount == 0 {
-        return Err(SolanaError::AmountZero);
+        return Err(SolanaError::Invalid("Enter an amount above zero."));
     }
     if let Leg::Token { token, .. } = plan.route.leg {
         let held = plan.available.spendable;
