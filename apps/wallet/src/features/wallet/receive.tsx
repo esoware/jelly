@@ -3,7 +3,7 @@ import { QRCodeSVG } from "qrcode.react"
 import { useState } from "react"
 
 import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
-import { assetLabel, chainName } from "@/lib/chain.ts"
+import { assetLabel, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
 import { addressQueries } from "@/query/address.ts"
 import { Card } from "@/ui/card.tsx"
 import {
@@ -20,6 +20,19 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { AddressOption } from "@/widgets/address.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
+
+const QR_MARGIN_MODULES = 4
+
+function receiveHint(chain: ChainId): string {
+    const { hasTokens, name } = chainMeta(chain)
+    if (hasTokens) {
+        return `Send only on ${name}.`
+    }
+    const onlyCoin = `Send only ${assetSymbol(nativeAsset(chain))} on ${name}. Jelly does not show other assets.`
+    return chain === "xrp"
+        ? `${onlyCoin} Jelly does not require a destination tag. A new account needs enough XRP to cover the network reserve.`
+        : onlyCoin
+}
 
 interface ReceiveBodyProps {
     chain: ChainId
@@ -45,25 +58,19 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
         >
             {selected === null ? null : (
                 <div className="flex items-start gap-4">
-                    <div className="shrink-0 rounded-lg bg-qr-ground p-2">
+                    <div className="shrink-0 overflow-hidden rounded-lg bg-qr-ground">
                         <QRCodeSVG
                             value={selected.address}
                             level="M"
+                            marginSize={QR_MARGIN_MODULES}
                             fgColor="var(--color-qr-ink)"
                             bgColor="var(--color-qr-ground)"
-                            className="size-37"
+                            className="size-41"
                         />
                     </div>
 
                     <div className="min-w-0 flex-1 space-y-3">
-                        <Field
-                            label="Receiving address"
-                            hint={
-                                chain === "xrp"
-                                    ? "Send only XRP on the XRP Ledger mainnet. Jelly does not require a destination tag. A new account needs enough XRP to cover the network reserve."
-                                    : `Send only on ${chainName(chain)}.`
-                            }
-                        >
+                        <Field label="Receiving address" hint={receiveHint(chain)}>
                             <Select
                                 value={String(selected.id)}
                                 onValueChange={(next) => {

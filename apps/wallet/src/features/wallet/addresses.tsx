@@ -20,6 +20,7 @@ import {
     hasScriptChoice,
     isStandaloneKey,
     keyHolders,
+    unlabeledName,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
@@ -70,10 +71,11 @@ type AddressDialog =
 
 interface LabelFieldProps {
     label: string | null
+    fallback: string
     onCommit: (draft: string) => void
 }
 
-function LabelField({ label, onCommit }: LabelFieldProps) {
+function LabelField({ label, fallback, onCommit }: LabelFieldProps) {
     const [draft, setDraft] = useState<string | null>(null)
 
     if (draft !== null) {
@@ -115,7 +117,7 @@ function LabelField({ label, onCommit }: LabelFieldProps) {
                 setDraft(label ?? "")
             }}
         >
-            {label ?? <span className="text-fg-faint">Unnamed</span>}
+            {label ?? <span className="text-fg-faint">{fallback}</span>}
         </button>
     )
 }
@@ -199,8 +201,14 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
         >
             <div className="flex min-w-0 flex-1 flex-col">
                 <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField label={row.label} onCommit={onRename} />
-                    {isStandaloneKey(row.source) ? <Badge>Standalone</Badge> : null}
+                    <LabelField
+                        label={row.label}
+                        fallback={unlabeledName(row)}
+                        onCommit={onRename}
+                    />
+                    {isStandaloneKey(row.source) && row.label !== null ? (
+                        <Badge>Standalone</Badge>
+                    ) : null}
                     <RowActions>
                         <CopyButton value={row.address} />
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />

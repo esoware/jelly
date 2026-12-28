@@ -252,6 +252,32 @@ export function describeKeySource(source: KeySource): string {
     }
 }
 
+const SCRIPT_PURPOSES: Partial<Record<ScriptKind, string>> = {
+    p2tr: "86'",
+    p2wpkh: "84'",
+    p2sh_p2wpkh: "49'",
+    p2pkh: "44'",
+}
+
+const PATH_PURPOSE = /^m\/\d+'/u
+
+function numberedPath(row: AddressRecord): string {
+    const path = chainMeta(row.chain).defaultPath.replace("{index}", String(row.derivationIndex))
+    const purpose = row.scriptKind === null ? undefined : SCRIPT_PURPOSES[row.scriptKind]
+    return purpose === undefined ? path : path.replace(PATH_PURPOSE, `m/${purpose}`)
+}
+
+export function unlabeledName(row: AddressRecord): string {
+    if (row.source.kind !== "derived" || row.source.path !== numberedPath(row)) {
+        return describeKeySource(row.source)
+    }
+    const type =
+        row.scriptKind === null || !hasScriptChoice(row.chain)
+            ? "Address"
+            : SCRIPT_LABELS[row.scriptKind]
+    return `${type} #${String(row.derivationIndex)}`
+}
+
 export function isStandaloneKey(source: KeySource): boolean {
     return source.kind === "imported"
 }
