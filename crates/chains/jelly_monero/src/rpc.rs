@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 
 use jelly_core::EndpointLabel;
+use jelly_net::NetError;
 use monero_wallet::transaction::{Pruned, Transaction};
 use serde::Deserialize;
 
 use crate::broadcast::{BroadcastRefusal, BroadcastReply};
-use crate::error::MoneroError;
 use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT, TIER_CEILINGS_PICONERO};
+
+const TARGET: &str = "jelly::monero::rpc";
+
+const FEE_ABOVE_CEILING: &str = "the node quoted a fee above the ceiling";
 
 /// A daemon that omits `quantization_mask` quantizes by one.
 #[derive(Debug, Deserialize)]
@@ -22,31 +26,31 @@ const fn one() -> u64 {
 }
 
 impl FeeEstimateAnswer {
-    pub(crate) fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, MoneroError> {
+    pub(crate) fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, NetError> {
         if self.status != "OK" {
-            return Err(MoneroError::answer(endpoint, "the node reported no fee estimate"));
+            return Err(NetError::protocol(endpoint, "the node reported no fee estimate"));
         }
         // The fourth tier is wallet2's priority tier, which no level pays.
         let Some([unimportant, normal, elevated, ..]) = self.fees.as_deref() else {
-            return Err(MoneroError::answer(
-                endpoint,
-                "the node quoted fewer than three fee tiers",
-            ));
+            return Err(NetError::protocol(endpoint, "the node quoted fewer than three fee tiers"));
         };
         let per_weight = [*unimportant, *normal, *elevated];
         // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
         if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
-            return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
+            return Err(NetError::protocol(endpoint, "the node rounds fees up too far"));
         }
         let ladder = FeeLadder::new(per_weight, self.quantization_mask)
-            .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
+            .ok_or_else(|| NetError::protocol(endpoint, "the node quoted a zero fee"))?;
         for (rate, ceiling) in ladder.rates().iter().zip(TIER_CEILINGS_PICONERO) {
             if rate.per_weight() > ceiling {
-                return Err(MoneroError::FeeCeiling {
-                    endpoint: endpoint.clone(),
-                    piconero_per_weight: rate.per_weight(),
-                    ceiling_piconero_per_weight: ceiling,
-                });
+                tracing::debug!(
+                    target: TARGET,
+                    %endpoint,
+                    piconero_per_weight = rate.per_weight(),
+                    ceiling_piconero_per_weight = ceiling,
+                    "a quoted fee is above its ceiling"
+                );
+                return Err(NetError::protocol(endpoint, FEE_ABOVE_CEILING));
             }
         }
         Ok(ladder)
@@ -293,7 +297,7 @@ mod tests {
             fees[tier] += 1;
             let refused = quoted(fees);
             assert!(
-                matches!(refused, Err(MoneroError::FeeCeiling { .. })),
+                matches!(refused, Err(NetError::Protocol { detail: FEE_ABOVE_CEILING, .. })),
                 "expected {fees:?} to be refused for its tier {tier}, got {refused:?}"
             );
         }
@@ -321,15 +325,18 @@ mod tests {
             r#"{"status":"OK","fees":[1,2],"fee":1,"quantization_mask":1}"#,
             r#"{"status":"Failed","fee":1,"quantization_mask":1}"#,
         ];
-        let seen: Vec<MoneroError> = cases
+        let seen: Vec<NetError> = cases
             .into_iter()
             .map(|case| {
                 estimate(case).ladder(&endpoint()).expect_err("every one of these is unusable")
             })
             .collect();
-        assert!(matches!(seen[0], MoneroError::FeeCeiling { .. }), "{seen:?}");
+        assert!(
+            matches!(seen[0], NetError::Protocol { detail: FEE_ABOVE_CEILING, .. }),
+            "{seen:?}"
+        );
         for rest in &seen[1..] {
-            assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
+            assert!(matches!(rest, NetError::Protocol { .. }), "{rest:?}");
         }
     }
 

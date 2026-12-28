@@ -1,6 +1,5 @@
 use jelly_core::{
-    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, EntropyError,
-    FailureKind, KeyKind, Rejection,
+    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EntropyError, KeyKind, Rejection,
 };
 use jelly_net::NetError;
 use monero_wallet::send::SendError;
@@ -14,19 +13,9 @@ use crate::params::{CHAIN, FEE_RATE_UNIT, MAX_HARDFORK_VERSION};
 #[derive(Debug, thiserror::Error)]
 pub enum MoneroError {
     #[error(transparent)]
-    Net(NetError),
+    Net(#[from] NetError),
     #[error("{0}")]
     Rejected(Rejection),
-    #[error("{endpoint}: {what}")]
-    Answer { endpoint: EndpointLabel, what: &'static str },
-    #[error(
-        "{endpoint}: the quoted fee of {piconero_per_weight} piconero per weight unit is above the ceiling of {ceiling_piconero_per_weight}"
-    )]
-    FeeCeiling {
-        endpoint: EndpointLabel,
-        piconero_per_weight: u64,
-        ceiling_piconero_per_weight: u64,
-    },
     #[error(
         "monero hardfork v{version} at height {height} is newer than this build reads (v{MAX_HARDFORK_VERSION})"
     )]
@@ -111,60 +100,12 @@ pub enum MoneroError {
 }
 
 impl MoneroError {
-    pub(crate) fn answer(endpoint: &EndpointLabel, what: &'static str) -> Self {
-        Self::Answer { endpoint: endpoint.clone(), what }
-    }
-
-    const fn label(&self) -> Option<&EndpointLabel> {
-        match *self {
-            Self::Net(ref inner) => inner.label(),
-            Self::Answer { ref endpoint, .. } | Self::FeeCeiling { ref endpoint, .. } => {
-                Some(endpoint)
-            }
-            Self::Rejected(_)
-            | Self::ProtocolTooNew { .. }
-            | Self::Cursor(_)
-            | Self::Blob { .. }
-            | Self::ScanTask
-            | Self::UnscannableBlock { .. }
-            | Self::ChainSplit
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::FeeRateUnreadable
-            | Self::FeeRateBelowMinimum { .. }
-            | Self::FeeRateAboveMaximum { .. }
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::Address(_)
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::TooManyInputs { .. }
-            | Self::HeightOutOfRange { .. }
-            | Self::Decoys
-            | Self::Payload
-            | Self::PayloadStale { .. }
-            | Self::PayloadForeignAccount
-            | Self::SignedTx { .. }
-            | Self::NotSignedHere
-            | Self::Key { .. }
-            | Self::Entropy { .. }
-            | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
-            | Self::KeyNotOwner
-            | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => None,
-        }
-    }
-
     /// A build asks only its ring node, so any transport failure or unusable answer came
     /// from it.
     pub(crate) const fn is_ring_node_fault(&self) -> bool {
         match *self {
-            Self::Net(_) | Self::Answer { .. } | Self::Decoys => true,
+            Self::Net(_) | Self::Decoys => true,
             Self::Rejected(_)
-            | Self::FeeCeiling { .. }
             | Self::ProtocolTooNew { .. }
             | Self::Cursor(_)
             | Self::Blob { .. }
@@ -205,26 +146,6 @@ impl MoneroError {
     }
 }
 
-/// A `NetError` from a closure inside the pool can carry one of ours, which is unwrapped
-/// instead of wrapped twice.
-impl From<NetError> for MoneroError {
-    fn from(error: NetError) -> Self {
-        error.into_source_of::<Self>().unwrap_or_else(Self::Net)
-    }
-}
-
-impl From<MoneroError> for NetError {
-    fn from(error: MoneroError) -> Self {
-        if let MoneroError::Net(net) = error {
-            return net;
-        }
-        let Some(endpoint) = error.label().cloned() else {
-            return Self::config("monero", error);
-        };
-        Self::endpoint(&endpoint, FailureKind::Protocol, error)
-    }
-}
-
 impl From<MoneroError> for ChainError {
     fn from(error: MoneroError) -> Self {
         match error {
@@ -243,9 +164,7 @@ impl From<MoneroError> for ChainError {
                 Self::internal_without_source("the monero block scan did not finish")
             }
 
-            error @ (MoneroError::Answer { .. }
-            | MoneroError::FeeCeiling { .. }
-            | MoneroError::HeightOutOfRange { .. }
+            error @ (MoneroError::HeightOutOfRange { .. }
             | MoneroError::UnscannableBlock { .. }
             | MoneroError::ChainSplit
             | MoneroError::Decoys) => Self::rpc(error),
@@ -280,19 +199,5 @@ impl From<MoneroError> for ChainError {
             MoneroError::Entropy { source } => Self::internal("system entropy", source),
             MoneroError::Internal { context } => Self::internal_without_source(context),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_transport_failure_round_trips_through_the_pool_unchanged() {
-        let original = NetError::NoEndpoints { chain: CHAIN };
-        let ours = MoneroError::from(original);
-        assert!(matches!(ours, MoneroError::Net(NetError::NoEndpoints { .. })));
-        let back = NetError::from(ours);
-        assert!(matches!(back, NetError::NoEndpoints { .. }));
     }
 }
