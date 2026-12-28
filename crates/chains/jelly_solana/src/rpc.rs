@@ -264,6 +264,9 @@ pub(crate) struct ParsedInfo {
     pub(crate) amount: Option<String>,
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) token_amount: Option<UiTokenAmount>,
+    /// Those inside a token `batch`.
+    #[serde(default)]
+    pub(crate) instructions: Vec<ParsedBody>,
 }
 
 impl ParsedInfo {
@@ -296,6 +299,9 @@ pub(crate) struct TransactionMeta {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct InnerInstructions {
+    /// Which of the message's instructions made these calls.
+    #[serde(default)]
+    pub(crate) index: usize,
     #[serde(default)]
     pub(crate) instructions: Vec<ParsedInstruction>,
 }

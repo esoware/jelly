@@ -198,13 +198,22 @@ mod records {
 
     #[tokio::test]
     async fn a_token_send_that_opens_the_recipients_account_is_one_record_with_its_rent() {
+        let prefunding = TX_USDT_TRANSFER_NEW_ACCOUNT
+            .replace(r#""type": "createAccount""#, r#""type": "createAccountAllowPrefund""#);
+        assert_ne!(prefunding, TX_USDT_TRANSFER_NEW_ACCOUNT, "the fixture opens an account");
+        for transaction in [TX_USDT_TRANSFER_NEW_ACCOUNT, &prefunding] {
+            opens_the_recipients_account(transaction).await;
+        }
+    }
+
+    async fn opens_the_recipients_account(transaction: &str) {
         const SENDER: &str = "AvxmrCrmPxWVeQ7DWUmc6WsJnSU6CMzZsDNevxuMxnKX";
         const RECIPIENT: &str = "2ARtzy35wXV1nvsoWqb5YHqYiYxrSLiZnfZ56q4Qf6CM";
         let harness = Harness::with(paged());
         harness.node.quiet();
         harness.node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
         harness.node.seed_signatures(SENDER, 1);
-        harness.node.always(Method::GetTransaction, Answer::raw(TX_USDT_TRANSFER_NEW_ACCOUNT));
+        harness.node.always(Method::GetTransaction, Answer::raw(transaction));
         harness.watch(&[watched(8, SENDER), watched(9, RECIPIENT)]).await.unwrap();
         harness.sync().await.unwrap();
 
