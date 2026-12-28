@@ -18,4 +18,5 @@ mod sign;
 mod sources;
 mod sync;
 mod vectors;
+mod walk;
 mod watch;
