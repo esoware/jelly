@@ -154,7 +154,7 @@ fn copies(directory: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_upgrade_leaves_one_copy_of_the_old_file_until_a_wallet_is_deleted() {
+async fn an_upgrade_leaves_one_copy_of_the_old_file_until_it_is_deleted() {
     let closed = written_by_v0_5_0().await;
     fs::write(closed.directory.join("jelly.v4.sqlite"), b"from the upgrade before").unwrap();
     let upgraded = closed.open().await;
@@ -168,7 +168,13 @@ async fn an_upgrade_leaves_one_copy_of_the_old_file_until_a_wallet_is_deleted() 
     let reopened = upgraded.close().await.open().await;
     assert_eq!(copies(&reopened.directory), ["jelly.v5.sqlite"]);
     reopened.store.delete_wallet(SAVINGS).await.unwrap();
-    assert!(copies(&reopened.directory).is_empty(), "it would keep the wallet's addresses");
+    assert_eq!(
+        copies(&reopened.directory),
+        ["jelly.v5.sqlite"],
+        "not every row is deleted for good"
+    );
+    reopened.store.delete_copies().await.unwrap();
+    assert!(copies(&reopened.directory).is_empty());
 }
 
 #[tokio::test]

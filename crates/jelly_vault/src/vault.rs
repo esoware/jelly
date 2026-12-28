@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -108,6 +108,9 @@ impl Vault {
             tracing::warn!(target: TARGET, %error, "the state beside the vault can't be read");
             vault.is_state_unreadable = true;
         }
+        if let Err(error) = vault.remove_covered_leftovers() {
+            tracing::warn!(target: TARGET, %error, "couldn't look through what a crash left behind");
+        }
         Ok(vault)
     }
 
@@ -173,6 +176,9 @@ impl Vault {
         }
         disk::remove_if_present(&self.path)?;
         disk::remove_if_present(&self.state_path())?;
+        for damaged in self.damaged_state_paths().take_while(|path| path.exists()) {
+            disk::remove_if_present(&damaged)?;
+        }
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
         tracing::warn!(target: TARGET, "vault destroyed");
@@ -185,6 +191,11 @@ impl Vault {
 
     fn state_path(&self) -> PathBuf {
         self.path.with_added_extension(disk::STATE_EXTENSION)
+    }
+
+    fn damaged_state_paths(&self) -> impl Iterator<Item = PathBuf> {
+        let state = self.state_path();
+        (1..=u32::MAX).map(move |number| state.with_added_extension(format!("damaged{number}")))
     }
 
     fn provision(
@@ -305,6 +316,24 @@ impl UnlockedVault {
         }
     }
 
+    /// Starts over without a state file that doesn't open, and keeps it beside the vault. The sends
+    /// in it are no longer known, so this waits for the user to ask.
+    pub fn set_state_aside(&mut self) -> Result<(), VaultError> {
+        if !self.is_state_unreadable {
+            return Ok(());
+        }
+        // A disk can have failed for a moment.
+        if self.load_state(&self.handle.master()?).is_err() {
+            let aside = self.handle.damaged_state_paths().find(|path| !path.exists());
+            let aside = aside.expect("a directory holds fewer files than there are numbers");
+            fs::rename(self.handle.state_path(), &aside)
+                .map_err(|error| VaultError::io(aside, error))?;
+            tracing::warn!(target: TARGET, "a damaged state was set aside");
+        }
+        self.is_state_unreadable = false;
+        Ok(())
+    }
+
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
         let id = EntryId::generate()?;
         let kind = blob.kind();
@@ -352,6 +381,33 @@ impl UnlockedVault {
         let previous = mem::replace(&mut self.keys, keys);
         self.persist_vault().inspect_err(|_| self.keys = previous)?;
         tracing::info!(target: TARGET, "vault password changed");
+        Ok(())
+    }
+
+    /// Every write but a password change keeps the keys, so a leftover from before one or after one
+    /// can't be read here and stays. Its state doesn't count, since it is always older than the
+    /// scan by now.
+    fn remove_covered_leftovers(&self) -> io::Result<()> {
+        let vault = &self.handle.path;
+        for (_, leftover) in disk::leftovers(disk::parent_of(vault))? {
+            let Ok(file) = VaultFile::parse(&fs::read(&leftover)?) else { continue };
+            let is_ours = file.wallet_id == self.handle.wallet_id
+                && file.commitment == self.keys.commitment
+                && disk::is_newer(vault, &leftover);
+            let entries = if is_ours {
+                file.open(&self.keys.cipher).and_then(|plaintext| payload::decode(&plaintext))
+            } else {
+                continue;
+            };
+            let is_covered = entries.is_ok_and(|entries| {
+                entries.iter().all(|(id, blob)| {
+                    blob.kind().is_state() || self.entries.get(id).is_some_and(|held| held == blob)
+                })
+            });
+            if is_covered {
+                fs::remove_file(&leftover)?;
+            }
+        }
         Ok(())
     }
 

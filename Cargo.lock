@@ -3963,6 +3963,7 @@ dependencies = [
  "jelly_electrum",
  "jelly_engine",
  "jelly_ethereum",
+ "jelly_evm",
  "jelly_keypair",
  "jelly_litecoin",
  "jelly_mnemonic",

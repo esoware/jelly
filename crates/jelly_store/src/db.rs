@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use jelly_core::{Clock, DatabasePart};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, ffi};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Params, TransactionBehavior, ffi};
 
 use crate::error::StoreError;
 use crate::salvage::salvage;
@@ -24,6 +24,10 @@ const DAMAGED_SUFFIX: &str = ".sqlite";
 pub(crate) const LOG_SUFFIX: &str = "-wal";
 const BACKUP_PREFIX: &str = "jelly.v";
 const BACKUP_SUFFIX: &str = ".sqlite";
+
+/// There while a damaged database is being replaced, so that a replacement that is empty because
+/// of a crash isn't taken for one that was emptied later.
+const REBUILD_MARK: &str = "jelly.rebuilding";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
@@ -109,10 +113,14 @@ pub(crate) fn open(
     // Read now so a broken clock fails the open, not the first write.
     let now_unix_secs = clock.now_secs()?;
 
+    let mark = directory.join(REBUILD_MARK);
     finish_move(directory, &path)?;
     let (mut writer, mut moved_to) = match open_checked(&path) {
         Ok(connection) => (connection, None),
         Err(StoreError::Corrupt) => {
+            if let Err(error) = fs::write(&mark, b"") {
+                tracing::warn!(target: "jelly::store", %error, "a rebuild was not marked");
+            }
             let moved_to = move_damaged_aside(&path, now_unix_secs)?;
             tracing::warn!(
                 target: "jelly::store",
@@ -124,9 +132,12 @@ pub(crate) fn open(
         Err(other) => return Err(other),
     };
     let (version, supported) = schema::versions(&writer, schema::MIGRATIONS)?;
-    if version == 0 && moved_to.is_none() {
+    let is_new = version == 0 && moved_to.is_none();
+    if is_new {
         moved_to = last_damaged(directory)?;
     }
+    // An earlier rebuild copied that file already, and everything stored since is gone.
+    let is_outdated = is_new && !mark.exists();
     let mut idle = Vec::with_capacity(IDLE_READERS);
     for _ in 0..IDLE_READERS {
         idle.push(open_reader(&path)?);
@@ -134,13 +145,22 @@ pub(crate) fn open(
     // Outside the match, so a failed migration isn't taken for a damaged file. Last, because it
     // stamps the file, and a failure past the stamp would leave a rebuild unreported.
     let fill = |connection: &Connection| match &moved_to {
-        Some(damaged) => salvage(damaged, &Writer { connection, now_unix_secs }),
+        Some(damaged) => {
+            let lost = salvage(damaged, &Writer { connection, now_unix_secs })?;
+            Ok(if is_outdated { DatabasePart::ALL.into_iter().collect() } else { lost })
+        }
         None => Ok(BTreeSet::new()),
     };
     if (1..supported).contains(&version) {
         back_up(&writer, directory, version);
     }
     let lost = schema::migrate(&mut writer, schema::MIGRATIONS, fill, token::adopt_listed)?;
+    match fs::remove_file(&mark) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            tracing::warn!(target: "jelly::store", %error, "the mark of a rebuild was not removed");
+        }
+        Ok(()) | Err(_) => {}
+    }
     let recovered =
         moved_to.map_or(Recovered::No, |moved_to| Recovered::Rebuilt { moved_to, lost });
     Ok((writer, ReadPool { idle: Mutex::new(idle), path }, recovered))
@@ -186,7 +206,7 @@ fn open_checked(path: &Path) -> Result<Connection, StoreError> {
     let connection = open_writer(path)?;
     match quick_check(&connection)? {
         Condition::Whole => return Ok(connection),
-        Condition::StaleIndex => connection.execute_batch("REINDEX")?,
+        Condition::StaleIndex => rebuild_indexes(&connection)?,
         Condition::Damaged => return Err(StoreError::Corrupt),
         Condition::Unread => {
             return Err(StoreError::Io {
@@ -203,6 +223,50 @@ fn open_checked(path: &Path) -> Result<Connection, StoreError> {
     }
 }
 
+/// Leaves it to a rebuild where that would hide or refuse something.
+///
+/// An index is built from its table, so a row that only the index still names would vanish without
+/// a word. And while a unique index was stale, a row can have been stored a second time, which that
+/// index refuses.
+fn rebuild_indexes(connection: &Connection) -> Result<(), StoreError> {
+    let tables = names(connection, "SELECT name FROM pragma_table_list WHERE wr = 0", [])?;
+    for table in tables {
+        if has_lost_rows(connection, &table)? {
+            return Err(StoreError::Corrupt);
+        }
+    }
+    connection.execute_batch("REINDEX").map_err(|error| match error.sqlite_error_code() {
+        Some(ErrorCode::ConstraintViolation) => StoreError::Corrupt,
+        _ => error.into(),
+    })
+}
+
+/// Whether an index names a row that `table`, which has row ids, lacks. A partial index is left
+/// out, since a query can't scan it alone.
+pub(crate) fn has_lost_rows(connection: &Connection, table: &str) -> Result<bool, StoreError> {
+    let sql = "SELECT name FROM pragma_index_list(?1) WHERE partial = 0";
+    for index in names(connection, sql, [table])? {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM (SELECT rowid AS id FROM {table} INDEXED BY {index}) \
+               WHERE id NOT IN (SELECT rowid FROM {table} NOT INDEXED))"
+        );
+        if connection.query_row(&sql, [], |row| row.get(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn names(
+    connection: &Connection,
+    sql: &str,
+    params: impl Params,
+) -> Result<Vec<String>, StoreError> {
+    let mut statement = connection.prepare(sql)?;
+    let names = statement.query_map(params, |row| row.get(0))?;
+    Ok(names.collect::<Result<_, _>>()?)
+}
+
 /// `SQLite` opens an empty file as a new database. One a rebuild left behind is new.
 fn is_emptied(path: &Path) -> Result<bool, StoreError> {
     let is_empty = match fs::metadata(path) {
@@ -217,8 +281,8 @@ fn is_emptied(path: &Path) -> Result<bool, StoreError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Condition {
     Whole,
-    /// Every table is whole, so an index can be built from it again. Writing to a file that is
-    /// damaged any other way could take a page that a table still uses.
+    /// The pages are whole and only an index and its table differ. Writing to a file that is damaged
+    /// any other way could take a page that a table still uses.
     StaleIndex,
     Damaged,
     /// The disk failed, which says nothing about the file.

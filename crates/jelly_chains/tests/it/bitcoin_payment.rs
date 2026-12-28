@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::block::{Header, Version};
-use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::Hash as _;
 use bitcoin::{BlockHash, CompactTarget, OutPoint, ScriptBuf, Transaction, TxMerkleNode, Txid};
 use jelly_core::{
@@ -225,5 +225,57 @@ async fn a_bitcoin_payment_sent_just_before_a_crash_is_followed_until_it_is_mine
     let sent = sent(TxOutcome::Success, Some(FIRST_TIP + 3));
     assert_eq!(desk.activity().await, [received(received_at), sent]);
     assert_eq!(desk.balance().await, left);
+    desk.engine.shutdown().await.unwrap();
+}
+
+/// 0.5.0 stored only the payment's row, neither its bytes nor the coin that it spends.
+#[tokio::test]
+async fn a_bitcoin_payment_from_0_5_0_is_followed_until_it_is_mined() {
+    let payment = include_str!("../stored/0.5.0/bitcoin_payment.hex").trim();
+    let payment: Transaction = deserialize_hex(payment).unwrap();
+    let [paid, change] = payment.output.as_slice() else { panic!("a payment and its change") };
+    let stranger = test_key(&PARAMS, ScriptKind::P2wpkh, 2);
+    assert_eq!(paid.script_pubkey, stranger.script_pubkey());
+    let parent = tx_paying(&[(stranger.script_pubkey(), RECEIVED_SAT + 1_000)]);
+    let income = tx_spending(&parent, 0, &[(change.script_pubkey.clone(), RECEIVED_SAT)]);
+    let left = change.value.to_sat();
+    let received = || Listed {
+        txid: income.compute_txid().to_string(),
+        direction: TxDirection::Incoming,
+        outcome: TxOutcome::Success,
+        amount: RECEIVED_SAT.into(),
+        fee: None,
+        height: Some(u64::from(FIRST_TIP) + 2),
+        counterparty: Some(stranger.address().to_owned()),
+    };
+    let sent = |outcome, height: Option<u32>| Listed {
+        txid: payment.compute_txid().to_string(),
+        direction: TxDirection::Outgoing,
+        outcome,
+        amount: SENT_SAT.into(),
+        fee: Some((RECEIVED_SAT - SENT_SAT - left).into()),
+        height: height.map(u64::from),
+        counterparty: Some(stranger.address().to_owned()),
+    };
+
+    let server = Server::new();
+    server.list([parent]);
+    server.mine();
+    server.list([income.clone()]);
+    server.mine();
+    let desk = Desk::upgraded(ChainId::Bitcoin, Arc::<Server>::clone(&server)).await;
+    desk.sync().await;
+    assert_eq!(desk.activity().await, [received(), sent(TxOutcome::Unknown, None)]);
+    assert_eq!(desk.balance().await, RECEIVED_SAT.into(), "no server lists the payment yet");
+
+    server.list([payment.clone()]);
+    desk.sync().await;
+    assert_eq!(desk.activity().await, [received(), sent(TxOutcome::Success, None)]);
+    assert_eq!(desk.balance().await, left.into());
+    server.mine();
+    desk.sync().await;
+    let mined = sent(TxOutcome::Success, Some(FIRST_TIP + 3));
+    assert_eq!(desk.activity().await, [received(), mined]);
+    assert_eq!(desk.balance().await, left.into());
     desk.engine.shutdown().await.unwrap();
 }

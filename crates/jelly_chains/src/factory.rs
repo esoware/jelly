@@ -80,7 +80,7 @@ async fn outcome(chain: ChainId, network: &Network, request: &BuildRequest) -> C
     };
     let reason = error.skip_reason();
     match reason {
-        SkipReason::BuildFailed => tracing::warn!(
+        SkipReason::BuildFailed | SkipReason::StateDamaged => tracing::warn!(
             target: TARGET,
             chain = chain.as_str(),
             reason = reason.as_str(),

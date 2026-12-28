@@ -10,9 +10,10 @@ use arc_swap::ArcSwap;
 use futures_util::FutureExt as _;
 use jelly_core::{
     AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, ChainSyncProgress, Clock,
-    CoreError, CursorScope, CustomToken, Deadline, ScanAdvance, ScanStream,
+    CoreError, CursorScope, CustomToken, Deadline, ScanAdvance, ScanStream, SkipReason,
 };
 use jelly_store::{ChainStateRow, SyncBatch};
+use jelly_vault::UnlockedVault;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::sleep;
@@ -343,6 +344,7 @@ impl WalletEngine {
         Duration::from_secs(u64::from(poll_secs.unwrap_or(shipped_secs)))
     }
 
+    /// Also the way out of a damaged scan state, whose sends in flight are then no longer followed.
     pub async fn set_restore_height(
         &self,
         chain: ChainId,
@@ -351,6 +353,9 @@ impl WalletEngine {
         let session = self.require_session().await?;
         if let Some(height) = height {
             self.require_reached(chain, height)?;
+        }
+        if self.inner.table.spec(chain).needs_account_key {
+            session.vault_write(UnlockedVault::set_state_aside).await?;
         }
         self.inner.store.set_restore_height(session.wallet_id(), chain, height).await?;
         self.rebuild_chains(&[chain]).await
@@ -483,6 +488,10 @@ impl WalletEngine {
             .run_until_cancelled(self.inner.builder.build(&plan.request))
             .await
             .ok_or(CoreError::Locked)?;
+        let damaged = self.with_damaged_state(&session, &set);
+        let reason = ChainOutcome::Skipped(SkipReason::StateDamaged);
+        let named = damaged.iter().map(|&chain| (chain, reason.clone())).collect();
+        set.adopt(&named, &damaged);
         // Publish the set before its heights and loops, so anything reacting to them finds
         // the adapter.
         self.inner.session.while_current(&session, || {
@@ -492,10 +501,27 @@ impl WalletEngine {
             for chain in ChainId::ALL.into_iter().filter(|chain| set.adapter(*chain).is_none()) {
                 self.inner.chains.status.forget_failures(chain);
             }
+            self.inner.chains.status.set_damaged(&damaged);
             self.preload_progress(&plan.states);
             self.start_sync_tasks(&set, &plan, &session);
         })?;
         self.show_tokens(&session).await
+    }
+
+    /// The chains that could not be built because their state is damaged. A builder sees only that
+    /// their cursors can't be read.
+    fn with_damaged_state(&self, session: &Session, set: &AdapterSet) -> BTreeSet<ChainId> {
+        if session.vault_read(UnlockedVault::check_state).is_ok() {
+            return BTreeSet::new();
+        }
+        let has_failed = |chain: &ChainId| {
+            self.inner.table.spec(*chain).needs_account_key
+                && matches!(
+                    set.outcome(*chain),
+                    Some(ChainOutcome::Skipped(SkipReason::BuildFailed))
+                )
+        };
+        ChainId::ALL.into_iter().filter(has_failed).collect()
     }
 
     /// A panic can leave an adapter's memory half changed, so nothing uses `broken` again. What

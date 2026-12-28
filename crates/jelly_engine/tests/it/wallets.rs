@@ -1079,3 +1079,49 @@ async fn a_lost_database_resets_a_scan_in_the_vault_and_keeps_its_sends() {
     let held = cursors.load_reservation(sends.0, sends.1).await.unwrap().expect("the sends stay");
     assert!(held.with_bytes(|bytes| bytes == b"in flight"));
 }
+
+/// The dialog that deletes a wallet warns by these two alone.
+#[tokio::test]
+async fn bug_a_recovered_wallet_says_what_would_be_lost_with_it() {
+    let harness = harness().await;
+    harness.seed_wallet("savings").await;
+    harness.engine.create_imported_address(ChainId::Ethereum, None, None).await.unwrap();
+    let keystore = Arc::clone(&harness.keystore);
+    let scratch = harness.shut_down().await;
+    fs::remove_file(scratch.path().join("jelly.sqlite")).unwrap();
+
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    let locked = harness.engine.list_wallets().await.unwrap().remove(0);
+    assert!(!locked.is_backed_up, "nobody knows whether it is");
+    harness.engine.unlock_wallet(locked.id, secret(PASSWORD), None).await.unwrap();
+    let open = harness.engine.list_wallets().await.unwrap().remove(0);
+    assert_eq!(open.standalone_key_count, 1, "the vault still holds the key");
+
+    let entry = harness.engine.list_unlisted_keys().await.unwrap().remove(0).vault_entry;
+    harness.engine.adopt_key(&entry, ChainId::Ethereum, None, None).await.unwrap();
+    let listed = harness.engine.list_wallets().await.unwrap().remove(0);
+    assert_eq!(listed.standalone_key_count, 1, "a key with an address counts once");
+}
+
+#[tokio::test]
+async fn bug_only_a_deleted_wallet_takes_the_copy_an_update_left_with_it() {
+    let harness = harness().await;
+    let directory = harness.scratch.path();
+    let copy = directory.join("jelly.v5.sqlite");
+    fs::write(&copy, b"what the update copied").unwrap();
+    let vault = test_util::vault_path(directory, 1);
+    fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    fs::write(&vault, b"left by a wallet that was forgotten").unwrap();
+    let created = harness.seed_wallet("new").await.wallet;
+    assert_eq!(created.id, 2, "the first id is taken");
+    assert!(copy.exists(), "nobody deleted a wallet");
+
+    fs::write(test_util::vault_path(directory, created.id), b"damaged").unwrap();
+    harness.engine.lock_wallet().await;
+    harness.engine.forget_wallet(created.id, "new").await.unwrap();
+    assert!(copy.exists(), "what a forgotten wallet left on disk stays");
+
+    let deleted = harness.seed_wallet("deleted").await.wallet;
+    harness.engine.delete_wallet(deleted.id, "deleted").await.unwrap();
+    assert!(!copy.exists(), "the copy holds the wallet too");
+}

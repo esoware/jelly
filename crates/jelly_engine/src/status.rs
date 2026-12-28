@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ const STALE_PASSES: u32 = 2;
 #[serde(rename_all = "camelCase")]
 pub struct StaleChain {
     pub chain: ChainId,
+    /// `NoAdapter` for a chain whose saved state is damaged.
     pub code: ErrorCode,
     /// `None` when no pass has finished since the wallet was opened.
     pub last_synced_unix_secs: Option<i64>,
@@ -36,10 +37,14 @@ struct Freshness {
     failing: Option<Failing>,
     /// The database refused what a pass that finished had read.
     has_lost_rows: bool,
+    is_state_damaged: bool,
 }
 
 impl Freshness {
     fn stale_code(&self) -> Option<ErrorCode> {
+        if self.is_state_damaged {
+            return Some(ErrorCode::NoAdapter);
+        }
         if self.has_lost_rows {
             return Some(ErrorCode::Storage);
         }
@@ -178,6 +183,17 @@ impl StatusBoard {
     pub(crate) fn set_lost_rows(&self, chain: ChainId, has_lost_rows: bool) {
         self.update_freshness(|chains| {
             chains.entry(chain).or_default().has_lost_rows = has_lost_rows;
+        });
+    }
+
+    pub(crate) fn set_damaged(&self, damaged: &BTreeSet<ChainId>) {
+        self.update_freshness(|chains| {
+            for freshness in chains.values_mut() {
+                freshness.is_state_damaged = false;
+            }
+            for &chain in damaged {
+                chains.entry(chain).or_default().is_state_damaged = true;
+            }
         });
     }
 

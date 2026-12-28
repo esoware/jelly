@@ -400,8 +400,8 @@ impl WalletEngine {
     /// Verifies each sending address, so a command can't smuggle in a foreign address or a
     /// different key.
     ///
-    /// TON and Solana keep a validated payment URI with a comment as the recipient, because the
-    /// comment is part of the signed transfer.
+    /// Of a payment URI only the bare address goes on as the recipient, once the request holds all
+    /// else that the URI asks for.
     async fn resolve_request(
         &self,
         session: &Arc<Session>,

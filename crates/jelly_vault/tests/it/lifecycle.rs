@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -12,7 +12,7 @@ use jelly_vault::{
 };
 
 use crate::common::{
-    TEST_PASSWORD, TempVault, WALLET_ID, blob, ids_of_kind, key, missing_entry_id, seed,
+    TEST_PASSWORD, TempVault, WALLET_ID, blob, filled, ids_of_kind, key, missing_entry_id, seed,
 };
 
 #[test]
@@ -544,7 +544,7 @@ fn changing_the_password_never_weakens_the_file() {
 }
 
 #[test]
-fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
+fn a_leftover_goes_at_the_start_unless_it_is_a_whole_vault() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed()]).expect("create");
     vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert scan state");
@@ -566,14 +566,46 @@ fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
     let settings = leave(".jelly-settings.tmp", b"{\"etherscanApiKey\":\"key\"}", written_at);
     let other = leave("notes.tmp", b"mine", written_at - minute);
 
-    let path = fixture.path().to_path_buf();
-    remove_leftovers(directory, |_| path.clone()).unwrap();
+    remove_leftovers(directory).unwrap();
     let left = [&older, &newer, &cut, &settings, &other].map(|path| path.exists());
-    assert_eq!(left, [false, true, false, false, true]);
+    assert_eq!(left, [true, true, false, false, true]);
     assert_eq!(fixture.read_state(), state, "the state beside the vault is no leftover");
     fixture.unlock().expect("the vault itself is untouched");
+    assert!(!older.exists(), "the vault holds all of it");
+    assert!(newer.exists(), "it may be the newest copy");
+    remove_leftovers(&directory.join("missing")).unwrap();
+}
 
-    remove_leftovers(directory, |_| directory.join("missing.vault")).unwrap();
-    assert!(newer.exists(), "without a vault beside it, it's the only copy");
-    remove_leftovers(&directory.join("missing"), |_| path.clone()).unwrap();
+/// A power cut takes back the rename after a new key, so only the staged file holds it.
+#[test]
+fn bug_a_leftover_goes_only_once_the_vault_holds_every_key_in_it() {
+    let fixture = filled();
+    let before = fixture.read_file();
+    let other = blob(BlobContent::PrivateKey(KeyKind::Secp256k1), 0x44, 32);
+    let id = fixture.unlock().unwrap().insert(other).unwrap();
+    let whole = fixture.read_file();
+    fixture.install(&before);
+    let directory = fixture.path().parent().unwrap();
+    let leftover = directory.join(".jelly-wallet.vault-abc123.tmp");
+    fs::write(&leftover, &whole).unwrap();
+    let age = |path: &Path, by: Duration| {
+        let written_at = fs::metadata(path).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(written_at - by).unwrap();
+    };
+    age(&leftover, Duration::from_secs(60));
+    let start = || {
+        remove_leftovers(directory).unwrap();
+        fixture.unlock().unwrap()
+    };
+
+    let mut vault = start();
+    vault.insert(key()).unwrap();
+    assert!(vault.read(id).is_err(), "the vault lacks it");
+    drop(vault);
+    drop(start());
+    assert!(leftover.exists(), "the only copy of a key was deleted");
+
+    fixture.install(&whole);
+    drop(start());
+    assert!(!leftover.exists(), "the vault has all that it held");
 }

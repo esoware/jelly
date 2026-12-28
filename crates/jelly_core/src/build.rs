@@ -105,6 +105,9 @@ wire_enum! {
         NoKeys => "no_keys",
         /// The next rebuild retries.
         BuildFailed => "build_failed",
+        /// What the chain keeps beside the vault doesn't open, until the user starts it over with a
+        /// new restore height.
+        StateDamaged => "state_damaged",
     }
 }
 

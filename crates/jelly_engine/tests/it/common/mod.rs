@@ -759,6 +759,7 @@ pub(crate) struct FakeBuilder {
 impl FakeBuilder {
     pub(crate) fn install(&self, chains: &[ChainId]) {
         *self.chains.lock() = chains.to_vec();
+        self.skips.lock().clear();
     }
 
     pub(crate) fn hold_next_build(&self) {

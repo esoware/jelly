@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CoreError, CursorBytes, CursorScope, HeldReservation,
-    ReservationSlot, ScanStream, TxOutcome, WalletEvent,
+    ReservationSlot, ScanStream, SkipReason, TxOutcome, WalletEvent,
 };
 use jelly_engine::{
     EngineConfig, TxQuery,
@@ -475,4 +475,54 @@ async fn bug_a_payment_is_not_forgotten_after_the_row_of_its_end_was_lost() {
     sink.emit(failed(id, "ended")).await;
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"")).await.unwrap();
     assert_eq!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
+}
+
+#[tokio::test]
+async fn bug_damaged_scan_state_is_left_behind_with_a_new_restore_height() {
+    const MONERO: ChainId = ChainId::Monero;
+    let harness = harness().await;
+    harness.builder.install(&[MONERO]);
+    let wallet = harness.seed_wallet("scanning").await.wallet;
+    let cursors = harness.builder.cursors();
+    cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"key images")).await.unwrap();
+    harness.engine.set_restore_height(MONERO, Some(3_000_000)).await.unwrap();
+    let held = harness.builder.cursors().load_reservation(WALLET, SECRET_SLOT).await.unwrap();
+    assert!(held.is_some(), "a height alone gives up no send");
+
+    let path = test_util::vault_path(harness.scratch.path(), wallet.id);
+    let state = path.with_added_extension("state");
+    harness.engine.lock_wallet().await;
+    let mut damaged = fs::read(&state).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&state, &damaged).unwrap();
+    // As the real one does with cursors that can't be read.
+    harness.builder.skip(MONERO, SkipReason::BuildFailed);
+    harness.engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
+    let refused = harness.engine.sync_now(Some(MONERO)).await;
+    let reason = Some(SkipReason::StateDamaged);
+    assert!(
+        matches!(refused, Err(CoreError::NoAdapter { chain: MONERO, reason: found }) if found == reason),
+        "{refused:?}"
+    );
+    let stale = harness.engine.stale_chains().borrow().clone();
+    assert_eq!(stale.iter().map(|stale| stale.chain).collect::<Vec<_>>(), [MONERO]);
+
+    harness.builder.install(&[MONERO]);
+    harness.engine.set_restore_height(MONERO, Some(2_900_000)).await.unwrap();
+    harness.engine.sync_now(Some(MONERO)).await.expect("the chain is back");
+    assert!(harness.engine.stale_chains().borrow().is_empty());
+    let kept = path.with_added_extension("state.damaged1");
+    assert_eq!(fs::read(&kept).unwrap(), damaged, "the damaged file is kept");
+    let cursors = harness.builder.cursors();
+    assert!(cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap().is_none());
+    cursors.advance(WALLET, SECRET, CursorBytes::copied(b"from the new height")).await.unwrap();
+    settled(&harness.engine).await;
+
+    harness.engine.lock_wallet().await;
+    harness.engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
+    let scan = harness.builder.cursors().load_scan(WALLET, SECRET).await.unwrap();
+    assert!(scan.is_some(), "the new state opens");
+
+    harness.engine.delete_wallet(wallet.id, "scanning").await.unwrap();
+    assert!(!kept.exists());
 }

@@ -1,6 +1,7 @@
 import type {
     ChainId,
     EndpointAttempt,
+    ErrorCode,
     FailureKind,
     IpcErrorDetail,
     RejectionKind,
@@ -97,6 +98,8 @@ const SKIP_MESSAGES: Record<SkipReason, (name: string) => string> = {
     no_endpoints: (name) => `No ${name} endpoint is available. Check your endpoint settings.`,
     no_keys: (name) => `This wallet holds no key for ${name}.`,
     build_failed: (name) => `Jelly could not set up ${name}. Check your network settings.`,
+    state_damaged: (name) =>
+        `The ${name} data that Jelly saved for this wallet is damaged. To start over, save a restore height in Settings under Chains. Jelly then no longer follows payments that are on their way.`,
 }
 
 function describeAttempts(attempts: readonly EndpointAttempt[]): string {
@@ -173,10 +176,12 @@ export function describeResendFailure(error: IpcError, chain: ChainId): string {
 }
 
 export function describeStaleChain({ chain, code, lastSyncedUnixSecs }: StaleChain): string {
-    const reason =
-        code === "protocol_too_new"
-            ? `${chainName(chain)} has moved to a version this Jelly does not know. Update Jelly to keep it in sync.`
-            : CODE_MESSAGES[code]
+    const name = chainName(chain)
+    const reasons: Partial<Record<ErrorCode, string>> = {
+        protocol_too_new: `${name} has moved to a version this Jelly does not know. Update Jelly to keep it in sync.`,
+        no_adapter: SKIP_MESSAGES.state_damaged(name),
+    }
+    const reason = reasons[code] ?? CODE_MESSAGES[code]
     const lastSync =
         lastSyncedUnixSecs === null
             ? "It has not synced since you unlocked the wallet."
