@@ -64,6 +64,8 @@ impl<T> BestAnswer<T> {
 /// Declaration order is preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Standing {
+    /// Ahead of a pin, for the endpoint an earlier answer came from.
+    First,
     Preferred,
     Fallback,
     Excluded,
