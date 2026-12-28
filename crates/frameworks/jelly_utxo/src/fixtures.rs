@@ -34,6 +34,7 @@ pub(crate) const TEN_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     fast: ONE_PER_VB,
     slow_market: ONE_PER_VB,
+    is_market_read: true,
     evicted: 0,
     left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
 };

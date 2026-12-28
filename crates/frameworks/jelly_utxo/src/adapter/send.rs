@@ -124,6 +124,7 @@ pub(super) fn unsigned(
     let quote = PreviewQuote {
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
+        is_market_read: fee_context.is_market_read,
         evicted,
         left_out: built.left_out,
     };

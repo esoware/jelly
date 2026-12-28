@@ -49,6 +49,9 @@ pub(super) fn level_fees(
     fee_context: &FeeContext,
     fee_at: impl Fn(FeeRate) -> Result<Amount, UtxoError>,
 ) -> Vec<LevelFee> {
+    if !fee_context.is_market_read {
+        return Vec::new();
+    }
     params
         .fee_levels()
         .iter()

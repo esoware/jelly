@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeQuote, FeeRate, FeeSelection,
-    ScriptKind, TxRequest,
+    ScriptKind, TxRequest, UnsignedTx,
     test_util::{FakeClock, TxRequestBuilder},
 };
 use jelly_electrum::{Method, test_util::Answer};
@@ -166,6 +166,97 @@ async fn with_nothing_to_go_on_the_floor_is_all_that_is_offered() {
             kwu(500).max(params.min_tx_fee),
             "a mempool charging more is the floor, and the wallet floor still holds"
         );
+    }
+}
+
+const UNREAD_MARKET: &str =
+    "The current network fees could not be read. This fee may be too low to confirm.";
+
+/// No call fails, because the next one would wait out a cooldown the frozen clock never leaves.
+fn stop_estimating(harness: &Harness) {
+    harness.serve(Method::EstimateFee, "-1");
+    harness.serve(Method::FeeHistogram, "[[1,5000000],[20,1000000]]");
+}
+
+fn warnings_of(tx: &UnsignedTx) -> Vec<&str> {
+    tx.preview.warnings.iter().map(|warning| warning.message.as_str()).collect()
+}
+
+#[tokio::test]
+async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
+    for params in AUCTIONED {
+        let setup = Setup::with_fees(&params, Arc::new(FakeFeeApi::silent()));
+        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        harness.serve(Method::EstimateFee, "-1");
+        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+        harness.chain.server.always(Method::FeeHistogram, refusal);
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), params.min_tx_fee, "{}", params.chain);
+        assert!(quote.levels.is_empty(), "nobody gave these rates: {:?}", quote.levels);
+
+        // A rate fifty times the floor may be low too, and no reading calls it high.
+        let custom = at(kwu(params.min_tx_fee.sat_per_kwu() * 50));
+        for fee in [FeeSelection::NORMAL, custom] {
+            let built = harness.adapter.build_tx(&payment(&wallet, &params, fee)).await.unwrap();
+            assert_eq!(warnings_of(&built), [UNREAD_MARKET], "{}", params.chain);
+            harness.adapter.pending_tracker().unwrap().discard(&built).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_histogram_out_of_order_is_no_reading() {
+    for params in AUCTIONED {
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        stop_estimating(&harness);
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert!(quote.levels.is_empty(), "{}: {:?}", params.chain, quote.levels);
+    }
+}
+
+#[tokio::test]
+async fn bug_a_good_fee_reading_outlives_an_outage_of_some_minutes() {
+    for params in AUCTIONED {
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        harness.serve(Method::EstimateFee, "0.00015");
+        let read = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&read), kwu(3_750), "{}", params.chain);
+
+        harness.clock.advance(Duration::from_secs(60));
+        stop_estimating(&harness);
+        assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read, "{}", params.chain);
+        let request = payment(&wallet, &params, FeeSelection::NORMAL);
+        let built = harness.adapter.build_tx(&request).await.unwrap();
+        assert_eq!(built.preview.fee, read.fee);
+        assert!(warnings_of(&built).is_empty(), "{:?}", warnings_of(&built));
+        harness.adapter.pending_tracker().unwrap().discard(&built).await.unwrap();
+
+        harness.clock.advance(Duration::from_secs(600));
+        let unread = quote_over(&harness, &wallet).await.unwrap();
+        assert!(unread.levels.is_empty(), "{}: {:?}", params.chain, unread.levels);
+
+        // The next build after the network returns has a real price again.
+        harness.serve(Method::EstimateFee, "0.00015");
+        harness.clock.advance(Duration::from_secs(5));
+        assert_eq!(quote_over(&harness, &wallet).await.unwrap(), read, "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn a_flat_market_needs_no_reading() {
+    for params in [BITCOIN_CASH, DOGECOIN] {
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2pkh, &[10_000_000_000]).await;
+        let refusal = Answer::Error { code: 1, message: "bitcoind is not reachable".to_owned() };
+        harness.chain.server.always(Method::MempoolInfo, refusal);
+        let request = harness.request(wallet.theirs.address(), 1_000_000_000, "1000");
+        let request = TxRequest { fee: FeeSelection::NORMAL, ..request };
+        let quote = harness.adapter.quote_fee(&request).await.unwrap();
+        assert_eq!(quote.levels.len(), 1, "{}", params.chain);
+        let built = harness.adapter.build_tx(&request).await.unwrap();
+        assert!(!warnings_of(&built).contains(&UNREAD_MARKET), "{}", params.chain);
     }
 }
 

@@ -18,6 +18,7 @@ const LOW_RATE_DIVISOR: u64 = 2;
 pub(crate) struct PreviewQuote {
     pub(crate) fast: FeeRate,
     pub(crate) slow_market: FeeRate,
+    pub(crate) is_market_read: bool,
     pub(crate) evicted: usize,
     pub(crate) left_out: LeftOut,
 }
@@ -228,13 +229,19 @@ pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarnin
     )
 }
 
-/// A child's own rate is high by design.
 fn rate_warning(
     params: &UtxoParams,
     decoded: &DecodedTx<'_>,
     quote: PreviewQuote,
     is_child: bool,
 ) -> Option<TxWarning> {
+    if !quote.is_market_read {
+        return Some(TxWarning::new(
+            TxWarningKind::Other,
+            "The current network fees could not be read. This fee may be too low to confirm.",
+        ));
+    }
+    // A child's own rate is high by design.
     if is_child {
         return None;
     }

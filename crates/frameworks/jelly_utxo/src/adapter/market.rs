@@ -15,6 +15,12 @@ const TARGET: &str = "jelly::utxo::fee";
 
 const FEE_CACHE_TTL: Duration = Duration::from_secs(30);
 
+/// Shorter, so a send built once the network is back isn't priced without it.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// A block's time on Bitcoin, which is about as long as a rate stays useful.
+const OUTAGE_LIMIT: Duration = Duration::from_secs(600);
+
 /// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
 const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
 
@@ -28,6 +34,8 @@ pub(super) struct FeeContext {
     /// Includes any higher incremental relay fee the node reported, since a replacement
     /// has to clear what the node charges.
     pub(super) incremental_relay_fee: FeeRate,
+    /// False when no fee source answered. The levels are then only the floor.
+    pub(super) is_market_read: bool,
 }
 
 impl FeeContext {
@@ -41,7 +49,13 @@ impl FeeContext {
         let slow = slow_market.max(params.min_tx_fee);
         let normal = normal_market.max(slow);
         let fast = fast_market.max(normal);
-        Self { levels: [slow, normal, fast], slow_market, relay_floor, incremental_relay_fee }
+        Self {
+            levels: [slow, normal, fast],
+            slow_market,
+            relay_floor,
+            incremental_relay_fee,
+            is_market_read: true,
+        }
     }
 
     pub(super) const fn level(&self, level: FeeLevel) -> FeeRate {
@@ -172,6 +186,7 @@ async fn bid(
     }
 
     match client.fee_histogram().await {
+        Ok(buckets) if buckets.is_empty() => return settle([relay_floor; 3]),
         Ok(buckets) => {
             let read = auction
                 .target_blocks
@@ -179,14 +194,14 @@ async fn bid(
             if let [Some(slow), Some(normal), Some(fast)] = read {
                 return settle([slow, normal, fast]);
             }
-            tracing::debug!(target: TARGET, chain, "the mempool histogram is empty");
+            tracing::debug!(target: TARGET, chain, "the mempool histogram is out of order");
         }
         Err(error) => {
             tracing::debug!(target: TARGET, chain, %error, "no histogram from the server");
         }
     }
 
-    settle([relay_floor; 3])
+    FeeContext { is_market_read: false, ..settle([relay_floor; 3]) }
 }
 
 #[derive(Debug)]
@@ -198,6 +213,7 @@ pub(super) struct FeeCache {
 #[derive(Debug, Clone, Copy)]
 struct Reading {
     expires: Deadline,
+    kept_until: Deadline,
     context: FeeContext,
 }
 
@@ -225,7 +241,21 @@ impl FeeCache {
             }
             FeeMarket::Flat => flat(params, client).await,
         };
-        *held = Some(Reading { expires: clock.deadline_in(FEE_CACHE_TTL), context: fresh });
-        fresh
+        let reading = match *held {
+            _ if fresh.is_market_read => Reading {
+                expires: clock.deadline_in(FEE_CACHE_TTL),
+                kept_until: clock.deadline_in(OUTAGE_LIMIT),
+                context: fresh,
+            },
+            Some(last) if last.context.is_market_read && !last.kept_until.is_expired(clock) => {
+                Reading { expires: clock.deadline_in(RETRY_AFTER), ..last }
+            }
+            _ => {
+                let retry = clock.deadline_in(RETRY_AFTER);
+                Reading { expires: retry, kept_until: retry, context: fresh }
+            }
+        };
+        *held = Some(reading);
+        reading.context
     }
 }
