@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::EndpointLabel;
+use jelly_core::{Clock, Deadline, EndpointLabel};
 use jelly_net::{
     BestAnswer, Endpoint, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing,
 };
@@ -54,10 +54,11 @@ struct View {
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
+    clock: Arc<dyn Clock>,
     spacing: Duration,
-    // Serializes calls so the pause in `get` spaces reads. A broadcast takes it without the
-    // pause, and identity checks run outside it.
-    gate: Mutex<()>,
+    /// When the next read may go out. A broadcast doesn't wait for it, and identity checks run
+    /// outside it.
+    gate: Mutex<Option<Deadline>>,
     view: RwLock<View>,
 }
 
@@ -74,8 +75,12 @@ const fn classify_broadcast(error: &NetError) -> Outcome {
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, spacing: Duration) -> Self {
-        Self { pool, spacing, gate: Mutex::new(()), view: RwLock::default() }
+    pub(crate) fn new(
+        pool: Arc<Pool<HttpEndpoint>>,
+        clock: Arc<dyn Clock>,
+        spacing: Duration,
+    ) -> Self {
+        Self { pool, clock, spacing, gate: Mutex::default(), view: RwLock::default() }
     }
 
     fn standing(&self, endpoint: &Endpoint) -> Standing {
@@ -235,13 +240,19 @@ fn refusal(label: &EndpointLabel, error: &Value) -> NetError {
 #[async_trait]
 impl ZcashNode for PooledNode {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
-        let _guard = self.gate.lock().await;
-        sleep(self.spacing).await;
-        if matches!(route, Route::Status) {
+        let mut next_read = self.gate.lock().await;
+        if let Some(due) = *next_read {
+            sleep(due.remaining(self.clock.as_ref())).await;
+        }
+        // Set before the read too, which can be dropped.
+        *next_read = Some(self.clock.deadline_in(self.spacing));
+        let answer = if matches!(route, Route::Status) {
             self.status().await
         } else {
             self.read_in_view(route).await
-        }
+        };
+        *next_read = Some(self.clock.deadline_in(self.spacing));
+        answer
     }
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
@@ -275,7 +286,7 @@ impl ZcashNode for PooledNode {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount, AssetId, ChainAdapter as _, Clock as _, FailureKind, SystemClock, Transport,
+        Amount, AssetId, ChainAdapter as _, FailureKind, SystemClock, Transport,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, MemoryPinStore, TxRequestBuilder,
             WatchedAddressBuilder,
@@ -286,6 +297,7 @@ mod tests {
         test_util::{LoopbackHttp, http_pool},
     };
     use serde_json::json;
+    use tokio::time::timeout;
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::consensus::BranchId;
 
@@ -297,12 +309,12 @@ mod tests {
     use crate::fixtures::RECIPIENT;
     use crate::identity::ZcashIdentity;
 
-    const HEIGHT: u32 = 3_514_158;
+    const HEIGHT: u32 = 3_700_000;
 
     fn node_over(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::Blockbook, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, Duration::ZERO))
+        Arc::new(PooledNode::new(pool, Arc::new(SystemClock), Duration::ZERO))
     }
 
     fn block_hash(height: u32) -> String {
@@ -325,7 +337,7 @@ mod tests {
                 // Blockbook answers a height above its own with HTTP 200 and no error.
                 ("/api/v2/block-index", None) => json!({"blockHash":""}),
                 ("/api/v2/block", Some(asked)) => json!({"hash":block_hash(asked),
-                    "time":now_unix_secs - 75 * i64::from(HEIGHT - asked)}),
+                    "time":now_unix_secs - 25 * i64::from(HEIGHT - asked)}),
                 _ => json!({"error":"Block not found"}),
             };
             ("200 OK", answer.to_string())
@@ -342,7 +354,7 @@ mod tests {
                 .unwrap();
         let connector = HttpConnector::new(network.http(), Arc::new(ZcashIdentity));
         let pool = network.primary_pool(&SPEC, connector).unwrap();
-        let node = Arc::new(PooledNode::new(pool, READ_SPACING));
+        let node = Arc::new(PooledNode::new(pool, Arc::new(SystemClock), READ_SPACING));
         let txid = "52c4eb4e838492bc2b34e1cd5d07ffc0328722934e7d4f1002d47d0fe73e54bb";
         let document = node.get(Route::Tx(txid)).await.unwrap();
         let raw = hex::decode(document["hex"].as_str().unwrap()).unwrap();
@@ -376,6 +388,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_waits_only_for_what_is_left_of_the_spacing() {
+        let server = blockbook(HEIGHT, HEIGHT).await;
+        let clock = Arc::new(FakeClock::default());
+        let shared: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
+        let pool = http_pool(CHAIN, Transport::Blockbook, Arc::clone(&shared), &[server.url()]);
+        let node = PooledNode::new(pool, shared, Duration::from_secs(3_600));
+        let read = async || timeout(Duration::from_millis(200), node.get(Route::Status)).await;
+        read().await.expect("an idle endpoint is asked at once").unwrap();
+        read().await.expect_err("the next read is an hour away");
+        clock.advance(Duration::from_secs(3_600));
+        read().await.expect("the hour is over").unwrap();
+    }
+
+    #[tokio::test]
     async fn bug_a_server_still_synchronizing_is_passed_over_for_a_synchronized_one() {
         let synchronizing = blockbook(HEIGHT - 5_000, HEIGHT).await;
         let synchronized = blockbook(HEIGHT, HEIGHT).await;
@@ -391,14 +417,14 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_sync_reads_at_the_newest_block_when_a_server_is_stuck_on_an_old_one() {
-        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
-        let older = blockbook(HEIGHT - 3_000, HEIGHT - 3_000).await;
+        let stuck = blockbook(HEIGHT - 288, HEIGHT - 288).await;
+        let older = blockbook(HEIGHT - 9_000, HEIGHT - 9_000).await;
         let current = blockbook(HEIGHT, HEIGHT).await;
         // With no current server, or a clock that calls every block old, the newest one serves.
         for (servers, late_secs, expected) in [
             (&[&stuck, &current][..], 0, HEIGHT),
-            (&[&older, &stuck], 0, HEIGHT - 96),
-            (&[&stuck], 0, HEIGHT - 96),
+            (&[&older, &stuck], 0, HEIGHT - 288),
+            (&[&stuck], 0, HEIGHT - 288),
             (&[&stuck, &current], 86_400, HEIGHT),
         ] {
             let now_unix_secs = SystemClock.now_secs().unwrap() + late_secs;
@@ -413,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_height_no_server_has_a_block_for_leaves_a_sync_at_the_block_it_found() {
-        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let stuck = blockbook(HEIGHT - 288, HEIGHT - 288).await;
         let boastful = LoopbackHttp::start(|request| {
             let answer = if request.path() == "/api/v2" {
                 json!({"blockbook":{"coin":"Zcash","bestHeight":4_000_000_000u32,"inSync":true,
@@ -429,14 +455,14 @@ mod tests {
         let client = ZcashClient::new(node_over(&[&stuck, &boastful]));
         for _ in 0..2 {
             let tip = client.tip(&SystemClock).await;
-            assert!(tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT - 96), "{tip:?}");
+            assert!(tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT - 288), "{tip:?}");
         }
     }
 
     #[tokio::test]
     async fn bug_a_server_stuck_on_an_old_block_does_not_stop_sends_a_current_one_can_serve() {
         // Blockbook reports itself in sync with a stuck backend, however old the newest block is.
-        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let stuck = blockbook(HEIGHT - 288, HEIGHT - 288).await;
         let current = blockbook(HEIGHT, HEIGHT).await;
         let client = ZcashClient::new(node_over(&[&stuck, &current]));
         let tip = client.signing_tip(&SystemClock).await;
