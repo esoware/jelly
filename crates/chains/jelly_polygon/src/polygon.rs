@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,16 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 137,
     custom_fee: SPEC.custom_fee,
-    // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK and WETH
-    // are the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
-    tokens: &[
-        TokenId::LinkPolygon,
-        TokenId::WethPolygon,
-        TokenId::UsdtPolygon,
-        TokenId::UsdcPolygon,
-        TokenId::PyusdPolygon,
-        TokenId::XautPolygon,
-    ],
     token_standard: "ERC-20",
     weth9: Some("0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"),
     // Since the second stage of PIP-86.

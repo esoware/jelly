@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use jelly_core::{AssetId, ChainId, CustomFee, TokenId};
+use jelly_core::{AssetId, ChainId, CustomFee};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EvmParams {
@@ -8,7 +8,6 @@ pub struct EvmParams {
     pub chain_id: u64,
     /// The fee form, which decides the fields an error can name.
     pub custom_fee: Option<CustomFee>,
-    pub tokens: &'static [TokenId],
     pub token_standard: &'static str,
     /// The wrapped coin, where its contract is WETH9 or a copy. It logs a wrap as `Deposit` and an
     /// unwrap as `Withdrawal`, neither with a `Transfer`.

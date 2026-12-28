@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,14 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 8_453,
     custom_fee: SPEC.custom_fee,
-    // Issuer deployments, not the bridged USDbC. WETH is the OP Stack predeploy.
-    tokens: &[
-        TokenId::LinkBase,
-        TokenId::WethBase,
-        TokenId::EnaBase,
-        TokenId::UsdcBase,
-        TokenId::UsdsBase,
-    ],
     token_standard: "ERC-20",
     weth9: Some("0x4200000000000000000000000000000000000006"),
     // Since the Denim upgrade of 5 November 2026.

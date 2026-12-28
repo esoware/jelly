@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -23,26 +22,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 1,
     custom_fee: SPEC.custom_fee,
-    tokens: &[
-        TokenId::LinkErc20,
-        TokenId::WbtcErc20,
-        TokenId::WethErc20,
-        TokenId::UniErc20,
-        TokenId::ShibErc20,
-        TokenId::EnaErc20,
-        TokenId::AaveErc20,
-        TokenId::OndoErc20,
-        TokenId::PepeErc20,
-        TokenId::ArbErc20,
-        TokenId::UsdtErc20,
-        TokenId::UsdcErc20,
-        TokenId::UsdsErc20,
-        TokenId::DaiErc20,
-        TokenId::UsdgErc20,
-        TokenId::PyusdErc20,
-        TokenId::XautErc20,
-        TokenId::PaxgErc20,
-    ],
     token_standard: "ERC-20",
     weth9: Some("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
     block_millis: 12_000,

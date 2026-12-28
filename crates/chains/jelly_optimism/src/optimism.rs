@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,17 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 10,
     custom_fee: SPEC.custom_fee,
-    // Issuer deployments, not the bridged USDC.e or the standard bridge's USDT. WETH is
-    // the OP Stack predeploy.
-    tokens: &[
-        TokenId::LinkOptimism,
-        TokenId::WethOptimism,
-        TokenId::EnaOptimism,
-        TokenId::OpOptimism,
-        TokenId::UsdtOptimism,
-        TokenId::UsdcOptimism,
-        TokenId::UsdsOptimism,
-    ],
     token_standard: "ERC-20",
     weth9: Some("0x4200000000000000000000000000000000000006"),
     block_millis: 2_000,

@@ -1062,7 +1062,7 @@ async fn bug_a_custom_token_is_looked_for_from_the_first_block() {
     let bat = CustomToken::new(ChainId::Ethereum, bat, 18).unwrap();
     for (tokens, lowest) in [(Vec::new(), 4_281_611), (vec![bat], 0)] {
         let node = FakeNode::new();
-        let count = SHORT.tokens.len() + tokens.len() + 1;
+        let count = TokenId::on(SHORT.chain).count() + tokens.len() + 1;
         node.quiet(&vec![Some(ETH); count]);
         let clock = Arc::new(FakeClock::default());
         let cursors = Arc::new(MemoryCursorStore::new());

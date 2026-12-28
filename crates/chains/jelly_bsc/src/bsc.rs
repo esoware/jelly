@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,16 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 56,
     custom_fee: SPEC.custom_fee,
-    // LINK and WETH are Binance's own copies, which exchanges trade, not the ERC-677 LINK
-    // from Chainlink's PegSwap.
-    tokens: &[
-        TokenId::LinkBep20,
-        TokenId::WethBep20,
-        TokenId::EnaBep20,
-        TokenId::UsdtBep20,
-        TokenId::UsdcBep20,
-        TokenId::XautBep20,
-    ],
     token_standard: "BEP-20",
     weth9: Some("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"),
     // Since the Fermi hard fork of 14 January 2026.

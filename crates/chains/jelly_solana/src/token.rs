@@ -496,8 +496,7 @@ mod tests {
 
     #[test]
     fn the_registry_carries_every_solana_token_in_declaration_order() {
-        let declared: Vec<Token> =
-            TokenId::ALL.into_iter().filter(|id| id.chain() == CHAIN).map(Token::Listed).collect();
+        let declared: Vec<Token> = TokenId::on(CHAIN).map(Token::Listed).collect();
         assert_eq!(TOKENS.map(|token| token.token).as_slice(), declared);
     }
 

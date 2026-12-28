@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,19 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 42_161,
     custom_fee: SPEC.custom_fee,
-    // Issuer deployments, not the bridged USDC.e. LINK and WETH are the canonical bridge's.
-    tokens: &[
-        TokenId::LinkArbitrum,
-        TokenId::WethArbitrum,
-        TokenId::EnaArbitrum,
-        TokenId::ArbArbitrum,
-        TokenId::UsdtArbitrum,
-        TokenId::UsdcArbitrum,
-        TokenId::UsdsArbitrum,
-        TokenId::UsdgArbitrum,
-        TokenId::PyusdArbitrum,
-        TokenId::XautArbitrum,
-    ],
     token_standard: "ERC-20",
     // WETH here logs a wrap and an unwrap as transfers.
     weth9: None,

@@ -52,14 +52,14 @@ pub(crate) struct TokenTable {
 
 impl TokenTable {
     pub(crate) fn new(params: &EvmParams, custom: &[CustomToken]) -> Self {
-        let listed = params.tokens.iter().copied().map(TokenMeta::listed);
-        let custom = custom.iter().copied().filter_map(TokenMeta::custom);
-        let tokens: Vec<TokenMeta> = listed.chain(custom).collect();
+        let mut tokens: Vec<TokenMeta> = TokenId::on(params.chain).map(TokenMeta::listed).collect();
+        let listed_count = tokens.len();
+        tokens.extend(custom.iter().copied().filter_map(TokenMeta::custom));
         let weth9 = params
             .weth9
             .map(|contract| contract.parse().expect("a unit test pins every WETH9 address"))
             .filter(|contract| tokens.iter().any(|token| token.address == *contract));
-        let has_custom = tokens.len() > params.tokens.len();
+        let has_custom = tokens.len() > listed_count;
         let first_block = if has_custom { 0 } else { params.backfill_floor };
         Self { chain: params.chain, tokens, weth9, first_block }
     }
@@ -141,19 +141,7 @@ mod tests {
                 assert_eq!(table.at(token.address()), Some(token));
                 assert_eq!(table.of_asset(token.asset()).expect("present"), Some(token));
             }
-            assert_eq!(table.contracts().len(), params.tokens.len());
             assert!(table.at(MULTICALL3).is_none());
-        }
-    }
-
-    #[test]
-    fn each_network_carries_every_token_declared_on_its_chain() {
-        for params in NETWORKS {
-            let mut carried = params.tokens.to_vec();
-            carried.sort_unstable();
-            let declared: Vec<TokenId> =
-                TokenId::ALL.into_iter().filter(|token| token.chain() == params.chain).collect();
-            assert_eq!(carried, declared, "{:?}", params.chain);
         }
     }
 

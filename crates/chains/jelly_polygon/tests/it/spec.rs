@@ -1,3 +1,4 @@
+use jelly_core::TokenId;
 use jelly_polygon::PARAMS;
 
 #[test]
@@ -12,7 +13,7 @@ fn no_token_is_a_bridged_copy() {
         "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
         "0x553d3D295e0f695B9228246232eDF400ed3560B5",
     ];
-    for token in PARAMS.tokens {
+    for token in TokenId::on(PARAMS.chain) {
         assert!(!bridged.contains(&token.contract()), "{token:?} is a bridged copy");
     }
 }

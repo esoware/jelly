@@ -156,7 +156,8 @@ pub(crate) fn word(value: u128) -> String {
     format!("\"0x{}\"", hex::encode(U256::from(value).to_be_bytes::<32>()))
 }
 
-pub(crate) const SHEET_ENTRIES: usize = ETHEREUM.tokens.len() + 1;
+/// The coin, and each token listed on Ethereum.
+pub(crate) const SHEET_ENTRIES: usize = 19;
 
 pub(crate) const fn sheet(native: u128) -> [Option<u128>; SHEET_ENTRIES] {
     let mut balances = [Some(0); SHEET_ENTRIES];
@@ -165,13 +166,13 @@ pub(crate) const fn sheet(native: u128) -> [Option<u128>; SHEET_ENTRIES] {
 }
 
 pub(crate) fn sheets_on(network: &EvmParams, addresses: usize, native: u128) -> Vec<Option<u128>> {
-    let mut one = vec![Some(0); network.tokens.len()];
+    let mut one = vec![Some(0); TokenId::on(network.chain).count()];
     one.insert(0, Some(native));
     one.repeat(addresses)
 }
 
 pub(crate) fn sheet_index(network: &EvmParams, token: TokenId) -> usize {
-    network.tokens.iter().position(|carried| *carried == token).expect("a carried token") + 1
+    TokenId::on(network.chain).position(|carried| carried == token).expect("a carried token") + 1
 }
 
 pub(crate) fn receipt_for(txid: &str, block: u64) -> String {

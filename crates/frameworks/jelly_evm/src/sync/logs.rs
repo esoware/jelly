@@ -367,6 +367,8 @@ async fn read_window(
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::TokenId;
+
     use super::*;
     use crate::fixtures::{ETHEREUM, POLYGON, token_table, watched};
 
@@ -380,7 +382,7 @@ mod tests {
         };
         assert_eq!(
             sending.address.len(),
-            ETHEREUM.tokens.len(),
+            TokenId::on(ETHEREUM.chain).count(),
             "every token contract in one filter"
         );
         assert_eq!(sending.topics.len(), 2, "the sender side needs no hole");

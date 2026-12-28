@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    TokenId,
 };
 use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
@@ -24,17 +23,6 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 43_114,
     custom_fee: SPEC.custom_fee,
-    // Issuer deployments, not bridged copies such as USDC.e. PYUSD0 is out because
-    // LayerZero issues it, not Paxos. LINK and WETH have no issuer deployment here, so
-    // they're the Avalanche Bridge's LINK.e and WETH.e.
-    tokens: &[
-        TokenId::LinkAvalanche,
-        TokenId::WethAvalanche,
-        TokenId::UsdtAvalanche,
-        TokenId::UsdcAvalanche,
-        TokenId::UsdsAvalanche,
-        TokenId::XautAvalanche,
-    ],
     token_standard: "ERC-20",
     weth9: Some("0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
     // Since Granite made the minimum block delay dynamic.
