@@ -9,6 +9,7 @@ import { FeeSection, useFeeQuote } from "@/features/wallet/fee.tsx"
 import { ReviewStep } from "@/features/wallet/send-review.tsx"
 import { useSend } from "@/features/wallet/send-state.ts"
 import type {
+    Amount,
     ChainId,
     FeeSelection,
     FiatCurrency,
@@ -30,6 +31,7 @@ import {
 } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { HISTORICAL_PRICE_NOTICE, fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
+import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatClock, formatDay } from "@/lib/format.ts"
 import {
     TX_PROGRESS_LABELS,
@@ -75,18 +77,18 @@ interface TxFiatValues {
     isCurrentStale: boolean
 }
 
-export function useTxFiat(row: TxEntry): TxFiatValues {
-    const prices = usePrices()
-    const isPreviousDay =
+function pastDayOf(row: TxEntry, prices: Prices): number | null {
+    const isPast =
         row.confirmations > 0 &&
         row.timestampUnixSecs !== null &&
         row.timestampUnixSecs < prices.judgedAtUnixSecs &&
         dayKey(row.timestampUnixSecs) !== dayKey(prices.judgedAtUnixSecs)
-    const historicalPrice = useHistoricalPrice(
-        row.asset,
-        prices.currency,
-        isPreviousDay ? row.timestampUnixSecs : null,
-    )
+    return isPast ? row.timestampUnixSecs : null
+}
+
+export function useTxFiat(row: TxEntry): TxFiatValues {
+    const prices = usePrices()
+    const historicalPrice = useHistoricalPrice(row.asset, prices.currency, pastDayOf(row, prices))
     const raw = isAmountUnknown(row) ? null : amountToBigInt(shownAmount(row))
     const signed = raw === null ? null : raw * directionSign(shownDirection(row))
     const decimals = assetDecimals(row.asset)
@@ -206,6 +208,40 @@ function TxCopyFact({ label, values }: TxCopyFactProps) {
     )
 }
 
+interface TxCostProps {
+    row: TxEntry
+    amount: Amount
+}
+
+function TxCost({ row, amount }: TxCostProps) {
+    const native = nativeAsset(assetChain(row.asset))
+    const prices = usePrices()
+    const pastDay = pastDayOf(row, prices)
+    const historicalPrice = useHistoricalPrice(native, prices.currency, pastDay)
+    const value = fiatValue(
+        amount,
+        assetDecimals(native),
+        historicalPrice ?? priceForAsset(native, prices),
+    )
+
+    return (
+        <span className="inline-flex flex-wrap items-baseline gap-x-1">
+            <CryptoAmount amount={amount} asset={native} />
+            {value === null ? null : (
+                <FiatValue
+                    value={value}
+                    currency={prices.currency}
+                    isStale={historicalPrice === null && isPriceStale(native, prices)}
+                    notice={historicalPrice === null ? undefined : HISTORICAL_PRICE_NOTICE}
+                />
+            )}
+            {value !== null && historicalPrice === null && pastDay !== null ? (
+                <span className="text-fg-faint">at today&apos;s price</span>
+            ) : null}
+        </span>
+    )
+}
+
 function statusText(row: TxEntry, chain: ChainId): string {
     return outcomeLabel(row) ?? TX_PROGRESS_LABELS[txProgress(chain, row.confirmations)]
 }
@@ -278,12 +314,12 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
             {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
             {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxFact label="Network fee">
-                    <CryptoAmount amount={row.fee} asset={nativeAsset(chain)} hasFiat />
+                    <TxCost row={row} amount={row.fee} />
                 </TxFact>
             )}
             {row.rent === null ? null : (
                 <TxFact label="Token account rent">
-                    <CryptoAmount amount={row.rent} asset={nativeAsset(chain)} hasFiat />
+                    <TxCost row={row} amount={row.rent} />
                 </TxFact>
             )}
             {fiat.currentValue === null && fiat.historicalValue === null ? null : (
