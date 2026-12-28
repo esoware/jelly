@@ -5,9 +5,11 @@ import type {
     RejectionKind,
     RetryPolicy,
     SkipReason,
+    StaleChain,
 } from "@/ipc/bindings.gen.ts"
 import { IpcError } from "@/ipc/client.ts"
 import { chainName, formatAssetAmount } from "@/lib/chain.ts"
+import { formatTimestamp } from "@/lib/format.ts"
 
 const MAX_LISTED_ATTEMPTS = 3
 
@@ -151,4 +153,16 @@ export function describeFailure(error: unknown): string {
         return error.message
     }
     return CODE_MESSAGES[error.code]
+}
+
+export function describeStaleChain({ chain, code, lastSyncedUnixSecs }: StaleChain): string {
+    const reason =
+        code === "protocol_too_new"
+            ? `${chainName(chain)} has moved to a version this Jelly does not know. Update Jelly to keep it in sync.`
+            : CODE_MESSAGES[code]
+    const lastSync =
+        lastSyncedUnixSecs === null
+            ? "It has not synced since you unlocked the wallet."
+            : `It last synced on ${formatTimestamp(lastSyncedUnixSecs)}.`
+    return `${reason} ${lastSync}`
 }

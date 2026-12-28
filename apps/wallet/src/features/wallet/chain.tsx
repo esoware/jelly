@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { useParams } from "@tanstack/react-router"
 import { useState } from "react"
 
@@ -29,14 +29,17 @@ import {
     customToken,
     shownAsset,
 } from "@/lib/chain.ts"
+import { describeStaleChain } from "@/lib/failure.ts"
 import { positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { useBalanceCoverage, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
@@ -64,6 +67,7 @@ function BalancePanel({
 }: BalancePanelProps) {
     const { chain } = holdings
     const coverage = useBalanceCoverage([chain])
+    const stale = useQuery(chainQueries.stale()).data?.find((entry) => entry.chain === chain)
     const held = positionOf(holdings, asset).amount
     const amount = coverage === "none" && isZeroAmount(held) ? null : held
     const text = formatAmount(amount, assetDecimals(asset))
@@ -109,6 +113,14 @@ function BalancePanel({
                     asset={asset}
                     className="text-body not-data-[stale=true]:text-fg-muted"
                 />
+                {stale === undefined ? null : (
+                    <TooltipText
+                        content={describeStaleChain(stale)}
+                        render={<span className="self-start text-caption text-warn" />}
+                    >
+                        Not up to date
+                    </TooltipText>
+                )}
                 {coverage === "none" || coverage === "some" ? (
                     <span className="text-caption text-fg-faint">
                         {amount === null

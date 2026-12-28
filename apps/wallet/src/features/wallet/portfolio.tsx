@@ -1,4 +1,4 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
@@ -13,19 +13,23 @@ import {
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { RecoveryNotice } from "@/features/wallet/recovery.tsx"
-import type { AssetId, FiatCurrency } from "@/ipc/bindings.gen.ts"
+import type { AssetId, FiatCurrency, StaleChain } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetName, chainName } from "@/lib/chain.ts"
+import { describeStaleChain } from "@/lib/failure.ts"
 import { formatFiat } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import { allocate, formatShare } from "@/lib/portfolio.ts"
 import type { Allocation, AssetValue, BalanceCoverage } from "@/lib/portfolio.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { useBalanceCoverage, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
 import { EmptyState } from "@/ui/empty-state.tsx"
+import { Icon } from "@/ui/icon.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
 import { AssetLogo, ChainLogo } from "@/widgets/logos.tsx"
 
@@ -58,13 +62,21 @@ function holdingsLine(chainCount: number, isUnread: boolean): string {
     return isUnread ? "Balances have not loaded yet" : "No holdings yet"
 }
 
+const STALE_BALANCES_NOTICE = "Some balances are not up to date."
+
 interface SummaryPanelProps {
     allocation: Allocation
     coverage: BalanceCoverage
+    hasStaleChain: boolean
     isPriceFeedEnabled: boolean
 }
 
-function SummaryPanel({ allocation, coverage, isPriceFeedEnabled }: SummaryPanelProps) {
+function SummaryPanel({
+    allocation,
+    coverage,
+    hasStaleChain,
+    isPriceFeedEnabled,
+}: SummaryPanelProps) {
     const isUnread = hasNothingRead(allocation, coverage)
     const isPartial = !isUnread && (coverage === "none" || coverage === "some")
     const isKnown = !isUnread && !isUnvalued(allocation)
@@ -86,7 +98,8 @@ function SummaryPanel({ allocation, coverage, isPriceFeedEnabled }: SummaryPanel
                         <FiatValue
                             value={allocation.total}
                             currency={allocation.currency}
-                            isStale={allocation.isStale}
+                            isStale={allocation.isStale || hasStaleChain}
+                            notice={hasStaleChain ? STALE_BALANCES_NOTICE : undefined}
                         />
                     ) : (
                         <span className="text-fg-faint">{text}</span>
@@ -108,6 +121,7 @@ function SummaryPanel({ allocation, coverage, isPriceFeedEnabled }: SummaryPanel
 
 interface HoldingRowProps {
     entry: AssetValue
+    stale: StaleChain | undefined
     total: bigint
     currency: FiatCurrency
     isActive: boolean
@@ -117,6 +131,7 @@ interface HoldingRowProps {
 
 function HoldingRow({
     entry,
+    stale,
     total,
     currency,
     isActive,
@@ -150,7 +165,17 @@ function HoldingRow({
             <AssetLogo asset={asset} shouldShowChain className="size-8" />
             <span className="flex min-w-0 flex-1 flex-col">
                 <span className="flex items-baseline justify-between gap-2">
-                    <span className="truncate text-body">{assetName(asset)}</span>
+                    <span className="flex min-w-0 items-center gap-1 text-body">
+                        <span className="truncate">{assetName(asset)}</span>
+                        {stale === undefined ? null : (
+                            <TooltipText
+                                content={`Not up to date. ${describeStaleChain(stale)}`}
+                                render={<span className="flex shrink-0 text-warn" />}
+                            >
+                                <Icon name="warning" className="size-icon-sm" />
+                            </TooltipText>
+                        )}
+                    </span>
                     {entry.isPriced ? (
                         <FiatValue
                             value={entry.value}
@@ -211,6 +236,7 @@ function emptyHoldings(coverage: BalanceCoverage): EmptyHoldings {
 
 interface HoldingsPanelProps {
     allocation: Allocation
+    staleChains: readonly StaleChain[]
     coverage: BalanceCoverage
     activeKey: string | null
     onActiveChange: (key: string | null) => void
@@ -219,6 +245,7 @@ interface HoldingsPanelProps {
 
 function HoldingsPanel({
     allocation,
+    staleChains,
     coverage,
     activeKey,
     onActiveChange,
@@ -236,6 +263,9 @@ function HoldingsPanel({
                         <HoldingRow
                             key={assetKey(entry.asset)}
                             entry={entry}
+                            stale={staleChains.find(
+                                (stale) => stale.chain === assetChain(entry.asset),
+                            )}
                             total={allocation.total}
                             currency={allocation.currency}
                             isActive={assetKey(entry.asset) === activeKey}
@@ -349,6 +379,7 @@ export function PortfolioView() {
     const allocation = allocate(holdings, prices)
     const coverage = useBalanceCoverage(holdings.map((entry) => entry.chain))
     const isUnread = hasNothingRead(allocation, coverage)
+    const staleChains = useQuery(chainQueries.stale()).data ?? []
     const { isPriceFeedEnabled } = useSuspenseQuery(settingQueries.all()).data
     const saveShownAsset = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
@@ -364,10 +395,12 @@ export function PortfolioView() {
                 <SummaryPanel
                     allocation={allocation}
                     coverage={coverage}
+                    hasStaleChain={staleChains.length > 0}
                     isPriceFeedEnabled={isPriceFeedEnabled}
                 />
                 <HoldingsPanel
                     allocation={allocation}
+                    staleChains={staleChains}
                     coverage={coverage}
                     activeKey={activeKey}
                     onActiveChange={setActiveKey}
