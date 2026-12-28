@@ -124,6 +124,7 @@ impl<'a> Salvage<'a> {
 
     fn addresses(&mut self, wallet_ids: &[i64]) -> Result<Vec<i64>, StoreError> {
         const PART: DatabasePart = DatabasePart::Addresses;
+        self.note_lost_rows(PART, "addresses");
         let mut copied = Vec::new();
         for id in self.ids("addresses", PART) {
             // An older file kept no trace of a check that failed.
@@ -142,8 +143,8 @@ impl<'a> Salvage<'a> {
                 has_unchecked_scripts,
                 ..
             } = row;
-            // Its wallet is already counted as lost.
             if !wallet_ids.contains(&wallet_id) {
+                self.lost.insert(DatabasePart::Wallets);
                 continue;
             }
             let new = NewAddress {
@@ -187,6 +188,7 @@ impl<'a> Salvage<'a> {
 
     fn contacts(&mut self, wallet_ids: &[i64]) -> Result<(), StoreError> {
         const PART: DatabasePart = DatabasePart::Contacts;
+        self.note_lost_rows(PART, "contacts");
         for id in self.ids("contacts", PART) {
             let contact = self.row(PART, "contacts", id, ", '' AS reference", |row| {
                 Ok(NewContact {
@@ -226,6 +228,7 @@ impl<'a> Salvage<'a> {
         if self.version < ADDED_IN {
             return Ok(());
         }
+        self.note_lost_rows(PART, "custom_tokens");
         for &wallet_id in wallet_ids {
             let tokens = self.read(PART, |damaged| damaged.list_tokens(wallet_id));
             for token in tokens.into_iter().flatten() {
@@ -257,6 +260,14 @@ impl<'a> Salvage<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Reading a table says nothing about a row that only an index still names, and neither does an
+    /// index that can't be read.
+    fn note_lost_rows(&mut self, part: DatabasePart, table: &'static str) {
+        if matches!(db::has_lost_rows(self.damaged.connection, table), Ok(true)) {
+            self.lost.insert(part);
+        }
     }
 
     /// Every id the table can have handed out.

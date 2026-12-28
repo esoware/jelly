@@ -200,12 +200,37 @@ fn root_page(connection: &Connection, name: &str) -> u32 {
 }
 
 fn overwrite_page(path: &Path, page: u32, page_size: u32) {
+    let at = u64::from(page - 1) * u64::from(page_size);
+    write_at(path, at, &vec![0xAA; usize::try_from(page_size).expect("the fixture works")]);
+}
+
+fn write_at(path: &Path, at: u64, bytes: &[u8]) {
     let mut file = fs::OpenOptions::new().write(true).open(path).expect("the fixture works");
-    file.seek(SeekFrom::Start(u64::from(page - 1) * u64::from(page_size)))
-        .expect("the fixture works");
-    file.write_all(&vec![0xAA; usize::try_from(page_size).expect("the fixture works")])
-        .expect("the fixture works");
+    file.seek(SeekFrom::Start(at)).expect("the fixture works");
+    file.write_all(bytes).expect("the fixture works");
     file.sync_all().expect("the fixture works");
+}
+
+/// The page a table or an index starts on, as it is now, for a disk that loses a later write of it.
+struct SavedPage {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl SavedPage {
+    fn of(path: &Path, name: &str) -> Self {
+        let connection = Connection::open(path).expect("the fixture works");
+        let size = page_size(&connection);
+        let at = u64::from(root_page(&connection, name) - 1) * u64::from(size);
+        let start = usize::try_from(at).expect("the fixture works");
+        let end = start + usize::try_from(size).expect("the fixture works");
+        drop(connection);
+        Self { at, bytes: fs::read(path).expect("the fixture works")[start..end].to_vec() }
+    }
+
+    fn put_back(&self, path: &Path) {
+        write_at(path, self.at, &self.bytes);
+    }
 }
 
 fn damaged_files(directory: &Path) -> Vec<String> {
@@ -223,7 +248,7 @@ async fn bug_a_stale_index_is_built_again_in_place() {
     let (closed, kept) = populated().await;
     {
         let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-        // Without the index in the schema, SQLite leaves it out when the row goes.
+        // Without the index in the schema, SQLite leaves it out when the row comes.
         connection.pragma_update(None, "writable_schema", true).unwrap();
         connection
             .execute_batch(
@@ -231,7 +256,10 @@ async fn bug_a_stale_index_is_built_again_in_place() {
                    WHERE name = 'idx_txs_chain_txid'; \
                  DELETE FROM sqlite_master WHERE name = 'idx_txs_chain_txid'; \
                  PRAGMA writable_schema = RESET; \
-                 DELETE FROM txs WHERE id = 1; \
+                 INSERT INTO txs (address_id, asset, txid, direction, outcome, detection, amount, \
+                     wallet_id, chain, created_at) \
+                   SELECT address_id, asset, 'added', direction, outcome, detection, amount, \
+                     wallet_id, chain, created_at FROM txs WHERE id = 1; \
                  PRAGMA writable_schema = ON; \
                  INSERT INTO sqlite_master SELECT * FROM saved;",
             )
@@ -336,6 +364,7 @@ async fn bug_a_rebuild_a_crash_cut_short_copies_the_rows_at_the_next_open() {
             fs::remove_file(entry.unwrap().path()).unwrap();
         }
 
+        fs::write(closed.directory.join("jelly.rebuilding"), b"").unwrap();
         let moved = closed.directory.join(format!("jelly.damaged.{MOVED_AT_UNIX_SECS}.sqlite"));
         fs::write(&moved, &main).unwrap();
         overwrite_page(&moved, page, size);
@@ -464,4 +493,116 @@ async fn a_file_of_the_first_release_is_salvaged_too() {
         contact.reference.clear();
     }
     assert_eq!(found, expected);
+}
+
+/// The disk loses a write of the table and keeps the one of its index.
+#[tokio::test]
+async fn bug_a_row_that_only_its_index_still_names_is_reported() {
+    for (table, part) in [
+        ("addresses", DatabasePart::Addresses),
+        ("contacts", DatabasePart::Contacts),
+        ("custom_tokens", DatabasePart::Tokens),
+    ] {
+        let harness = common::harness().await;
+        let id = common::wallet(&harness.store, "savings").await.id;
+        let add = async |store: &Store, name: &str, contract: &str| {
+            common::address(store, id, ChainId::Bitcoin, name).await;
+            let contact = NewContact {
+                wallet_id: id,
+                chain: ChainId::Bitcoin,
+                address: name.to_owned(),
+                reference: String::new(),
+                name: name.to_owned(),
+                note: None,
+            };
+            store.insert_contact(contact).await.unwrap();
+            let token = CustomToken::new(ChainId::Ethereum, contract, 18).unwrap();
+            let label = TokenLabel { name: name.to_owned(), symbol: name.to_owned(), logo: None };
+            store.insert_token(id, TokenRow { token, label }).await.unwrap();
+        };
+        add(&harness.store, "first", "0x4d224452801ACEd8B2F0aebE155379bb5D594381").await;
+        let closed = harness.close().await;
+        let path = common::db_path(&closed.directory);
+        let before = SavedPage::of(&path, table);
+        let harness = closed.open().await;
+        add(&harness.store, "second", "0x0D8775F648430679A709E98d2b0Cb6250d2887EF").await;
+        let closed = harness.close().await;
+        before.put_back(&path);
+
+        let reopened = closed.open().await;
+        let Recovered::Rebuilt { ref lost, .. } = reopened.recovered else {
+            panic!("a row of {table} is gone and nobody is told");
+        };
+        assert_eq!(lost.iter().copied().collect::<Vec<_>>(), [part]);
+        let kept = Irreplaceable::of(&reopened.store).await;
+        let counts = (kept.addresses.len(), kept.contacts.len(), kept.tokens.len());
+        let expected = |of: DatabasePart| if of == part { 1 } else { 2 };
+        let (addresses, contacts) =
+            (expected(DatabasePart::Addresses), expected(DatabasePart::Contacts));
+        assert_eq!((counts.0, counts.1), (addresses, contacts), "{table}");
+        assert!(counts.2 == 2 || part == DatabasePart::Tokens, "{table}");
+    }
+}
+
+/// The disk lost a write of the unique index, and a pass then stored the same transaction again.
+#[tokio::test]
+async fn bug_a_stale_unique_index_never_keeps_the_wallet_shut() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "savings").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
+    let seen = |txid: &str| SyncBatch {
+        txs: vec![common::record(address.id, txid, Some(1_700_000_000))],
+        ..SyncBatch::default()
+    };
+    harness.store.apply_sync_batch(seen("first")).await.unwrap();
+    let closed = harness.close().await;
+    let path = common::db_path(&closed.directory);
+    let before = SavedPage::of(&path, "sqlite_autoindex_txs_1");
+    let harness = closed.open().await;
+    harness.store.apply_sync_batch(seen("second")).await.unwrap();
+    let closed = harness.close().await;
+    before.put_back(&path);
+    {
+        // What the store runs when its lookup through that index finds nothing.
+        let connection = Connection::open(&path).unwrap();
+        let columns = "address_id, asset, txid, direction, outcome, detection, amount, height, \
+                       timestamp, wallet_id, chain, created_at";
+        let sql =
+            format!("INSERT INTO txs ({columns}) SELECT {columns} FROM txs WHERE txid = 'second'");
+        connection.execute(&sql, []).unwrap();
+    }
+
+    let reopened = closed.open().await;
+    let Recovered::Rebuilt { ref lost, .. } = reopened.recovered else {
+        panic!("a database that holds one payment twice was taken as it is");
+    };
+    assert!(lost.is_empty(), "{lost:?}");
+    let rows = reopened.store.list_addresses(wallet.id, None).await.unwrap();
+    assert_eq!(rows, [address]);
+    assert_eq!(reopened.close().await.open().await.recovered, Recovered::No);
+}
+
+/// Months after a rebuild, the disk cuts the database to nothing.
+#[tokio::test]
+async fn bug_an_emptied_database_never_passes_for_an_earlier_rebuild() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "savings").await;
+    common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qold").await;
+    let closed = harness.close().await;
+    let path = common::db_path(&closed.directory);
+    fs::copy(&path, closed.directory.join("jelly.damaged.1700000000.sqlite")).unwrap();
+    let harness = closed.open().await;
+    common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qnew").await;
+    let closed = harness.close().await;
+    fs::write(&path, b"").unwrap();
+
+    let reopened = closed.open().await;
+    let rows = reopened.store.list_addresses(wallet.id, None).await.unwrap();
+    let addresses: Vec<&str> = rows.iter().map(|row| row.address.as_str()).collect();
+    assert_eq!(addresses, ["bc1qold"], "the earlier file is better than nothing");
+    let Recovered::Rebuilt { ref lost, .. } = reopened.recovered else {
+        panic!("an address is gone and nobody is told");
+    };
+    assert_eq!(lost.iter().copied().collect::<Vec<_>>(), DatabasePart::ALL);
+    assert_eq!(reopened.close().await.open().await.recovered, Recovered::No);
 }
