@@ -12,6 +12,7 @@ import {
     DialogClose,
     DialogDescription,
     DialogFooter,
+    DialogForm,
     DialogHeader,
     DialogPopup,
     DialogTitle,
@@ -146,7 +147,13 @@ export function SecretRevealDialog({
 
                 <DialogTransition step={secret === null ? 0 : 1}>
                     {secret === null ? (
-                        <>
+                        <DialogForm
+                            onSubmit={() => {
+                                if (!isBusy && password !== "") {
+                                    void reveal()
+                                }
+                            }}
+                        >
                             <DialogBody>
                                 <Callout tone="danger" heading="Protect your funds">
                                     {warning}
@@ -177,17 +184,15 @@ export function SecretRevealDialog({
                                     Cancel
                                 </DialogClose>
                                 <Button
+                                    type="submit"
                                     variant="danger"
                                     isLoading={isBusy}
                                     disabled={password === ""}
-                                    onClick={() => {
-                                        void reveal()
-                                    }}
                                 >
                                     Reveal
                                 </Button>
                             </DialogFooter>
-                        </>
+                        </DialogForm>
                     ) : (
                         <>
                             <DialogBody>
