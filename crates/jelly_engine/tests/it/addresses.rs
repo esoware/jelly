@@ -1,7 +1,9 @@
 use std::fs;
 
-use jelly_core::{ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText};
-use jelly_engine::{AddressRecord, test_util};
+use jelly_core::{
+    ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText, WalletColor,
+};
+use jelly_engine::{AddressRecord, PassphraseInput, test_util};
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, secret};
 
@@ -190,6 +192,31 @@ async fn monero_hands_out_the_account_address_then_subaddresses() {
         .add_address_at(ChainId::Monero, &DerivationPath::new("m/44'/128'/0'"), None, None)
         .await;
     assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
+}
+
+/// trezor-firmware's `tests/device_tests/monero/test_getaddress.py`. Trezor is the one other
+/// wallet that opens the same Monero account from the same words.
+#[tokio::test]
+async fn a_seed_phrase_opens_the_monero_account_a_trezor_opens() {
+    const PHRASE: &str =
+        "alcohol woman abuse must during monitor noble actual mixed trade anger aisle";
+    let harness = harness().await;
+    harness
+        .engine
+        .import_seed_wallet(
+            "trezor",
+            WalletColor::default(),
+            secret(PASSWORD),
+            SecretText::new(PHRASE.to_owned()),
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    assert_eq!(
+        primary.address,
+        "4Ahp23WfMrMFK3wYL2hLWQFGt87ZTeRkufS6JoQZu6MEFDokAQeGWmu9MA3GFq1yVLSJQbKJqVAn9F9DLYGpRzRAEXqAXKM"
+    );
 }
 
 #[tokio::test]

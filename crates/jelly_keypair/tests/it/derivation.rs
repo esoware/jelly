@@ -1,5 +1,5 @@
 use jelly_core::{KeyError, KeyKind};
-use jelly_keypair::{parse_path, test_util::test_seed};
+use jelly_keypair::{Seed, parse_path, test_util::test_seed};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -53,6 +53,28 @@ fn each_kind_derives_thirty_two_bytes_of_its_own_scheme() {
             "8f2d521d4334f4d5d174c47aacb346e7633516416fae089d74ecfd0c389a6b08"
         );
     });
+}
+
+/// Trezor's scheme, from monero's `tests/trezor/trezor_tests.cpp`. The seeds are those of its
+/// `m_device_seed` phrase, without a passphrase and with `a`.
+#[test]
+fn monero_derives_the_spend_keys_a_trezor_derives() {
+    for (seed, spend) in [
+        (
+            "019a688cb29a48235e6b92dc557798eab567e60916e60711b87fceb15f2e26b7d52066515c1d14fdba5b92e44ee33b74b0cfebba1d545e61b34822410dd76cdd",
+            "14821d0bc5659b24cafbc889dc4fc60785ee08b65d71c525f81eeaba4f3a570f",
+        ),
+        (
+            "ca23c96aa8552adf211ebbe1d23f78670b5ffb541b5276e26db1b2c7943ae7b354b013805b1836390187a1a3d5915f109a0f7a67c4e4603bb451a5df12bb5931",
+            "0b86cf0e71204ca3cdc389daf0bb1cf654ac7d54edfed68a9faf921ba140a708",
+        ),
+    ] {
+        let bytes: [u8; Seed::LEN] = hex::decode(seed).unwrap().try_into().unwrap();
+        let key = Seed::from_boxed(Box::new(bytes))
+            .key_material_at(KeyKind::MoneroSpend, &parse_path("m/44'/128'/0'").unwrap())
+            .unwrap();
+        key.with_bytes(|bytes| assert_eq!(hex::encode(bytes), spend));
+    }
 }
 
 #[test]
