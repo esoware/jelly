@@ -8,7 +8,7 @@ use jelly_core::{
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
-    Route, TronAdapter,
+    Route, TronAdapter, TronConfig,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 
@@ -509,4 +509,38 @@ async fn bug_a_send_a_fork_took_out_of_its_block_is_reported_as_no_longer_in_one
         "a send back in the pool, with no receipt thirty blocks on, does not go on gaining \
          confirmations in the block that lost it"
     );
+}
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    for has_restarted in [false, true] {
+        let fake = sender()
+            .on(Route::TransactionInfoById, Answer::body("{}"))
+            .on(Route::TransactionById, Answer::body("{}"))
+            .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
+        let mut harness = ready(&fake).await;
+        let signed = sent(&harness).await;
+        set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
+        harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.expect_err("the store refuses it");
+        let failed = [(signed.txid, TxOutcome::Failed)];
+        let ends = || {
+            let records = sink.records().into_iter();
+            records.map(|record| (record.txid, record.outcome)).collect::<Vec<_>>()
+        };
+        assert_eq!(ends(), failed);
+        harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+        if has_restarted {
+            let cursors = Arc::clone(&harness.cursors);
+            harness = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
+            set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
+            harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+        }
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        assert_eq!(ends(), failed);
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        assert_eq!(ends(), []);
+    }
 }

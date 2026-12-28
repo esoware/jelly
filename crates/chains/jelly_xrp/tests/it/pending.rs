@@ -528,3 +528,36 @@ async fn a_pass_leaves_a_payment_alone_until_its_first_attempt_is_over() {
     let (sent, ()) = tokio::join!(adapter.broadcast(&signed), overlapping);
     assert!(matches!(sent, Err(ChainError::EndpointsDown { .. })), "{sent:?}");
 }
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn a_payment_whose_end_was_lost_is_reported_again() {
+    for has_restarted in [false, true] {
+        let node = Node::new();
+        let mut adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        {
+            let mut state = node.state.lock();
+            state.ledger = 90_000_600;
+            state.first_ledger = 90_000_088;
+        }
+        let failures = async |adapter: &XrpAdapter| {
+            let sink = FakeEventSink::new();
+            let passed = adapter.sync(Deadline::NEVER, &sink).await;
+            let records = sink.records().into_iter();
+            let failed = records.filter(|record| record.outcome == TxOutcome::Failed);
+            (passed.is_ok(), failed.map(|record| record.txid).collect::<Vec<_>>())
+        };
+        let txid = signed.txid;
+        node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+        assert_eq!(failures(&adapter).await, (false, vec![txid.clone()]));
+        node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+        if has_restarted {
+            adapter = node.adapter().await;
+        }
+        assert_eq!(failures(&adapter).await, (true, vec![txid]));
+        assert_eq!(failures(&adapter).await, (true, Vec::new()));
+    }
+}

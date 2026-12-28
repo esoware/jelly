@@ -384,8 +384,23 @@ impl States {
         Some(held.address_id)
     }
 
-    pub(crate) fn forget(&self, txid: &str) -> Option<i64> {
-        self.take_where(|held| held.txid == txid).map(|held| held.address_id)
+    /// Stores before forgetting, because a refused write can mean that the last row of the send was
+    /// lost, and only a send still followed is reported again.
+    pub(crate) async fn finish(&self, txid: &str) -> Result<(), TronError> {
+        let _writing = self.write.lock().await;
+        self.ensure_readable()?;
+        let composed = self.addresses.lock().iter().find_map(|(id, state)| {
+            let mut left = state.pending.clone();
+            left.retain(|held| held.txid != txid);
+            (left.len() < state.pending.len()).then(|| (*id, SendsWire::encode(&left, None)))
+        });
+        let Some((address_id, bytes)) = composed else { return Ok(()) };
+        self.cursors
+            .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
+            .await
+            .map_err(TronError::Cursor)?;
+        self.take_where(|held| held.txid == txid);
+        Ok(())
     }
 
     /// A send the store still names goes out again after a restart, so it stays if the write fails.
@@ -602,8 +617,8 @@ mod tests {
         assert!(states.pending().iter().any(|entry| entry.txid == "one" && entry.is_sent));
         assert!(matches!(states.mark_sent("missing").await, Err(TronError::Untracked)));
 
-        assert_eq!(states.forget("two"), Some(9));
-        assert_eq!(states.forget("two"), None);
+        states.finish("one").await.unwrap();
+        states.finish("one").await.expect("it is already gone");
         assert_eq!(states.pending_count(), 1);
     }
 

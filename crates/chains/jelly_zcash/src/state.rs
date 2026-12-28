@@ -278,14 +278,14 @@ impl States {
     }
 
     /// Releases `finished` under `address_id` only. Other sources keep their copies.
+    ///
+    /// Stores before releasing, because a refused write can mean that the last row of a payment was
+    /// lost, and only a payment still held is reported again.
     pub(crate) async fn settle(
         &self,
         address_id: i64,
         finished: &[Payment],
     ) -> Result<(), ZcashError> {
-        if let Some(sends) = self.pending.write().get_mut(&address_id) {
-            sends.retain(|send| !finished.contains(&send.payment));
-        }
         self.ensure_readable()?;
         let sent: Vec<StoredSend> = self
             .pending
@@ -293,11 +293,14 @@ impl States {
             .get(&address_id)
             .into_iter()
             .flatten()
-            .filter(|send| send.is_sent())
+            .filter(|send| send.is_sent() && !finished.contains(&send.payment))
             .filter_map(StoredSend::of)
             .collect();
         let scope = CursorScope::Address(address_id);
         self.cursors.reserve(scope, ReservationSlot::ZcashSends, Sends::encode(sent)).await?;
+        if let Some(sends) = self.pending.write().get_mut(&address_id) {
+            sends.retain(|send| !finished.contains(&send.payment));
+        }
         Ok(())
     }
 

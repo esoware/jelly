@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
@@ -535,5 +536,35 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
                 .unwrap()
                 .with_bytes(|stored| stored == bytes)
         );
+    }
+}
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    for has_restarted in [false, true] {
+        let mut harness = Harness::priced().await;
+        let signed = in_flight(&harness).await;
+        harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+        harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+        harness.sync().await.expect_err("the store refuses the write");
+        let failed = [(signed.txid, TxOutcome::Failed)];
+        let ends = |harness: &Harness| {
+            let records = harness.records().into_iter();
+            records.map(|record| (record.txid, record.outcome)).collect::<Vec<_>>()
+        };
+        assert_eq!(ends(&harness), failed);
+        harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+        if has_restarted {
+            let cursors = Arc::clone(&harness.cursors);
+            harness = Harness::over(SolanaConfig::default(), cursors);
+            harness.node.priced();
+            harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+            harness.watch_owner().await.unwrap();
+        }
+        harness.sync().await.unwrap();
+        assert_eq!(ends(&harness), failed);
+        harness.sync().await.unwrap();
+        assert_eq!(ends(&harness), []);
     }
 }

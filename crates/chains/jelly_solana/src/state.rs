@@ -627,17 +627,25 @@ impl States {
         }
     }
 
-    pub(crate) fn forget(&self, signature: &str) -> Option<i64> {
-        let mut addresses = self.addresses.lock();
-        for (id, state) in addresses.iter_mut() {
-            let before = state.pending.len();
+    /// Stores before forgetting, because a refused write can mean that the last row of the send was
+    /// lost, and only a send still followed is reported again.
+    pub(crate) async fn finish(&self, signature: &str) -> Result<(), SolanaError> {
+        let _writing = self.write.lock().await;
+        self.ensure_readable()?;
+        let composed = self.addresses.lock().iter().find_map(|(id, state)| {
+            let mut left = state.pending.clone();
+            left.retain(|held| held.signature != signature);
+            (left.len() < state.pending.len()).then(|| (*id, SendsWire::encode(&left, None)))
+        });
+        let Some((address_id, bytes)) = composed else { return Ok(()) };
+        self.cursors
+            .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
+            .await
+            .map_err(SolanaError::Cursor)?;
+        if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             state.pending.retain(|held| held.signature != signature);
-            if state.pending.len() != before {
-                state.is_sends_dirty = true;
-                return Some(*id);
-            }
         }
-        None
+        Ok(())
     }
 
     /// Marks nothing dirty, since an unsent build was never persisted.
@@ -830,23 +838,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_canceled_settlement_write_does_not_resurrect_the_send_after_retry() {
+    async fn a_canceled_settlement_write_keeps_the_send_followed_until_a_retry_lands() {
         let store = Arc::new(GatedStore::default());
         let states = States::new(Arc::<GatedStore>::clone(&store), Vec::new());
         states.track(Tracked { is_sent: true, ..tracked("settled", 7) });
         states.persist_sends(7).await.unwrap();
-        assert_eq!(states.forget("settled"), Some(7));
         let blocked = store.writes.lock().await;
         tokio::select! {
             biased;
-            result = states.persist_sends(7) => panic!("the store is blocked: {result:?}"),
+            result = states.finish("settled") => panic!("the store is blocked: {result:?}"),
             () = ready(()) => {}
         }
         assert_eq!(store.stored.reserve_count(), 1);
-        assert_eq!(states.pending_count(), 0);
+        assert_eq!(states.pending_count(), 1);
         drop(blocked);
-        states.persist_dirty().await.unwrap();
+        states.finish("settled").await.unwrap();
         assert_eq!(store.stored.reserve_count(), 2);
+        assert_eq!(states.pending_count(), 0);
         states.persist_dirty().await.unwrap();
         assert_eq!(store.stored.reserve_count(), 2);
         let fresh = States::new(store, Vec::new());
@@ -1119,8 +1127,8 @@ mod tests {
         assert!(fresh.pending().iter().all(|entry| entry.signature == "one" && entry.is_sent));
         assert_eq!(fresh.pending_count(), 1);
 
-        assert_eq!(states.forget("two"), Some(9));
-        assert_eq!(states.forget("two"), None);
+        states.finish("one").await.unwrap();
+        states.finish("one").await.expect("it is already gone");
         assert_eq!(states.pending_count(), 1);
     }
 

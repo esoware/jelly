@@ -146,6 +146,10 @@ async fn follow_up(
                 reported_ids.insert(entry.address_id);
                 touched_ids.extend(changed);
             }
+            Ok(FollowedUp::Ended) => {
+                reported_ids.insert(entry.address_id);
+                inputs.states.finish(&entry.txid).await?;
+            }
             Err(error) => tracing::warn!(
                 target: TARGET,
                 txid = %entry.txid,
@@ -164,6 +168,7 @@ async fn follow_up(
 enum FollowedUp {
     Waiting,
     Reported { changed: Option<i64> },
+    Ended,
 }
 
 async fn follow_up_send(
@@ -228,11 +233,10 @@ async fn follow_up_send(
                     "a transaction this wallet sent landed and failed"
                 );
             }
-            let changed = if is_settled {
-                inputs.states.forget(&entry.txid)
-            } else {
-                inputs.states.set_height(&entry.txid, Some(landed.height))
-            };
+            if is_settled {
+                return Ok(FollowedUp::Ended);
+            }
+            let changed = inputs.states.set_height(&entry.txid, Some(landed.height));
             Ok(FollowedUp::Reported { changed })
         }
         Verdict::InFlight => {
@@ -255,7 +259,7 @@ async fn follow_up_send(
                 txid = %entry.txid,
                 "a transaction this wallet sent expired without landing"
             );
-            Ok(FollowedUp::Reported { changed: inputs.states.forget(&entry.txid) })
+            Ok(FollowedUp::Ended)
         }
     }
 }

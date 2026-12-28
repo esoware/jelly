@@ -6,7 +6,7 @@ use jelly_core::{
     ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
 };
-use jelly_zcash::ENTRY;
+use jelly_zcash::{ENTRY, ZcashAdapter};
 use serde_json::json;
 use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
 use zcash_protocol::{
@@ -602,4 +602,33 @@ async fn bug_a_payment_the_server_lost_is_offered_again_until_it_expires() {
 
     node.state.lock().height += 122;
     assert!(pass().await.is_empty(), "no block can take it any more");
+}
+
+/// The store refuses to drop a payment whose last row it lost.
+#[tokio::test]
+async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
+    for has_restarted in [false, true] {
+        let node = Node::new();
+        let mut adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        node.state.lock().height += 122;
+        let failures = async |adapter: &ZcashAdapter| {
+            let sink = FakeEventSink::new();
+            let passed = adapter.sync(Deadline::NEVER, &sink).await;
+            let records = sink.records().into_iter();
+            let failed = records.filter(|record| record.outcome == TxOutcome::Failed);
+            (passed.is_ok(), failed.map(|record| record.txid).collect::<Vec<_>>())
+        };
+        let txid = signed.txid;
+        node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+        assert_eq!(failures(&adapter).await, (false, vec![txid.clone()]));
+        node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+        if has_restarted {
+            adapter = node.adapter().await;
+        }
+        assert_eq!(failures(&adapter).await, (true, vec![txid]));
+        assert_eq!(failures(&adapter).await, (true, Vec::new()));
+    }
 }

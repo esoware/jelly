@@ -157,7 +157,6 @@ async fn follow_up(
         inputs.states.forget_unsent(|held| held.signature == entry.signature);
     }
 
-    let mut touched: Vec<i64> = Vec::new();
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
     let readings = inputs.client.statuses(&signatures, least_slot).await?;
@@ -171,10 +170,8 @@ async fn follow_up(
             }
             Verdict::Landed { .. } | Verdict::InFlight => Some(verdict),
         };
-        if let Some(verdict) = verdict
-            && let Some(address_id) = settle(inputs, entry, verdict, tip, events).await
-        {
-            touched.push(address_id);
+        if let Some(verdict) = verdict {
+            settle(inputs, entry, verdict, tip, events).await?;
         }
         if let Some(status) = status.filter(|status| status.err.is_some()) {
             tracing::info!(
@@ -184,12 +181,6 @@ async fn follow_up(
                 "a transaction this wallet sent landed and failed"
             );
         }
-    }
-
-    touched.sort_unstable();
-    touched.dedup();
-    for address_id in touched {
-        inputs.states.persist_sends(address_id).await?;
     }
     Ok(())
 }
@@ -257,9 +248,9 @@ async fn settle(
     verdict: Verdict,
     tip: Tip,
     events: &dyn EventSink,
-) -> Option<i64> {
+) -> Result<(), SolanaError> {
     match verdict {
-        Verdict::Landed { is_settled: false, .. } => None,
+        Verdict::Landed { is_settled: false, .. } => return Ok(()),
         Verdict::Landed { slot, is_failed, is_settled: true } => {
             events
                 .emit(WalletEvent::TxDetected(entry.landed_record(slot, tip.slot, is_failed)))
@@ -267,11 +258,10 @@ async fn settle(
             if is_failed && let Some(record) = entry.failed_token_record(slot, tip.slot) {
                 events.emit(WalletEvent::TxDetected(record)).await;
             }
-            inputs.states.forget(&entry.signature)
         }
         Verdict::InFlight => {
             resend(inputs, entry).await;
-            None
+            return Ok(());
         }
         Verdict::Expired => {
             let seen_at = inputs.clock.now_secs().ok();
@@ -281,9 +271,9 @@ async fn settle(
                 signature = %entry.signature,
                 "a transaction this wallet sent expired without landing"
             );
-            inputs.states.forget(&entry.signature)
         }
     }
+    inputs.states.finish(&entry.signature).await
 }
 
 /// Skips preflight, because a node that has seen the transaction would refuse one that's
