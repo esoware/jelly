@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use jelly_core::{ChainId, Clock, Transport};
 
@@ -7,6 +8,9 @@ use crate::endpoint::Endpoint;
 use crate::health::HealthTracker;
 use crate::pacer::{Pacer, PacerPolicy};
 use crate::pool::Pool;
+
+/// Keyless Routescan allows two requests a second, and a free Etherscan key three.
+const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub struct NetRuntime {
@@ -50,9 +54,10 @@ impl NetRuntime {
         connector: Arc<dyn Connect<C>>,
         endpoints: Vec<Endpoint>,
     ) -> Pool<C> {
-        if transport == Transport::HistoryApi {
-            for endpoint in &endpoints {
-                self.pacer.note_history_service(endpoint.url());
+        for endpoint in &endpoints {
+            let service = (transport == Transport::HistoryApi).then_some(HISTORY_INTERVAL);
+            if let Some(min_interval) = endpoint.min_interval().or(service) {
+                self.pacer.set_min_interval(endpoint.url(), min_interval);
             }
         }
         Pool::new(Arc::clone(self), chain, transport, connector, endpoints)

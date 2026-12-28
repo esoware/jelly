@@ -8,10 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TronError;
 use crate::raw::{self, Header};
-use crate::rpc::{BlockRef, TransactionInfo};
-
-/// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
-const BLOCK_MILLIS: i64 = 3_000;
+use crate::rpc::{BLOCK_MILLIS, BlockRef, TransactionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

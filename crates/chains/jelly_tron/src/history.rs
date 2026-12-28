@@ -8,29 +8,48 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
+    Amount, AssetId, Token, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxRecordBuilder,
+    TxSource,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::abi;
 use crate::address;
 use crate::config::{CHAIN, TRX};
-use crate::cursor::Position;
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::rpc::{EventLog, ReportedResult, TransactionInfo, storable};
+use crate::rpc::{ReportedResult, storable};
 use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Page<T> {
-    /// Not optional, since an answer that holds no rows ends the walk for good.
+    /// Not optional, since an answer without the list says nothing about the history.
+    #[serde(deserialize_with = "readable_rows", bound(deserialize = "T: DeserializeOwned"))]
     pub(crate) data: Vec<T>,
     #[serde(default)]
     meta: PageMeta,
-    #[serde(skip)]
-    pub(crate) next: Option<Position>,
+}
+
+/// Passes over a row that doesn't decode, since it would hide every newer payment for good.
+fn readable_rows<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let rows = Vec::<Value>::deserialize(deserializer)?;
+    let row_count = rows.len();
+    let readable: Vec<T> =
+        rows.into_iter().filter_map(|row| serde_json::from_value(row).ok()).collect();
+    if readable.len() < row_count {
+        tracing::warn!(
+            target: TARGET,
+            passed_over = row_count - readable.len(),
+            "the indexer listed rows that could not be read"
+        );
+    }
+    Ok(readable)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -57,16 +76,18 @@ pub(crate) trait Recorded: Row {
 
 pub(crate) fn place(
     record: TxRecordBuilder,
-    height: Option<u64>,
+    height: TxHeight,
     timestamp_millis: Option<i64>,
     tip_height: u64,
 ) -> TxRecord {
-    match (height, timestamp_millis) {
-        (Some(height), _) => {
-            record.confirmed_at(height, timestamp_millis.map(millis_to_secs), tip_height)
-        }
-        (None, Some(seen)) => record.seen_at(millis_to_secs(seen)),
-        (None, None) => record,
+    let unix_secs = timestamp_millis.map(millis_to_secs);
+    match height {
+        TxHeight::Block(height) => record.confirmed_at(height, unix_secs, tip_height),
+        TxHeight::StandIn(height) => record.confirmed_near(height, unix_secs, tip_height),
+        TxHeight::Unknown => match unix_secs {
+            Some(seen) => record.seen_at(seen),
+            None => record,
+        },
     }
     .build()
 }
@@ -114,7 +135,7 @@ struct NativeContractWire {
 #[derive(Debug, Default, Deserialize)]
 struct NativeParameter {
     #[serde(default)]
-    value: serde_json::Map<String, serde_json::Value>,
+    value: serde_json::Map<String, Value>,
 }
 
 impl TryFrom<NativeContractWire> for NativeContract {
@@ -123,8 +144,8 @@ impl TryFrom<NativeContractWire> for NativeContract {
     fn try_from(wire: NativeContractWire) -> Result<Self, Self::Error> {
         let NativeContractWire { contract_type, parameter: NativeParameter { mut value } } = wire;
         if Contract::parse(&contract_type).is_none() {
-            // Another contract type is free to use these names for something else, and one row that
-            // doesn't decode fails its page on every pass.
+            // Another contract type is free to use these names for something else, and a row that
+            // doesn't decode is passed over.
             value.retain(|name, _| !matches!(name.as_str(), "amount" | "data" | "call_value"));
         }
         Ok(Self { contract_type, value: NativeValue::deserialize(value)? })
@@ -481,21 +502,6 @@ impl TokenRow {
         self.value.as_deref()?.parse::<u128>().ok()
     }
 
-    /// The row the indexer lists for a receipt's log.
-    fn of_log(log: &EventLog) -> Option<Self> {
-        let (from, to, value) = abi::decode_transfer_log(&log.topics, &log.data)?;
-        let contract = hex::decode(&log.address).ok()?.try_into().ok()?;
-        Some(Self {
-            token_info: TokenInfo {
-                address: Some(address::Body::from_tail(&contract).to_string()),
-            },
-            from: Some(from.to_string()),
-            to: Some(to.to_string()),
-            value: Some(value.to_string()),
-            ..Self::default()
-        })
-    }
-
     fn transfer(&self, tokens: &TokenTable) -> Option<TokenTransfer> {
         if !self.is_transfer() {
             return None;
@@ -559,17 +565,6 @@ impl TokenTx {
             }
         }
         txs
-    }
-
-    /// `None` for a receipt that names no transfer, such as one no node has yet.
-    pub(crate) fn of_receipt(&self, info: &TransactionInfo) -> Option<Self> {
-        let rows: Vec<TokenRow> = info.logs().iter().filter_map(TokenRow::of_log).collect();
-        (!rows.is_empty()).then(|| Self {
-            txid: self.txid.clone(),
-            timestamp_millis: self.timestamp_millis,
-            height: info.height(),
-            rows,
-        })
     }
 }
 
@@ -637,7 +632,8 @@ mod tests {
         tip_height: u64,
     ) -> Option<TxRecord> {
         let record = row.records(address_id, watched, &TokenTable::new(&[])).into_iter().next()?;
-        Some(place(record, row.height(), row.timestamp_millis(), tip_height))
+        let height = row.height().map_or(TxHeight::Unknown, TxHeight::Block);
+        Some(place(record, height, row.timestamp_millis(), tip_height))
     }
 
     fn token_call(selector: &str, trailing: &str, contract_ret: &str) -> NativeRow {
@@ -979,22 +975,6 @@ mod tests {
         let record = placed(&tx, 4, TRX_OWNER, 1).expect("a record");
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount.base_units(), 97_435_484_671);
-    }
-
-    #[test]
-    fn a_receipts_logs_read_as_the_rows_the_indexer_lists() {
-        let info: TransactionInfo =
-            serde_json::from_str(include_str!("../tests/fixtures/tx_usdt_info.json")).unwrap();
-        let sender = canonical("41a19ba110ed5ee1a45ac5f391e6d72afa733c1221").unwrap();
-        let recipient = canonical("41ba3164aad6603b543832f35718a5d970a793b7d8").unwrap();
-        let listed = token(&usdt_row("34a574df", &sender, &recipient, "1"));
-        let whole = listed.of_receipt(&info).expect("a mined transaction");
-        let sent = placed(&whole, 4, &sender, 85_304_868).expect("a record");
-        assert_eq!(sent.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
-        assert_eq!(sent.amount.base_units(), 1_500_000_000);
-        assert_eq!(sent.counterparty, Some(recipient));
-        assert_eq!((sent.txid.value(), sent.height.value()), ("34a574df", Some(85_304_868)));
-        assert!(listed.of_receipt(&TransactionInfo::default()).is_none(), "no node has it yet");
     }
 
     #[test]

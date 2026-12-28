@@ -19,9 +19,9 @@ use jelly_tron::{
 use tokio::time::sleep;
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
-    balances_only, base, body_of, clock_at_head, fixture, funded, history_page, key_material, pass,
-    quiet_history, ready, request, sender, transfer_row, watched, watching_owner,
+    Answer, FakeNode, HEAD_MILLIS, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
+    balances_only, base, clock_at_head, fixture, funded, history_page, key_material, last_page,
+    pass, quiet_history, ready, request, sender, transfer_row, txids, watched, watching_owner,
 };
 
 #[tokio::test]
@@ -68,8 +68,7 @@ async fn a_recorded_mainnet_account_row_reports_its_recorded_balance() {
 #[tokio::test]
 async fn native_history_classifies_direction_amount_and_fee() {
     let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, last_page(fixture!("native_page1")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
@@ -98,8 +97,7 @@ async fn native_history_classifies_direction_amount_and_fee() {
 async fn token_history_classifies_direction_amount_and_block() {
     let fake = balances_only(TOKEN_HISTORY)
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("token_page1")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::TokenHistory, last_page(fixture!("token_page1")))
         .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304913}"#));
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
@@ -119,35 +117,37 @@ async fn token_history_classifies_direction_amount_and_block() {
 }
 
 #[tokio::test]
-async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() {
+async fn a_budget_that_ran_out_moves_the_walk_no_further_than_it_read() {
+    let rows: Vec<String> = [1_786_449_345_000, 1_786_500_000_000, 1_786_514_976_000]
+        .into_iter()
+        .enumerate()
+        .map(|(index, millis)| {
+            let txid = format!("{index:064x}");
+            transfer_row(&txid, millis, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
+        })
+        .collect();
+    let [oldest, unread, newest] = [0, 1, 2].map(|index| rows[index].as_str());
     let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page2")))
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, history_page(&[oldest, unread], Some("Fp1")))
+        .on_matching(
+            Route::NativeHistory,
+            "order_by=block_timestamp,desc",
+            history_page(&[newest, unread], Some("Fp2")),
+        )
+        .on_matching(
+            Route::NativeHistory,
+            "min_timestamp=1786500000000",
+            history_page(&[unread, newest], None),
+        )
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
-    let sink = FakeEventSink::new();
-    pass(&harness, &sink).await;
-    assert_eq!(records(&sink.drain()).len(), 1);
-
-    fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")))
-        .always(Route::Account, account(TRX_OWNER, 6_999_990));
-    let second = FakeEventSink::new();
-    pass(&harness, &second).await;
-    assert_eq!(records(&second.drain()).len(), 2);
-
-    let unread = "c0".repeat(32);
-    let row = transfer_row(&unread, 1_786_500_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
-    fake.on_matching(
-        Route::NativeHistory,
-        "max_timestamp=1786514976000",
-        history_page(&[row.as_str()], None),
-    );
-    let third = FakeEventSink::new();
-    pass(&harness, &third).await;
-    let reported: Vec<String> =
-        records(&third.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(reported, vec![unread], "the walk goes on below its budget before it moves");
+    for (expected, is_complete) in [(vec![0, 2], false), (vec![1], true)] {
+        let sink = FakeEventSink::new();
+        assert_eq!(pass(&harness, &sink).await.is_history_complete, is_complete);
+        let expected: Vec<String> = expected.iter().map(|index| format!("{index:064x}")).collect();
+        assert_eq!(txids(&records(&sink.drain())), expected);
+    }
 }
 
 /// Every request takes some time.
@@ -317,10 +317,9 @@ async fn an_airdropped_token_never_reaches_the_interface() {
 }
 
 #[tokio::test]
-async fn the_forward_frontier_stops_at_the_last_transaction_this_wallet_reported() {
+async fn a_walk_goes_on_after_the_last_transaction_this_wallet_reported() {
     let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, last_page(fixture!("native_page1")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let harness = watching_owner(&fake, TronConfig::default()).await;
 
@@ -328,7 +327,6 @@ async fn the_forward_frontier_stops_at_the_last_transaction_this_wallet_reported
     pass(&harness, &first).await;
     assert_eq!(records(&first.drain()).len(), 2);
 
-    fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")));
     harness.clock.advance(HISTORY_SWEEP);
     harness.fake.forget_calls();
     let second = FakeEventSink::new();
@@ -342,18 +340,24 @@ async fn the_forward_frontier_stops_at_the_last_transaction_this_wallet_reported
 }
 
 #[tokio::test]
-async fn the_backfill_walks_older_pages_and_then_closes() {
+async fn a_history_is_written_out_page_by_page_and_closes_with_its_last_one() {
+    let row = |index: usize, millis: i64| {
+        transfer_row(&format!("{index:064x}"), millis, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
+    };
+    let [oldest, newest] = [row(0, 1_786_449_345_000), row(1, 1_786_514_976_000)];
     let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page2")))
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, history_page(&[&oldest, &newest], Some("Fp1")))
+        .on_matching(
+            Route::NativeHistory,
+            "min_timestamp=1786514976000",
+            history_page(&[&newest], None),
+        )
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
     let harness = watching_owner(&fake, config).await;
 
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
-    assert_eq!(records(&sink.drain()).len(), 3, "two rows from page one and one from page two");
     assert!(!progress.is_history_complete, "a history still filling in is not synced");
     assert!(
         harness
@@ -365,13 +369,13 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
         "the walk was written out"
     );
 
-    let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert!(progress.is_history_complete);
+    assert_eq!(records(&sink.drain()).len(), 2);
 }
 
 #[tokio::test]
-async fn an_empty_forward_page_ends_history_even_with_a_fingerprint() {
+async fn an_empty_page_whose_fingerprint_leads_nowhere_ends_the_history() {
     let fake = quiet_history(&balances_only(OWNER));
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
         fake.always(route, history_page(&[], Some("unused-next-page")));
@@ -380,7 +384,7 @@ async fn an_empty_forward_page_ends_history_even_with_a_fingerprint() {
     let progress = pass(&harness, &FakeEventSink::new()).await;
     assert!(progress.is_history_complete);
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
-        assert_eq!(fake.count(route), 1, "an empty page must not start backfill");
+        assert_eq!(fake.count(route), 2, "the page it leads to is the same one");
     }
     let saved = harness
         .cursors
@@ -420,8 +424,7 @@ async fn a_quiet_pass_writes_no_cursor_at_all() {
 #[tokio::test]
 async fn an_unreadable_stored_state_walks_the_address_again() {
     let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, last_page(fixture!("native_page1")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let harness = Harness::new(&fake);
     harness
@@ -457,6 +460,32 @@ async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
         "a wallet whose history could not be read is not synced to the tip"
     );
     assert_eq!(harness.cursors.len(), 0, "no cursor moves over history nobody read");
+}
+
+/// A host that hangs takes fifteen seconds for each request, and an address has three lists.
+#[tokio::test]
+async fn an_indexer_that_is_out_of_reach_is_asked_once_a_pass_and_fails_none() {
+    for (answer, asked) in [(Answer::Lost, 1), (Answer::Transport, 1), (Answer::Status(429), 12)] {
+        let fake = quiet_history(&balances_only(TRX_OWNER)).on_matching(
+            Route::Account,
+            OWNER,
+            account(OWNER, 1),
+        );
+        let histories = [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory];
+        for route in histories {
+            fake.always(route, answer.clone());
+        }
+        let harness = Harness::new(&fake);
+        harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
+        let sink = FakeEventSink::new();
+        assert!(!pass(&harness, &sink).await.is_history_complete);
+        let reported = balances(&sink.drain());
+        let has_trx =
+            |id: i64| reported.iter().any(|(owner, asset, _)| (*owner, *asset) == (id, TRX));
+        assert!(has_trx(1) && has_trx(4), "{answer:?}");
+        let requests: usize = histories.iter().map(|route| fake.count(*route)).sum();
+        assert_eq!(requests, asked, "{answer:?}");
+    }
 }
 
 #[tokio::test]
@@ -655,7 +684,7 @@ const TOKEN_TXID: &str = "abe1ec9aee76590c0d69681c7ac9f4f97c95d9516271244dd3d979
 
 /// The owner pays 97 USDT and a fee of 3, and a page ends between the two.
 #[tokio::test]
-async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
+async fn a_transaction_split_across_two_pages_is_recorded_whole_and_once() {
     let row = |to: &str, value: &str| {
         format!(
             r#"{{"transaction_id":"{TOKEN_TXID}","token_info":{{"address":"{USDT}"}},
@@ -663,41 +692,23 @@ async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
                 "type":"Transfer","value":"{value}"}}"#
         )
     };
-    let log = |to_hex: &str, units: u128| {
-        format!(
-            r#"{{"address":"a614f803b6fd780986a42c78ec9c7f77e6ded13c","topics":[
-                "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-                "{:0>64}","{to_hex:0>64}"],"data":"{units:064x}"}}"#,
-            &TRX_OWNER_HEX[2..]
-        )
-    };
-    let recipient = &TRX_RECIPIENT_HEX[2..];
-    let collector = hex::encode(&body_of(OWNER)[1..]);
-    let receipt = format!(
-        r#"{{"id":"{TOKEN_TXID}","blockNumber":85304913,"log":[{},{}]}}"#,
-        log(recipient, 97),
-        log(&collector, 3)
-    );
     let fake = balances_only(TRX_OWNER)
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, history_page(&[&row(TRX_RECIPIENT, "97")], Some("FpOlder")))
+        .on(Route::TokenHistory, history_page(&[&row(TRX_RECIPIENT, "97")], Some("FpNext")))
         .on_matching(
             Route::TokenHistory,
-            "fingerprint=FpOlder",
+            "fingerprint=FpNext",
             history_page(&[&row(OWNER, "3")], None),
         )
-        .on(Route::TransactionInfoById, Answer::body(&receipt));
+        .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304913}"#));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
     assert!(pass(&harness, &sink).await.is_history_complete);
 
-    let reported = records(&sink.drain());
-    assert_eq!(reported.len(), 3, "the first page is read again by its time: {reported:?}");
-    for record in reported {
-        assert_eq!((record.direction, record.amount.base_units()), (TxDirection::Outgoing, 100));
-        assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
-        assert_eq!(record.height.value(), Some(85_304_913));
-    }
+    let [record] = records(&sink.drain()).try_into().expect("one record for both transfers");
+    assert_eq!((record.direction, record.amount.base_units()), (TxDirection::Outgoing, 100));
+    assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
+    assert_eq!(record.height.value(), Some(85_304_913));
 }
 
 /// A full node a block behind the indexer answers `{}` for the receipt at first.
@@ -771,6 +782,26 @@ async fn the_trx_a_trc20_send_burned_is_on_its_history_record() {
     );
 }
 
+#[tokio::test]
+async fn a_list_is_not_complete_while_a_row_of_its_last_page_is_unreported() {
+    let row = format!(
+        r#"{{"transaction_id":"{TOKEN_TXID}","token_info":{{"address":"{USDT}"}},
+            "block_timestamp":1786585800000,"from":"{TRX_OWNER}","to":"{TOKEN_HISTORY}",
+            "type":"Transfer","value":"1000000"}}"#
+    );
+    let fake = quiet_history(&balances_only(TOKEN_HISTORY))
+        .always(Route::TokenHistory, history_page(&[&row], None))
+        .on(Route::TransactionInfoById, Answer::Status(500))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304900}"#));
+    let harness = Harness::new(&fake);
+    harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
+    let sink = FakeEventSink::new();
+    assert!(!pass(&harness, &sink).await.is_history_complete);
+    assert!(records(&sink.drain()).is_empty());
+    assert!(pass(&harness, &sink).await.is_history_complete);
+    assert_eq!(txids(&records(&sink.drain())), [TOKEN_TXID]);
+}
+
 /// Each row costs a lookup, which can take seconds over Tor. The engine gives a pass 120 seconds.
 #[tokio::test(start_paused = true)]
 async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after_it() {
@@ -780,7 +811,7 @@ async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after
                 r#"{{"transaction_id":"{index:064x}","token_info":{{"address":"{USDT}"}},
                     "block_timestamp":{},"from":"{TRX_OWNER}","to":"{TOKEN_HISTORY}",
                     "type":"Transfer","value":"1000000"}}"#,
-                1_786_500_000_000 - index * 3_000
+                HEAD_MILLIS - (50 - index) * 3_000
             )
         })
         .collect();
