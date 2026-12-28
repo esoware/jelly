@@ -3,8 +3,10 @@ import { useEffect, useReducer, useRef } from "react"
 import type {
     AddressRecord,
     Amount,
+    AmountEntry,
     AssetId,
     FeeSelection,
+    FiatCurrency,
     PendingTxId,
     PreparedTx,
     SendAmount,
@@ -12,10 +14,17 @@ import type {
     TxPreview,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
-import { attempt, hasCode, ipc } from "@/ipc/client.ts"
-import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, chainMeta, isSameAsset } from "@/lib/chain.ts"
-import { describeFailure } from "@/lib/failure.ts"
+import { attemptAndWait, hasCode, ipc } from "@/ipc/client.ts"
+import { formatAmount, isZeroAmount, toBaseUnits } from "@/lib/amount.ts"
+import {
+    assetChain,
+    assetDecimals,
+    canAssetCarryData,
+    chainMeta,
+    isSameAsset,
+} from "@/lib/chain.ts"
+import { UNRESOLVED_MESSAGE, describeFailure } from "@/lib/failure.ts"
+import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
@@ -23,14 +32,66 @@ import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
 import { notify } from "@/ui/toast.tsx"
 
+export type AmountInput = { kind: "max" } | { kind: "typed"; entry: AmountEntry; text: string }
+
+export function emptyAmount(entry: AmountEntry): AmountInput {
+    return { kind: "typed", entry, text: "" }
+}
+
+export function displayableInput(
+    input: AmountInput,
+    entry: AmountEntry,
+    price: bigint | null,
+): AmountInput {
+    if (input.kind === "max" || input.entry === entry) {
+        return input
+    }
+    return entry === "fiat" && price !== null ? input : emptyAmount(entry)
+}
+
+export function parseAmountInput(
+    input: AmountInput,
+    asset: AssetId,
+    currency: FiatCurrency,
+    price: bigint | null,
+): Parsed<SendAmount> {
+    if (input.kind === "max") {
+        return { isOk: true, value: input }
+    }
+    const decimals = assetDecimals(asset)
+    const parsed: Parsed<Amount> =
+        input.entry === "fiat"
+            ? fiatToBaseUnits(input.text, currency, decimals, price)
+            : toBaseUnits(input.text, decimals)
+    return parsed.isOk ? { isOk: true, value: { kind: "exact", value: parsed.value } } : parsed
+}
+
+export function withEntry(
+    input: AmountInput,
+    parsed: Parsed<SendAmount>,
+    asset: AssetId,
+    entry: AmountEntry,
+): AmountInput {
+    if (input.kind === "max" || input.entry === entry) {
+        return input
+    }
+    if (!parsed.isOk || parsed.value.kind === "max") {
+        return emptyAmount(entry)
+    }
+    if (entry === "fiat") {
+        return input
+    }
+    const text = formatAmount(parsed.value.value, assetDecimals(asset), { shouldGroup: false })
+    return { kind: "typed", entry, text }
+}
+
 const HEX_BODY = /^[0-9a-fA-F]*$/u
 
 interface SendFormValues {
     sources: readonly AddressRecord[]
     asset: AssetId
     to: string
-    amount: Parsed<Amount>
-    shouldSendMax: boolean
+    amount: Parsed<SendAmount>
     shouldDeleteAccount: boolean
     destinationTag: string
     comment: string
@@ -68,23 +129,25 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         errors.to = "Enter a recipient address."
     }
 
-    const data = parseData(values.data)
+    const data = parseData(canAssetCarryData(values.asset) ? values.data : "")
     if (!data.isOk) {
         errors.data = data.error
     }
-    const isCall = chainFacts.canCarryData && (!data.isOk || data.value !== null)
+    const canBeZero = !data.isOk || data.value !== null
 
     let amount: SendAmount = { kind: "max" }
-    if (!values.shouldSendMax && !values.shouldDeleteAccount) {
+    if (!values.shouldDeleteAccount) {
         const parsed = values.amount
-        if (isCall) {
-            amount = { kind: "exact", value: "0" }
-        } else if (!parsed.isOk) {
+        if (!parsed.isOk) {
             errors.amount = parsed.error
-        } else if (isZeroAmount(parsed.value)) {
+        } else if (
+            parsed.value.kind === "exact" &&
+            isZeroAmount(parsed.value.value) &&
+            !canBeZero
+        ) {
             errors.amount = "Enter an amount above zero."
         } else {
-            amount = { kind: "exact", value: parsed.value }
+            amount = parsed.value
         }
     }
 
@@ -123,7 +186,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
             amount,
             fee,
             nonce: chainFacts.canPinNonce ? nonce.value : null,
-            data: chainFacts.canCarryData ? data.value : null,
+            data: data.value,
         },
     }
 }
@@ -283,8 +346,17 @@ interface SubmitVariables<TIntent> {
     password: string
 }
 
-function discardPending(pendingId: PendingTxId): void {
-    attempt("Pending transaction release", () => ipc.deletePendingTx(pendingId))
+function discardPending(pendingId: PendingTxId): Promise<void> {
+    return attemptAndWait("Pending transaction release", () => ipc.deletePendingTx(pendingId))
+}
+
+function queueDiscard(pendingId: PendingTxId): void {
+    const earlier = lastPreparation
+    async function run(): Promise<void> {
+        await earlier
+        await discardPending(pendingId)
+    }
+    lastPreparation = run()
 }
 
 export interface SendController<TIntent> {
@@ -318,16 +390,11 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         () => () => {
             generationRef.current += 1
             if (discardableRef.current !== null) {
-                discardPending(discardableRef.current.id)
+                queueDiscard(discardableRef.current.id)
             }
         },
         [],
     )
-
-    const prepare = useIpcMutation<PreparedTx, TIntent>({
-        mutationFn: options.prepare,
-        errorTitle: options.prepareErrorTitle,
-    })
 
     async function attemptSubmit(
         variables: SubmitVariables<TIntent>,
@@ -337,8 +404,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         try {
             return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
         } catch (error) {
-            if (hasCode(error, "unresolved")) {
-                dispatch({ type: "unresolved", message: describeFailure(error) })
+            if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
+                dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {
@@ -363,7 +430,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
 
     const submit = useIpcMutation<TxId | null, SubmitVariables<TIntent>>({
         mutationFn: (variables) => attemptSubmit(variables, variables.prepared, 0),
-        errorTitle: "Could not send the transaction",
+        errorTitle: (error) =>
+            hasCode(error, "wrong_password") ? null : "Could not send the transaction",
         invalidates: [txKeys.root, txKeys.quotes, moneyKeys.root],
         onDone: (txid) => {
             if (txid !== null) {
@@ -379,16 +447,21 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         earlier: Promise<void>,
     ): Promise<void> {
         await earlier
+        if (startedGeneration !== generationRef.current) {
+            return
+        }
         try {
-            const prepared = await prepare.mutateAsync(next)
+            const prepared = await options.prepare(next)
             if (startedGeneration !== generationRef.current) {
-                discardPending(prepared.id)
+                await discardPending(prepared.id)
                 return
             }
             dispatch({ type: "prepared", prepared })
         } catch (error) {
             if (startedGeneration === generationRef.current) {
-                dispatch({ type: "failed", message: describeFailure(error) })
+                const message = describeFailure(error)
+                dispatch({ type: "failed", message })
+                notify.failure(options.prepareErrorTitle, message)
             }
         }
     }
@@ -411,7 +484,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     function discardHeld(): void {
         const held = discardableOf(state)
         if (held !== null) {
-            discardPending(held.id)
+            queueDiscard(held.id)
         }
     }
 

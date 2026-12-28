@@ -1,10 +1,14 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { QRCodeSVG } from "qrcode.react"
 import { useState } from "react"
 
-import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
-import { assetLabel, chainName } from "@/lib/chain.ts"
-import { addressQueries } from "@/query/address.ts"
+import type { AssetId, ChainId, ScriptKind } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
+import { assetLabel, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
+import { useIpcMutation } from "@/query/mutation.ts"
+import { txPageQuery, txQueries } from "@/query/tx.ts"
+import { Button } from "@/ui/button.tsx"
 import { Card } from "@/ui/card.tsx"
 import {
     Dialog,
@@ -21,6 +25,19 @@ import { AddressOption } from "@/widgets/address.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 
+const QR_MARGIN_MODULES = 4
+
+function receiveHint(chain: ChainId): string {
+    const { hasTokens, name } = chainMeta(chain)
+    if (hasTokens) {
+        return `Send only on ${name}.`
+    }
+    const onlyCoin = `Send only ${assetSymbol(nativeAsset(chain))} on ${name}. Jelly does not show other assets.`
+    return chain === "xrp"
+        ? `${onlyCoin} Jelly does not require a destination tag. A new account needs enough XRP to cover the network reserve.`
+        : onlyCoin
+}
+
 interface ReceiveBodyProps {
     chain: ChainId
 }
@@ -29,8 +46,25 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
     const addresses = useQuery(addressQueries.list(chain))
     const [chosenId, setChosenId] = useState<number | null>(null)
 
+    const { canPoolSources, hasSubaddresses } = chainMeta(chain)
     const addressRows = addresses.data ?? []
     const selected = addressRows.find((row) => row.id === chosenId) ?? addressRows.at(0) ?? null
+    const payments = useQuery({
+        ...txQueries.page(txPageQuery({ chain, addressId: selected?.id ?? null })),
+        enabled: selected !== null && (canPoolSources || hasSubaddresses),
+    })
+    const isUsed = payments.data !== undefined && payments.data.rows.length > 0
+
+    const client = useQueryClient()
+    const add = useIpcMutation<number, ScriptKind | null>({
+        mutationFn: async (script) => {
+            const addedId = await ipc.addAddress(chain, script, null)
+            await client.invalidateQueries({ queryKey: addressKeys.root })
+            return addedId
+        },
+        errorTitle: "Could not add the address",
+        onDone: setChosenId,
+    })
 
     return (
         <ListStatus
@@ -45,25 +79,19 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
         >
             {selected === null ? null : (
                 <div className="flex items-start gap-4">
-                    <div className="shrink-0 rounded-lg bg-qr-ground p-2">
+                    <div className="shrink-0 overflow-hidden rounded-lg bg-qr-ground">
                         <QRCodeSVG
                             value={selected.address}
                             level="M"
+                            marginSize={QR_MARGIN_MODULES}
                             fgColor="var(--color-qr-ink)"
                             bgColor="var(--color-qr-ground)"
-                            className="size-37"
+                            className="size-41"
                         />
                     </div>
 
                     <div className="min-w-0 flex-1 space-y-3">
-                        <Field
-                            label="Receiving address"
-                            hint={
-                                chain === "xrp"
-                                    ? "Send only XRP on the XRP Ledger mainnet. Jelly does not require a destination tag. A new account needs enough XRP to cover the network reserve."
-                                    : `Send only on ${chainName(chain)}.`
-                            }
-                        >
+                        <Field label="Receiving address" hint={receiveHint(chain)}>
                             <Select
                                 value={String(selected.id)}
                                 onValueChange={(next) => {
@@ -87,6 +115,24 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
                             <Mono value={selected.address} className="min-w-0 flex-1 py-1" />
                             <CopyButton value={selected.address} size="icon-sm" />
                         </Card>
+
+                        {isUsed ? (
+                            <div className="flex items-center justify-between gap-2">
+                                <p className="text-caption text-fg-muted">
+                                    This address has been used. A new one keeps your payments apart.
+                                </p>
+                                <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    isLoading={add.isPending}
+                                    onClick={() => {
+                                        add.mutate(selected.scriptKind)
+                                    }}
+                                >
+                                    {hasSubaddresses ? "New subaddress" : "New address"}
+                                </Button>
+                            </div>
+                        ) : null}
                     </div>
                 </div>
             )}

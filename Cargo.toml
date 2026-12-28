@@ -156,7 +156,6 @@ tauri                         = "2.13.0"
 tauri-build                   = "2.8.0"
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-opener            = "2.7.3"
-tauri-plugin-prevent-default  = "6.0.1"
 tauri-plugin-single-instance  = "2.5.5"
 specta                        = { version = "=2.0.0-rc.25", features = ["derive"] }
 specta-typescript             = "=0.0.12"

@@ -139,9 +139,10 @@ export function SegmentedGroup({ variant, className, render, children }: Segment
 
 interface SegmentedTabProps<T extends string> {
     item: SegmentedItem<T>
+    isDisabled?: boolean | undefined
 }
 
-export function SegmentedTab<T extends string>({ item }: SegmentedTabProps<T>) {
+export function SegmentedTab<T extends string>({ item, isDisabled }: SegmentedTabProps<T>) {
     const active = use(ActiveContext)
     const pillRef = use(PillContext)
     const variant = use(VariantContext)
@@ -150,7 +151,8 @@ export function SegmentedTab<T extends string>({ item }: SegmentedTabProps<T>) {
     return (
         <Tabs.Tab
             value={item.value}
-            className={`relative flex shrink-0 transition-colors select-none ${ITEM_CLASSES[variant]} ${item.icon === undefined ? "" : "pl-2"}`}
+            disabled={isDisabled}
+            className={`relative flex shrink-0 transition-colors select-none data-disabled:pointer-events-none data-disabled:opacity-40 ${ITEM_CLASSES[variant]} ${item.icon === undefined ? "" : "pl-2"}`}
         >
             {hasPill ? (
                 <span
@@ -178,6 +180,7 @@ interface SegmentedProps<T extends string> {
     items: readonly SegmentedItem<T>[]
     variant?: SegmentedVariant | undefined
     orientation?: "horizontal" | "vertical" | undefined
+    isDisabled?: boolean | undefined
     className?: string | undefined
 }
 
@@ -187,13 +190,14 @@ export function Segmented<T extends string>({
     items,
     variant = "bar",
     orientation,
+    isDisabled,
     className,
 }: SegmentedProps<T>) {
     return (
         <SegmentedTabs value={value} orientation={orientation} onValueChange={onValueChange}>
             <SegmentedGroup variant={variant} className={className} render={<Tabs.List />}>
                 {items.map((item) => (
-                    <SegmentedTab key={item.value} item={item} />
+                    <SegmentedTab key={item.value} item={item} isDisabled={isDisabled} />
                 ))}
             </SegmentedGroup>
         </SegmentedTabs>

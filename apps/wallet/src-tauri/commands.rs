@@ -112,10 +112,10 @@ jelly_commands! {
     app: [
         get_app_version,
         get_data_dir,
+        open_download_page,
         get_startup_status,
         repair_proxy,
         get_system_route,
-        open_download_page,
         get_window_backdrop,
         get_window_controls,
         list_chain_metadata,

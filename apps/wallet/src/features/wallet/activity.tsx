@@ -1,6 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import type { ReactNode } from "react"
 
 import {
     ConfirmationMark,
@@ -16,6 +17,7 @@ import type {
     TxEntry,
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
+import { formatAmount } from "@/lib/amount.ts"
 import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
@@ -63,7 +65,7 @@ interface TxStream {
     loadMore: () => void
 }
 
-function useTxStream(chain: ChainId, filter: TxFilter): TxStream {
+function useTxStream(chain: ChainId | null, filter: TxFilter): TxStream {
     const query = useInfiniteQuery({
         ...txQueries.stream(txPageQuery({ chain, ...filter })),
         placeholderData: keepPreviousData,
@@ -361,16 +363,11 @@ function subscribeToClock(onTick: () => void): () => void {
 interface TxDayListProps {
     rows: readonly TxEntry[]
     scrollElement: HTMLElement | null
-    shouldShowChain?: boolean | undefined
+    shouldShowChain: boolean
     onOpen: (row: TxEntry) => void
 }
 
-export function TxDayList({
-    rows,
-    scrollElement,
-    shouldShowChain = false,
-    onOpen,
-}: TxDayListProps) {
+function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListProps) {
     const todayMs = useSyncExternalStore(subscribeToClock, () => startOfDayMs(new Date()))
     const entries = useMemo(() => txListEntries(rows, new Date(todayMs)), [rows, todayMs])
     // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries is memoized by hand.
@@ -424,19 +421,21 @@ export function TxDayList({
 
 const SKELETON_ROWS = 4
 
-interface ActivityPanelProps {
-    chain: ChainId
-    onReceive: () => void
+function blocksLeftText(count: number | null): string {
+    if (count === null || count === 0) {
+        return ""
+    }
+    const blocks = count === 1 ? "block" : "blocks"
+    return ` ${formatAmount(BigInt(count), 0)} ${blocks} left to scan.`
 }
 
-export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
-    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
-    const addresses = useQuery(addressQueries.list(chain))
-    const isChosenAddressGone =
-        chosenFilter.addressId !== null &&
-        addresses.data !== undefined &&
-        !addresses.data.some((row) => row.id === chosenFilter.addressId)
-    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
+interface ActivityListProps {
+    chain: ChainId | null
+    filter?: TxFilter | undefined
+    emptyAction?: ReactNode | undefined
+}
+
+export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
     const feed = useTxStream(chain, filter)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
@@ -460,19 +459,78 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     }, [canLoadMore, loadMore])
 
     const isFiltered = isTxFiltered(filter)
-    const loadingChains = useQuery(chainQueries.loading())
-    const isLoading = loadingChains.data?.includes(chain) ?? false
+    const loadingChains = useQuery(chainQueries.loading()).data ?? {}
+    const isLoading =
+        chain === null ? Object.keys(loadingChains).length > 0 : loadingChains[chain] !== undefined
+    const scanText = blocksLeftText(chain === null ? null : (loadingChains[chain] ?? null))
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
         emptyTitle = "Nothing matches these filters"
         emptyDescription = isLoading
-            ? "Some activity is still loading."
+            ? `Some activity is still loading.${scanText}`
             : "Remove a filter to see everything."
     } else if (isLoading) {
         emptyTitle = "Loading activity"
-        emptyDescription = "Transactions will show up here as they load."
+        emptyDescription = `Transactions will show up here as they load.${scanText}`
     }
+
+    return (
+        <>
+            <PanelBody ref={setScrollArea}>
+                <ListStatus
+                    state={feed.state}
+                    isEmpty={feed.rows.length === 0}
+                    errorTitle="Could not load the activity"
+                    emptyTitle={emptyTitle}
+                    emptyDescription={emptyDescription}
+                    emptyAction={isFiltered ? undefined : emptyAction}
+                    skeletonRowCount={SKELETON_ROWS}
+                >
+                    <TxDayList
+                        rows={feed.rows}
+                        scrollElement={scrollArea}
+                        shouldShowChain={chain === null}
+                        onOpen={(row) => {
+                            detail.show(row)
+                        }}
+                    />
+                    <div
+                        ref={sentinelRef}
+                        className="flex h-10 items-center justify-center text-caption text-fg-faint"
+                    >
+                        {feed.isLoadingMore ? <Spinner /> : null}
+                        {isLoading && !canLoadMore
+                            ? `Some activity is still loading.${scanText}`
+                            : null}
+                    </div>
+                </ListStatus>
+            </PanelBody>
+
+            <TxDetailDialog
+                key={detail.key}
+                {...detail.props}
+                row={detail.payload}
+                addressId={filter.addressId}
+                shouldNameNative={chain === null}
+            />
+        </>
+    )
+}
+
+interface ActivityPanelProps {
+    chain: ChainId
+    onReceive: () => void
+}
+
+export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
+    const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
+    const addresses = useQuery(addressQueries.list(chain))
+    const isChosenAddressGone =
+        chosenFilter.addressId !== null &&
+        addresses.data !== undefined &&
+        !addresses.data.some((row) => row.id === chosenFilter.addressId)
+    const filter = isChosenAddressGone ? { ...chosenFilter, addressId: null } : chosenFilter
 
     return (
         <Panel className="min-w-0 flex-1">
@@ -487,42 +545,16 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     />
                 }
             />
-
-            <PanelBody ref={setScrollArea}>
-                <ListStatus
-                    state={feed.state}
-                    isEmpty={feed.rows.length === 0}
-                    errorTitle="Could not load the activity"
-                    emptyTitle={emptyTitle}
-                    emptyDescription={emptyDescription}
-                    emptyAction={
-                        isFiltered ? undefined : (
-                            <Button size="sm" variant="secondary" onClick={onReceive}>
-                                <Icon name="receive" />
-                                Receive
-                            </Button>
-                        )
-                    }
-                    skeletonRowCount={SKELETON_ROWS}
-                >
-                    <TxDayList
-                        rows={feed.rows}
-                        scrollElement={scrollArea}
-                        onOpen={(row) => {
-                            detail.show(row)
-                        }}
-                    />
-                    <div
-                        ref={sentinelRef}
-                        className="flex h-10 items-center justify-center text-caption text-fg-faint"
-                    >
-                        {feed.isLoadingMore ? <Spinner /> : null}
-                        {isLoading && !canLoadMore ? "Some activity is still loading." : null}
-                    </div>
-                </ListStatus>
-            </PanelBody>
-
-            <TxDetailDialog key={detail.key} {...detail.props} row={detail.payload} />
+            <ActivityList
+                chain={chain}
+                filter={filter}
+                emptyAction={
+                    <Button size="sm" variant="secondary" onClick={onReceive}>
+                        <Icon name="receive" />
+                        Receive
+                    </Button>
+                }
+            />
         </Panel>
     )
 }

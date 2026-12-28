@@ -30,10 +30,7 @@ fn disable_core_dumps() {
     let _ = setrlimit(Resource::Core, limit);
 }
 
-/// The Windows webview reads `WEBVIEW2_*` variables at startup, so another program could set
-/// them to open a remote debugging port or load another runtime.
-///
-/// Removing them in this process would take `unsafe`, so a clean copy runs instead.
+/// Removing the variables in this process would take `unsafe`, so a clean copy runs instead.
 #[cfg(windows)]
 fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
     use std::env;
@@ -42,7 +39,7 @@ fn relaunch_without_webview2_overrides() -> std::io::Result<Option<ExitCode>> {
 
     let overrides: Vec<OsString> = env::vars_os()
         .map(|(name, _)| name)
-        .filter(|name| name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_"))
+        .filter(|name| jelly_lib::is_webview2_override(name))
         .collect();
     if overrides.is_empty() {
         return Ok(None);

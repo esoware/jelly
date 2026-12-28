@@ -1,5 +1,5 @@
 use jelly_core::ChainId;
-use jelly_engine::StaleChain;
+use jelly_engine::{LoadingChains, StaleChain};
 use tauri::State;
 
 use crate::command::with_engine;
@@ -25,16 +25,14 @@ pub(crate) async fn list_enabled_chains(
     with_engine(&state, async move |engine| engine.list_enabled_chains().await).await
 }
 
-/// The chains whose history isn't all read yet.
+/// The chains whose history isn't all read yet, with the blocks a scan has left where they are
+/// known.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_loading_chains(
     state: State<'_, AppState>,
-) -> Result<Vec<ChainId>, IpcError> {
-    with_engine(&state, async move |engine| {
-        Ok(engine.loading_chains().borrow().keys().copied().collect())
-    })
-    .await
+) -> Result<LoadingChains, IpcError> {
+    with_engine(&state, async move |engine| Ok(engine.loading_chains().borrow().clone())).await
 }
 
 /// The chains that keep failing to sync, or whose results the database refuses.

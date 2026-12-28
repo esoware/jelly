@@ -113,7 +113,9 @@ async function loadStartupStatus(client: QueryClient): Promise<void> {
 
 async function followLockState(router: RegisteredRouter, state: LockState): Promise<void> {
     const routeIds = new Set(router.state.matches.map((match) => match.routeId))
-    if (state.kind === "locked" && routeIds.has("/_unlocked")) {
+    const hasLockedOnSetup =
+        state.kind === "locked" && state.reason !== "requested" && routeIds.has("/setup")
+    if ((state.kind === "locked" && routeIds.has("/_unlocked")) || hasLockedOnSetup) {
         await router.navigate({ to: "/unlock", replace: true })
     } else if (state.kind === "unlocked" && routeIds.has("/unlock")) {
         await router.navigate({ to: "/wallet", replace: true })
@@ -146,11 +148,20 @@ function applyLockState(client: QueryClient, router: RegisteredRouter, state: Lo
     if (state.kind === "locked") {
         if (state.reason === "idle") {
             notify.warning("The wallet locked automatically", "Unlock the wallet to continue.")
+        } else if (state.reason === "failed") {
+            notify.failure(
+                "The wallet locked automatically",
+                "Jelly can no longer save what it syncs. Restart Jelly.",
+            )
         }
         void retireSession(client, router, state)
         return
     }
 
+    const { walletId } = state
+    client.setQueryData(settingQueries.all().queryKey, (settings) =>
+        settings === undefined ? settings : { ...settings, lastWalletId: walletId },
+    )
     void client.invalidateQueries({ queryKey: walletKeys.root, refetchType: "none" })
     startUnlockedSession(client)
     void followLockState(router, state)
@@ -196,6 +207,7 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     subscribe(events.txDetected, (detected) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(addressQueries.list(detected.txid.chain).queryKey)
         void announceIncoming(client, detected)
     })
 

@@ -65,6 +65,16 @@ export function fiatToBaseUnits(
     return { isOk: true, value: value.toString() }
 }
 
+function roundFiat(value: bigint, fractionDigits: number): bigint {
+    const smallest = pow10(PRICE_DECIMALS - fractionDigits)
+    return ((value + smallest / 2n) / smallest) * smallest
+}
+
+export function fiatInputText(value: bigint, currency: FiatCurrency): string {
+    const { fractionDigits } = CURRENCIES[currency]
+    return formatAmount(roundFiat(value, fractionDigits), PRICE_DECIMALS, { shouldGroup: false })
+}
+
 interface FormatFiatOptions {
     isSigned?: boolean
     isPrice?: boolean
@@ -104,7 +114,8 @@ export function formatFiat(
     if (magnitude > 0n && magnitude < smallest) {
         return `${sign}<${prefix}${formatAmount(smallest, PRICE_DECIMALS, formatOptions)}`
     }
-    return `${sign}${prefix}${formatAmount(magnitude, PRICE_DECIMALS, formatOptions)}`
+    const shown = options.isPrice === true ? magnitude : roundFiat(magnitude, fractionDigits)
+    return `${sign}${prefix}${formatAmount(shown, PRICE_DECIMALS, formatOptions)}`
 }
 
 const FRESH_SECONDS = 15 * 60
