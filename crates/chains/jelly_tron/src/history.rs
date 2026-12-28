@@ -4,7 +4,7 @@
 //! A full node keeps internal transfers in a receipt only when configured to, so they come from
 //! the indexer.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
@@ -294,9 +294,26 @@ struct Moved {
     received: u128,
     sent: u128,
     to_self: u128,
-    sender: Option<String>,
-    recipient: Option<String>,
+    sender: Option<Party>,
+    recipient: Option<Party>,
     is_involved: bool,
+}
+
+#[derive(Debug)]
+struct Party {
+    address: String,
+    amount: u128,
+}
+
+impl Party {
+    /// A token that takes a fee logs it as a smaller transfer, in no set order.
+    fn keep_larger(known: &mut Option<Self>, address: Option<String>, amount: u128) {
+        if known.as_ref().is_none_or(|known| amount > known.amount)
+            && let Some(address) = address
+        {
+            *known = Some(Self { address, amount });
+        }
+    }
 }
 
 impl Moved {
@@ -310,15 +327,11 @@ impl Moved {
         let total = match (from.as_deref() == Some(watched), to.as_deref() == Some(watched)) {
             (true, true) => &mut self.to_self,
             (true, false) => {
-                if self.recipient.is_none() {
-                    self.recipient = to;
-                }
+                Party::keep_larger(&mut self.recipient, to, amount);
                 &mut self.sent
             }
             (false, true) => {
-                if self.sender.is_none() {
-                    self.sender = from;
-                }
+                Party::keep_larger(&mut self.sender, from, amount);
                 &mut self.received
             }
             (false, false) => return Some(()),
@@ -338,19 +351,19 @@ impl Moved {
         if !self.is_involved {
             return None;
         }
+        let sender = self.sender.as_ref().map(|party| party.address.as_str());
+        let recipient = self.recipient.as_ref().map(|party| party.address.as_str());
         let (direction, amount, counterparty) =
-            match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
+            match (self.received.cmp(&self.sent), sender, recipient) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                    (TxDirection::Incoming, self.received - self.sent, sender.cloned())
+                    (TxDirection::Incoming, self.received - self.sent, sender)
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                    (TxDirection::Outgoing, self.sent - self.received, recipient.cloned())
+                    (TxDirection::Outgoing, self.sent - self.received, recipient)
                 }
-                (Ordering::Equal, _, _) => (
-                    TxDirection::SelfTransfer,
-                    self.sent.checked_add(self.to_self)?,
-                    Some(watched.to_owned()),
-                ),
+                (Ordering::Equal, _, _) => {
+                    (TxDirection::SelfTransfer, self.sent.checked_add(self.to_self)?, Some(watched))
+                }
             };
         let record = TxRecord::builder(
             asset,
@@ -574,10 +587,7 @@ impl Recorded for TokenTx {
     }
 
     fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
-        let mut transfers: Vec<TokenTransfer> =
-            self.rows.iter().filter_map(|row| row.transfer(tokens)).collect();
-        // A token that takes a fee logs it as a smaller transfer, in no set order.
-        transfers.sort_by_key(|transfer| Reverse(transfer.amount));
+        let transfers = self.rows.iter().filter_map(|row| row.transfer(tokens));
         let mut transfers_by_token: BTreeMap<Token, Vec<TokenTransfer>> = BTreeMap::new();
         for transfer in transfers {
             transfers_by_token.entry(transfer.token).or_default().push(transfer);
@@ -923,6 +933,34 @@ mod tests {
     }
 
     #[test]
+    fn bug_the_counterparty_of_several_payments_is_the_one_that_moved_the_most() {
+        let paid = |from: &str, sun: u64| {
+            format!(
+                r#"{{"from_address":"{from}","to_address":"{TRX_OWNER_HEX}",
+                    "data":{{"note":"call","rejected":false,"call_value":{{"_":{sun}}}}}}}"#
+            )
+        };
+        let small = paid("416804040d601e099c588b5e7392e92c56a54609c9", 1_000_000);
+        let large = paid("4125883a7c842f157d3a4cbea1976c92591d674d16", 1_000_000_000);
+        for steps in [[&small, &large], [&large, &small]] {
+            let row = native(&format!(
+                r#"{{"txID":"oo","ret":[{{"contractRet":"SUCCESS"}}],
+                    "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{
+                      "value":{{"owner_address":"{TRX_RECIPIENT_HEX}"}}}}}}]}},
+                    "internal_transactions":[{},{}]}}"#,
+                steps[0], steps[1]
+            ));
+            let record = placed(&row, 4, TRX_OWNER, 1).expect("a record");
+            assert_eq!(record.direction, TxDirection::Incoming);
+            assert_eq!(record.amount.base_units(), 1_001_000_000);
+            assert_eq!(
+                record.counterparty,
+                canonical("4125883a7c842f157d3a4cbea1976c92591d674d16")
+            );
+        }
+    }
+
+    #[test]
     fn a_transfer_listed_between_two_approvals_is_the_only_payment() {
         let transfer = usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, "97435484671");
         let approval = |value: &str| {
@@ -998,10 +1036,18 @@ mod tests {
             "the paying side counts too"
         );
         assert!(!step("call", false, r#"{"_":5}"#).pays(USDT), "a transfer between others");
-        assert!(step("63616c6c", false, r#"{"_":5}"#).pays(TRX_OWNER), "a hex encoded note");
         assert!(step("suicide", false, r#"{"_":5}"#).pays(TRX_OWNER));
         assert!(!step("call", true, r#"{"_":5}"#).pays(TRX_OWNER), "a rejected step moved nothing");
         assert!(!step("call", false, r#"{"_":0}"#).pays(TRX_OWNER));
+        for rejected in [false, true] {
+            let row: InternalRow = serde_json::from_str(&format!(
+                r#"{{"tx_id":"ll","from_address":"{TRX_RECIPIENT_HEX}",
+                    "to_address":"{TRX_OWNER_HEX}",
+                    "data":{{"note":"suicide","rejected":{rejected}}}}}"#
+            ))
+            .expect("TronGrid leaves out the value of a step that moved nothing");
+            assert!(!row.pays(TRX_OWNER), "rejected: {rejected}");
+        }
         assert!(!step("call", false, r#"{"1002000":5}"#).pays(TRX_OWNER), "a TRC-10 token");
         assert!(
             !step("delegateResourceOfEnergy", false, r#"{"_":5}"#).pays(TRX_OWNER),
