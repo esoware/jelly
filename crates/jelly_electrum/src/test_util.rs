@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::mem::take;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::constants::genesis_block;
 use bitcoin::hashes::{Hash as _, sha256d};
-use bitcoin::{BlockHash, CompactTarget, Network, Script, TxMerkleNode, Txid, block};
+use bitcoin::{BlockHash, CompactTarget, Network, Script, Transaction, TxMerkleNode, Txid, block};
 use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, Sockets};
 use parking_lot::Mutex;
@@ -239,6 +240,14 @@ pub struct Call {
     pub params: String,
 }
 
+struct Mempool(Box<dyn Fn(&Transaction) + Send + Sync>);
+
+impl fmt::Debug for Mempool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mempool")
+    }
+}
+
 #[derive(Debug)]
 struct State {
     pipe_capacity_bytes: AtomicUsize,
@@ -246,6 +255,7 @@ struct State {
     queued_answers: Mutex<HashMap<Method, VecDeque<Answer>>>,
     standing_answers: Mutex<HashMap<Method, Answer>>,
     pending_notifications: Mutex<Vec<String>>,
+    mempool: Mutex<Option<Mempool>>,
     calls: Mutex<Vec<Call>>,
     sockets_opened: AtomicU64,
     /// The tasks hold the state weakly, so dropping the last handle aborts them.
@@ -277,6 +287,7 @@ impl FakeElectrum {
                 queued_answers: Mutex::new(HashMap::new()),
                 standing_answers: Mutex::new(standing_answers),
                 pending_notifications: Mutex::new(Vec::new()),
+                mempool: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 sockets_opened: AtomicU64::new(0),
                 servers: Mutex::new(JoinSet::new()),
@@ -298,6 +309,11 @@ impl FakeElectrum {
 
     pub fn always(&self, method: Method, answer: Answer) {
         self.state.standing_answers.lock().insert(method, answer);
+    }
+
+    /// Accepts every transaction from now on.
+    pub fn on_broadcast(&self, accept: impl Fn(&Transaction) + Send + Sync + 'static) {
+        *self.state.mempool.lock() = Some(Mempool(Box::new(accept)));
     }
 
     /// Queues the header rather than using `always`, since a sync pass asks for other
@@ -405,6 +421,15 @@ impl FakeElectrum {
             let parsed = Method::parse(name).expect("the client sends only methods it knows");
             self.record(parsed, &params.to_string());
             method = method.or(Some(parsed));
+        }
+
+        if method == Some(Method::Broadcast)
+            && let Some(Mempool(accept)) = &*self.state.mempool.lock()
+        {
+            let raw_hex = keys[0][1].as_deref().expect("a broadcast has a transaction");
+            let tx: Transaction = deserialize_hex(raw_hex).expect("it is a transaction");
+            accept(&tx);
+            return Reply::Now(success(ids[0], &format!("\"{}\"", tx.compute_txid())));
         }
 
         let answer = self.next_answer(method.expect("a line carries at least one request"));

@@ -5,7 +5,6 @@ mod addresses;
 mod autolock;
 mod chains;
 mod contacts;
-mod crash;
 mod cursors;
 mod endpoints;
 mod events;

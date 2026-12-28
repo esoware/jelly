@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::iter::once;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
@@ -336,10 +337,12 @@ impl FakeChain {
         self.server.always(Method::GetHistory, Answer::Result(history_json(entries)));
     }
 
+    /// Any other script has none.
     pub fn histories(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
         let answers = by_script
             .iter()
             .map(|(script, entries)| (script_hash(script), history_json(entries)))
+            .chain(once((ANYTHING_ELSE.to_owned(), history_json(&[]))))
             .collect();
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
     }
@@ -358,6 +361,7 @@ impl FakeChain {
         let answers = by_script
             .iter()
             .map(|(script, entries)| (script_hash(script), status_of(entries)))
+            .chain(once((ANYTHING_ELSE.to_owned(), status_of(&[]))))
             .collect();
         self.server.always(Method::ScripthashSubscribe, Answer::Keyed(answers));
     }
@@ -370,6 +374,7 @@ impl FakeChain {
         let answers = by_script
             .iter()
             .map(|(script, entries)| (script_hash(script), unspent_json(entries)))
+            .chain(once((ANYTHING_ELSE.to_owned(), unspent_json(&[]))))
             .collect();
         self.server.always(Method::ListUnspent, Answer::Keyed(answers));
     }
