@@ -569,7 +569,7 @@ async fn a_cancel_of_an_unknown_transaction_is_not_found() {
 }
 
 #[tokio::test]
-async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_paid() {
+async fn a_send_another_transaction_replaced_is_listed_with_its_amount_and_no_fee() {
     let (harness, from) = ready().await;
     let sent = send(&harness, request(from)).await;
 
@@ -598,7 +598,7 @@ async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_
         let rows = harness.engine.list_txs(query).await.unwrap().rows;
         let row = rows.first().expect("the send is listed");
         assert_eq!(row.outcome, TxOutcome::Replaced);
-        assert_eq!(row.amount, Amount::ZERO);
+        assert_eq!(row.amount, Amount::from_base_units(10_000));
         assert_eq!(row.fee, Some(Amount::ZERO), "the fee the send was previewed at was never paid");
     }
 }

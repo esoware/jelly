@@ -241,7 +241,46 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
     write(&harness.store, vec![reverted]).await.unwrap();
     let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");
-    assert_eq!((row.outcome, row.amount), (TxOutcome::Failed, Amount::ZERO));
+    assert_eq!((row.outcome, row.amount.base_units()), (TxOutcome::Failed, 103));
+}
+
+#[tokio::test]
+async fn bug_a_payment_that_did_not_happen_keeps_the_amount_it_was_for() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "undone").await;
+    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let sent = |txid: &str, units: u128, outcome| {
+        let txid = TxId::new(ChainId::Bitcoin, txid);
+        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(units));
+        TxRecord::builder(asset, address.id, txid, TxDirection::Outgoing, amount).outcome(outcome)
+    };
+    let row = async |txid: &str| {
+        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
+        store.list_txs(filter).await.unwrap().rows.remove(0)
+    };
+    for (txid, outcome) in [("bumped", TxOutcome::Replaced), ("reverted", TxOutcome::Failed)] {
+        write(store, vec![sent(txid, 50_000, TxOutcome::Unknown).build()]).await.unwrap();
+        let undone = sent(txid, 0, outcome).fee(Amount::ZERO);
+        let undone = if outcome == TxOutcome::Failed {
+            undone.confirmed_at(100, Some(1_700_000_000), 100)
+        } else {
+            undone
+        };
+        write(store, vec![undone.build()]).await.unwrap();
+        let stored = row(txid).await;
+        assert_eq!((stored.outcome, stored.amount.base_units()), (outcome, 50_000), "{txid}");
+        assert_eq!(stored.fee, Some(Amount::ZERO), "{txid}");
+    }
+    let reorganized = TxId::new(ChainId::Bitcoin, "reverted");
+    store.transact(move |writer| writer.clear_tx_inclusion(wallet.id, &reorganized)).await.unwrap();
+    let stored = row("reverted").await;
+    assert_eq!((stored.outcome, stored.amount.base_units()), (TxOutcome::Unknown, 50_000));
+
+    let guess = sent("guess", 7, TxOutcome::Unknown).detection(TxDetection::BalanceDelta);
+    write(store, vec![guess.build()]).await.unwrap();
+    write(store, vec![sent("guess", 0, TxOutcome::Failed).build()]).await.unwrap();
+    assert_eq!(row("guess").await.amount, Amount::ZERO, "a change of the balance names no payment");
 }
 
 #[tokio::test]

@@ -63,6 +63,10 @@ impl Facts {
         } else {
             (seen.direction, seen.amount, seen.counterparty.or(stored.counterparty))
         };
+        // Such a record says that nothing moved. The row says how much was meant to.
+        let has_not_run = matches!(seen.outcome, TxOutcome::Failed | TxOutcome::Replaced);
+        let amount =
+            if has_not_run && is_stored_full && amount.is_zero() { stored.amount } else { amount };
         // On other chains, a record without a height is one whose block isn't known yet. It can't
         // undo a mined position.
         let is_in_mempool = record.source == TxSource::Whole
