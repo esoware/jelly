@@ -75,3 +75,17 @@ pub(crate) async fn set_restore_height(
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.set_restore_height(chain, height).await).await
 }
+
+/// Stores a height some months before the date, since a block's time is only estimated.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn set_restore_date(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    first_used_unix_secs: i64,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.set_restore_date(chain, first_used_unix_secs).await
+    })
+    .await
+}

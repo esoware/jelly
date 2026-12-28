@@ -5,9 +5,11 @@ import type {
     RejectionKind,
     RetryPolicy,
     SkipReason,
+    StaleChain,
 } from "@/ipc/bindings.gen.ts"
 import { IpcError } from "@/ipc/client.ts"
 import { chainName, formatAssetAmount } from "@/lib/chain.ts"
+import { formatTimestamp } from "@/lib/format.ts"
 
 const MAX_LISTED_ATTEMPTS = 3
 
@@ -41,11 +43,12 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     address_mismatch: "The key does not match the saved address.",
     storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
-    vault_missing: "This wallet's key file is missing. Restore the wallet from its seed phrase.",
-    vault_unreadable: "This wallet's key file is damaged. Restore the wallet from its seed phrase.",
-    vault_too_new: "A newer version of Jelly saved this wallet. Update Jelly to open it.",
+    vault_missing: "The file with this wallet's keys is missing.",
+    vault_unreadable: "The file with this wallet's keys is damaged.",
+    vault_too_new:
+        "A newer version of Jelly saved this wallet, and this version cannot read it. Its keys are unchanged. Update Jelly to open it.",
     master_key_missing:
-        "The system keychain no longer has this wallet's key, so no password opens it. Restore the wallet from its seed phrase.",
+        "The system keychain has no entry for this wallet, so no password opens it on this computer.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,
@@ -57,6 +60,8 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
 const ATTEMPT_FAILURES: Record<FailureKind, string> = {
     connect: "could not be reached",
     tls: "could not establish a secure connection",
+    key_changed: "has a new key",
+    certificate_dates: "has a certificate that is not valid today",
     timeout: "timed out",
     transport: "dropped the connection",
     protocol: "returned an unreadable response",
@@ -81,6 +86,7 @@ const REJECTION_MESSAGES: Record<RejectionKind, string> = {
     replacement_underpriced: "Increase the fee further to replace the earlier transaction.",
     gas_too_low: "The gas limit is too low for this transaction.",
     stale_reference: "The transaction refers to an expired block.",
+    not_yet_final: "The server has not seen the newest block yet.",
     reverted: "The contract rejected this transaction.",
     unclassified: "The network refused the transaction.",
 }
@@ -147,4 +153,16 @@ export function describeFailure(error: unknown): string {
         return error.message
     }
     return CODE_MESSAGES[error.code]
+}
+
+export function describeStaleChain({ chain, code, lastSyncedUnixSecs }: StaleChain): string {
+    const reason =
+        code === "protocol_too_new"
+            ? `${chainName(chain)} has moved to a version this Jelly does not know. Update Jelly to keep it in sync.`
+            : CODE_MESSAGES[code]
+    const lastSync =
+        lastSyncedUnixSecs === null
+            ? "It has not synced since you unlocked the wallet."
+            : `It last synced on ${formatTimestamp(lastSyncedUnixSecs)}.`
+    return `${reason} ${lastSync}`
 }

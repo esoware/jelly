@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
 import type {
+    ChainId,
     CreatedWallet,
     PassphraseInput,
     PassphrasePolicy,
@@ -10,8 +11,9 @@ import type {
     WalletColor,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
+import { chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { phraseWords } from "@/lib/format.ts"
+import { parsePastDate, phraseWords } from "@/lib/format.ts"
 import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
@@ -27,11 +29,15 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
+import { notify } from "@/ui/toast.tsx"
+import { ConnectionDialog } from "@/widgets/connection.tsx"
 import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
+const ELECTRUM_PHRASE_LENGTH = 13
+
+const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, ELECTRUM_PHRASE_LENGTH, 15, 18, 21, 24])
 
 type SetupFlow = "create" | "restore"
 
@@ -69,10 +75,20 @@ interface WalletFormState {
     confirmPassphrase: string
     words: PhraseLength
     phrase: string
+    firstMoneroDate: string
 }
 
 type WalletFormErrors = Partial<
-    Record<"name" | "password" | "confirm" | "passphrase" | "confirmPassphrase" | "phrase", string>
+    Record<
+        | "name"
+        | "password"
+        | "confirm"
+        | "passphrase"
+        | "confirmPassphrase"
+        | "phrase"
+        | "firstMoneroDate",
+        string
+    >
 >
 
 const EMPTY_WALLET_FORM: WalletFormState = {
@@ -85,6 +101,7 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirmPassphrase: "",
     words: "twelve",
     phrase: "",
+    firstMoneroDate: "",
 }
 
 const NO_ERRORS: WalletFormErrors = {}
@@ -121,6 +138,10 @@ function validateWalletForm(form: WalletFormState, flow: SetupFlow): WalletFormE
             errors.phrase = "Paste your seed phrase."
         } else if (!PHRASE_LENGTHS.has(count)) {
             errors.phrase = "Enter 12, 15, 18, 21 or 24 words."
+        }
+        const firstMoneroDate = parsePastDate(form.firstMoneroDate)
+        if (!firstMoneroDate.isOk) {
+            errors.firstMoneroDate = firstMoneroDate.error
         }
     }
 
@@ -221,13 +242,30 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             ) : null}
 
             {flow === "restore" ? (
-                <PhraseField
-                    phrase={form.phrase}
-                    error={errors.phrase}
-                    onPhraseChange={(phrase) => {
-                        onChange({ phrase })
-                    }}
-                />
+                <>
+                    <PhraseField
+                        phrase={form.phrase}
+                        error={errors.phrase}
+                        onPhraseChange={(phrase) => {
+                            onChange({ phrase })
+                        }}
+                    />
+                    <Field
+                        label="First Monero payment, if you know the date"
+                        error={errors.firstMoneroDate}
+                        hint="Jelly then scans Monero from about that day, which takes far less time. Leave blank if you are not sure, since a date that is too late hides older payments."
+                    >
+                        <Input
+                            isMono
+                            autoComplete="off"
+                            placeholder="2023-05-31"
+                            value={form.firstMoneroDate}
+                            onChange={(e) => {
+                                onChange({ firstMoneroDate: e.target.value })
+                            }}
+                        />
+                    </Field>
+                </>
             ) : null}
 
             <div className="grid grid-cols-2 items-start gap-3">
@@ -393,11 +431,46 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     )
 }
 
-interface SetupFormProps {
-    onCreated: (created: CreatedWallet) => void
+interface SecondReadingProps {
+    chain: ChainId
+    onDone: () => void
 }
 
-function SetupForm({ onCreated }: SetupFormProps) {
+function SecondReading({ chain, onDone }: SecondReadingProps) {
+    const name = chainName(chain)
+    return (
+        <div className="flex h-full items-center justify-center px-6">
+            <div className="w-full max-w-md space-y-3">
+                <Callout tone="warn" heading={`This phrase also opens a ${name} wallet`}>
+                    {`Jelly restored the wallet. The same words are a valid phrase of ${name}'s own wallets too, which gives another address. If they come from such a wallet, open ${name}, choose Import key under Addresses, and enter them there.`}
+                </Callout>
+                <div className="flex justify-end">
+                    <Button onClick={onDone}>Continue</Button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+const MONERO: ChainId = "monero"
+
+async function saveRestoreDate(firstUsedUnixSecs: number): Promise<void> {
+    try {
+        await ipc.setRestoreDate(MONERO, firstUsedUnixSecs)
+    } catch (error) {
+        notify.failure(
+            "Could not use the Monero date",
+            `${describeFailure(error)} The wallet is restored. Set the date under Chains in Settings.`,
+        )
+    }
+}
+
+interface SetupFormProps {
+    onCreated: (created: CreatedWallet) => void
+    onSecondReading: (chain: ChainId) => void
+}
+
+function SetupForm({ onCreated, onSecondReading }: SetupFormProps) {
     const navigate = useNavigate()
     const wallets = useQuery(walletQueries.all())
     const { isUnlocked } = useActiveWallet()
@@ -405,16 +478,27 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
+    const [isConnectionOpen, setIsConnectionOpen] = useState(false)
 
-    const submit = useIpcMutation<null, SetupFlow>({
+    const submit = useIpcMutation<ChainId | null, SetupFlow>({
         mutationFn: async (submittedFlow) => {
             const { color, password, words } = form
             const name = form.name.trim()
             const passphrase = toPassphraseInput(form)
             if (submittedFlow === "restore") {
                 const phrase = phraseWords(form.phrase).join(" ")
-                await ipc.importSeedWallet(name, color, password, phrase, passphrase)
-                return null
+                const firstMoneroDate = parsePastDate(form.firstMoneroDate)
+                const secondReading = await ipc.importSeedWallet(
+                    name,
+                    color,
+                    password,
+                    phrase,
+                    passphrase,
+                )
+                if (firstMoneroDate.isOk && firstMoneroDate.value !== null) {
+                    await saveRestoreDate(firstMoneroDate.value)
+                }
+                return secondReading
             }
             const created = await ipc.createSeedWallet(name, color, password, words, passphrase)
             await setSecretScreen(true)
@@ -422,8 +506,10 @@ function SetupForm({ onCreated }: SetupFormProps) {
             return null
         },
         errorTitle: null,
-        onDone: (_outcome, submittedFlow) => {
-            if (submittedFlow === "restore") {
+        onDone: (secondReading, submittedFlow) => {
+            if (secondReading !== null) {
+                onSecondReading(secondReading)
+            } else if (submittedFlow === "restore") {
                 void navigate({ to: "/wallet", replace: true })
             }
         },
@@ -469,11 +555,23 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     }))}
                 />
 
+                <Button
+                    variant="ghost"
+                    size="sm"
+                    className="mt-auto justify-start"
+                    onClick={() => {
+                        setIsConnectionOpen(true)
+                    }}
+                >
+                    <Icon name="settings" />
+                    Network settings
+                </Button>
+
                 {hasWallets ? (
                     <Button
                         variant="ghost"
                         size="sm"
-                        className="mt-auto justify-start"
+                        className="justify-start"
                         disabled={isBusy}
                         onClick={() => {
                             void navigate({ to: "/unlock" })
@@ -483,10 +581,12 @@ function SetupForm({ onCreated }: SetupFormProps) {
                         {isUnlocked ? "Back to the wallet" : "Back to unlock"}
                     </Button>
                 ) : (
-                    <p className="mt-auto px-1 pb-1 text-caption text-fg-faint">
+                    <p className="px-1 pb-1 text-caption text-fg-faint">
                         Jelly stores your keys on this device.
                     </p>
                 )}
+
+                <ConnectionDialog open={isConnectionOpen} onOpenChange={setIsConnectionOpen} />
             </aside>
 
             <main className="min-w-0 flex-1">
@@ -530,9 +630,18 @@ function SetupForm({ onCreated }: SetupFormProps) {
 export function SetupView() {
     const navigate = useNavigate()
     const [created, setCreated] = useState<CreatedWallet | null>(null)
+    const [secondReading, setSecondReading] = useState<ChainId | null>(null)
+
+    function openWallet(): void {
+        void navigate({ to: "/wallet", replace: true })
+    }
+
+    if (secondReading !== null) {
+        return <SecondReading chain={secondReading} onDone={openWallet} />
+    }
 
     if (created === null) {
-        return <SetupForm onCreated={setCreated} />
+        return <SetupForm onCreated={setCreated} onSecondReading={setSecondReading} />
     }
 
     return (
@@ -541,7 +650,7 @@ export function SetupView() {
             walletName={created.wallet.name}
             onDone={() => {
                 setCreated(null)
-                void navigate({ to: "/wallet", replace: true })
+                openWallet()
             }}
         />
     )

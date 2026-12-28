@@ -58,13 +58,16 @@ export function addressBalance(
 
 type LoadingChains = Partial<Record<ChainId, number | null>>
 
-export type BalanceCoverage = "pending" | "none" | "some" | "all"
+export type BalanceCoverage = "pending" | "no_addresses" | "none" | "some" | "all"
 
 export function balanceCoverage(
     rows: readonly AddressRecord[],
     balances: readonly BalanceRecord[],
     loadingChains: LoadingChains,
 ): BalanceCoverage {
+    if (rows.length === 0) {
+        return "no_addresses"
+    }
     const readRows = rows.filter(
         (row) =>
             addressBalance(balances, row.id, nativeAsset(row.chain)) !== undefined &&

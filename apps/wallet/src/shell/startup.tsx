@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
-import type { DatabaseRebuilt, ProxySetting } from "@/ipc/bindings.gen.ts"
+import type { DatabasePart, DatabaseRebuilt, ProxySetting } from "@/ipc/bindings.gen.ts"
 import { closeWindow, errorFromPayload, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { appQueries } from "@/query/app.ts"
@@ -80,11 +80,14 @@ function StartupNotice({
     )
 }
 
+const RESTART_ADVICE = "Check the log for details, then restart Jelly."
+
 interface StartupFailedProps {
     message: string
+    hasNewDatabase?: boolean | undefined
 }
 
-export function StartupFailed({ message }: StartupFailedProps) {
+export function StartupFailed({ message, hasNewDatabase = false }: StartupFailedProps) {
     const dataDir = useQuery(appQueries.dataDir())
 
     return (
@@ -93,7 +96,9 @@ export function StartupFailed({ message }: StartupFailedProps) {
             description={message}
             callout={
                 <Callout tone="danger" heading="No wallet was opened">
-                    Your wallet files are unchanged. Check the log for details, then restart Jelly.
+                    {hasNewDatabase
+                        ? RESTART_ADVICE
+                        : `Your wallet files are unchanged. ${RESTART_ADVICE}`}
                 </Callout>
             }
         >
@@ -141,6 +146,17 @@ function ProxyRepair() {
     )
 }
 
+const LOST_PARTS: Record<DatabasePart, string> = {
+    wallets:
+        "Entries or settings of wallets. With an entry, its addresses, labels, contacts, and tokens are gone too. If the wallet's key file is here, the wallet is listed as a recovered wallet and opens with its password.",
+    addresses:
+        "Addresses. Add them again on each chain you use. Standalone keys without an address are listed after you unlock.",
+    contacts: "Contacts. Enter them again.",
+    tokens: "Tokens you added or hid. Add or hide them again.",
+    endpoints: "Settings of endpoints. Check them under Network.",
+    sends: "Records of payments on their way.",
+}
+
 interface DatabaseRebuiltDialogProps {
     rebuilt: DatabaseRebuilt
 }
@@ -149,23 +165,46 @@ function DatabaseRebuiltDialog({ rebuilt }: DatabaseRebuiltDialogProps) {
     const [isOpen, setIsOpen] = useState(true)
 
     return (
-        <Dialog open={isOpen} onOpenChange={setIsOpen}>
+        <Dialog open={isOpen} onOpenChange={setIsOpen} canCloseOnOutsideClick={false}>
             <DialogPopup>
                 <DialogHeader>
-                    <DialogTitle>Jelly reset the database</DialogTitle>
+                    <DialogTitle>Jelly replaced a damaged database</DialogTitle>
                     <DialogDescription>
-                        Jelly could not read the database and replaced it with an empty one.
+                        {rebuilt.lost.length === 0
+                            ? "Everything that does not load again by itself was copied to a new one."
+                            : "What could still be read was copied to a new one. Some of it was lost."}
                     </DialogDescription>
                 </DialogHeader>
 
                 <DialogBody>
-                    <Callout tone="warn" heading="Restore your wallets">
-                        Your key files are still on this device. Restore each wallet from its seed
-                        phrase and import its standalone keys again. Jelly will then reload its
-                        balances and history.
+                    <Callout heading="Your keys are not in the database">
+                        They are in the wallet files, which this did not touch. Do not delete those
+                        files. Balances and activity load again after you unlock a wallet.
                     </Callout>
 
-                    <FileLocation label="Old database" path={rebuilt.movedTo} />
+                    {rebuilt.lost.length === 0 ? null : (
+                        <div className="space-y-1">
+                            <p className="text-body font-semibold">What is missing or incomplete</p>
+                            <ul className="list-disc space-y-1 pl-5 text-body text-fg-muted">
+                                {rebuilt.lost.map((part) => (
+                                    <li key={part}>{LOST_PARTS[part]}</li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
+
+                    <Callout tone="warn" heading="Check before you send a payment again">
+                        A payment you sent shortly before this can still go through, even while
+                        Activity does not show it. Look up the recipient&apos;s address in an
+                        explorer first.
+                    </Callout>
+
+                    <p className="text-caption text-fg-muted">
+                        If a wallet file is lost too, the seed phrase restores its wallet, but a
+                        standalone key comes back only from an export you made earlier.
+                    </p>
+
+                    <FileLocation label="Damaged database" path={rebuilt.movedTo} />
                 </DialogBody>
 
                 <DialogFooter>
@@ -197,7 +236,10 @@ export function StartupGate({ children }: StartupGateProps) {
                 {status.canRepairProxy ? (
                     <ProxyRepair />
                 ) : (
-                    <StartupFailed message={describeFailure(errorFromPayload(status.error))} />
+                    <StartupFailed
+                        message={describeFailure(errorFromPayload(status.error))}
+                        hasNewDatabase={rebuilt !== null}
+                    />
                 )}
                 {rebuiltNotice}
             </>

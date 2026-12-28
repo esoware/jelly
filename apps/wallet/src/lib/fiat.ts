@@ -140,16 +140,6 @@ function isQuoteStale(quote: Quote, judgedAtUnixSecs: number): boolean {
     return judgedAtUnixSecs - quote.asOfUnixSecs >= FRESH_SECONDS
 }
 
-export function nextStaleAtUnixSecs(
-    quotes: Readonly<Record<string, Quote>>,
-    judgedAtUnixSecs: number,
-): number | null {
-    const staleAtUnixSecs = Object.values(quotes)
-        .filter((quote) => !isQuoteStale(quote, judgedAtUnixSecs))
-        .map((quote) => quote.asOfUnixSecs + FRESH_SECONDS)
-    return staleAtUnixSecs.length === 0 ? null : Math.min(...staleAtUnixSecs)
-}
-
 export function priceForAsset(asset: AssetId, prices: Prices): bigint | null {
     return prices.quotes[assetKey(asset)]?.price ?? null
 }
