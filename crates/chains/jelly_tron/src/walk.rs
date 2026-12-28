@@ -5,6 +5,7 @@ use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEv
 use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
+use crate::client::Parent;
 use crate::config::CHAIN;
 use crate::cursor::{Inclusion, Position, Resume, Stream, StreamCursor};
 use crate::error::TronError;
@@ -320,8 +321,17 @@ impl AddressWalk<'_> {
             Stream::Internal => {
                 let page: Page<InternalRow> = self.page(stream, position, frontier).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
+                // A page asked for by time starts with a whole block.
+                let is_midway = position.is_some_and(|position| position.fingerprint.is_some());
+                let first = page.data.first().filter(|_| is_midway);
+                let last = page.data.last().filter(|_| page.next.is_some());
                 for row in fresh_rows {
-                    self.internal(row, is_forward).await?;
+                    let is_cut = [first, last]
+                        .into_iter()
+                        .flatten()
+                        .any(|edge| edge.timestamp_millis() == row.timestamp_millis());
+                    let listed = if is_cut { &[] } else { page.data.as_slice() };
+                    self.internal(row, listed, is_forward).await?;
                 }
                 Ok(self.finish_page(&page, fresh_rows.len()))
             }
@@ -399,7 +409,14 @@ impl AddressWalk<'_> {
 
     /// The store keeps one TRX record per transaction, so the record comes from the parent
     /// transaction, never from this one step.
-    async fn internal(&mut self, row: &InternalRow, is_forward: bool) -> Result<(), TronError> {
+    ///
+    /// `listed` holds every step of it that touches the address, or nothing if the page doesn't.
+    async fn internal(
+        &mut self,
+        row: &InternalRow,
+        listed: &[InternalRow],
+        is_forward: bool,
+    ) -> Result<(), TronError> {
         let txid = row.txid();
         if !row.pays(&self.entry.address)
             || self.whole_txids.contains(txid)
@@ -416,14 +433,25 @@ impl AddressWalk<'_> {
             );
             return Ok(());
         };
-        let Some(parent) = self.parent(txid, timestamp_millis).await? else {
-            tracing::warn!(
-                target: TARGET,
-                address_id = self.entry.address_id,
-                %txid,
-                "the sender's history does not list the transaction behind an internal transfer"
-            );
-            return Ok(());
+        let parent = match self.parent(txid, timestamp_millis).await? {
+            Parent::Listed(parent) => parent,
+            // The steps are all a transaction moved for an address that didn't send it.
+            Parent::Unlisted(held)
+                if !listed.is_empty()
+                    && held.sender().as_deref() != Some(self.entry.address.as_str()) =>
+            {
+                let steps = listed.iter().filter(|step| step.txid() == txid).cloned().collect();
+                held.with_steps(timestamp_millis, steps)
+            }
+            Parent::Unlisted(_) => {
+                tracing::warn!(
+                    target: TARGET,
+                    address_id = self.entry.address_id,
+                    %txid,
+                    "the sender's history does not list the transaction behind an internal transfer"
+                );
+                return Ok(());
+            }
         };
         self.whole_txids.insert(txid.to_owned());
         let Some(record) =
@@ -440,11 +468,7 @@ impl AddressWalk<'_> {
         self.emit_placed(Stream::Internal, &parent, vec![record], is_forward).await
     }
 
-    async fn parent(
-        &mut self,
-        txid: &str,
-        timestamp_millis: i64,
-    ) -> Result<Option<NativeRow>, TronError> {
+    async fn parent(&mut self, txid: &str, timestamp_millis: i64) -> Result<Parent, TronError> {
         let lookups = self.gate.lookups.entry(Stream::Internal).or_default();
         if let Some(known) = lookups.parents.get(txid) {
             return Ok(known.clone());
@@ -452,8 +476,13 @@ impl AddressWalk<'_> {
         self.ensure_time()?;
         let PassInputs { client, clock, .. } = self.inputs;
         let parent = client.parent(txid, timestamp_millis, self.deadline, clock).await?;
-        let height = parent.as_ref().and_then(Recorded::height);
-        if parent.is_none() || height.is_some_and(|height| self.head.block.has_settled(height)) {
+        let is_final = match &parent {
+            Parent::Listed(row) => {
+                row.height().is_some_and(|height| self.head.block.has_settled(height))
+            }
+            Parent::Unlisted(_) => true,
+        };
+        if is_final {
             let lookups = self.gate.lookups.entry(Stream::Internal).or_default();
             lookups.parents.insert(txid.to_owned(), parent.clone());
         }
@@ -521,7 +550,10 @@ impl AddressWalk<'_> {
             Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
                 let mined_millis = row.timestamp_millis().ok_or(error)?;
                 let sent = client.parent(row.txid(), mined_millis, self.deadline, clock).await?;
-                TransactionInfo::without_logs(sent.as_ref().and_then(Recorded::height))
+                TransactionInfo::without_logs(match sent {
+                    Parent::Listed(sent) => sent.height(),
+                    Parent::Unlisted(_) => None,
+                })
             }
             other => other?.row,
         };

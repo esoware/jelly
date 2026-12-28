@@ -51,6 +51,15 @@ pub(crate) struct Lookup<T> {
     pub(crate) endpoint: EndpointLabel,
 }
 
+/// The transaction an internal transfer ran in.
+#[derive(Debug, Clone)]
+pub(crate) enum Parent {
+    /// As the sender's history lists it, which is the row the sender's native stream reads.
+    Listed(NativeRow),
+    /// As a full node holds it, with no block, fee, or internal transfers.
+    Unlisted(NativeRow),
+}
+
 #[derive(Debug)]
 pub(crate) struct TronClient {
     node: Arc<dyn TronNode>,
@@ -345,16 +354,13 @@ impl TronClient {
         }
     }
 
-    /// The indexer row of the transaction an internal transfer ran in.
-    ///
-    /// Read from the sender's history, so it matches the row the sender's native stream lists.
     pub(crate) async fn parent(
         &self,
         txid: &str,
         timestamp_millis: i64,
         deadline: Deadline,
         clock: &dyn Clock,
-    ) -> Result<Option<NativeRow>, TronError> {
+    ) -> Result<Parent, TronError> {
         let request = Request::transaction_by_id(txid).wanting(Wanted::Transaction);
         let answer = self.node.call(&request).await?;
         let held: NativeRow = answer.decode()?;
@@ -369,10 +375,10 @@ impl TronClient {
             let next = page.fingerprint().map(str::to_owned);
             let has_ended = page.data.is_empty() || next.is_none() || next == fingerprint;
             if let Some(row) = page.data.into_iter().find(|row| row.txid() == txid) {
-                return Ok(Some(row));
+                return Ok(Parent::Listed(row));
             }
             if has_ended || pages_read >= PARENT_PAGES {
-                return Ok(None);
+                return Ok(Parent::Unlisted(held));
             }
             if deadline.is_expired(clock) {
                 return Err(TronError::OutOfTime);

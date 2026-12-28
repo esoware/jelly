@@ -248,9 +248,63 @@ fn parent_pages(fake: &FakeNode) -> usize {
 }
 
 fn paid_by(parent: &ContractCall, listed: &str) -> Arc<FakeNode> {
+    let receipt = format!(r#"{{"id":"aa","blockNumber":{}}}"#, parent.block);
     quiet_history(&balances_only(TRX_OWNER))
         .always(Route::InternalHistory, history_page(&[listed], None))
         .on_matching(Route::TransactionById, &parent.txid, Answer::body(&parent.held()))
+        .on_matching(Route::TransactionInfoById, &parent.txid, Answer::body(&receipt))
+}
+
+#[tokio::test]
+async fn bug_a_payout_its_senders_history_never_lists_is_recorded_from_its_own_steps() {
+    let steps = [
+        Step::paid(PAYER_HEX, TRX_OWNER_HEX, 1_000_000),
+        Step::paid(OPERATOR_HEX, TRX_OWNER_HEX, 5_000_000),
+        Step::paid(PAYER_HEX, TRX_OWNER_HEX, 9_000_000).rejected(),
+    ];
+    let paid = ContractCall::new(PAYOUT, OPERATOR_HEX);
+    let mut reverted = paid.clone();
+    reverted.contract_ret = "REVERT";
+    let own = ContractCall::new(PAYOUT, TRX_OWNER_HEX);
+    for (call, amount) in [(paid, Some(6_000_000)), (reverted, None), (own, None)] {
+        let listed: Vec<String> = steps.iter().map(|step| step.listed(&call)).collect();
+        let listed: Vec<&str> = listed.iter().map(String::as_str).collect();
+        let fake = paid_by(&call, "")
+            .on_matching(Route::NativeHistory, "only_from=true", history_page(&[], None))
+            .always(Route::InternalHistory, history_page(&listed, None));
+        let harness = watching_owner(&fake, TronConfig::default()).await;
+        let sink = FakeEventSink::new();
+        pass(&harness, &sink).await;
+
+        let reported = trx_records(&sink.drain(), PAYOUT);
+        let amounts: Vec<u128> = reported.iter().map(|record| record.amount.base_units()).collect();
+        assert_eq!(amounts, Vec::from_iter(amount), "{call:?}");
+        for record in reported {
+            assert_eq!(record.direction, TxDirection::Incoming);
+            assert_eq!(record.counterparty, Some(canonical(OPERATOR_HEX)), "the larger payer");
+            assert_eq!((record.outcome, record.fee), (TxOutcome::Success, None));
+            assert_eq!(record.height, Some(85_304_911));
+        }
+    }
+}
+
+/// The first page ends between two steps of one payout, and the next one starts with its block.
+#[tokio::test]
+async fn a_payout_a_page_cuts_in_two_is_recorded_from_all_its_steps() {
+    let call = ContractCall::new(PAYOUT, OPERATOR_HEX);
+    let first = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 1_000_000).listed(&call);
+    let second = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 5_000_000).listed(&call);
+    let up_to = format!("max_timestamp={}", call.timestamp_millis);
+    let fake = paid_by(&call, "")
+        .on_matching(Route::NativeHistory, "only_from=true", history_page(&[], None))
+        .always(Route::InternalHistory, history_page(&[&first], Some("Fp1")))
+        .on_matching(Route::InternalHistory, &up_to, history_page(&[&first, &second], None));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    let reported = trx_records(&sink.drain(), PAYOUT);
+    let amounts: Vec<u128> = reported.iter().map(|record| record.amount.base_units()).collect();
+    assert_eq!(amounts, [6_000_000]);
 }
 
 #[tokio::test]
@@ -265,7 +319,7 @@ async fn an_empty_sender_history_page_ends_the_search_for_a_parent() {
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
 
-    assert!(trx_records(&sink.drain(), PAYOUT).is_empty(), "nothing placed the payout");
+    assert_eq!(trx_records(&sink.drain(), PAYOUT).len(), 1, "from its own steps");
     assert_eq!(parent_pages(&fake), 1, "a page with no rows is the end of the history");
 }
 
@@ -286,7 +340,7 @@ async fn the_search_for_a_parent_stops_at_its_page_budget() {
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
 
-    assert!(trx_records(&sink.drain(), PAYOUT).is_empty(), "nothing placed the payout");
+    assert_eq!(trx_records(&sink.drain(), PAYOUT).len(), 1, "from its own steps");
     assert_eq!(
         parent_pages(&fake),
         5,
@@ -295,7 +349,7 @@ async fn the_search_for_a_parent_stops_at_its_page_budget() {
 }
 
 #[tokio::test]
-async fn a_transfer_whose_parent_is_listed_late_is_recorded_once_it_is() {
+async fn a_transfer_whose_parent_is_listed_late_is_recorded_at_once_and_only_once() {
     let (late, row) = payout(PAYOUT, 85_304_911, 1_786_585_800_000);
     let fake = paid_by(&late, &row)
         .on_matching(Route::NativeHistory, "only_from=true", history_page(&[], None))
@@ -307,11 +361,14 @@ async fn a_transfer_whose_parent_is_listed_late_is_recorded_once_it_is() {
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
-    assert!(trx_records(&sink.drain(), PAYOUT).is_empty(), "nothing places the payout yet");
+    let [paid] = trx_records(&sink.drain(), PAYOUT).try_into().expect("from its own steps");
+    assert_eq!(paid.amount, Amount::from_base_units(1_000_000));
 
     harness.clock.advance(Duration::from_secs(60));
+    harness.fake.forget_calls();
     pass(&harness, &sink).await;
-    assert_eq!(trx_records(&sink.drain(), PAYOUT).len(), 1, "the reread finds it");
+    assert_eq!(harness.fake.count(Route::InternalHistory), 1);
+    assert!(trx_records(&sink.drain(), PAYOUT).is_empty(), "the reread has nothing to add");
 }
 
 #[tokio::test]
@@ -334,7 +391,7 @@ async fn an_old_transfer_whose_parent_is_never_listed_does_not_hold_up_its_strea
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
     let reported = records(&sink.drain());
-    assert_eq!(txids(&reported), [&listed.txid], "the older transfer is still reported");
+    assert_eq!(txids(&reported), [&unlisted.txid, &listed.txid]);
 
     harness.fake.forget_calls();
     harness.clock.advance(HISTORY_SWEEP + Duration::from_secs(1));

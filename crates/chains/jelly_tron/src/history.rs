@@ -161,6 +161,11 @@ impl NativeRow {
         result.map_or(TxOutcome::Unknown, |result| result.named().outcome())
     }
 
+    /// For a row read by ID, which has no time and lists no steps.
+    pub(crate) fn with_steps(self, timestamp_millis: i64, steps: Vec<InternalRow>) -> Self {
+        Self { block_timestamp: Some(timestamp_millis), internal_transactions: steps, ..self }
+    }
+
     pub(crate) fn sender(&self) -> Option<String> {
         self.raw_data.contract.first()?.value.owner_address.as_deref().and_then(canonical)
     }
@@ -425,15 +430,10 @@ impl InternalRow {
     }
 }
 
-/// Other notes name staking and voting steps a contract took for itself.
-///
-/// java-tron writes the note hex encoded, though the indexer documents plain text.
+/// Other notes name staking and voting steps a contract took for itself. The indexer writes a note
+/// as text, and a receipt in hex.
 fn is_payment(note: Option<&str>) -> bool {
-    let Some(note) = note else {
-        return true;
-    };
-    let decoded = hex::decode(note).ok().and_then(|bytes| String::from_utf8(bytes).ok());
-    matches!(decoded.as_deref().unwrap_or(note), "call" | "create" | "suicide")
+    note.is_none_or(|note| matches!(note, "call" | "create" | "suicide"))
 }
 
 impl Row for InternalRow {
