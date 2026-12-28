@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::future;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use jelly_core::{
 };
 use jelly_monero::{MoneroAdapter, MoneroConfig, test_util::account_balance};
 use monero_interface::ScannableBlock;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
@@ -654,4 +656,54 @@ async fn bug_a_row_past_the_window_keeps_the_balance_while_its_coins_are_looked_
     let read = harness.node.blocks_served();
     sync(&adapter).await;
     assert_eq!(harness.node.blocks_served(), read, "the blocks are read again once");
+}
+
+#[tokio::test]
+async fn a_restore_asks_for_more_blocks_at_a_time_while_answers_are_quick() {
+    const REFUSED: u64 = 800;
+    let harness =
+        Harness::unsynced(MoneroConfig { batch_blocks: 100, max_batch_blocks: 1_000, ..config() })
+            .await;
+    let chain = |blocks| base_chain(harness.height).run(harness.tip + 1, blocks, 1).finish();
+    harness.node.serve(chain(4_000));
+    harness.node.set_tip(harness.tip + 4_000);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    harness.node.time_out_blocks_when({
+        let asked = Arc::clone(&asked);
+        move |range| {
+            let blocks = range.end() - range.start() + 1;
+            asked.lock().push(blocks);
+            blocks >= REFUSED
+        }
+    });
+    let sync = async || {
+        let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+        let outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
+        (outcome.is_ok(), mem::take(&mut *asked.lock()))
+    };
+    assert_eq!(sync().await, (false, vec![100, 200, 400, 800]));
+    let (is_done, sizes) = sync().await;
+    assert!(is_done);
+    assert_eq!(sizes[..3], [100, 200, 400], "every pass starts small");
+    assert!(sizes.iter().all(|&blocks| blocks <= 400), "a size that failed isn't tried again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_pass_follows_at_once_while_blocks_are_left_to_read() {
+    let harness =
+        Harness::unsynced(MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() }).await;
+    let asks_for_a_pass =
+        async || timeout(Duration::from_secs(60), harness.adapter.wait_activity()).await.is_ok();
+    assert!(!asks_for_a_pass().await, "nothing has been read yet");
+    let (progress, _) = harness.sync().await;
+    assert!(!progress.is_history_complete);
+    assert!(asks_for_a_pass().await, "blocks are left");
+
+    harness.node.serve(Vec::new());
+    harness.sync().await;
+    assert!(!asks_for_a_pass().await, "a pass that read nothing isn't repeated in a hurry");
+
+    harness.node.serve(base_chain(harness.height).finish());
+    while !harness.sync().await.0.is_history_complete {}
+    assert!(!asks_for_a_pass().await, "everything has been read");
 }

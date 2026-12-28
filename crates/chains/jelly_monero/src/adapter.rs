@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::future::pending;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,7 +30,7 @@ use crate::send::Request;
 use crate::sign::{Signed, parse_signed, sign};
 use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
-use crate::sync::{Carried, Pass};
+use crate::sync::{Carried, Pass, Passed};
 use crate::watched::Watched;
 use crate::{fee, send, sync};
 
@@ -57,6 +59,7 @@ pub struct MoneroAdapter {
     distribution: AsyncMutex<Option<Cached<Arc<Distribution>>>>,
     /// Its lock also makes `sync` single-flight.
     carried: AsyncMutex<Carried>,
+    should_go_on: AtomicBool,
 }
 
 struct FirstAttempt<'a> {
@@ -132,6 +135,7 @@ impl MoneroAdapter {
             fees: AsyncMutex::new(None),
             distribution: AsyncMutex::new(None),
             carried,
+            should_go_on: AtomicBool::new(false),
         })
     }
 
@@ -351,6 +355,7 @@ impl ChainAdapter for MoneroAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut carried = self.carried.lock().await;
+        self.should_go_on.store(false, Ordering::Release);
         let watched = Arc::clone(&self.watched.read());
         let pass = Pass {
             node: &self.node,
@@ -363,7 +368,15 @@ impl ChainAdapter for MoneroAdapter {
             deadline,
             watched: &watched,
         };
-        Ok(sync::run(&pass, &mut carried).await?)
+        let Passed { progress, should_go_on } = sync::run(&pass, &mut carried).await?;
+        self.should_go_on.store(should_go_on, Ordering::Release);
+        Ok(progress)
+    }
+
+    async fn wait_activity(&self) {
+        if !self.should_go_on.load(Ordering::Acquire) {
+            pending::<()>().await;
+        }
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

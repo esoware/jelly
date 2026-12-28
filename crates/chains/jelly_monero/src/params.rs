@@ -46,6 +46,9 @@ pub(crate) const RETURNED_TX_BLOCKS: u64 = 5_040;
 
 pub(crate) const BLOCKS_A_DAY: u64 = 720;
 
+/// monerod's `COMMAND_RPC_GET_BLOCKS_FAST_MAX_TX_COUNT`. The library asks again for the rest.
+pub(crate) const MAX_ANSWER_TRANSACTIONS: u64 = 20_000;
+
 /// From June 2018. Trezor firmware 2.0.8 brought the derivation of a Monero account from a BIP-39
 /// phrase in October 2018, so nothing was paid to one before.
 pub(crate) const FIRST_DERIVED_BLOCK: u64 = 1_600_000;

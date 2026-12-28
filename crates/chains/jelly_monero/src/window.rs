@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use monero_address::SubaddressIndex;
@@ -56,6 +57,12 @@ pub(crate) struct WindowScanner {
     window: Window,
 }
 
+impl fmt::Debug for WindowScanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowScanner").field("window", &self.window).finish_non_exhaustive()
+    }
+}
+
 impl WindowScanner {
     /// Each subaddress costs a point multiplication, so callers run this on a blocking thread.
     pub(crate) fn new(account: &Arc<MoneroAccount>, window: Window) -> Self {
@@ -64,6 +71,10 @@ impl WindowScanner {
             register(&mut scanner, subaddress);
         }
         Self { scanner, window }
+    }
+
+    pub(crate) const fn window(&self) -> &Window {
+        &self.window
     }
 
     /// Reads a block again when what it held widened the window.

@@ -19,13 +19,13 @@ use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::error::MoneroError;
 use crate::node::{Answered, MoneroNode, NodeChoice};
-use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, TRUSTED_REORG_BLOCKS};
+use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, MAX_ANSWER_TRANSACTIONS, TRUSTED_REORG_BLOCKS};
 use crate::pending::follow_up;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
 use crate::state::{BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
-use crate::window::WindowScanner;
+use crate::window::{Window, WindowScanner};
 
 const TARGET: &str = "jelly::monero::sync";
 
@@ -49,7 +49,10 @@ pub(crate) struct Pass<'a> {
 #[derive(Debug)]
 pub(crate) struct Carried {
     announced: BTreeMap<i64, Amount>,
+    /// Kept until the window changes, since building one takes about a quarter of a second.
+    scanner: Option<WindowScanner>,
     request_blocks: u64,
+    max_request_blocks: u64,
     /// The branches a second node denied, by the endpoint that served each.
     denied: BTreeMap<String, BlockRef>,
 }
@@ -58,7 +61,9 @@ impl Carried {
     pub(crate) const fn new(config: &MoneroConfig) -> Self {
         Self {
             announced: BTreeMap::new(),
+            scanner: None,
             request_blocks: config.batch_blocks,
+            max_request_blocks: config.max_batch_blocks,
             denied: BTreeMap::new(),
         }
     }
@@ -72,18 +77,57 @@ impl Carried {
         is_known_elsewhere
     }
 
-    fn note_answer(&mut self, config: &MoneroConfig, took_millis: u64) {
+    /// Starts small again, so a pass that a batch held up too long isn't followed by another one.
+    fn begin_pass(&mut self, config: &MoneroConfig) {
+        self.request_blocks = self.request_blocks.min(config.batch_blocks);
+    }
+
+    fn note_answer(&mut self, config: &MoneroConfig, blocks: &[ScannableBlock], took_millis: u64) {
         if took_millis <= duration_millis(QUICK_FETCH) {
-            self.request_blocks = (self.request_blocks * 2).min(config.batch_blocks);
+            // More transactions than fit into one answer save no round trip.
+            let transactions: usize = blocks.iter().map(|block| block.transactions.len()).sum();
+            let fitting =
+                MAX_ANSWER_TRANSACTIONS * blocks.len() as u64 / (transactions as u64).max(1);
+            self.request_blocks = (self.request_blocks * 2)
+                .min(fitting.max(config.batch_blocks))
+                .min(self.max_request_blocks);
         }
     }
 
-    /// A batch too heavy for the time limit fails like any other request.
-    fn note_failure(&mut self, error: &MoneroError) {
-        if !error.is_unsent() {
-            self.request_blocks = (self.request_blocks / 2).max(1);
+    /// A batch too heavy for the time limit fails like any other request. Every shipped node has
+    /// served `batch_blocks`, but one can refuse more than that each time it's asked.
+    fn note_failure(&mut self, config: &MoneroConfig, asked_blocks: u64, error: &MoneroError) {
+        if error.is_unsent() {
+            return;
+        }
+        self.request_blocks = (self.request_blocks / 2).max(1);
+        if asked_blocks > config.batch_blocks {
+            self.max_request_blocks = (asked_blocks / 2).max(config.batch_blocks);
         }
     }
+
+    async fn ready_scanner(
+        &mut self,
+        account: &Arc<MoneroAccount>,
+        window: Window,
+    ) -> Result<(), MoneroError> {
+        if self.scanner.as_ref().is_some_and(|scanner| *scanner.window() == window) {
+            return Ok(());
+        }
+        let account = Arc::clone(account);
+        let scanner = spawn_blocking(move || WindowScanner::new(&account, window))
+            .await
+            .map_err(|_| MoneroError::ScanTask)?;
+        self.scanner = Some(scanner);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Passed {
+    pub progress: ChainSyncProgress,
+    /// It read some blocks and left others, so the next pass has work and can get on with it.
+    pub should_go_on: bool,
 }
 
 /// Scans before following up the sends, so they're judged against the newest chain.
@@ -91,10 +135,8 @@ impl Carried {
 /// Balances are compared with `announced`, not the state the pass started from,
 /// because an unlock, a reservation, or a failed pass can change a balance between
 /// passes.
-pub(crate) async fn run(
-    pass: &Pass<'_>,
-    carried: &mut Carried,
-) -> Result<ChainSyncProgress, MoneroError> {
+pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed, MoneroError> {
+    carried.begin_pass(pass.config);
     let (restore_height, lookahead, generation) = {
         let state = pass.state.lock();
         (state.restore_height(), state.lookahead(), state.generation())
@@ -165,7 +207,10 @@ pub(crate) async fn run(
         carried.announced.insert(update.address_id, update.balance);
     }
     pass.blobs.write_scan(pass.state).await?;
-    Ok(progress_of(restore_height, synced, tip))
+    Ok(Passed {
+        progress: progress_of(restore_height, synced, tip),
+        should_go_on: synced < tip && reached() != before,
+    })
 }
 
 /// Rewinds at most once, since two nodes on different branches would undo each other's
@@ -292,10 +337,7 @@ async fn scan_forward(
     }
     let budget_end = start.saturating_add(pass.config.blocks_per_pass - 1).min(end);
 
-    let account = Arc::clone(pass.account);
-    let mut scanner = spawn_blocking(move || WindowScanner::new(&account, window))
-        .await
-        .map_err(|_| MoneroError::ScanTask)?;
+    carried.ready_scanner(pass.account, window).await?;
     let mut reported = start;
     let checkpoint_every_millis = duration_millis(pass.config.checkpoint_interval);
     let mut last_checkpoint_millis = pass.clock.elapsed_millis();
@@ -303,14 +345,15 @@ async fn scan_forward(
     spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
-        let Fetched { answer, took_millis } = joined.map_err(|_| MoneroError::ScanTask)?;
+        let Fetched { asked_blocks, answer, took_millis } =
+            joined.map_err(|_| MoneroError::ScanTask)?;
         let Answered { value: mut blocks, endpoint } = match answer {
             Ok(answered) => {
-                carried.note_answer(pass.config, took_millis);
+                carried.note_answer(pass.config, &answered.value, took_millis);
                 answered
             }
             Err(error) => {
-                carried.note_failure(&error);
+                carried.note_failure(pass.config, asked_blocks, &error);
                 return Err(error);
             }
         };
@@ -334,11 +377,12 @@ async fn scan_forward(
         }
 
         let account = Arc::clone(pass.account);
+        let scanner = carried.scanner.take().expect("every batch gives it back");
         let scanned = spawn_blocking(move || scan_blocks(scanner, &account, blocks))
             .await
             .map_err(|_| MoneroError::ScanTask)?;
-        let (returned, scanned) = scanned?;
-        scanner = returned;
+        let (scanner, scanned) = scanned?;
+        carried.scanner = Some(scanner);
 
         let Some(events) = apply(pass, scanned, batch_end, tip, scan_id) else {
             tracing::info!(
@@ -366,6 +410,7 @@ async fn scan_forward(
 }
 
 struct Fetched {
+    asked_blocks: u64,
     answer: Result<Answered<Vec<ScannableBlock>>, MoneroError>,
     took_millis: u64,
 }
@@ -383,7 +428,8 @@ fn spawn_fetch(
     fetching.spawn(async move {
         let started_millis = clock.elapsed_millis();
         let answer = node.blocks(NodeChoice::Any, from..=to).await;
-        Fetched { answer, took_millis: clock.elapsed_millis() - started_millis }
+        let took_millis = clock.elapsed_millis() - started_millis;
+        Fetched { asked_blocks: to - from + 1, answer, took_millis }
     });
 }
 
@@ -576,7 +622,7 @@ mod tests {
     use crate::fixtures::{account, recorded_account};
     use crate::params::MAX_HARDFORK_VERSION;
     use crate::test_util::{recorded, recorded_block};
-    use crate::window::{Lookahead, Window};
+    use crate::window::Lookahead;
 
     #[test]
     fn progress_reports_the_synced_height_no_higher_than_the_tip() {

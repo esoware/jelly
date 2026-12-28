@@ -6,7 +6,9 @@ use crate::window::Lookahead;
 /// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
+    /// The first request of a pass, and every one for blocks already read.
     pub batch_blocks: u64,
+    pub max_batch_blocks: u64,
     pub blocks_per_pass: u64,
     pub checkpoint_interval: Duration,
     /// Monero limits weight, not inputs. wallet2 targets two thirds of the weight limit,
@@ -23,6 +25,7 @@ impl Default for MoneroConfig {
     fn default() -> Self {
         Self {
             batch_blocks: 100,
+            max_batch_blocks: 1_000,
             blocks_per_pass: 20_000,
             checkpoint_interval: Duration::from_secs(30),
             max_inputs: 140,
