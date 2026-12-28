@@ -18,7 +18,7 @@ pub struct UtxoParams {
     pub codec: &'static dyn AddressCodec,
     pub script_kinds: &'static [ScriptKind],
     pub fee_rate_unit: &'static str,
-    /// Display byte order, as `server.features` and block explorers show it.
+    /// Display byte order, as block explorers show it.
     pub genesis: [u8; 32],
     /// A block after the last split from a chain with the same genesis, whose Electrum
     /// servers are otherwise indistinguishable.

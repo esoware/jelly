@@ -26,7 +26,7 @@ use crate::pacer::PacerPolicy;
 use crate::pool::Pool;
 use crate::registry::ChainEntries;
 use crate::runtime::NetRuntime;
-use crate::ws::{WsClient, WsSockets};
+use crate::ws::{Sockets, WsClient};
 
 const PIPE_CAPACITY_BYTES: usize = 65_536;
 
@@ -276,7 +276,7 @@ struct FakeWsSockets {
 }
 
 #[async_trait]
-impl WsSockets for FakeWsSockets {
+impl Sockets for FakeWsSockets {
     fn label(&self) -> &EndpointLabel {
         &self.fake.state.label
     }

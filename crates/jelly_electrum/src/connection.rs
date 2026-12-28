@@ -1,7 +1,7 @@
 use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid, block};
+use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
-use jelly_net::{NetError, WsSockets};
+use jelly_net::{NetError, Sockets};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -38,7 +38,7 @@ struct Registration {
 impl Connection {
     /// The protocol requires `server.version` as the first call and allows it once.
     pub(crate) async fn open(
-        sockets: &dyn WsSockets,
+        sockets: &dyn Sockets,
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
         let socket = RpcSocket::open(sockets.open().await?, sockets.label().clone());
@@ -136,38 +136,11 @@ impl Connection {
         }
     }
 
-    /// The headers are the proof, since `server.features` is only a claim. A server whose
-    /// block zero contradicts its own claim looks like a proxy stitching two backends
-    /// together, so it fails too.
+    /// The blocks are the proof. `server.features` names a genesis too, but that is only a claim.
     pub(crate) async fn prove(&self) -> Result<(), ElectrumError> {
         let heights: Vec<u32> = self.chain.proofs().map(|proof| proof.height).collect();
-        let (features, headers) = tokio::join!(
-            self.socket.call::<_, ServerFeatures>(Method::ServerFeatures, &[(); 0]),
-            self.block_headers(&heights)
-        );
-        let advertised = match features {
-            Ok(features) => features.genesis_hash,
-            Err(error) => {
-                tracing::debug!(
-                    target: TARGET,
-                    endpoint = %self.label(),
-                    %error,
-                    "the server does not answer server.features"
-                );
-                None
-            }
-        };
-        let served_hashes: Vec<BlockHash> =
-            headers?.iter().map(block::Header::block_hash).collect();
-        if let Some(claim) = advertised
-            && !claim.trim().eq_ignore_ascii_case(&served_hashes[0].to_string())
-        {
-            return Err(ElectrumError::protocol(
-                self.label(),
-                Method::ServerFeatures,
-                "the advertised genesis is not the one block zero hashes to",
-            ));
-        }
+        let headers = self.block_headers(&heights).await?;
+        let served_hashes = headers.iter().map(block::Header::block_hash);
         for (proof, found) in self.chain.proofs().zip(served_hashes) {
             if found != proof.hash {
                 return Err(ElectrumError::WrongChain {
@@ -353,13 +326,6 @@ impl Connection {
             )
         })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct ServerFeatures {
-    /// A string, so a claim that isn't a hash contradicts block zero instead of failing
-    /// the call and going unchecked.
-    genesis_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -326,7 +326,6 @@ mod walking {
         fake.on(Method::FeeHistogram, Answer::Error { code: 1, message: "busy".to_owned() });
         bucket_count(&pool).await.expect_err("one failure that rotates");
 
-        fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
         fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
         clock.advance(Duration::from_secs(1));
         fake.forget_calls();

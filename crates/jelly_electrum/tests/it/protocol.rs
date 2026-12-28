@@ -49,9 +49,9 @@ mod negotiation {
             let name = text_at(&case, "/expect");
             let is_matched = match name.as_str() {
                 "rpc" => matches!(error, ElectrumError::Rpc { .. }),
-                "version_too_old" => matches!(error, ElectrumError::VersionTooOld { .. }),
-                "version_too_new" => matches!(error, ElectrumError::VersionTooNew { .. }),
-                "unreadable_version" => matches!(error, ElectrumError::UnreadableVersion { .. }),
+                "unsupported_version" => {
+                    matches!(error, ElectrumError::UnsupportedVersion { .. })
+                }
                 other => panic!("the vector names an unknown outcome: {other}"),
             };
             assert!(is_matched, "{name}: {error}");
@@ -117,6 +117,16 @@ mod scripts {
                 "{heights:?}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_mempool_fee_nothing_reads_never_costs_the_history() {
+        let fake = FakeElectrum::new();
+        let entry = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0,"fee":-0.5}}]"#);
+        fake.always(Method::GetHistory, Answer::Result(entry));
+        let client = fake.client().await.expect("the fake negotiates");
+        let histories = client.histories(&[script()]).await.expect("a history");
+        assert_eq!(histories[0].as_ref().map(Vec::len).ok(), Some(1));
     }
 
     #[tokio::test]

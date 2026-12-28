@@ -43,4 +43,4 @@ pub use crate::probe::{ProbeFailure, ProbeReport, probe, probe_reachable};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;
 pub use crate::runtime::NetRuntime;
-pub use crate::ws::{DialedSockets, WsClient, WsConnector, WsSockets, WsSubscription};
+pub use crate::ws::{DialedSockets, Sockets, WsClient, WsConnector, WsSubscription};

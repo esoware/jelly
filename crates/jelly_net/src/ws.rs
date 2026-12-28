@@ -44,7 +44,7 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[async_trait]
-pub trait WsSockets: Send + Sync + fmt::Debug {
+pub trait Sockets: Send + Sync + fmt::Debug {
     fn label(&self) -> &EndpointLabel;
 
     async fn open(&self) -> Result<Box<dyn Socket>, NetError>;
@@ -65,7 +65,7 @@ impl WsSubscription {
 /// Pushes are counted, never read. A push only wakes sync, so a bad backend can cause
 /// spurious wakes but never supply wallet data.
 pub struct WsClient {
-    sockets: Box<dyn WsSockets>,
+    sockets: Box<dyn Sockets>,
     url: String,
     clock: Arc<dyn Clock>,
     connection: AsyncMutex<Option<Arc<WsConnection>>>,
@@ -93,7 +93,7 @@ impl fmt::Debug for WsClient {
 
 impl WsClient {
     pub(crate) async fn open(
-        sockets: Box<dyn WsSockets>,
+        sockets: Box<dyn Sockets>,
         url: String,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, NetError> {
@@ -290,7 +290,7 @@ type Ws = WebSocketStream<Box<dyn Socket>>;
 type Answer = Result<Box<RawValue>, NetError>;
 
 impl WsConnection {
-    async fn open(sockets: &dyn WsSockets, url: &str) -> Result<Self, NetError> {
+    async fn open(sockets: &dyn Sockets, url: &str) -> Result<Self, NetError> {
         let label = sockets.label().clone();
         let request = handshake_request(&label, url)?;
         let io = sockets.open().await?;
@@ -465,7 +465,7 @@ impl DialedSockets {
 }
 
 #[async_trait]
-impl WsSockets for DialedSockets {
+impl Sockets for DialedSockets {
     fn label(&self) -> &EndpointLabel {
         self.endpoint.label()
     }

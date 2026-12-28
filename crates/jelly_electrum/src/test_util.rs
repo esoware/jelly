@@ -8,7 +8,7 @@ use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::constants::genesis_block;
 use bitcoin::{BlockHash, Network, Script, block};
 use jelly_core::EndpointLabel;
-use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, WsSockets};
+use jelly_net::{Connect, Endpoint, Identity, NetError, Socket, Sockets};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -106,7 +106,6 @@ impl FakeElectrum {
     pub fn new() -> Self {
         let standing_answers = HashMap::from([
             (Method::ServerVersion, Answer::Result(DEFAULT_SERVER_VERSION.to_owned())),
-            (Method::ServerFeatures, Answer::Result("{}".to_owned())),
             (Method::Ping, Answer::Result("null".to_owned())),
             (Method::BlockHeader, Answer::Result(format!("\"{}\"", bitcoin_genesis_header()))),
         ]);
@@ -145,10 +144,6 @@ impl FakeElectrum {
     pub fn serves_bitcoin(&self) {
         let header = bitcoin_genesis_header();
         self.on(Method::BlockHeader, Answer::Result(format!("\"{header}\"")));
-        self.always(
-            Method::ServerFeatures,
-            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, bitcoin_genesis())),
-        );
     }
 
     pub fn push_notification(&self, method: Method, params: &str) {
@@ -192,7 +187,7 @@ impl FakeElectrum {
         FakeConnector { fake: self.clone(), chain }
     }
 
-    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn WsSockets> {
+    fn source_for(&self, endpoint: EndpointLabel) -> Box<dyn Sockets> {
         Box::new(FakeSockets { fake: self.clone(), endpoint })
     }
 
@@ -299,7 +294,7 @@ struct FakeSockets {
 }
 
 #[async_trait]
-impl WsSockets for FakeSockets {
+impl Sockets for FakeSockets {
     fn label(&self) -> &EndpointLabel {
         &self.endpoint
     }

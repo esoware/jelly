@@ -4,7 +4,6 @@ wire_enum! {
     /// No `get_balance`, since balances come from verified unspents.
     pub enum Method {
         ServerVersion => "server.version",
-        ServerFeatures => "server.features",
         Ping => "server.ping",
         HeadersSubscribe => "blockchain.headers.subscribe",
         ScripthashSubscribe => "blockchain.scripthash.subscribe",

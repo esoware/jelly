@@ -5,7 +5,6 @@ use jelly_core::{ChainError, EndpointLabel, FailureKind, Rejection, duration_mil
 use jelly_net::{NetError, Outcome};
 
 use crate::method::Method;
-use crate::version::ProtocolVersion;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ElectrumError {
@@ -22,12 +21,8 @@ pub enum ElectrumError {
     Rpc { endpoint: EndpointLabel, method: Method, code: i64, message: String },
     #[error("{endpoint}: {method}: a batch of {requested} was answered with {received}")]
     BatchLength { endpoint: EndpointLabel, method: Method, requested: usize, received: usize },
-    #[error("{endpoint}: the server offered protocol {found}, which this build cannot read")]
-    UnreadableVersion { endpoint: EndpointLabel, found: String },
-    #[error("{endpoint}: the server offered protocol {found}, older than the {minimum} needed")]
-    VersionTooOld { endpoint: EndpointLabel, found: ProtocolVersion, minimum: ProtocolVersion },
-    #[error("{endpoint}: the server offered protocol {found}, newer than the {maximum} supported")]
-    VersionTooNew { endpoint: EndpointLabel, found: ProtocolVersion, maximum: ProtocolVersion },
+    #[error("{endpoint}: the server offered protocol {found}, which this build cannot use")]
+    UnsupportedVersion { endpoint: EndpointLabel, found: String },
     /// Boxed hashes keep the error under `clippy::result_large_err`.
     #[error("{endpoint}: serves block {height} as {found}, not {expected}")]
     WrongChain {
@@ -65,9 +60,7 @@ impl ElectrumError {
             | Self::Protocol { endpoint, .. }
             | Self::Rpc { endpoint, .. }
             | Self::BatchLength { endpoint, .. }
-            | Self::UnreadableVersion { endpoint, .. }
-            | Self::VersionTooOld { endpoint, .. }
-            | Self::VersionTooNew { endpoint, .. }
+            | Self::UnsupportedVersion { endpoint, .. }
             | Self::WrongChain { endpoint, .. }
             | Self::Rejected { endpoint, .. } => Some(endpoint),
         }
@@ -81,9 +74,7 @@ impl ElectrumError {
             Self::Protocol { .. }
             | Self::Rpc { .. }
             | Self::BatchLength { .. }
-            | Self::UnreadableVersion { .. }
-            | Self::VersionTooOld { .. }
-            | Self::VersionTooNew { .. }
+            | Self::UnsupportedVersion { .. }
             | Self::WrongChain { .. }
             | Self::Rejected { .. } => FailureKind::Protocol,
         }
@@ -98,9 +89,7 @@ impl ElectrumError {
             | Self::Protocol { .. }
             | Self::Rpc { .. }
             | Self::BatchLength { .. }
-            | Self::UnreadableVersion { .. }
-            | Self::VersionTooOld { .. }
-            | Self::VersionTooNew { .. }
+            | Self::UnsupportedVersion { .. }
             | Self::WrongChain { .. } => Outcome::Rotate,
         }
     }
@@ -118,9 +107,7 @@ impl ElectrumError {
             | Self::Protocol { .. }
             | Self::Rpc { .. }
             | Self::BatchLength { .. }
-            | Self::UnreadableVersion { .. }
-            | Self::VersionTooOld { .. }
-            | Self::VersionTooNew { .. }
+            | Self::UnsupportedVersion { .. }
             | Self::WrongChain { .. }) => ChainError::rpc(other),
         }
     }

@@ -22,9 +22,6 @@ impl<'de> Deserialize<'de> for HistoryEntry {
         struct Wire {
             tx_hash: Txid,
             height: i32,
-            /// Never read, but a mempool fee that isn't a u64 still refuses the history.
-            #[serde(rename = "fee")]
-            _fee: Option<u64>,
         }
 
         let wire = Wire::deserialize(deserializer)?;

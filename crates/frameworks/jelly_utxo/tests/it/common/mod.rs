@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitcoin::absolute::LockTime;
-use bitcoin::block::Header;
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -314,10 +313,8 @@ impl Harness {
             .flatten()
             .map(|hex| quoted(hex))
             .collect();
-        let features = format!(r#"{{"genesis_hash":"{}"}}"#, header_hash(&setup.genesis_hex));
         for chain in &chains {
             chain.server.on(Method::BlockHeader, Answer::Each(proof.clone()));
-            chain.server.always(Method::ServerFeatures, Answer::Result(features.clone()));
             // Standing answers, because a failed call would put the endpoint in a cooldown
             // the frozen clock never leaves.
             chain.server.always(Method::MempoolInfo, Answer::Result(FLOOR.to_owned()));
@@ -406,12 +403,6 @@ impl Harness {
     pub(crate) fn forget_calls(&self) {
         self.chain.server.forget_calls();
     }
-}
-
-fn header_hash(hex_text: &str) -> String {
-    let header: Header =
-        deserialize(&hex::decode(hex_text).expect("a header is hex")).expect("a header decodes");
-    header.block_hash().to_string()
 }
 
 #[derive(Debug)]
