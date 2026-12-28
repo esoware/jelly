@@ -41,7 +41,7 @@ impl Utxo {
 }
 
 /// Stored in the `UnsignedTx` payload and the `zcash.sends` reservation, so field names
-/// are a disk format. `sources` keep the request's order, and change goes to the first.
+/// are a disk format. Change goes to the first of `sources`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
@@ -143,11 +143,7 @@ impl Payment {
         }
         let spenders: BTreeSet<&str> =
             self.inputs.iter().map(|coin| coin.address.as_str()).collect();
-        let change_address = self.change_address();
-        let is_moved = |address: &str| {
-            spenders.contains(address) || (self.change_zat > 0 && address == change_address)
-        };
-        if !addresses.iter().all(|address| is_moved(address)) {
+        if addresses != spenders {
             return Err(INVALID_PAYMENT);
         }
         let conventional_zat = conventional_fee(self.target_height, self.inputs.len());
@@ -224,6 +220,33 @@ pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {
 mod tests {
     use super::*;
     use crate::fixtures::{OWNER, RECIPIENT};
+
+    #[test]
+    fn only_a_stored_send_can_pay_change_to_a_source_that_pays_nothing() {
+        // Jelly 0.5.0 returned change to the first source of the request, whichever coins it spent.
+        let source = |address_id, address: &str| Source { address_id, address: address.to_owned() };
+        let target_height = 3_700_000;
+        let payment = Payment {
+            sources: vec![source(1, RECIPIENT), source(2, OWNER)],
+            to: OWNER.to_owned(),
+            target_height,
+            expiry_height: expiry_at(target_height).unwrap(),
+            inputs: vec![Utxo {
+                txid: "11".repeat(32),
+                index: 0,
+                value_zat: 100_000,
+                address: OWNER.to_owned(),
+            }],
+            amount_zat: 50_000,
+            change_zat: 48_000,
+            fee_zat: 2_000,
+            dropped_change_zat: 0,
+            left_out: LeftOut::default(),
+        };
+        payment.validate_stored().unwrap();
+        payment.validate().unwrap_err();
+        Payment { sources: vec![source(2, OWNER)], ..payment }.validate().unwrap();
+    }
 
     #[test]
     fn only_a_stored_send_can_have_an_expiry_this_release_gives_no_payment() {

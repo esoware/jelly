@@ -59,9 +59,9 @@ fn pooled(sources: &[i64], amount_zat: u128) -> TxRequest {
 }
 
 #[tokio::test]
-async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
+async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_largest() {
     let (node, adapter, second) = two_sources().await;
-    let request = pooled(&[1, SECOND_ID], 1_200_000);
+    let request = pooled(&[SECOND_ID, 1], 1_200_000);
     assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 2_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.from, [OWNER.to_owned(), second.clone()]);
@@ -73,7 +73,11 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     assert_eq!(bundle.vin().len(), 2);
     assert_eq!(u64::from(bundle.vout()[1].value()), 98_000);
     let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
-    assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script, "change goes to the first");
+    assert_eq!(
+        bundle.vout()[1].script_pubkey().0.0,
+        owner_script,
+        "change goes to the largest coin"
+    );
 
     let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
     assert!(matches!(swapped, Err(ChainError::InvalidInput { .. })), "{swapped:?}");
@@ -94,16 +98,16 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
 }
 
 #[tokio::test]
-async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
-    let (_node, adapter, second) = two_sources().await;
+async fn bug_a_source_with_no_coin_spent_is_not_tied_to_the_payment_by_its_change() {
+    let (_node, adapter, _second) = two_sources().await;
     let unsigned = adapter.build_tx(&pooled(&[SECOND_ID, 1], 500_000)).await.unwrap();
-    assert_eq!(unsigned.preview.from, [second.clone(), OWNER.to_owned()]);
-    let signed = adapter.sign_tx(&unsigned, &[second_key(), key()]).unwrap();
+    assert_eq!(unsigned.preview.from, [OWNER]);
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 1);
-    let second_script = ENTRY.codec().script_pubkey(&second).unwrap();
-    assert_eq!(bundle.vout()[1].script_pubkey().0.0, second_script);
+    let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
+    assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script);
     assert_eq!(u64::from(bundle.vout()[1].value()), 498_000);
 }
 

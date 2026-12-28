@@ -92,17 +92,18 @@ pub(crate) async fn resolve(
             overflow_zat: selection.overflow_zat,
         },
     };
-    let moved: Vec<Source> = sources
+    let mut spenders: Vec<Source> = sources
         .into_iter()
-        .enumerate()
-        .filter(|(position, source)| {
-            (*position == 0 && selection.change_zat > 0)
-                || selection.inputs.iter().any(|coin| coin.address == source.address)
-        })
-        .map(|(_, source)| source)
+        .filter(|source| selection.inputs.iter().any(|coin| coin.address == source.address))
         .collect();
+    if selection.change_zat > 0
+        && let Some(largest) = selection.inputs.iter().max_by_key(|coin| coin.value_zat)
+    {
+        // Any address that paid nothing would show up as the payer's.
+        spenders.sort_by_key(|source| source.address != largest.address);
+    }
     let payment = Payment {
-        sources: moved,
+        sources: spenders,
         to,
         target_height,
         expiry_height: expiry_at(target_height)?,
