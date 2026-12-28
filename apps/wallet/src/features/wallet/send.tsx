@@ -2,7 +2,7 @@ import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
 
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
-import { FeeSection, quoteOf, useFeeQuote } from "@/features/wallet/fee.tsx"
+import { FeeSection, QUOTE_DELAY_MS, quoteOf, useFeeQuote } from "@/features/wallet/fee.tsx"
 import {
     AccountDeletionField,
     AdvancedFields,
@@ -28,14 +28,12 @@ import type {
     AssetId,
     ChainId,
     FeeSelection,
-    SendAmount,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { assetLabel } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import type { Parsed } from "@/lib/format.ts"
 import { addressBalance } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
@@ -54,7 +52,18 @@ import {
     DialogTitle,
     DialogTransition,
 } from "@/ui/dialog.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
 import { ListStatus } from "@/widgets/list-status.tsx"
+
+function useQuotedText(text: string): string {
+    const settled = useSettled(text, QUOTE_DELAY_MS)
+    return text === "" ? text : settled
+}
+
+function useQuotedInput(input: AmountInput): AmountInput {
+    const settled = useSettled(input, QUOTE_DELAY_MS)
+    return input.kind === "max" || input.text === "" ? input : settled
+}
 
 interface SendContentProps {
     chain: ChainId
@@ -111,7 +120,18 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
 
     const displayedInput = displayableInput(amountInput, entry, price)
     const parsedAmount = parseAmountInput(displayedInput, asset, currency, price)
-    const quotedInput = displayableInput(useDeferredValue(amountInput), entry, price)
+
+    const quotedInput = useQuotedInput(amountInput)
+    const quotedTag = useQuotedText(destinationTag)
+    const quotedComment = useQuotedText(comment)
+    const quotedNonce = useQuotedText(nonce)
+    const quotedData = useQuotedText(data)
+    const isQuoteSettled =
+        quotedInput === amountInput &&
+        quotedTag === destinationTag &&
+        quotedComment === comment &&
+        quotedNonce === nonce &&
+        quotedData === data
 
     const trimmedTo = to.trim()
     const deferredTo = useDeferredValue(trimmedTo)
@@ -120,37 +140,50 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const recipientError = validation.isError ? describeFailure(validation.error) : null
     const isRecipientChecked = canonicalTo !== null && deferredTo === trimmedTo
 
-    function requestFor(recipient: string, amount: Parsed<SendAmount>, requestFee: FeeSelection) {
-        return buildTxRequest(
-            {
-                sources,
-                asset,
-                to: recipient,
-                amount,
-                shouldDeleteAccount,
-                destinationTag,
-                comment,
-                nonce,
-                data,
-            },
-            requestFee,
-        )
-    }
-
     const quoteBuilt =
         canonicalTo === null
             ? null
-            : requestFor(
-                  deferredTo,
-                  parseAmountInput(quotedInput, asset, currency, price),
+            : buildTxRequest(
+                  {
+                      sources,
+                      asset,
+                      to: deferredTo,
+                      amount: parseAmountInput(
+                          displayableInput(quotedInput, entry, price),
+                          asset,
+                          currency,
+                          price,
+                      ),
+                      shouldDeleteAccount,
+                      destinationTag: quotedTag,
+                      comment: quotedComment,
+                      nonce: quotedNonce,
+                      data: quotedData,
+                  },
                   NORMAL_FEE,
               )
     const quoteTarget: QuoteTarget = {
         kind: "send",
         request: quoteBuilt?.isOk === true ? quoteBuilt.request : null,
     }
-    const feeQuote = useFeeQuote(quoteTarget, fee)
-    const sendBuilt = requestFor(trimmedTo, parsedAmount, fee)
+    const settledQuote = useFeeQuote(quoteTarget, fee)
+    const feeQuote = isQuoteSettled
+        ? settledQuote
+        : { ...settledQuote, isCurrent: false, isFetching: canonicalTo !== null }
+    const sendBuilt = buildTxRequest(
+        {
+            sources,
+            asset,
+            to: trimmedTo,
+            amount: parsedAmount,
+            shouldDeleteAccount,
+            destinationTag,
+            comment,
+            nonce,
+            data,
+        },
+        fee,
+    )
     const formErrors: SendFormErrors = shouldShowErrors && !sendBuilt.isOk ? sendBuilt.errors : {}
 
     const flow = useSend<TxRequest>({

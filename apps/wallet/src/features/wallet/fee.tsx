@@ -299,7 +299,7 @@ function FeeReadout({ title, chain, state, problem = null, control }: FeeReadout
     )
 }
 
-const QUOTE_DELAY_MS = 400
+export const QUOTE_DELAY_MS = 400
 
 function customOf(form: FeeForm | null): Parsed<FeeSelection> | null {
     return form === null ? null : buildCustomFee(form)
