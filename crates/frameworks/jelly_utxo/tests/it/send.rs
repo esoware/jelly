@@ -7,7 +7,8 @@ use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, SendAmount,
-    TxDirection, TxRequest, TxWarningKind, WalletEvent, test_util::records,
+    TxDirection, TxRequest, TxWarningKind, WalletEvent,
+    test_util::{TxRequestBuilder, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
@@ -659,5 +660,17 @@ async fn bug_a_payment_is_final_for_a_server_one_block_behind_the_last_pass() {
             assert_eq!(lock_time, expected, "{} {reported:?}", params.chain);
             harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_payment_has_no_warnings() {
+    for params in CHAINS {
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[50_000_000]).await;
+        let to = wallet.theirs.address();
+        let request =
+            TxRequestBuilder::new(7, to, AssetId::Native(params.chain), units(10_000_000)).build();
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        assert_eq!(unsigned.preview.warnings, [], "{}", params.chain);
     }
 }

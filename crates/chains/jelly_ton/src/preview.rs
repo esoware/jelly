@@ -8,11 +8,9 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut details = vec![
         TxDetail::new("Wallet contract", payment.version.name()),
         TxDetail::new("Sequence", payment.seqno.to_string()),
+        TxDetail::new("Network fee", "Estimated, since TON charges what running the payment costs"),
     ];
-    let mut warnings = vec![TxWarning::new(
-        TxWarningKind::Estimated,
-        "The network fee is an estimate. TON charges the actual execution and storage fees.",
-    )];
+    let mut warnings = Vec::new();
     if payment.is_deploy {
         warnings.push(TxWarning::new(
             TxWarningKind::Note,
@@ -36,13 +34,10 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             details.push(TxDetail::new("Token contract", token.contract()));
             let attached = CHAIN.format_amount(Amount::from(attached_nanogram));
             let spent = CHAIN.format_amount(Amount::from(spent_nanogram(token)));
-            warnings.push(TxWarning::new(
-                TxWarningKind::Estimated,
-                format!(
-                    "The fee includes {attached} for the token wallets. They spend up to about {spent}, and the rest comes back to you."
-                ),
+            details.push(TxDetail::new(
+                "Part of the fee for the token wallets",
+                format!("{attached}, of which about {spent} is spent and the rest comes back"),
             ));
-            details.push(TxDetail::new("Gas for the token wallets", attached));
         }
     }
     match payment.comment() {

@@ -47,6 +47,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         ),
         TxDetail::new("Fee rate", format!("{} {FEE_RATE_UNIT}", plan.rate.per_weight())),
         TxDetail::new("Decoys chosen at height", ring_height.to_string()),
+        TxDetail::new("Decoy data from", "The connected node, which can weaken your privacy"),
         TxDetail::new("Address type", address_type),
     ];
     // wallet2's names. This can differ from the level, as when the normal level finds
@@ -59,28 +60,18 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         };
         details.push(TxDetail::new("Priority", priority));
     }
+    let set_aside = [
+        ("Still locked", plan.balance.locked()),
+        ("Set aside for pending sends", plan.balance.reserved()),
+    ];
+    for (label, amount) in set_aside.into_iter().filter(|(_, amount)| !amount.is_zero()) {
+        details.push(TxDetail::new(label, CHAIN.format_amount(amount)));
+    }
     details
 }
 
 fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
-    let mut warnings = vec![TxWarning::new(
-        TxWarningKind::Note,
-        "A remote node supplies the decoy data. A malicious node can influence decoy selection and weaken your privacy.",
-    )];
-    let locked = plan.balance.locked();
-    if locked > Amount::ZERO {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!("{} is still locked and cannot be spent yet.", CHAIN.format_amount(locked)),
-        ));
-    }
-    let reserved = plan.balance.reserved();
-    if reserved > Amount::ZERO {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Note,
-            format!("Pending sends have reserved {}.", CHAIN.format_amount(reserved)),
-        ));
-    }
+    let mut warnings = Vec::new();
     if plan.scan_gap > STALE_SCAN_WARN_BLOCKS {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,

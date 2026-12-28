@@ -38,6 +38,7 @@ async fn a_native_build_previews_the_transaction_fields_and_costs() {
     assert_eq!(preview.chain, ChainId::Ethereum);
     assert_eq!(preview.from, [OWNER]);
     assert_eq!(preview.to, PEER);
+    assert_eq!(preview.warnings, [], "it is an ordinary payment");
     assert_eq!(preview.amount.base_units(), ETH);
     assert_eq!(
         preview.fee.base_units(),

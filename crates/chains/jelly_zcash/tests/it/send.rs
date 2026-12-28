@@ -792,3 +792,9 @@ async fn bug_a_payment_of_the_maximum_spends_the_largest_coins_one_payment_can_h
     let rest = restarted.quote_fee(&paying(SendAmount::Max)).await.unwrap();
     assert_eq!(rest.max_amount.unwrap().base_units(), 700_021 - 7_000);
 }
+
+#[tokio::test]
+async fn an_ordinary_payment_has_no_warnings() {
+    let adapter = Node::new().adapter().await;
+    assert_eq!(adapter.build_tx(&request()).await.unwrap().preview.warnings, []);
+}

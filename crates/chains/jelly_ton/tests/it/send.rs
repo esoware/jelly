@@ -3,10 +3,10 @@ use std::slice::from_ref;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
-    Token, TokenId, TxWarningKind,
+    Token, TokenId, TxDetail, TxRequest, TxWarning, TxWarningKind,
     test_util::{assert_refused, key_material_of},
 };
-use jelly_ton::Method;
+use jelly_ton::{Method, TonAdapter};
 use serde_json::{Value, json};
 use tonlib_core::cell::{Cell, CellBuilder};
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
@@ -140,7 +140,8 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
         let mut parser = outgoing.body.value.parser();
         assert_eq!(parser.load_u32(32).unwrap(), 0);
         assert_eq!(parser.load_bytes(9).unwrap(), b"order 123");
-        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+        let tracker = adapter.pending_tracker().expect("it tracks its sends");
+        tracker.discard(&tx).await.expect("nothing was sent");
     }
     let mut request = request();
     request.to = format!("ton://transfer/{RECIPIENT}?text=order%20123");
@@ -166,7 +167,8 @@ async fn a_request_with_an_empty_text_has_no_comment_of_its_own() {
         let tx = adapter.build_tx(&request).await.unwrap();
         let shown = tx.preview.details.iter().find(|detail| detail.label == "Comment");
         assert_eq!(shown.map(|detail| detail.value.as_str()), comment);
-        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+        let tracker = adapter.pending_tracker().expect("it tracks its sends");
+        tracker.discard(&tx).await.expect("nothing was sent");
     }
 }
 
@@ -190,7 +192,8 @@ async fn long_utf8_comments_round_trip_through_snake_cells_up_to_the_limit() {
         let bytes = snake_bytes(&outgoing.body.value);
         assert_eq!(&bytes[..4], [0; 4]);
         assert_eq!(&bytes[4..], comment.as_bytes());
-        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+        let tracker = adapter.pending_tracker().expect("it tracks its sends");
+        tracker.discard(&tx).await.expect("nothing was sent");
         let message = if let Some(comment) = request.comment.as_mut() {
             comment.push('a');
             "Use a comment of at most 1024 bytes."
@@ -387,11 +390,9 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_the_gas_of_the_token_wall
     assert_eq!(tx.preview.amount.base_units(), 1_250_000);
     assert_eq!(tx.preview.to, RECIPIENT);
     assert_eq!(tx.preview.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
-    assert_eq!(
-        tx.preview.warnings[1].message,
-        "The fee includes 0.005 GRAM for the token wallets. They spend up to about 0.0018 GRAM, \
-         and the rest comes back to you."
-    );
+    let part = "0.005 GRAM, of which about 0.0018 GRAM is spent and the rest comes back";
+    let label = "Part of the fee for the token wallets";
+    assert!(tx.preview.details.contains(&TxDetail::new(label, part)), "{:?}", tx.preview.details);
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let (outgoing, mode) = v5_message(signed.raw.as_bytes());
     assert_eq!(mode, 3, "the wallet pays the forwarding fees on top of the attachment");
@@ -619,4 +620,26 @@ async fn bug_a_jetton_transfer_to_the_masterchain_is_refused_before_it_costs_gas
         &adapter.build_tx(&request).await.unwrap_err(),
         "A masterchain address cannot receive tokens. Choose another recipient.",
     );
+}
+
+/// Lets go of the build, since an account takes one payment at a time.
+async fn warnings_of(adapter: &TonAdapter, request: &TxRequest) -> Vec<TxWarning> {
+    let tx = adapter.build_tx(request).await.expect("the payment builds");
+    let tracker = adapter.pending_tracker().expect("it tracks its sends");
+    tracker.discard(&tx).await.expect("nothing was sent");
+    tx.preview.warnings
+}
+
+#[tokio::test]
+async fn an_ordinary_payment_only_asks_about_a_missing_comment() {
+    let node = Node::new();
+    deploy_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
+    for request in [request(), jetton_request(TokenId::UsdtJetton, 10)] {
+        let plain = warnings_of(&adapter, &request).await;
+        let kinds: Vec<TxWarningKind> = plain.iter().map(|warning| warning.kind).collect();
+        assert_eq!(kinds, [TxWarningKind::MissingMemo], "{plain:?}");
+        let commented = TxRequest { comment: Some(String::from("42")), ..request };
+        assert_eq!(warnings_of(&adapter, &commented).await, []);
+    }
 }

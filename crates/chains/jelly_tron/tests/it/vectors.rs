@@ -19,6 +19,7 @@ async fn a_rebuild_reproduces_the_recorded_mainnet_usdt_transfer() {
     let fake = base(&fake)
         .always(Route::NowBlock, Answer::body(fixture!("now_block_usdt")))
         .on_matching(Route::Account, &owner, account(&owner, 100_000_000))
+        .on_matching(Route::Account, &recipient, account(&recipient, 1))
         .on_matching(
             Route::ConstantContract,
             "balanceOf(address)",

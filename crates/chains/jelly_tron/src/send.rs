@@ -5,6 +5,8 @@ use jelly_core::{
     UnsignedTx,
 };
 
+use tokio::join;
+
 use crate::abi;
 use crate::address;
 use crate::client::TronClient;
@@ -30,6 +32,8 @@ pub(crate) struct Plan {
     pub(crate) window: Duration,
     /// Read only for a TRX transfer, since many a contract holds tokens for its users.
     pub(crate) is_to_contract: bool,
+    /// Read only for a token build. A TRX transfer activates the recipient instead.
+    pub(crate) is_to_inactive: bool,
     pub(crate) has_open_send: bool,
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
@@ -136,7 +140,18 @@ pub(crate) async fn resolve(
     };
     match token {
         None => native_transfer(client, &common, header).await,
-        Some(token) => token_transfer(client, &common, header, token).await,
+        Some(token) => {
+            let is_to_inactive = async {
+                purpose == Purpose::Build
+                    && client
+                        .account(&common.to.to_string(), &common.head)
+                        .await
+                        .is_ok_and(|recipient| !recipient.is_activated())
+            };
+            let (plan, is_to_inactive) =
+                join!(token_transfer(client, &common, header, token), is_to_inactive);
+            Ok(Plan { is_to_inactive, ..plan? })
+        }
     }
 }
 
@@ -160,6 +175,7 @@ impl Common {
         Plan {
             window: self.window,
             is_to_contract: false,
+            is_to_inactive: false,
             has_open_send: self.has_open_send,
             params: self.params,
             cost,

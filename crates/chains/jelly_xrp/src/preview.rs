@@ -15,10 +15,6 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             details.push(TxDetail::new("Sequence", payment.sequence.to_string()));
             details.push(TxDetail::new("Valid through ledger", payment.last_ledger.to_string()));
             details.push(TxDetail::new("Account reserve", xrp_text(payment.reserve_drops)));
-            warnings.push(TxWarning::new(
-                TxWarningKind::Note,
-                "The account reserve stays in your wallet and cannot be sent in a payment.",
-            ));
             if payment.is_activation {
                 warnings.push(TxWarning::new(
                     TxWarningKind::AccountActivation,

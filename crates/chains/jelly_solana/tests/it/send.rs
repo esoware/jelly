@@ -383,7 +383,7 @@ mod rent_and_warnings {
 
         harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&system_account()));
         let ordinary = harness.adapter.build_tx(&request(PEER, native(), 2_000_000)).await.unwrap();
-        assert!(!warns(&ordinary.preview.warnings, TxWarningKind::AmbiguousAddress));
+        assert_eq!(ordinary.preview.warnings, []);
     }
 
     #[tokio::test]

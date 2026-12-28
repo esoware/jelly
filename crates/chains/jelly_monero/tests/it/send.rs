@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, ErrorCode, FeeLevel,
-    FeeSelection, SendAmount, TokenId, TxPreview, TxRequest, TxWarning, TxWarningKind,
+    FeeSelection, SendAmount, TokenId, TxPreview, TxRequest, TxWarning,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder},
 };
 use jelly_monero::{
@@ -29,11 +29,10 @@ async fn a_build_previews_the_transaction_it_will_sign() {
     assert_eq!(unsigned.preview.asset, AssetId::Native(ChainId::Monero));
     assert_eq!(unsigned.preview.to, harness.primary);
     assert!(unsigned.preview.fee > Amount::ZERO);
-    assert!(
-        unsigned.preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::Note),
-        "the preview has to say the ring came from a remote node"
-    );
-    for label in ["Ring size", "Inputs", "Outputs", "Change", "Priority", "Fee rate"] {
+    assert_eq!(unsigned.preview.warnings, [], "it is an ordinary payment");
+    for label in
+        ["Decoy data from", "Ring size", "Inputs", "Outputs", "Change", "Priority", "Fee rate"]
+    {
         assert!(row(&unsigned.preview.details, label).is_some(), "the preview is missing {label}");
     }
 }
@@ -412,6 +411,5 @@ async fn bug_a_maximum_that_leaves_coins_behind_says_how_many_and_how_much() {
 
     let exact = Harness::with(MoneroConfig { max_inputs: 2, ..config() }).await;
     let swept = exact.adapter.build_tx(&exact.request(None)).await.unwrap().preview;
-    let warnings: Vec<_> = swept.warnings.iter().map(|warning| warning.kind).collect();
-    assert_eq!(warnings, [TxWarningKind::Note], "nothing is left: {:?}", swept.warnings);
+    assert_eq!(swept.warnings, [], "nothing is left");
 }

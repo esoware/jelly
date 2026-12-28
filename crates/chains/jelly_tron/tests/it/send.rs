@@ -31,10 +31,7 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
     assert!(detail(rows, "Bandwidth").unwrap().contains("points"));
     assert!(detail(rows, "Prices").unwrap().contains("reported by the node"));
     assert!(detail(rows, "Fee limit").is_none(), "a native transfer has no fee limit");
-    assert!(
-        !warned(&unsigned.preview, TxWarningKind::Note),
-        "the expiry window is a detail, not a warning"
-    );
+    assert_eq!(unsigned.preview.warnings, [], "it is an ordinary payment");
 }
 
 #[tokio::test]
@@ -50,10 +47,22 @@ async fn a_token_preview_shows_the_contract_and_the_call_data() {
     let rows = &unsigned.preview.details;
     assert_eq!(detail(rows, "Token contract").unwrap(), USDT);
     assert_eq!(detail(rows, "Call data bytes").unwrap(), "68", "a selector and two argument words");
-    assert!(
-        warned(&unsigned.preview, TxWarningKind::Estimated),
-        "the dynamic energy surcharge can rise before execution and must be called out"
-    );
+    assert!(detail(rows, "Contract surcharge").unwrap().ends_with("can rise before it confirms"));
+    assert_eq!(unsigned.preview.warnings, [], "it is an ordinary payment");
+}
+
+#[tokio::test]
+async fn a_token_sent_to_an_address_without_an_account_says_that_it_needs_trx() {
+    let fake = funded(100_000_000).on_matching(Route::Account, FRESH, Answer::body("{}"));
+    let harness = ready(&fake).await;
+    let request = request(USDT_ASSET, FRESH, 1_000_000);
+    let quoted = fake.count(Route::Account);
+    harness.adapter.quote_fee(&request).await.unwrap();
+    assert_eq!(fake.count(Route::Account), quoted + 1, "a quote reads only the sender");
+    let warnings = harness.adapter.build_tx(&request).await.unwrap().preview.warnings;
+    let [ref note] = warnings[..] else { panic!("{warnings:?}") };
+    assert_eq!(note.kind, TxWarningKind::Note);
+    assert!(note.message.contains("does not activate"), "{}", note.message);
 }
 
 #[tokio::test]
@@ -315,6 +324,7 @@ async fn bug_a_token_transfer_the_contract_reverts_is_refused_with_a_reason_to_a
         let fake = FakeNode::new();
         let fake = base(&fake)
             .on_matching(Route::Account, OWNER, account(OWNER, 100_000_000))
+            .on_matching(Route::Account, RECIPIENT, account(RECIPIENT, 1))
             .on_matching(
                 Route::ConstantContract,
                 "balanceOf(address)",

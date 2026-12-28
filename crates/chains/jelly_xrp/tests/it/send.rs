@@ -1,8 +1,8 @@
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxRequest,
-    test_util::assert_refused,
+    TxWarning, TxWarningKind, test_util::assert_refused,
 };
-use jelly_xrp::ENTRY;
+use jelly_xrp::{ENTRY, XrpAdapter};
 
 use super::common::{
     BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_REQUIRE_DEST_TAG, Node, RECIPIENT, request,
@@ -136,7 +136,8 @@ async fn required_tags_include_zero_and_are_visible_before_signing() {
         tx.preview.details.iter().any(|row| row.label == "Destination tag" && row.value == "0")
     );
     assert_eq!(tx.preview.destination_tag, Some(0));
-    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    let tracker = adapter.pending_tracker().expect("it tracks its sends");
+    tracker.discard(&tx).await.expect("nothing was sent");
     request.destination_tag = Some(u32::MAX);
     adapter.build_tx(&request).await.unwrap();
 }
@@ -258,7 +259,8 @@ async fn one_account_cannot_build_two_competing_payments() {
         (first, second) => panic!("expected exactly one payment, got {first:?} and {second:?}"),
     };
     assert_refused(&refusal, BUSY);
-    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    let tracker = adapter.pending_tracker().expect("it tracks its sends");
+    tracker.discard(&tx).await.expect("nothing was sent");
     adapter.build_tx(&request).await.unwrap();
 }
 
@@ -275,4 +277,23 @@ async fn bug_a_clock_that_is_off_is_not_blamed_on_the_node() {
              Check the clock, or try another endpoint.",
         );
     }
+}
+
+/// Lets go of the build, since an account takes one payment at a time.
+async fn warnings_of(adapter: &XrpAdapter, request: &TxRequest) -> Vec<TxWarning> {
+    let tx = adapter.build_tx(request).await.expect("the payment builds");
+    let tracker = adapter.pending_tracker().expect("it tracks its sends");
+    tracker.discard(&tx).await.expect("nothing was sent");
+    tx.preview.warnings
+}
+
+#[tokio::test]
+async fn an_ordinary_payment_only_asks_about_a_missing_tag() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let plain = warnings_of(&adapter, &request()).await;
+    let kinds: Vec<TxWarningKind> = plain.iter().map(|warning| warning.kind).collect();
+    assert_eq!(kinds, [TxWarningKind::MissingMemo], "{plain:?}");
+    let tagged = TxRequest { destination_tag: Some(42), ..request() };
+    assert_eq!(warnings_of(&adapter, &tagged).await, []);
 }

@@ -10,16 +10,16 @@ pub(crate) fn zec(zat: u64) -> String {
 }
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
-    let notice = unified_receiver(&payment.to).map_or_else(
-        || String::from("This is a transparent payment. The addresses and amount are public."),
-        |receiver| {
+    let mut warnings = Vec::new();
+    if let Some(receiver) = unified_receiver(&payment.to) {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Note,
             format!(
                 "Jelly pays the transparent receiver of this unified address, {receiver}. The \
                  addresses and amount are public."
-            )
-        },
-    );
-    let mut warnings = vec![TxWarning::new(TxWarningKind::Note, notice)];
+            ),
+        ));
+    }
     if payment.dropped_change_zat > 0 {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,
@@ -76,7 +76,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         )),
     }
     let details = vec![
-        TxDetail::new("Payment type", "Transparent"),
+        TxDetail::new("Payment type", "Transparent, with public addresses and amount"),
         TxDetail::new("Inputs", payment.inputs.len().to_string()),
         TxDetail::new(
             "ZIP 317 fee",
