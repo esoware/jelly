@@ -70,8 +70,12 @@ pub struct TxRecord {
     pub replaces: Option<TxId>,
     pub height: Option<u64>,
     /// The height is only the tip when this was read, since the provider names no block. A stored
-    /// row keeps the height it has. Never persisted.
+    /// row keeps the height it has.
     pub has_stand_in_height: bool,
+    /// The transaction this one was sent to take the place of.
+    pub replaced: Option<TxId>,
+    /// The comment or destination tag it carries, empty when it was read and carries none.
+    pub reference: Option<String>,
     /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
@@ -105,6 +109,8 @@ impl TxRecord {
                 replaces: None,
                 height: None,
                 has_stand_in_height: false,
+                replaced: None,
+                reference: None,
                 timestamp: None,
                 confirmations: 0,
                 detection: TxDetection::Full,

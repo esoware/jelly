@@ -41,6 +41,7 @@ impl WalletEngine {
             wallet_id: session.wallet_id(),
             chain,
             address: self.contact_address(chain, address)?,
+            reference: String::new(),
             name: contact_name(name)?,
             note: contact_note(note),
         };
@@ -60,6 +61,7 @@ impl WalletEngine {
         let current = self.inner.store.get_contact(wallet_id, contact_id).await?;
         let edit = ContactEdit {
             address: self.contact_address(current.chain, address)?,
+            reference: current.reference,
             name: contact_name(name)?,
             note: contact_note(note),
         };

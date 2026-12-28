@@ -11,7 +11,7 @@ const CONTACT: &str = "contact";
 
 macro_rules! columns {
     () => {
-        "id, chain, address, name, note"
+        "id, chain, address, reference, name, note"
     };
 }
 
@@ -19,25 +19,25 @@ macro_rules! columns {
 statements! {
     INSERT =
         concat!(
-            "INSERT INTO contacts (wallet_id, chain, address, name, note, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+            "INSERT INTO contacts (wallet_id, chain, address, reference, name, note, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              RETURNING ",
             columns!(),
         );
 
     GET = concat!("SELECT ", columns!(), " FROM contacts WHERE wallet_id = ?1 AND id = ?2");
 
-    /// The unique index on `(wallet_id, chain, address)` supplies this order.
+    /// The unique index on `(wallet_id, chain, address, reference)` supplies this order.
     LIST =
         concat!(
             "SELECT ",
             columns!(),
-            " FROM contacts WHERE wallet_id = ?1 ORDER BY chain ASC, address ASC",
+            " FROM contacts WHERE wallet_id = ?1 ORDER BY chain ASC, address ASC, reference ASC",
         );
 
     UPDATE =
         concat!(
-            "UPDATE contacts SET address = ?3, name = ?4, note = ?5 \
+            "UPDATE contacts SET address = ?3, reference = ?4, name = ?5, note = ?6 \
              WHERE wallet_id = ?1 AND id = ?2 \
              RETURNING ",
             columns!(),
@@ -51,6 +51,8 @@ pub struct ContactRow {
     pub id: i64,
     pub chain: ChainId,
     pub address: String,
+    /// The comment its owner needs with a payment. Empty for none.
+    pub reference: String,
     pub name: String,
     pub note: Option<String>,
 }
@@ -60,6 +62,7 @@ pub struct NewContact {
     pub wallet_id: i64,
     pub chain: ChainId,
     pub address: String,
+    pub reference: String,
     pub name: String,
     pub note: Option<String>,
 }
@@ -68,6 +71,7 @@ pub struct NewContact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactEdit {
     pub address: String,
+    pub reference: String,
     pub name: String,
     pub note: Option<String>,
 }
@@ -79,6 +83,7 @@ fn map(row: &Row<'_>) -> Result<ContactRow, StoreError> {
         id: row.get("id")?,
         chain: codec::wire(row, CHAIN, ChainId::parse)?,
         address: row.get("address")?,
+        reference: row.get("reference")?,
         name: row.get("name")?,
         note: row.get("note")?,
     })
@@ -101,11 +106,11 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     pub(crate) fn insert_contact(&self, new: &NewContact) -> Result<ContactRow, StoreError> {
-        let NewContact { wallet_id, chain, address, name, note } = new;
+        let NewContact { wallet_id, chain, address, reference, name, note } = new;
         sql::required(
             self.connection,
             INSERT,
-            params![wallet_id, chain.as_str(), address, name, note, self.now_unix_secs],
+            params![wallet_id, chain.as_str(), address, reference, name, note, self.now_unix_secs],
             map,
             "an insert returned no contact",
         )
@@ -119,11 +124,11 @@ impl Writer<'_> {
         contact_id: i64,
         edit: &ContactEdit,
     ) -> Result<ContactRow, StoreError> {
-        let ContactEdit { address, name, note } = edit;
+        let ContactEdit { address, reference, name, note } = edit;
         sql::optional(
             self.connection,
             UPDATE,
-            params![wallet_id, contact_id, address, name, note],
+            params![wallet_id, contact_id, address, reference, name, note],
             map,
         )
         .constrained(CONTACT)?

@@ -285,8 +285,12 @@ mod tests {
             rent: rent.map(Amount::from_base_units),
             counterparty: None,
             pays_for: None,
+            replaced_txid: None,
+            reference: None,
             height: None,
+            has_stand_in_height: false,
             timestamp_unix_secs: None,
+            note: None,
         }
     }
 

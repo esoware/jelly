@@ -6,11 +6,12 @@ use std::time::{Duration, UNIX_EPOCH};
 use jelly_core::{
     AssetId, ChainId, CursorBytes, CursorScope, CustomToken, DatabasePart, DerivationPath,
     EndpointOverride, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
-    ScriptKind, SpkiPin, Token, TokenId, WalletColor,
+    ScriptKind, SpkiPin, Token, TokenId, TxId, WalletColor,
 };
 use jelly_store::{
     AddressRow, ChainStatePatch, ChainStateRow, ContactRow, NewAddress, NewContact, NewWallet,
-    Patch, PinRow, Recovered, Store, SyncBatch, TokenLabel, TokenRow, TxFilter, WalletRow,
+    Patch, PinRow, Recovered, Store, SyncBatch, TokenLabel, TokenRow, TxFilter, TxNoteRow,
+    WalletRow,
 };
 use rusqlite::Connection;
 
@@ -22,6 +23,7 @@ struct Irreplaceable {
     wallets: Vec<(WalletRow, PassphrasePolicy, Vec<ChainStateRow>)>,
     addresses: Vec<AddressRow>,
     contacts: Vec<ContactRow>,
+    notes: Vec<TxNoteRow>,
     tokens: Vec<TokenRow>,
     hidden: Vec<Token>,
     endpoints: Vec<(ChainId, EndpointOverride)>,
@@ -35,6 +37,7 @@ impl Irreplaceable {
             wallets: Vec::new(),
             addresses: Vec::new(),
             contacts: Vec::new(),
+            notes: Vec::new(),
             tokens: Vec::new(),
             hidden: Vec::new(),
             endpoints: store.list_endpoints().await.expect("the fixture works"),
@@ -57,6 +60,7 @@ impl Irreplaceable {
                 .addresses
                 .extend(store.list_addresses(id, None).await.expect("the fixture works"));
             found.contacts.extend(store.list_contacts(id).await.expect("the fixture works"));
+            found.notes.extend(store.list_tx_notes(id).await.expect("the fixture works"));
             found.tokens.extend(store.list_tokens(id).await.expect("the fixture works"));
             found.hidden.extend(store.hidden_tokens(id).await.expect("the fixture works"));
         }
@@ -82,7 +86,12 @@ async fn populated() -> (Closed, Irreplaceable) {
     for (name, policy) in [("savings", PassphrasePolicy::Prompt), ("daily", PassphrasePolicy::None)]
     {
         let color = WalletColor::parse("#22c55e").expect("the fixture works");
-        let new = NewWallet { name: name.to_owned(), color, passphrase_policy: policy };
+        let new = NewWallet {
+            name: name.to_owned(),
+            color,
+            passphrase_policy: policy,
+            is_backed_up: name == "daily",
+        };
         let id = store.insert_wallet(new).await.expect("the fixture works").id;
         let state = ChainStatePatch {
             enabled: Some(false),
@@ -113,6 +122,10 @@ async fn populated() -> (Closed, Irreplaceable) {
                 label: Some(format!("{name} {address}")),
             };
             let row = store.insert_address(new).await.expect("the fixture works");
+            store
+                .set_unchecked_scripts(row.id, chain == ETHEREUM)
+                .await
+                .expect("the fixture works");
             let scope = CursorScope::Address(row.id);
             let signed = CursorBytes::new(name.as_bytes().to_vec());
             store
@@ -139,10 +152,14 @@ async fn populated() -> (Closed, Irreplaceable) {
             wallet_id: id,
             chain: ETHEREUM,
             address: "0xfriend".to_owned(),
+            reference: "invoice 7".to_owned(),
             name: "Friend".to_owned(),
             note: Some("from work".to_owned()),
         };
         store.insert_contact(contact).await.expect("the fixture works");
+        let txid = TxId::new(ETHEREUM, "0xnoted");
+        let note = Some(format!("{name} rent"));
+        store.set_tx_note(id, txid, note).await.expect("the fixture works");
         let token = CustomToken::new(ETHEREUM, "0x4d224452801ACEd8B2F0aebE155379bb5D594381", 18);
         let label = TokenLabel { name: "Ape".to_owned(), symbol: "APE".to_owned(), logo: None };
         store
@@ -409,8 +426,16 @@ async fn a_file_of_the_first_release_is_salvaged_too() {
         let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
         connection
             .execute_batch(
-                "DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
+                "CREATE TABLE contacts_v1 (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                   wallet_id INTEGER, chain TEXT, address TEXT, name TEXT, note TEXT); \
+                 INSERT INTO contacts_v1 \
+                   SELECT id, wallet_id, chain, address, name, note FROM contacts; \
+                 DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
                  ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete; \
+                 DROP TABLE tx_notes; ALTER TABLE wallets DROP COLUMN is_backed_up; \
+                 ALTER TABLE addresses DROP COLUMN has_unchecked_scripts; \
+                 DROP TABLE contacts; \
+                 ALTER TABLE contacts_v1 RENAME TO contacts; \
                  DROP TABLE tls_pins; \
                  CREATE TABLE tls_pins (chain TEXT, host TEXT, spki_sha256 BLOB, first_seen INTEGER); \
                  PRAGMA user_version = 1; \
@@ -425,7 +450,21 @@ async fn a_file_of_the_first_release_is_salvaged_too() {
     };
     assert!(lost.is_empty(), "{lost:?}");
     let found = Irreplaceable::of(&reopened.store).await;
-    let expected =
-        Irreplaceable { tokens: Vec::new(), hidden: Vec::new(), pins: Vec::new(), ..kept };
+    let mut expected = Irreplaceable {
+        notes: Vec::new(),
+        tokens: Vec::new(),
+        hidden: Vec::new(),
+        pins: Vec::new(),
+        ..kept
+    };
+    for (wallet, ..) in &mut expected.wallets {
+        wallet.is_backed_up = true;
+    }
+    for row in &mut expected.addresses {
+        row.has_unchecked_scripts = false;
+    }
+    for contact in &mut expected.contacts {
+        contact.reference.clear();
+    }
     assert_eq!(found, expected);
 }

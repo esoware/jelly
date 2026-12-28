@@ -75,6 +75,7 @@ pub(crate) fn new_wallet(name: &str) -> NewWallet {
         name: name.to_owned(),
         color: WalletColor::default(),
         passphrase_policy: PassphrasePolicy::None,
+        is_backed_up: false,
     }
 }
 

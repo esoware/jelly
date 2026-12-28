@@ -152,6 +152,7 @@ const LOST_PARTS: Record<DatabasePart, string> = {
     addresses:
         "Addresses. Add them again on each chain you use. Standalone keys without an address are listed after you unlock.",
     contacts: "Contacts. Enter them again.",
+    notes: "Notes you wrote on transactions.",
     tokens: "Tokens you added or hid. Add or hide them again.",
     endpoints: "Settings of endpoints. Check them under Network.",
     sends: "Records of payments on their way.",

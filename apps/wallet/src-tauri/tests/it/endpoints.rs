@@ -233,13 +233,12 @@ async fn health_crosses_a_restart() {
     let stored = written_records.first().expect("nothing was written");
     assert_eq!(stored.chain, CHAIN);
     assert_eq!(stored.url, MY_NODE_URL);
-    assert_eq!(stored.health.successes, 1);
-    assert_eq!(stored.health.failures, 3);
-    assert_eq!(stored.health.consecutive_failures, 3);
+    assert_eq!(stored.health.score_permille, 284, "one answer and three failures");
     assert_eq!(stored.health.latency_ms, Some(120));
 
     let entry = second.network().health().entry(CHAIN, MY_NODE_URL);
-    assert_eq!(entry.health, stored.health);
+    let health = &stored.health;
+    assert_eq!((entry.score_permille, entry.latency_ms), (284, health.latency_ms));
     assert_eq!(entry.class, HealthClass::Degraded);
     second.shutdown().await;
 
@@ -281,13 +280,13 @@ async fn a_restart_that_touches_no_endpoint_does_not_age_its_health_again() {
     let again = third_run.network().health().entry(CHAIN, MY_NODE_URL);
     third_run.shutdown().await;
     assert_eq!(
-        (again.health.score_permille, again.class),
-        (restored.health.score_permille, restored.class),
+        (again.score_permille, again.class),
+        (restored.score_permille, restored.class),
         "a run that sent the endpoint nothing should hand on a score of {} ({:?}), but the \
          next run, at the same moment, restored {} ({:?})",
-        restored.health.score_permille,
+        restored.score_permille,
         restored.class,
-        again.health.score_permille,
+        again.score_permille,
         again.class
     );
 }

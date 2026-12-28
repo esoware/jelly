@@ -24,12 +24,8 @@ fn health(url: &str, score: u16) -> EndpointHealthRecord {
         url: url.to_owned(),
         health: EndpointHealth {
             score_permille: score,
-            successes: 12,
-            failures: 3,
-            consecutive_failures: 1,
             latency_ms: Some(240),
-            last_success_unix_secs: Some(1_700_000_000),
-            last_failure_unix_secs: None,
+            last_seen_unix_secs: 1_700_000_000,
         },
     }
 }
@@ -124,12 +120,5 @@ async fn health_survives_a_round_trip_and_is_keyed_by_chain_and_url() {
     assert_eq!(bitcoin.health.score_permille, 500);
     let row = rows.iter().find(|row| row.chain == ChainId::Ethereum).expect("ethereum");
     assert_eq!(row.url, "https://rpc.example.com");
-    let health = &row.health;
-    assert_eq!(health.score_permille, 750);
-    assert_eq!(health.successes, 12);
-    assert_eq!(health.failures, 3);
-    assert_eq!(health.consecutive_failures, 1);
-    assert_eq!(health.latency_ms, Some(240));
-    assert_eq!(health.last_success_unix_secs, Some(1_700_000_000));
-    assert_eq!(health.last_failure_unix_secs, None);
+    assert_eq!(row.health, health("", 750).health);
 }

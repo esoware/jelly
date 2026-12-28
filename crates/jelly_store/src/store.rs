@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jelly_core::{
     Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, CustomToken, EndpointHealthRecord,
     EndpointOverride, HeldReservation, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
-    Token, WalletColor,
+    Token, TxId, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
@@ -20,6 +20,7 @@ use crate::error::StoreError;
 use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
+use crate::tx::TxNoteRow;
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
 #[derive(Debug)]
@@ -80,6 +81,7 @@ forward! { read =>
     fn balance_totals(wallet_id: i64) -> BTreeMap<AssetId, Amount> =
         |reader| reader.balance_totals(wallet_id);
 
+    fn list_tx_notes(wallet_id: i64) -> Vec<TxNoteRow> = |reader| reader.list_tx_notes(wallet_id);
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
@@ -102,13 +104,15 @@ forward! { transact =>
         |writer| writer.set_passphrase_policy(wallet_id, policy);
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
-    fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
+    fn set_wallet_backed_up(wallet_id: i64) -> () = |writer| writer.set_wallet_backed_up(wallet_id);
     fn set_chain_state(wallet_id: i64, chain: ChainId, patch: ChainStatePatch) -> () =
         |writer| writer.set_chain_state(wallet_id, chain, patch);
 
     fn insert_address(new: NewAddress) -> AddressRow = |writer| writer.insert_address(&new);
     fn set_address_label(address_id: i64, label: Option<String>) -> AddressRow =
         |writer| writer.set_address_label(address_id, label.as_deref());
+    fn set_unchecked_scripts(address_id: i64, has_unchecked_scripts: bool) -> () =
+        |writer| writer.set_unchecked_scripts(address_id, has_unchecked_scripts);
     fn delete_address(address_id: i64) -> () = |writer| writer.delete_address(address_id);
 
     fn insert_contact(new: NewContact) -> ContactRow = |writer| writer.insert_contact(&new);
@@ -116,6 +120,9 @@ forward! { transact =>
         |writer| writer.update_contact(wallet_id, contact_id, &edit);
     fn delete_contact(wallet_id: i64, contact_id: i64) -> () =
         |writer| writer.delete_contact(wallet_id, contact_id);
+
+    fn set_tx_note(wallet_id: i64, txid: TxId, note: Option<String>) -> () =
+        |writer| writer.set_tx_note(wallet_id, &txid, note.as_deref());
 
     fn insert_token(wallet_id: i64, row: TokenRow) -> () =
         |writer| writer.insert_token(wallet_id, &row);
@@ -201,10 +208,18 @@ impl Store {
                 name,
                 color: WalletColor::default(),
                 created_at_unix_secs: writer.now_unix_secs,
+                is_backed_up: true,
             };
             writer.adopt_wallet(&wallet, passphrase_policy)
         })
         .await
+    }
+
+    /// The copies an update left keep the wallet too, so they go first.
+    pub async fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
+        let readers = Arc::clone(&self.readers);
+        blocking(move || db::remove_backups(readers.directory())).await?;
+        self.transact(move |writer| writer.delete_wallet(wallet_id)).await
     }
 
     /// One transaction for the whole set, because this runs on exit and `synchronous = FULL`
@@ -295,6 +310,7 @@ mod tests {
             name: name.to_owned(),
             color: WalletColor::default(),
             passphrase_policy: PassphrasePolicy::None,
+            is_backed_up: false,
         }
     }
 

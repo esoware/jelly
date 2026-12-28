@@ -779,6 +779,7 @@ mod tests {
             script_kind: None,
             derivation_index: Some(minor),
             label: None,
+            has_unchecked_scripts: false,
         }
     }
 

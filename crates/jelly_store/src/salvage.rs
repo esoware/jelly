@@ -11,22 +11,24 @@ use jelly_core::{
 };
 use rusqlite::{Connection, OpenFlags, Params, Row, config::DbConfig, params};
 
-use crate::address::{AddressRow, NewAddress};
+use crate::address::{self, AddressRow, NewAddress};
 use crate::codec::{self, Column};
 use crate::contact::NewContact;
 use crate::db;
 use crate::error::{Refusal, StoreError};
 use crate::patch::Patch;
 use crate::store::{Reader, Writer};
-use crate::wallet::ChainStatePatch;
+use crate::tx::TxNoteRow;
+use crate::wallet::{self, ChainStatePatch};
+
+/// The version that added `is_backed_up`, `has_unchecked_scripts`, `reference`, and the notes.
+const NEW_COLUMNS_IN: i64 = 6;
 
 /// A damaged file can name any id as its highest.
 const MAX_SCANNED_ID: i64 = 1 << 16;
 
 const CHAIN_STATE: &str = "SELECT enabled, poll_secs, restore_height FROM wallet_chain_state \
                            WHERE wallet_id = ?1 AND chain = ?2";
-
-const CONTACT: &str = "SELECT wallet_id, chain, address, name, note FROM contacts WHERE id = ?1";
 
 const RESERVATION: &str =
     "SELECT cursor FROM scan_cursors WHERE address_id = ?1 AND namespace = ?2";
@@ -66,6 +68,7 @@ pub(crate) fn salvage(
     let address_ids = salvage.addresses(&wallet_ids)?;
     salvage.reservations(&address_ids)?;
     salvage.contacts(&wallet_ids)?;
+    salvage.notes(&wallet_ids)?;
     salvage.tokens(&wallet_ids)?;
     salvage.endpoints()?;
     Ok(salvage.lost)
@@ -87,10 +90,9 @@ impl<'a> Salvage<'a> {
     fn wallets(&mut self) -> Result<Vec<i64>, StoreError> {
         let mut copied = Vec::new();
         for id in self.ids("wallets", DatabasePart::Wallets) {
-            let Some(wallet) = self.read(DatabasePart::Wallets, |damaged| damaged.get_wallet(id))
-            else {
-                continue;
-            };
+            let wallet =
+                self.row(DatabasePart::Wallets, "wallets", id, ", 1 AS is_backed_up", wallet::map);
+            let Some(wallet) = wallet else { continue };
             // The vault tells which passphrase opens it.
             let policy = self
                 .read(DatabasePart::Wallets, |damaged| damaged.get_wallet_settings(id))
@@ -124,7 +126,9 @@ impl<'a> Salvage<'a> {
         const PART: DatabasePart = DatabasePart::Addresses;
         let mut copied = Vec::new();
         for id in self.ids("addresses", PART) {
-            let Some(row) = self.read(PART, |damaged| damaged.get_address(id)) else {
+            // An older file kept no trace of a check that failed.
+            let missing = ", chain = 'ton' AS has_unchecked_scripts";
+            let Some(row) = self.row(PART, "addresses", id, missing, address::map) else {
                 continue;
             };
             let AddressRow {
@@ -135,6 +139,7 @@ impl<'a> Salvage<'a> {
                 script_kind,
                 derivation_index,
                 label,
+                has_unchecked_scripts,
                 ..
             } = row;
             // Its wallet is already counted as lost.
@@ -150,7 +155,11 @@ impl<'a> Salvage<'a> {
                 derivation_index,
                 label,
             };
-            if self.write(PART, |fresh| fresh.insert_address_as(Some(id), &new).map(drop))? {
+            let has_copied = self.write(PART, |fresh| {
+                fresh.insert_address_as(Some(id), &new)?;
+                fresh.set_unchecked_scripts(id, has_unchecked_scripts)
+            })?;
+            if has_copied {
                 copied.push(id);
             }
         }
@@ -179,20 +188,33 @@ impl<'a> Salvage<'a> {
     fn contacts(&mut self, wallet_ids: &[i64]) -> Result<(), StoreError> {
         const PART: DatabasePart = DatabasePart::Contacts;
         for id in self.ids("contacts", PART) {
-            let contact = self.read(PART, |damaged| {
-                first(damaged.connection, CONTACT, params![id], |row| {
-                    Ok(NewContact {
-                        wallet_id: row.get("wallet_id")?,
-                        chain: codec::wire(row, CONTACT_CHAIN, ChainId::parse)?,
-                        address: row.get("address")?,
-                        name: row.get("name")?,
-                        note: row.get("note")?,
-                    })
+            let contact = self.row(PART, "contacts", id, ", '' AS reference", |row| {
+                Ok(NewContact {
+                    wallet_id: row.get("wallet_id")?,
+                    chain: codec::wire(row, CONTACT_CHAIN, ChainId::parse)?,
+                    address: row.get("address")?,
+                    reference: row.get("reference")?,
+                    name: row.get("name")?,
+                    note: row.get("note")?,
                 })
             });
             if let Some(contact) = contact.filter(|contact| wallet_ids.contains(&contact.wallet_id))
             {
                 self.write(PART, |fresh| fresh.insert_contact(&contact).map(drop))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn notes(&mut self, wallet_ids: &[i64]) -> Result<(), StoreError> {
+        const PART: DatabasePart = DatabasePart::Notes;
+        if self.version < NEW_COLUMNS_IN {
+            return Ok(());
+        }
+        for &wallet_id in wallet_ids {
+            let notes = self.read(PART, |damaged| damaged.list_tx_notes(wallet_id));
+            for TxNoteRow { txid, note } in notes.into_iter().flatten() {
+                self.write(PART, |fresh| fresh.set_tx_note(wallet_id, &txid, Some(&note)))?;
             }
         }
         Ok(())
@@ -264,6 +286,20 @@ impl<'a> Salvage<'a> {
             }
         };
         1..=last.min(MAX_SCANNED_ID)
+    }
+
+    /// `missing` selects what stands for the column that an older file lacks.
+    fn row<T>(
+        &mut self,
+        part: DatabasePart,
+        table: &'static str,
+        id: i64,
+        missing: &'static str,
+        map: impl FnOnce(&Row<'_>) -> Result<T, StoreError>,
+    ) -> Option<T> {
+        let missing = if self.version < NEW_COLUMNS_IN { missing } else { "" };
+        let sql = format!("SELECT *{missing} FROM {table} WHERE id = ?1");
+        self.read(part, |damaged| first(damaged.connection, &sql, params![id], map))
     }
 
     /// A row that isn't there is no loss.

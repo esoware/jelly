@@ -15,12 +15,15 @@ use crate::error::StoreError;
 use crate::salvage::salvage;
 use crate::schema;
 use crate::store::Writer;
+use crate::token;
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
 const DAMAGED_PREFIX: &str = "jelly.damaged.";
 const DAMAGED_SUFFIX: &str = ".sqlite";
 pub(crate) const LOG_SUFFIX: &str = "-wal";
+const BACKUP_PREFIX: &str = "jelly.v";
+const BACKUP_SUFFIX: &str = ".sqlite";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
@@ -42,6 +45,10 @@ pub(crate) struct ReadPool {
 }
 
 impl ReadPool {
+    pub(crate) fn directory(&self) -> &Path {
+        self.path.parent().expect("the database is inside the data directory")
+    }
+
     pub(crate) fn read<T>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T, StoreError>,
@@ -116,7 +123,7 @@ pub(crate) fn open(
         }
         Err(other) => return Err(other),
     };
-    let (version, _) = schema::versions(&writer, schema::MIGRATIONS)?;
+    let (version, supported) = schema::versions(&writer, schema::MIGRATIONS)?;
     if version == 0 && moved_to.is_none() {
         moved_to = last_damaged(directory)?;
     }
@@ -126,15 +133,49 @@ pub(crate) fn open(
     }
     // Outside the match, so a failed migration isn't taken for a damaged file. Last, because it
     // stamps the file, and a failure past the stamp would leave a rebuild unreported.
-    let lost = schema::migrate(&mut writer, schema::MIGRATIONS, |connection| {
-        let Some(damaged) = &moved_to else {
-            return Ok(BTreeSet::new());
-        };
-        salvage(damaged, &Writer { connection, now_unix_secs })
-    })?;
+    let fill = |connection: &Connection| match &moved_to {
+        Some(damaged) => salvage(damaged, &Writer { connection, now_unix_secs }),
+        None => Ok(BTreeSet::new()),
+    };
+    if (1..supported).contains(&version) {
+        back_up(&writer, directory, version);
+    }
+    let lost = schema::migrate(&mut writer, schema::MIGRATIONS, fill, token::adopt_listed)?;
     let recovered =
         moved_to.map_or(Recovered::No, |moved_to| Recovered::Rebuilt { moved_to, lost });
     Ok((writer, ReadPool { idle: Mutex::new(idle), path }, recovered))
+}
+
+/// Keeps the file as the last version left it, for a migration that turns out to be wrong. Without
+/// room for the copy, the wallet still opens.
+fn back_up(connection: &Connection, directory: &Path, version: u32) {
+    let copied = remove_backups(directory).and_then(|()| {
+        let path = directory.join(format!("{BACKUP_PREFIX}{version}{BACKUP_SUFFIX}"));
+        let name = path.to_str().ok_or(StoreError::Internal { context: "a path is not text" })?;
+        connection.execute("VACUUM INTO ?1", [name])?;
+        Ok(())
+    });
+    if let Err(error) = copied {
+        tracing::warn!(target: "jelly::store", %error, "the database was not copied before an update");
+    }
+}
+
+/// A copy keeps what is deleted from the database later.
+pub(crate) fn remove_backups(directory: &Path) -> Result<(), StoreError> {
+    let failed =
+        |source| StoreError::Io { context: "removing an old copy of the database", source };
+    for entry in fs::read_dir(directory).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let is_backup = entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix(BACKUP_PREFIX)
+                .and_then(|rest| rest.strip_suffix(BACKUP_SUFFIX))
+                .is_some_and(|version| version.parse::<u32>().is_ok())
+        });
+        if is_backup {
+            fs::remove_file(entry.path()).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every error path drops the connection so the caller can move the file aside.
@@ -316,6 +357,8 @@ fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "fullfsync", true)?;
     connection.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
+    // Otherwise a deleted wallet's addresses stay in the file until their pages are used again.
+    connection.pragma_update(None, "secure_delete", true)?;
     Ok(connection)
 }
 

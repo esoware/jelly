@@ -3,8 +3,8 @@ use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
 use jelly_core::{
-    ChainId, Clock, ClockError, DatabasePart, PassphrasePolicy, ScriptKind, TxDetection,
-    TxDirection, TxOutcome, test_util::FailingClock,
+    ChainId, Clock, ClockError, DatabasePart, PassphrasePolicy, TxDetection, TxDirection,
+    TxOutcome, test_util::FailingClock,
 };
 use jelly_store::{Recovered, Store, StoreError};
 use rusqlite::{Connection, ffi};
@@ -69,12 +69,6 @@ async fn every_vocabulary_the_schema_pins_is_complete() {
         assert!(settings.contains(&quoted), "wallet_settings.passphrase_policy: {policy:?}");
     }
 
-    let addresses = table_sql(&connection, "addresses");
-    for script in ScriptKind::ALL {
-        let quoted = format!("'{}'", script.as_str());
-        assert!(addresses.contains(&quoted), "addresses.script_kind: {script:?}");
-    }
-
     let txs = table_sql(&connection, "txs");
     for direction in TxDirection::ALL {
         assert!(txs.contains(&format!("'{}'", direction.as_str())), "{direction:?}");
@@ -101,6 +95,8 @@ async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
         "contacts",
         "custom_tokens",
         "hidden_assets",
+        "held_balances",
+        "tx_notes",
         "wallet_chain_state",
         "endpoint_overrides",
         "endpoint_health",
@@ -109,6 +105,7 @@ async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
         let sql = table_sql(&connection, table);
         assert!(!sql.contains("'bitcoin'"), "{table} pins the chain list");
         assert!(!sql.contains("native:"), "{table} pins the asset list");
+        assert!(!sql.contains("'p2wpkh'"), "{table} pins the script kinds");
     }
 }
 
@@ -118,9 +115,7 @@ async fn the_shipped_schema_enforces_its_checks() {
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
 
-    connection
-        .execute("INSERT INTO wallets (name, created_at, updated_at) VALUES ('x', 0, 0)", [])
-        .unwrap();
+    connection.execute("INSERT INTO wallets (name, created_at) VALUES ('x', 0)", []).unwrap();
     connection
         .execute(
             "INSERT INTO addresses \
@@ -141,15 +136,7 @@ async fn the_shipped_schema_enforces_its_checks() {
 
     assert_refused(
         "balances.amount accepted a blob that is not 16 bytes",
-        "INSERT INTO balances (address_id, asset, amount, updated_at) \
-         VALUES (1, 'native:bitcoin', x'0001', 0)",
-    );
-
-    assert_refused(
-        "addresses.script_kind accepted a value outside its check",
-        "INSERT INTO addresses \
-           (wallet_id, chain, address, key_source, derivation_path, script_kind, created_at) \
-         VALUES (1, 'bitcoin', 'bc1qtwo', 'derived', 'm/0', 'p2wsh', 0)",
+        "INSERT INTO balances (address_id, asset, amount) VALUES (1, 'native:bitcoin', x'0001')",
     );
 
     for (label, values) in [

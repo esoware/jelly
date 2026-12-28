@@ -422,8 +422,12 @@ impl WalletEngine {
         passphrase: PassphraseInput,
     ) -> Result<CreatedWallet, CoreError> {
         require_new_password(&password)?;
-        let new =
-            NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        let new = NewWallet {
+            name: wallet_name(name)?,
+            color,
+            passphrase_policy: passphrase.policy(),
+            is_backed_up: true,
+        };
         let birthdays = match source {
             SeedSource::Generate(_) => self.birthdays(),
             SeedSource::Phrase(_) => BTreeMap::new(),

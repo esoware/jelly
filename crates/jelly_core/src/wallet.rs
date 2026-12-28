@@ -53,6 +53,8 @@ wire_enum! {
         Wallets => "wallets",
         Addresses => "addresses",
         Contacts => "contacts",
+        /// What the user wrote about transactions.
+        Notes => "notes",
         Tokens => "tokens",
         Endpoints => "endpoints",
         /// The record of payments in flight. They may still go through.

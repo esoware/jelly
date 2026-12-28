@@ -231,13 +231,8 @@ impl Hosts {
     }
 }
 
-fn proven() -> EndpointHealth {
-    EndpointHealth {
-        score_permille: 1000,
-        successes: 50,
-        latency_ms: Some(40),
-        ..EndpointHealth::default()
-    }
+const fn proven() -> EndpointHealth {
+    EndpointHealth { score_permille: 1000, latency_ms: Some(40), last_seen_unix_secs: i64::MAX }
 }
 
 fn wallet_reads(paths: &[String]) -> Vec<String> {

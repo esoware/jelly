@@ -15,8 +15,11 @@ macro_rules! columns {
         "t.address_id AS address_id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
          t.direction AS direction, t.outcome AS outcome, t.detection AS detection, \
          t.amount AS amount, t.fee AS fee, t.rent AS rent, t.counterparty AS counterparty, \
-         t.pays_for AS pays_for, t.height AS height, \
-         CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp"
+         t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.reference AS reference, \
+         t.height AS height, t.has_stand_in_height AS has_stand_in_height, \
+         CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp, \
+         (SELECT n.note FROM tx_notes n \
+            WHERE n.wallet_id = t.wallet_id AND n.chain = t.chain AND n.txid = t.txid) AS note"
     };
 }
 
@@ -140,10 +143,17 @@ pub struct TxRow {
     pub counterparty: Option<String>,
     /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
+    /// The transaction this one was sent to take the place of.
+    pub replaced_txid: Option<String>,
+    /// The comment or destination tag it carries. Empty for none, `None` when nobody looked.
+    pub reference: Option<String>,
     pub height: Option<u64>,
+    /// The height only stands in for a block the provider didn't name.
+    pub has_stand_in_height: bool,
     /// The block time, or for an unmined row the first-seen time. `None` only for a mined
     /// row with an unknown block time.
     pub timestamp_unix_secs: Option<i64>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,8 +279,12 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
         rent: codec::optional_amount(row, RENT)?,
         counterparty: row.get("counterparty")?,
         pays_for: row.get("pays_for")?,
+        replaced_txid: row.get("replaced_txid")?,
+        reference: row.get("reference")?,
         height: codec::optional_int(row, HEIGHT)?,
+        has_stand_in_height: row.get("has_stand_in_height")?,
         timestamp_unix_secs: row.get("timestamp")?,
+        note: row.get("note")?,
     })
 }
 

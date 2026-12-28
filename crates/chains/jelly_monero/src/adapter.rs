@@ -700,6 +700,8 @@ mod tests {
         );
     }
 
+    const UNTRIED_PERMILLE: u16 = 750;
+
     #[tokio::test]
     async fn bug_a_node_that_is_catching_up_is_not_failed_for_the_blocks_it_lacks() {
         let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
@@ -708,9 +710,9 @@ mod tests {
         let tip = node.tip_height().await.unwrap();
         node.blocks(NodeChoice::Any, tip - 1..=tip).await.expect_err("the fake serves no blocks");
         node.distribution(tip, &[]).await.expect_err("nor a distribution");
-        let failures =
-            |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).health.failures;
-        assert_eq!(failures(&syncing), 0, "it lacks only what it has yet to download");
-        assert_ne!(failures(&synced), 0, "a node at the tip has no such excuse");
+        let score =
+            |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).score_permille;
+        assert!(score(&syncing) >= UNTRIED_PERMILLE, "it lacks only what it has yet to download");
+        assert!(score(&synced) < UNTRIED_PERMILLE, "a node at the tip has no such excuse");
     }
 }

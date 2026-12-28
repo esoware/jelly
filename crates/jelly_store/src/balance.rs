@@ -14,9 +14,8 @@ const BALANCE: &str = "balance";
 statements! {
     /// Every pass states every balance again.
     UPSERT =
-        "INSERT INTO balances (address_id, asset, amount, updated_at) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT (address_id, asset) DO UPDATE SET \
-           amount = excluded.amount, updated_at = excluded.updated_at \
+        "INSERT INTO balances (address_id, asset, amount) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (address_id, asset) DO UPDATE SET amount = excluded.amount \
          WHERE amount <> excluded.amount";
 
     /// Driving from `addresses` lets the unique address index supply the order.
@@ -83,12 +82,7 @@ impl Writer<'_> {
         let changed = sql::run(
             self.connection,
             UPSERT,
-            params![
-                update.address_id,
-                update.asset.key(),
-                codec::amount_to_blob(update.balance),
-                self.now_unix_secs,
-            ],
+            params![update.address_id, update.asset.key(), codec::amount_to_blob(update.balance)],
         )
         .referring_to(ADDRESS, update.address_id)?;
         Ok(changed > 0)

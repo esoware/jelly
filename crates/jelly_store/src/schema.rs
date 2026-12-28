@@ -20,6 +20,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     },
     |connection| connection.execute_batch(V4),
     |connection| connection.execute_batch(V5),
+    |connection| connection.execute_batch(V6),
 ];
 
 const V1: &str = "
@@ -227,6 +228,121 @@ ALTER TABLE wallet_chain_state ADD COLUMN is_history_complete INTEGER NOT NULL D
   CHECK (is_history_complete IN (0,1));
 ";
 
+/// The new `addresses` and `contacts` take over the sequences of the old ones, so no id is handed
+/// out twice.
+///
+/// `has_unchecked_scripts` marks a key whose other TON wallets were never all looked up. Older
+/// versions gave up at the first failure and kept no trace, so a key without another wallet counts
+/// as one. `is_backed_up` is true for every older wallet, since nothing says otherwise.
+///
+/// In `reference`, an empty text says that there is none, and in `txs` a missing one that nobody
+/// looked. TON's servers name no block for a transaction, so its heights only stand in for one.
+const V6: &str = "
+ALTER TABLE wallets DROP COLUMN updated_at;
+ALTER TABLE wallets ADD COLUMN is_backed_up INTEGER NOT NULL DEFAULT 1
+  CHECK (is_backed_up IN (0,1));
+ALTER TABLE wallet_settings DROP COLUMN account_index;
+ALTER TABLE balances DROP COLUMN updated_at;
+ALTER TABLE scan_cursors DROP COLUMN updated_at;
+ALTER TABLE endpoint_overrides DROP COLUMN display;
+
+CREATE TABLE addresses_v6 (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  wallet_id        INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  chain            TEXT    NOT NULL,
+  address          TEXT    NOT NULL,
+  key_source       TEXT    NOT NULL CHECK (key_source IN ('derived','imported','subaddress')),
+  derivation_path  TEXT,
+  vault_entry      TEXT,
+  subaddress_major INTEGER CHECK (subaddress_major IS NULL OR subaddress_major >= 0),
+  subaddress_minor INTEGER CHECK (subaddress_minor IS NULL OR subaddress_minor >= 0),
+  script_kind      TEXT,
+  derivation_index INTEGER CHECK (derivation_index IS NULL OR derivation_index >= 0),
+  label            TEXT,
+  created_at       INTEGER NOT NULL,
+  has_unchecked_scripts INTEGER NOT NULL DEFAULT 0 CHECK (has_unchecked_scripts IN (0,1)),
+  CHECK (
+    (key_source = 'derived'
+       AND derivation_path IS NOT NULL AND vault_entry IS NULL
+       AND subaddress_major IS NULL AND subaddress_minor IS NULL)
+    OR (key_source = 'imported'
+       AND vault_entry IS NOT NULL AND derivation_path IS NULL
+       AND subaddress_major IS NULL AND subaddress_minor IS NULL)
+    OR (key_source = 'subaddress'
+       AND subaddress_major IS NOT NULL AND subaddress_minor IS NOT NULL
+       AND derivation_path IS NULL AND vault_entry IS NULL)
+  ),
+  UNIQUE (wallet_id, chain, address)
+) STRICT;
+INSERT INTO addresses_v6
+  SELECT id, wallet_id, chain, address, key_source, derivation_path, vault_entry,
+    subaddress_major, subaddress_minor, script_kind, derivation_index, label, created_at,
+    chain = 'ton' AND NOT EXISTS (SELECT 1 FROM addresses other
+      WHERE other.wallet_id = addresses.wallet_id AND other.chain = addresses.chain
+        AND other.id <> addresses.id AND other.derivation_path IS addresses.derivation_path
+        AND other.vault_entry IS addresses.vault_entry)
+  FROM addresses;
+DELETE FROM sqlite_sequence WHERE name = 'addresses_v6';
+UPDATE sqlite_sequence SET name = 'addresses_v6' WHERE name = 'addresses';
+DROP TABLE addresses;
+ALTER TABLE addresses_v6 RENAME TO addresses;
+
+CREATE TABLE held_balances (
+  address_id INTEGER NOT NULL REFERENCES addresses(id) ON DELETE CASCADE,
+  asset      TEXT    NOT NULL,
+  reason     TEXT    NOT NULL,
+  amount     BLOB    NOT NULL CHECK (length(amount) = 16),
+  PRIMARY KEY (address_id, asset, reason)
+) STRICT, WITHOUT ROWID;
+
+ALTER TABLE txs ADD COLUMN has_stand_in_height INTEGER NOT NULL DEFAULT 0
+  CHECK (has_stand_in_height IN (0,1));
+ALTER TABLE txs ADD COLUMN replaced_txid TEXT;
+ALTER TABLE txs ADD COLUMN reference TEXT;
+UPDATE txs SET has_stand_in_height = 1 WHERE chain = 'ton' AND height IS NOT NULL;
+
+CREATE TABLE tx_notes (
+  wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  chain     TEXT    NOT NULL,
+  txid      TEXT    NOT NULL,
+  note      TEXT    NOT NULL CHECK (length(note) > 0),
+  PRIMARY KEY (wallet_id, chain, txid)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE contacts_v6 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  wallet_id  INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  chain      TEXT    NOT NULL,
+  address    TEXT    NOT NULL,
+  reference  TEXT    NOT NULL DEFAULT '',
+  name       TEXT    NOT NULL CHECK (length(name) > 0),
+  note       TEXT,
+  created_at INTEGER NOT NULL,
+  UNIQUE (wallet_id, chain, address, reference)
+) STRICT;
+INSERT INTO contacts_v6 (id, wallet_id, chain, address, name, note, created_at)
+  SELECT id, wallet_id, chain, address, name, note, created_at FROM contacts;
+DELETE FROM sqlite_sequence WHERE name = 'contacts_v6';
+UPDATE sqlite_sequence SET name = 'contacts_v6' WHERE name = 'contacts';
+DROP TABLE contacts;
+ALTER TABLE contacts_v6 RENAME TO contacts;
+
+CREATE TABLE endpoint_health_v6 (
+  chain          TEXT    NOT NULL,
+  url            TEXT    NOT NULL,
+  score_permille INTEGER NOT NULL CHECK (score_permille BETWEEN 0 AND 1000),
+  latency_ms     INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0),
+  last_seen      INTEGER NOT NULL,
+  PRIMARY KEY (chain, url)
+) STRICT, WITHOUT ROWID;
+INSERT INTO endpoint_health_v6
+  SELECT chain, url, score_permille, latency_ms,
+    MAX(COALESCE(last_success, last_failure), COALESCE(last_failure, last_success))
+  FROM endpoint_health WHERE COALESCE(last_success, last_failure) IS NOT NULL;
+DROP TABLE endpoint_health;
+ALTER TABLE endpoint_health_v6 RENAME TO endpoint_health;
+";
+
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they
 /// stand for. A sync pass could judge a balance before the previous pass's rows landed.
 ///
@@ -310,11 +426,13 @@ pub(crate) fn versions(
     Ok((found, supported))
 }
 
-/// `fill` commits together with the version stamp, so a file is never both stamped and unfilled.
+/// `fill` and `adopt` commit together with the version stamp, so a file is never both stamped and
+/// unfilled. `adopt` runs only when the version moves.
 pub(crate) fn migrate<T>(
     connection: &mut Connection,
     migrations: &[Migration],
     fill: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    adopt: impl FnOnce(&Connection) -> Result<(), StoreError>,
 ) -> Result<T, StoreError> {
     let failed = |error| StoreError::sqlite("migrating the schema", error);
     // With foreign keys on, dropping a rebuilt table's original cascades into its children.
@@ -332,6 +450,7 @@ pub(crate) fn migrate<T>(
     }
     let filled = fill(&transaction)?;
     if found < supported {
+        adopt(&transaction)?;
         let mut check = transaction.prepare("PRAGMA foreign_key_check").map_err(failed)?;
         if check.exists([]).map_err(failed)? {
             return Err(StoreError::Internal { context: "a migration left a dangling reference" });
@@ -348,13 +467,14 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use jelly_core::{ChainId, FiatCurrency, TokenId};
     use rusqlite::Connection;
 
     use super::{MIGRATIONS, Migration};
     use crate::error::StoreError;
 
     fn migrate(connection: &mut Connection, steps: &[Migration]) -> Result<(), StoreError> {
-        super::migrate(connection, steps, |_| Ok(()))
+        super::migrate(connection, steps, |_| Ok(()), |_| Ok(()))
     }
 
     const PARENT_AND_CHILD: &str = "
@@ -396,6 +516,20 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/v{version}.sql"))
     }
 
+    /// What a file or the settings beside it can name and an older version can't read.
+    fn names() -> String {
+        let chains = ChainId::ALL.into_iter().map(|chain| format!("chain {}\n", chain.as_str()));
+        let tokens = TokenId::ALL.into_iter().map(|token| format!("token {}\n", token.as_str()));
+        let currencies = FiatCurrency::ALL
+            .into_iter()
+            .map(|currency| format!("currency {}\n", currency.as_str()));
+        chains.chain(tokens).chain(currencies).collect()
+    }
+
+    fn recorded_names() -> PathBuf {
+        golden(MIGRATIONS.len()).with_extension("names")
+    }
+
     #[test]
     #[ignore = "records the schema of a new version; run with --ignored after appending a step"]
     fn regenerate_golden() {
@@ -405,6 +539,24 @@ mod tests {
                 fs::write(&path, schema(&MIGRATIONS[..version])).unwrap();
             }
         }
+        if !recorded_names().exists() {
+            fs::write(recorded_names(), names()).unwrap();
+        }
+    }
+
+    /// Without a version of its own, an older Jelly would open the file and fail on the name.
+    #[test]
+    fn a_new_name_comes_with_a_new_version() {
+        let path = recorded_names();
+        let recorded = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("read {}: {error}; record it with regenerate_golden", path.display())
+        });
+        assert_eq!(
+            names(),
+            recorded,
+            "a chain, token, or currency came or went, so append a step, which can be empty, or \
+             if this version hasn't shipped, delete its file and regenerate"
+        );
     }
 
     #[test]
@@ -428,12 +580,12 @@ mod tests {
     #[test]
     fn a_file_whose_filling_fails_is_neither_filled_nor_stamped() {
         let mut connection = connection();
-        let failed = super::migrate(&mut connection, MIGRATIONS, |connection| {
-            connection.execute_batch(
-                "INSERT INTO wallets (name, created_at, updated_at) VALUES ('kept', 0, 0)",
-            )?;
+        let fill = |connection: &Connection| {
+            connection
+                .execute_batch("INSERT INTO wallets (name, created_at) VALUES ('kept', 0)")?;
             Err::<(), _>(StoreError::DiskFull)
-        });
+        };
+        let failed = super::migrate(&mut connection, MIGRATIONS, fill, |_| Ok(()));
         assert!(matches!(failed, Err(StoreError::DiskFull)), "{failed:?}");
         assert_eq!(scalar(&connection, "PRAGMA user_version"), 0);
         assert_eq!(scalar(&connection, "SELECT count(*) FROM sqlite_master"), 0);
@@ -510,33 +662,30 @@ mod tests {
     /// A step that rebuilds one of these tables must carry over its `sqlite_sequence` row.
     #[test]
     fn a_deleted_rows_id_is_never_handed_out_again() {
-        let inserts = [
-            ("wallets", "(name, created_at, updated_at) VALUES ('next', 0, 0)"),
-            (
-                "addresses",
-                "(wallet_id, chain, address, key_source, derivation_path, created_at) VALUES (1, 'bitcoin', 'next', 'derived', 'm/0', 0)",
-            ),
-            (
-                "contacts",
-                "(wallet_id, chain, address, name, created_at) VALUES (1, 'bitcoin', 'next', 'next', 0)",
-            ),
-        ]
-        .map(|(table, values)| (table, format!("INSERT INTO {table} {values} RETURNING id")));
+        let next = |connection: &Connection, table: &str, values: &str| -> i64 {
+            let insert = format!("INSERT INTO {table} {values} RETURNING id");
+            connection.query_row(&insert, [], |row| row.get(0)).unwrap()
+        };
+        let address = "(wallet_id, chain, address, key_source, derivation_path, created_at) \
+             VALUES (1, 'bitcoin', 'next', 'derived', 'm/0', 0)";
+        let contact = "(wallet_id, chain, address, name, created_at) \
+             VALUES (1, 'bitcoin', 'next', 'next', 0)";
+        let old_wallet = "(name, created_at, updated_at) VALUES ('next', 0, 0)";
+        let new_wallet = "(name, created_at) VALUES ('next', 0)";
         let mut connection = connection();
         migrate(&mut connection, &MIGRATIONS[..1]).unwrap();
-        connection
-            .execute("INSERT INTO wallets (name, created_at, updated_at) VALUES ('kept', 0, 0)", [])
-            .unwrap();
-        let deleted = inserts.each_ref().map(|(table, insert)| {
-            let id: i64 = connection.query_row(insert, [], |row| row.get(0)).unwrap();
-            connection.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id]).unwrap();
-            id
-        });
+        next(&connection, "wallets", old_wallet);
+        let deleted = [("wallets", old_wallet), ("addresses", address), ("contacts", contact)].map(
+            |(table, values)| {
+                let id = next(&connection, table, values);
+                connection.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id]).unwrap();
+                (table, id)
+            },
+        );
 
         migrate(&mut connection, MIGRATIONS).unwrap();
-        for ((table, insert), first) in inserts.iter().zip(deleted) {
-            let second: i64 = connection.query_row(insert, [], |row| row.get(0)).unwrap();
-            assert!(second > first, "{table}");
+        for ((table, first), values) in deleted.into_iter().zip([new_wallet, address, contact]) {
+            assert!(next(&connection, table, values) > first, "{table}");
         }
     }
 }

@@ -1,4 +1,12 @@
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::fs::{self, Permissions};
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::SystemClock;
@@ -61,14 +69,28 @@ pub fn is_webview2_override(name: &OsStr) -> bool {
     name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")
 }
 
+/// Windows keeps a user's folder from other users by itself.
+#[cfg(unix)]
+fn make_private(directory: &Path) -> io::Result<()> {
+    const OWNER_ONLY: u32 = 0o700;
+    fs::DirBuilder::new().recursive(true).mode(OWNER_ONLY).create(directory)?;
+    fs::set_permissions(directory, Permissions::from_mode(OWNER_ONLY))
+}
+
 fn start_services(app: &App) -> Result<(), AppError> {
     let data_dir = app
         .path()
         .local_data_dir()
         .map_err(|source| AppError::DataDirectory { source })?
         .join(DATA_DIR);
+    #[cfg(unix)]
+    let made_private = make_private(&data_dir);
     log::install(&data_dir);
     tracing::info!(target: TARGET, "jelly is starting");
+    #[cfg(unix)]
+    if let Err(error) = made_private {
+        tracing::warn!(target: TARGET, %error, "other users may be able to read the data directory");
+    }
 
     let deps =
         ShellDeps { data_dir, clock: Arc::new(SystemClock), keystore: Arc::new(KeyringStore) };
@@ -112,9 +134,20 @@ fn shutdown(handle: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
+    use super::*;
 
-    use super::is_webview2_override;
+    #[cfg(unix)]
+    #[test]
+    fn bug_only_the_user_can_open_the_data_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let existing = scratch.path().join("existing");
+        fs::DirBuilder::new().mode(0o755).create(&existing).unwrap();
+        for directory in [existing, scratch.path().join("new")] {
+            make_private(&directory).unwrap();
+            let mode = fs::metadata(&directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", directory.display());
+        }
+    }
 
     #[test]
     fn only_webview2_variables_are_overrides() {

@@ -47,19 +47,17 @@ fn the_moving_average_follows_a_fixed_outcome_sequence() {
     let fixture = fixture();
 
     fixture.fail();
-    assert_eq!(fixture.entry().health.score_permille, 525);
+    assert_eq!(fixture.entry().score_permille, 525);
     fixture.fail();
-    assert_eq!(fixture.entry().health.score_permille, 368);
+    assert_eq!(fixture.entry().score_permille, 368);
     assert_eq!(fixture.entry().class, HealthClass::Degraded);
 
     fixture.answer(Duration::from_millis(100));
-    let health = fixture.entry().health;
-    assert_eq!(health.score_permille, 557);
-    assert_eq!(health.consecutive_failures, 0);
-    assert_eq!(health.latency_ms, Some(100));
+    let entry = fixture.entry();
+    assert_eq!((entry.score_permille, entry.latency_ms), (557, Some(100)));
 
     fixture.answer(Duration::from_millis(100));
-    assert_eq!(fixture.entry().health.score_permille, 689);
+    assert_eq!(fixture.entry().score_permille, 689);
     assert_eq!(fixture.entry().class, HealthClass::Healthy);
 }
 
@@ -69,41 +67,37 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
     let now = fixture.clock.now_secs().expect("a fake clock");
     let stored = |age: i64| EndpointHealth {
         score_permille: 100,
-        successes: 1,
-        failures: 9,
-        last_failure_unix_secs: Some(now - age),
-        ..EndpointHealth::default()
+        latency_ms: None,
+        last_seen_unix_secs: now - age,
     };
 
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(0));
-    assert_eq!(fixture.entry().health.score_permille, 100);
+    assert_eq!(fixture.entry().score_permille, 100);
 
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(3600));
-    assert_eq!(fixture.entry().health.score_permille, 425);
+    assert_eq!(fixture.entry().score_permille, 425);
 
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(86_400));
-    assert_eq!(fixture.entry().health.score_permille, 750);
+    assert_eq!(fixture.entry().score_permille, 750);
 }
 
 #[test]
 fn bug_a_record_from_a_clock_that_ran_ahead_starts_to_age_now() {
     let fixture = fixture();
     let ahead = fixture.clock.now_secs().expect("a fake clock") + 86_400;
-    let stored = EndpointHealth {
-        score_permille: 100,
-        failures: 9,
-        last_failure_unix_secs: Some(ahead),
-        ..EndpointHealth::default()
-    };
+    let stored =
+        EndpointHealth { score_permille: 100, latency_ms: None, last_seen_unix_secs: ahead };
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
     fixture.clock.advance(Duration::from_hours(1));
-    assert_eq!(fixture.entry().health.score_permille, 425);
+    assert_eq!(fixture.entry().score_permille, 425);
 }
 
 #[test]
 fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let fixture = fixture();
-    let stored = EndpointHealth { successes: 4, ..EndpointHealth::default() };
+    let now = fixture.clock.now_secs().expect("a fake clock");
+    let stored =
+        EndpointHealth { score_permille: 750, latency_ms: Some(10), last_seen_unix_secs: now };
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
     assert_eq!(fixture.tracker.touched(), Vec::new());
 
@@ -111,5 +105,5 @@ fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let touched = fixture.tracker.touched();
     let urls: Vec<&str> = touched.iter().map(|record| record.url.as_str()).collect();
     assert_eq!(urls, [ENDPOINT_A]);
-    assert_eq!(touched[0].health, fixture.entry().health);
+    assert_eq!(touched[0].health.score_permille, fixture.entry().score_permille);
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use jelly_core::{AssetId, ChainId, CustomToken, Token, TokenId, TokenLogo};
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use crate::codec::{self, Column};
 use crate::error::{Classify as _, StoreError};
@@ -72,6 +72,44 @@ fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
         .map(|(webp, color)| TokenLogo { webp, color });
     let label = TokenLabel { name: row.get("name")?, symbol: row.get("symbol")?, logo };
     Ok(TokenRow { token, label })
+}
+
+/// A removed token has no row of its own and still names its balances and history. This and the
+/// statements of [`adopt_listed`] run once after an update, so they may scan.
+const CUSTOM_ASSETS: &str = "SELECT asset FROM txs WHERE asset GLOB 'custom:*' \
+     UNION SELECT asset FROM balances WHERE asset GLOB 'custom:*' \
+     UNION SELECT asset FROM hidden_assets WHERE asset GLOB 'custom:*' \
+     UNION SELECT 'custom:' || chain || ':' || decimals || ':' || contract FROM custom_tokens";
+
+/// Moves what is filed under tokens the user added to the tokens this version lists itself.
+///
+/// The listed row wins where both exist. Amounts of another scale can't move, and the chain is read
+/// again for them.
+pub(crate) fn adopt_listed(connection: &Connection) -> Result<(), StoreError> {
+    let keys: Vec<String> = connection
+        .prepare(CUSTOM_ASSETS)?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for key in keys {
+        let Some(AssetId::Token(Token::Custom(custom))) = AssetId::parse_key(&key) else {
+            continue;
+        };
+        let Some(listed) = TokenId::at(custom.chain(), custom.contract()) else { continue };
+        let has_same_scale = listed.decimals() == custom.decimals();
+        let listed = AssetId::Token(listed.into()).key();
+        for table in ["txs", "balances", "hidden_assets"] {
+            if has_same_scale {
+                let adopt = format!("UPDATE OR IGNORE {table} SET asset = ?2 WHERE asset = ?1");
+                connection.execute(&adopt, params![key, listed])?;
+            }
+            connection.execute(&format!("DELETE FROM {table} WHERE asset = ?1"), params![key])?;
+        }
+        connection.execute(
+            "DELETE FROM custom_tokens WHERE chain = ?1 AND contract = ?2",
+            params![custom.chain().as_str(), custom.contract()],
+        )?;
+    }
+    Ok(())
 }
 
 impl Reader<'_> {

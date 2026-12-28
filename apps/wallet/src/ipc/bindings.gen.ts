@@ -403,7 +403,9 @@ export type DailyPrice = {
 };
 
 /**  What a rebuilt database can lack. Balances and history sync again and aren't named. */
-export type DatabasePart = "wallets" | "addresses" | "contacts" | "tokens" | "endpoints" | 
+export type DatabasePart = "wallets" | "addresses" | "contacts" | 
+/**  What the user wrote about transactions. */
+"notes" | "tokens" | "endpoints" | 
 /**  The record of payments in flight. They may still go through. */
 "sends";
 

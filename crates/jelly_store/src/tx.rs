@@ -1,18 +1,19 @@
-use jelly_core::{Amount, AssetId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
+use jelly_core::{Amount, AssetId, ChainId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
 use crate::codec::{self, Column};
-use crate::error::StoreError;
+use crate::error::{Classify as _, StoreError};
 use crate::sql::{self, statements};
-use crate::store::Writer;
+use crate::store::{Reader, Writer};
+use crate::wallet::WALLET;
 
 pub(crate) const TX: &str = "transaction";
 
 macro_rules! merged_columns {
     () => {
         "(direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
-          timestamp)"
+          timestamp, has_stand_in_height, replaced_txid, reference)"
     };
 }
 
@@ -32,7 +33,11 @@ macro_rules! merged {
             WHEN ?21 THEN COALESCE(height, excluded.height) \
             ELSE COALESCE(excluded.height, height) END, \
           CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
-            ELSE COALESCE(excluded.timestamp, timestamp) END)"
+            ELSE COALESCE(excluded.timestamp, timestamp) END, \
+          CASE WHEN ?18 OR (excluded.height IS NOT NULL AND (height IS NULL OR NOT ?21)) \
+            THEN excluded.has_stand_in_height ELSE has_stand_in_height END, \
+          COALESCE(excluded.replaced_txid, replaced_txid), \
+          COALESCE(excluded.reference, reference))"
     };
 }
 
@@ -54,8 +59,10 @@ statements! {
         concat!(
             "INSERT INTO txs \
                (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
-                fee, rent, counterparty, pays_for, height, timestamp, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                fee, rent, counterparty, pays_for, height, timestamp, created_at, \
+                has_stand_in_height, replaced_txid, reference) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+               ?21, ?23, ?24) \
              ON CONFLICT (address_id, asset, txid) DO UPDATE SET ",
             merged_columns!(),
             " = ",
@@ -95,10 +102,20 @@ statements! {
 
     /// A revert goes with the block that ran it. A send that failed without a block stays failed.
     CLEAR_INCLUSION =
-        "UPDATE txs SET height = NULL, timestamp = NULL, \
+        "UPDATE txs SET height = NULL, timestamp = NULL, has_stand_in_height = 0, \
            outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
              ELSE outcome END \
          WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3";
+
+    SET_NOTE =
+        "INSERT INTO tx_notes (wallet_id, chain, txid, note) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (wallet_id, chain, txid) DO UPDATE SET note = excluded.note";
+
+    DELETE_NOTE = "DELETE FROM tx_notes WHERE wallet_id = ?1 AND chain = ?2 AND txid = ?3";
+
+    /// The primary key supplies this order.
+    LIST_NOTES =
+        "SELECT chain, txid, note FROM tx_notes WHERE wallet_id = ?1 ORDER BY chain ASC, txid ASC";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +129,25 @@ pub enum TxWrite {
 }
 
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
+const NOTE_CHAIN: Column = Column::new("transaction note", "chain");
+
+/// What the user wrote about a transaction. It outlives the address the transaction was filed
+/// under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxNoteRow {
+    pub txid: TxId,
+    pub note: String,
+}
+
+impl Reader<'_> {
+    pub(crate) fn list_tx_notes(&self, wallet_id: i64) -> Result<Vec<TxNoteRow>, StoreError> {
+        sql::all(self.connection, LIST_NOTES, params![wallet_id], |row| {
+            let chain = codec::wire(row, NOTE_CHAIN, ChainId::parse)?;
+            let txid: String = row.get("txid")?;
+            Ok(TxNoteRow { txid: TxId::new(chain, txid), note: row.get("note")? })
+        })
+    }
+}
 
 impl Writer<'_> {
     pub(crate) fn put_tx(
@@ -172,6 +208,8 @@ impl Writer<'_> {
                 record.can_be_speed_up,
                 record.has_stand_in_height,
                 is_only_broadcast,
+                record.replaced.as_ref().map(TxId::value),
+                record.reference,
             ],
         )?;
         let replaced = match &record.replaces {
@@ -214,6 +252,26 @@ impl Writer<'_> {
         } else {
             TxWrite::Unchanged
         })
+    }
+
+    /// `None` takes the note away.
+    pub(crate) fn set_tx_note(
+        &self,
+        wallet_id: i64,
+        txid: &TxId,
+        note: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let chain = txid.chain().as_str();
+        match note {
+            Some(note) => {
+                let values = params![wallet_id, chain, txid.value(), note];
+                sql::run(self.connection, SET_NOTE, values).referring_to(WALLET, wallet_id)?;
+            }
+            None => {
+                sql::run(self.connection, DELETE_NOTE, params![wallet_id, chain, txid.value()])?;
+            }
+        }
+        Ok(())
     }
 
     pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {

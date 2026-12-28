@@ -11,25 +11,38 @@ pub(crate) const WALLET: &str = "wallet";
 const WALLET_SETTINGS: &str = "wallet settings";
 const CHAIN_STATE: &str = "chain state";
 
+macro_rules! columns {
+    () => {
+        "id, name, color, created_at, is_backed_up"
+    };
+}
+
 statements! {
     INSERT =
-        "INSERT INTO wallets (name, color, created_at, updated_at) VALUES (?1, ?2, ?3, ?3) \
-         RETURNING id, name, color, created_at";
+        concat!(
+            "INSERT INTO wallets (name, color, created_at, is_backed_up) VALUES (?1, ?2, ?3, ?4) \
+             RETURNING ",
+            columns!(),
+        );
 
-    GET = "SELECT id, name, color, created_at FROM wallets WHERE id = ?1";
+    GET = concat!("SELECT ", columns!(), " FROM wallets WHERE id = ?1");
 
-    LIST = "SELECT id, name, color, created_at FROM wallets ORDER BY id ASC";
+    LIST = concat!("SELECT ", columns!(), " FROM wallets ORDER BY id ASC");
 
     UPDATE =
-        "UPDATE wallets SET name = ?2, color = ?3 WHERE id = ?1 \
-         RETURNING id, name, color, created_at";
+        concat!(
+            "UPDATE wallets SET name = ?2, color = ?3 WHERE id = ?1 RETURNING ",
+            columns!(),
+        );
+
+    SET_BACKED_UP = "UPDATE wallets SET is_backed_up = 1 WHERE id = ?1";
 
     DELETE = "DELETE FROM wallets WHERE id = ?1";
 
     /// Keeps the id a vault file is named after.
     ADOPT =
-        "INSERT INTO wallets (id, name, color, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?4)";
+        "INSERT INTO wallets (id, name, color, created_at, is_backed_up) \
+         VALUES (?1, ?2, ?3, ?4, ?5)";
 
     INSERT_SETTINGS =
         "INSERT INTO wallet_settings (wallet_id, passphrase_policy) VALUES (?1, ?2)";
@@ -62,6 +75,8 @@ pub struct WalletRow {
     pub name: String,
     pub color: WalletColor,
     pub created_at_unix_secs: i64,
+    /// Also true where nobody knows, as for a wallet from before this was kept.
+    pub is_backed_up: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +84,7 @@ pub struct NewWallet {
     pub name: String,
     pub color: WalletColor,
     pub passphrase_policy: PassphrasePolicy,
+    pub is_backed_up: bool,
 }
 
 /// The vault decides which keys the wallet derives, and this only says what an unlock has to ask
@@ -115,12 +131,13 @@ const POLL_SECS: Column = Column::new(CHAIN_STATE, "poll_secs");
 const RESTORE_HEIGHT: Column = Column::new(CHAIN_STATE, "restore_height");
 const SYNCED_HEIGHT: Column = Column::new(CHAIN_STATE, "synced_height");
 
-fn map(row: &Row<'_>) -> Result<WalletRow, StoreError> {
+pub(crate) fn map(row: &Row<'_>) -> Result<WalletRow, StoreError> {
     Ok(WalletRow {
         id: row.get("id")?,
         name: row.get("name")?,
         color: codec::wire(row, COLOR, WalletColor::parse)?,
         created_at_unix_secs: row.get("created_at")?,
+        is_backed_up: row.get("is_backed_up")?,
     })
 }
 
@@ -169,11 +186,11 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     pub(crate) fn insert_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
-        let NewWallet { name, color, passphrase_policy } = new;
+        let NewWallet { name, color, passphrase_policy, is_backed_up } = new;
         let wallet = sql::required(
             self.connection,
             INSERT,
-            params![name, color.as_str(), self.now_unix_secs],
+            params![name, color.as_str(), self.now_unix_secs, is_backed_up],
             map,
             "an insert returned no wallet",
         )?;
@@ -186,9 +203,9 @@ impl Writer<'_> {
         wallet: &WalletRow,
         passphrase_policy: PassphrasePolicy,
     ) -> Result<(), StoreError> {
-        let WalletRow { id, name, color, created_at_unix_secs } = wallet;
-        sql::run(self.connection, ADOPT, params![id, name, color.as_str(), created_at_unix_secs])
-            .constrained(WALLET)?;
+        let WalletRow { id, name, color, created_at_unix_secs, is_backed_up } = wallet;
+        let values = params![id, name, color.as_str(), created_at_unix_secs, is_backed_up];
+        sql::run(self.connection, ADOPT, values).constrained(WALLET)?;
         sql::run(self.connection, INSERT_SETTINGS, params![id, passphrase_policy.as_str()])?;
         let state =
             ChainStatePatch { synced_height: Some(LOST_HISTORY), ..ChainStatePatch::default() };
@@ -215,6 +232,14 @@ impl Writer<'_> {
     ) -> Result<WalletRow, StoreError> {
         sql::optional(self.connection, UPDATE, params![wallet_id, name, color.as_str()], map)?
             .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
+    }
+
+    pub(crate) fn set_wallet_backed_up(&self, wallet_id: i64) -> Result<(), StoreError> {
+        let changed = sql::run(self.connection, SET_BACKED_UP, params![wallet_id])?;
+        if changed == 0 {
+            return Err(StoreError::not_found(WALLET, wallet_id));
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {

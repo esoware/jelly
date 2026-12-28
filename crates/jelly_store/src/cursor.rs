@@ -14,10 +14,8 @@ const SCAN_CURSOR: &str = "scan cursor";
 
 statements! {
     UPSERT =
-        "INSERT INTO scan_cursors (address_id, namespace, cursor, updated_at) \
-         VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT (address_id, namespace) DO UPDATE SET \
-           cursor = excluded.cursor, updated_at = excluded.updated_at";
+        "INSERT INTO scan_cursors (address_id, namespace, cursor) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (address_id, namespace) DO UPDATE SET cursor = excluded.cursor";
 
     /// JSON array parameters let one cached statement take any number of ids.
     LIST =
@@ -106,12 +104,8 @@ impl Writer<'_> {
         let address_id =
             scope.address_id().ok_or(StoreError::MissingReference { entity: SCAN_CURSOR })?;
         cursor.with_bytes(|bytes| {
-            sql::run(
-                self.connection,
-                UPSERT,
-                params![address_id, namespace, bytes, self.now_unix_secs],
-            )
-            .referring_to(ADDRESS, address_id)
+            sql::run(self.connection, UPSERT, params![address_id, namespace, bytes])
+                .referring_to(ADDRESS, address_id)
         })?;
         Ok(())
     }

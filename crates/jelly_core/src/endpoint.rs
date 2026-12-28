@@ -147,35 +147,14 @@ impl fmt::Debug for EndpointOverride {
     }
 }
 
-/// Persisted, so it never holds a monotonic-clock value such as a quarantine deadline.
+/// Persisted, so it never holds a monotonic-clock value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointHealth {
+    /// As of `last_seen_unix_secs`.
     pub score_permille: u16,
-    pub successes: u64,
-    pub failures: u64,
-    pub consecutive_failures: u32,
     pub latency_ms: Option<u64>,
-    pub last_success_unix_secs: Option<i64>,
-    pub last_failure_unix_secs: Option<i64>,
-}
-
-impl EndpointHealth {
-    /// A stored score decays back toward this.
-    pub const BASELINE_PERMILLE: u16 = 750;
-}
-
-impl Default for EndpointHealth {
-    fn default() -> Self {
-        Self {
-            score_permille: Self::BASELINE_PERMILLE,
-            successes: 0,
-            failures: 0,
-            consecutive_failures: 0,
-            latency_ms: None,
-            last_success_unix_secs: None,
-            last_failure_unix_secs: None,
-        }
-    }
+    /// Of its last answer or failure.
+    pub last_seen_unix_secs: i64,
 }
 
 #[derive(Clone, PartialEq, Eq)]

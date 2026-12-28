@@ -10,12 +10,8 @@ fn health(url: &str, score_permille: u16) -> EndpointHealthRecord {
         url: url.to_owned(),
         health: EndpointHealth {
             score_permille,
-            successes: 1,
-            failures: 0,
-            consecutive_failures: 0,
             latency_ms: Some(80),
-            last_success_unix_secs: Some(1_700_000_000),
-            last_failure_unix_secs: None,
+            last_seen_unix_secs: 1_700_000_000,
         },
     }
 }

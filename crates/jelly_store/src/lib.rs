@@ -32,5 +32,5 @@ pub use crate::patch::Patch;
 pub use crate::pin::PinRow;
 pub use crate::store::{Store, Writer};
 pub use crate::token::{TokenLabel, TokenRow};
-pub use crate::tx::TxWrite;
+pub use crate::tx::{TxNoteRow, TxWrite};
 pub use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};

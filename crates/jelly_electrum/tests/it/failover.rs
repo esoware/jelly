@@ -152,7 +152,6 @@ mod walking {
         assert_eq!(info.relay_floor(), Some(FeeRate::from_sat_per_kwu(250)));
 
         let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
-        assert_eq!(health.health.failures, 0, "{health:?}");
         assert_eq!(health.class, HealthClass::Healthy, "{health:?}");
     }
 
@@ -181,7 +180,7 @@ mod walking {
             assert!(matches!(estimate, Ok(None)), "{message}: {estimate:?}");
 
             let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
-            assert_eq!(health.health.failures, 0, "{health:?}");
+            assert_eq!(health.class, HealthClass::Healthy, "{health:?}");
         }
     }
 

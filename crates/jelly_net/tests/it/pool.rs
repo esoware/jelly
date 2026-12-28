@@ -20,8 +20,8 @@ use tokio::sync::{Barrier, Notify};
 use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, Harness, endpoint, harness, harness_with,
-    rotate,
+    ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, FakeConnection, Harness, ONE_ANSWER, ONE_FAILURE,
+    TWO_FAILURES, UNTRIED, endpoint, harness, harness_with, rotate,
 };
 
 const fn fail(_: &NetError) -> Outcome {
@@ -65,7 +65,10 @@ async fn the_walk_returns_the_first_endpoint_that_answers() {
         harness.health().entry(harness.pool.chain(), ENDPOINT_C).class,
         HealthClass::Healthy
     );
-    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).health.failures, 1);
+    assert_eq!(
+        harness.health().entry(harness.pool.chain(), ENDPOINT_A).score_permille,
+        ONE_FAILURE
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -84,9 +87,8 @@ async fn a_deterministic_rejection_stops_at_the_first_endpoint() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(matches!(error, NetError::Protocol { .. }));
-    let state = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
-    assert_eq!(state.failures, 0, "a deterministic refusal is not the endpoint's fault");
-    assert_eq!(state.successes, 0);
+    let state = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(state.score_permille, UNTRIED, "a deterministic refusal says nothing of it");
 }
 
 #[tokio::test(start_paused = true)]
@@ -100,7 +102,7 @@ async fn an_accepted_answer_credits_the_endpoint() {
         .expect_err("the answer is an error the caller asked for");
 
     assert!(matches!(error, NetError::Protocol { .. }));
-    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).health.successes, 1);
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).score_permille, ONE_ANSWER);
     assert_eq!(harness.connector.connects.lock().len(), 1);
 }
 
@@ -116,8 +118,8 @@ async fn a_skipped_endpoint_is_passed_over_without_a_penalty() {
         .await
         .expect("the second endpoint answers");
     assert_eq!(answered, ENDPOINT_B);
-    let state = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
-    assert_eq!(state.failures, 0, "a skipped endpoint is not blamed");
+    let state = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(state.score_permille, UNTRIED, "a skipped endpoint is not blamed");
 
     let answered = harness
         .pool
@@ -191,8 +193,8 @@ async fn a_hanging_attempt_times_out_and_rotates() {
         .expect("the second endpoint answers");
 
     assert_eq!(answered, ENDPOINT_B);
-    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
-    assert_eq!(first.failures, 1);
+    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(first.score_permille, ONE_FAILURE);
 }
 
 #[tokio::test(start_paused = true)]
@@ -225,8 +227,8 @@ async fn an_identity_check_that_never_answers_times_out_and_rotates() {
         .expect("the second endpoint answers");
 
     assert_eq!(answered, ENDPOINT_B);
-    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
-    assert_eq!(first.failures, 1);
+    let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
+    assert_eq!(first.score_permille, ONE_FAILURE);
 }
 
 #[tokio::test(start_paused = true)]
@@ -356,7 +358,10 @@ async fn a_walk_comes_back_to_a_paced_endpoint_after_the_others_fail() {
         *harness.connector.connects.lock(),
         vec![ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]
     );
-    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_B).health.failures, 1);
+    assert_eq!(
+        harness.health().entry(harness.pool.chain(), ENDPOINT_B).score_permille,
+        ONE_FAILURE
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -693,8 +698,8 @@ async fn a_call_at_one_endpoint_reaches_that_endpoint_and_no_other() {
         vec![ENDPOINT_B.to_owned(), ENDPOINT_C.to_owned()],
         "a failure there is not rotated to another endpoint"
     );
-    let health = harness.health().entry(harness.pool.chain(), ENDPOINT_C).health;
-    assert_eq!(health.failures, 0, "nothing else shows that the network is up");
+    let health = harness.health().entry(harness.pool.chain(), ENDPOINT_C);
+    assert_eq!(health.score_permille, UNTRIED, "nothing else shows that the network is up");
 }
 
 #[tokio::test(start_paused = true)]
@@ -778,7 +783,8 @@ async fn the_best_answer_set_aside_stands_once_no_endpoint_improves_on_it() {
     assert_eq!(walk([1, 1, 1], Outcome::Skip).await, ENDPOINT_A, "the first of equals stands");
     assert_eq!(walk([3, 3, 0], Outcome::Accept).await, ENDPOINT_C, "a full answer beats any");
     for url in [ENDPOINT_A, ENDPOINT_B, ENDPOINT_C] {
-        assert_eq!(harness.health().entry(harness.pool.chain(), url).health.failures, 0, "{url}");
+        let class = harness.health().entry(harness.pool.chain(), url).class;
+        assert_ne!(class, HealthClass::Degraded, "{url}");
     }
 }
 
@@ -1004,8 +1010,8 @@ async fn bug_being_offline_does_not_cost_a_pin_its_place() {
         harness.connector.clock.advance(Duration::from_secs(5));
     }
     for url in [ENDPOINT_A, ENDPOINT_B] {
-        let health = harness.health().entry(pool.chain(), url).health;
-        assert_eq!(health.failures, 0, "{url} was blamed for a network that is down");
+        let health = harness.health().entry(pool.chain(), url);
+        assert_eq!(health.score_permille, UNTRIED, "{url} was blamed for a network that is down");
     }
 
     harness.connector.refused_urls.lock().retain(|url| url == ENDPOINT_A);
@@ -1025,8 +1031,8 @@ async fn an_endpoint_that_refuses_while_another_answers_is_blamed_for_it() {
     harness.connector.silent_connect_urls.lock().push(ENDPOINT_B.to_owned());
     harness.pool.call("head", rotate, echo).await.expect("c answers");
     for url in [ENDPOINT_A, ENDPOINT_B] {
-        let health = harness.health().entry(harness.pool.chain(), url).health;
-        assert_eq!(health.failures, 1, "{url}");
+        let health = harness.health().entry(harness.pool.chain(), url);
+        assert_eq!(health.score_permille, ONE_FAILURE, "{url}");
     }
 }
 
@@ -1046,7 +1052,7 @@ async fn bug_a_pin_goes_first_again_as_soon_as_its_pause_is_over() {
         assert_eq!(pool.call("head", rotate, ask).await.expect("b answers"), ENDPOINT_B);
         harness.connector.clock.advance(Duration::from_secs(5));
     }
-    assert_eq!(harness.health().entry(pool.chain(), ENDPOINT_A).health.failures, 2);
+    assert_eq!(harness.health().entry(pool.chain(), ENDPOINT_A).score_permille, TWO_FAILURES);
 
     is_pin_down.store(false, Ordering::SeqCst);
     assert_eq!(pool.call("head", rotate, ask).await.expect("the pin is back"), ENDPOINT_A);
@@ -1083,7 +1089,7 @@ async fn bug_requests_that_fail_together_count_as_one_failure() {
         failed.expect_err("the endpoint is down");
     }
     let entry = harness.health().entry(harness.pool.chain(), ENDPOINT_A);
-    assert_eq!((entry.health.failures, entry.class), (1, HealthClass::Healthy));
+    assert_eq!(entry.score_permille, 692, "nine answers and one failure");
 }
 
 #[tokio::test(start_paused = true)]

@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token,
-    wire_enum,
+    TokenId, wire_enum,
 };
 use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
@@ -133,6 +134,14 @@ impl Default for StoredSettings {
 }
 
 impl StoredSettings {
+    /// A token the user added can be one this version lists itself.
+    fn adopt_listed(&mut self) {
+        let listed = |token: Token| {
+            TokenId::at(token.chain(), token.contract()).map_or(token, Token::Listed)
+        };
+        self.shown_tokens = take(&mut self.shown_tokens).into_iter().map(listed).collect();
+    }
+
     fn show_asset(&mut self, asset: AssetId) {
         self.shown_tokens.retain(|token| token.chain() != asset.chain());
         if let AssetId::Token(token) = asset {
@@ -172,7 +181,7 @@ pub(crate) struct Settings {
 impl Settings {
     pub(crate) fn load(data_dir: &Path) -> Result<Self, StartupError> {
         let path = data_dir.join(SETTINGS_FILE);
-        let settings = match fs::read(&path) {
+        let mut settings: StoredSettings = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
                 .map_err(|source| StartupError::SettingsInvalid { source: Box::new(source) })?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -188,6 +197,7 @@ impl Settings {
                 });
             }
         };
+        settings.adopt_listed();
         Ok(Self { path, current: RwLock::new(settings) })
     }
 
@@ -287,7 +297,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{CustomToken, TokenId};
+    use jelly_core::CustomToken;
 
     use super::*;
 
@@ -361,6 +371,20 @@ mod tests {
             read.shown_tokens,
             BTreeSet::from([Token::Listed(TokenId::UsdcSpl), Token::Custom(custom)])
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_shown_token_the_user_added_stays_shown_once_jelly_lists_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut stored = StoredSettings::default();
+        let contract = TokenId::UsdtTrc20.contract();
+        let custom = CustomToken::new(ChainId::Tron, contract, 6).unwrap();
+        stored.show_asset(AssetId::Token(custom.into()));
+        let saved = serde_json::to_vec(&stored).unwrap();
+        fs::write(directory.path().join(SETTINGS_FILE), saved).unwrap();
+        let settings = Settings::load(directory.path()).unwrap();
+        let shown = settings.read(|stored| stored.shown_tokens.clone()).await;
+        assert_eq!(shown, BTreeSet::from([Token::Listed(TokenId::UsdtTrc20)]));
     }
 
     #[test]

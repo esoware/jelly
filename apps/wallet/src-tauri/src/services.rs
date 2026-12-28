@@ -115,7 +115,11 @@ impl Services {
             let health_records =
                 engine.list_endpoint_health().await.map_err(unreadable_database)?;
             for EndpointHealthRecord { chain, url, health } in health_records {
-                network.health().restore(chain, url, health);
+                if matches!(network.registry().find(chain, &url), Ok(Some(_))) {
+                    network.health().restore(chain, url, health);
+                } else {
+                    engine.delete_endpoint_health(chain, url).await.map_err(unreadable_database)?;
+                }
             }
             Ok::<_, StartupError>((settings, network))
         }
@@ -405,6 +409,7 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
+    use jelly_core::EndpointHealth;
     use jelly_net::UrlRejection;
 
     use super::*;
@@ -482,6 +487,32 @@ mod tests {
         services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
         services.add_endpoint(ChainId::Bitcoin, "tcp://10.0.0.1:50001", false).await.unwrap_err();
         services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bug_a_start_removes_the_health_record_of_an_endpoint_no_longer_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let shipped = services.network.registry().defaults(ChainId::Ethereum).unwrap();
+        let shipped = shipped.endpoints[0].url.clone();
+        let removed = "https://rpc.example.test/v2?api_key=PRIVATEKEY".to_owned();
+        let record = |url: &str| EndpointHealthRecord {
+            chain: ChainId::Ethereum,
+            url: url.to_owned(),
+            health: EndpointHealth {
+                score_permille: 900,
+                latency_ms: None,
+                last_seen_unix_secs: 1_785_000_000,
+            },
+        };
+        let records = vec![record(&shipped), record(&removed)];
+        services.engine().unwrap().put_endpoint_health(records).await.unwrap();
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
+        reopened.shutdown().await;
+        assert_eq!(stored, [record(&shipped)]);
     }
 
     #[tokio::test]
