@@ -13,8 +13,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
-    watched,
+    Answer, FakeNode, Harness, TRX, block_kept, body_of, clock_at_head, head_after, history_page,
+    key_material, ready, request, sender, set_clock_after, transfer_row, watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -35,7 +35,7 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let adapter = TronAdapter::new(
         sender(),
         Arc::<ControlledCursorStore>::clone(&cursors),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     let watched = [watched(1, OWNER)];
@@ -126,6 +126,37 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
     assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
 }
 
+/// The first answer to each question is one endpoint's, and the next one is another's.
+#[tokio::test]
+async fn bug_a_send_fails_only_once_a_second_endpoint_says_so() {
+    const REVERTED: &str =
+        r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"REVERT"}}"#;
+    const LANDED: &str = r#"{"id":"aa","blockNumber":85304800,"receipt":{"net_usage":265}}"#;
+    for (second, outcomes, in_flight) in [
+        ("{}", &[][..], 1),
+        (REVERTED, &[TxOutcome::Failed], 0),
+        (LANDED, &[TxOutcome::Success], 0),
+    ] {
+        let fake = sender()
+            .on(Route::TransactionInfoById, Answer::body(REVERTED))
+            .on(Route::TransactionInfoById, Answer::body(second));
+        let harness = ready(&fake).await;
+        let signed = sent(&harness).await;
+        let owner = hex::encode(body_of(OWNER));
+        let listed = transfer_row(signed.txid.value(), 1_786_585_800_000, &owner, &owner, 1)
+            .replace("SUCCESS", "REVERT");
+        fake.always(Route::NativeHistory, history_page(&[&listed], None));
+
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let mut reported: Vec<TxOutcome> =
+            records(&sink.drain()).iter().map(|record| record.outcome).collect();
+        reported.dedup();
+        assert_eq!(reported.first(), outcomes.first(), "{second}: {reported:?}");
+        assert_eq!(harness.adapter.in_flight(), in_flight, "{second}");
+    }
+}
+
 #[tokio::test]
 async fn a_send_with_no_receipt_inside_its_window_is_resent_not_rebuilt() {
     let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
@@ -169,9 +200,13 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
         .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
     let harness = ready(&fake).await;
     let signed = sent(&harness).await;
-    harness.clock.set_unix_millis(0);
 
     let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    assert_eq!(records(&sink.drain()), [], "an endpoint can make up the head's time");
+    assert_eq!(harness.adapter.in_flight(), 1);
+
+    set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     let reported = records(&sink.drain());
     let record = reported.first().expect("a dead send is reported");
@@ -225,7 +260,7 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
     let restarted = TronAdapter::new(
         Arc::<FakeNode>::clone(&fake),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
-        Arc::new(FakeClock::default()),
+        Arc::new(clock_at_head()),
         &[],
     );
     restarted.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
@@ -279,7 +314,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
 
 async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore>, Arc<FakeClock>) {
     let store = Arc::new(MemoryCursorStore::default());
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(fake),
         Arc::<MemoryCursorStore>::clone(&store),

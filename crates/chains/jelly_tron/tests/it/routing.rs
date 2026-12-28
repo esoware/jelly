@@ -21,8 +21,8 @@ use jelly_tron::{
 use tokio::time::timeout;
 
 use crate::common::{
-    HISTORY_SWEEP, TRX, body_of, fixture, head_json, key_material, ready, request, sender,
-    transfer_row, watched,
+    HISTORY_SWEEP, TRX, body_of, clock_at_head, fixture, head_json, key_material, ready, request,
+    sender, transfer_row, watched,
 };
 
 const TRONGRID: &str = "https://api.trongrid.io";
@@ -125,7 +125,7 @@ impl Hosts {
     }
 
     async fn serving(down: &[String], served: Served) -> Self {
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(clock_at_head());
         let runtime =
             NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
         let registry = EndpointRegistry::new(&[jelly_tron::ENTRY]);

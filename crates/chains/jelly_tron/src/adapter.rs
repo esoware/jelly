@@ -214,7 +214,7 @@ impl ChainAdapter for TronAdapter {
                 }
                 Ok(tx.txid.clone())
             }
-            BroadcastReply::Refused(rejection) => {
+            BroadcastReply::Refused { rejection, .. } => {
                 // A sync pass can have resent the bytes meanwhile and had them taken.
                 let is_absent = rejection.retry.proves_absent()
                     && self.states.forget_refused(txid).await.map_err(ChainError::unresolved)?;

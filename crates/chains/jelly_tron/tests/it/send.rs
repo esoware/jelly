@@ -8,7 +8,7 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, ready, request, send_max, warned,
+    funded, head_after, ready, request, send_max, warned,
 };
 
 #[tokio::test]
@@ -290,6 +290,18 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
         matches!(built, Err(ChainError::InvalidInput { .. })),
         "the network refuses a transfer only this key signs, so none is built: {built:?}"
     );
+}
+
+/// java-tron takes an expiration up to a day out, so such a head would keep a send alive as long.
+#[tokio::test]
+async fn bug_a_head_ahead_of_the_clock_is_no_block_to_build_a_send_on() {
+    for (ahead_secs, is_built) in [(299, true), (301, false), (23 * 3_600, false)] {
+        let fake = funded(100_000_000).always(Route::NowBlock, head_after(ahead_secs));
+        let harness = ready(&fake).await;
+        let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
+        assert_eq!(built.is_ok(), is_built, "{ahead_secs}: {built:?}");
+        assert!(matches!(built, Ok(_) | Err(ChainError::InvalidInput { .. })), "{built:?}");
+    }
 }
 
 #[tokio::test]

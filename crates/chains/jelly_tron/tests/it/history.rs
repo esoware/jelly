@@ -22,8 +22,8 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
-    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
-    sender, transfer_row, txids, watched, watching_owner, word,
+    clock_at_head, fixture, head_after, history_page, key_material, pass, quiet_history, ready,
+    request, returned, sender, transfer_row, txids, watched, watching_owner, word,
 };
 
 fn reads(harness: &Harness) -> [usize; 3] {
@@ -402,7 +402,7 @@ async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
         .on(Route::NativeHistory, history_page(&[row.as_str()], None))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let cursors = Arc::new(ControlledCursorStore::default());
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(&fake),
         Arc::<ControlledCursorStore>::clone(&cursors),
@@ -564,7 +564,7 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
         .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
     let node =
         RefusesBackToBack { inner: Arc::clone(&fake), has_just_answered: AtomicBool::new(false) };
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let cursors = Arc::new(MemoryCursorStore::new());
     let adapter = TronAdapter::new(
         Arc::new(node),
@@ -677,7 +677,7 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
         .collect();
     let row_count = rows.len();
     let fake = quiet_history(&balances_only(TRX_OWNER));
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let adapter = TronAdapter::new(
         Arc::new(Indexer { inner: fake, rows }),
         Arc::new(MemoryCursorStore::new()),

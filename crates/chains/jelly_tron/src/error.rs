@@ -57,6 +57,11 @@ pub enum TronError {
          computer's clock, or try another endpoint."
     )]
     HeadTooOld,
+    #[error(
+        "The newest TRON block your endpoints report is ahead of this computer's clock. Check the \
+         clock, or try another endpoint."
+    )]
+    HeadTooNew,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -117,6 +122,7 @@ impl From<TronError> for ChainError {
             | TronError::TrxToSelf
             | TronError::KeyCannotSignAlone
             | TronError::HeadTooOld
+            | TronError::HeadTooNew
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),

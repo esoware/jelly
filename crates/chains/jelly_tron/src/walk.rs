@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use jelly_core::{Deadline, EventSink, TxId, TxRecordBuilder, WalletEvent};
+use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEvent};
 use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
@@ -490,6 +490,10 @@ impl AddressWalk<'_> {
         }
         for record in records {
             let record = place(record, height, row.timestamp_millis(), tip.number);
+            // The follow-up says so once a second endpoint does.
+            if record.outcome == TxOutcome::Failed && self.inputs.states.is_followed(row.txid()) {
+                continue;
+            }
             if is_forward {
                 self.explained.add(stream, &record);
             }

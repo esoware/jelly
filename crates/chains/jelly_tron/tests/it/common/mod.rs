@@ -319,7 +319,7 @@ impl Harness {
         config: TronConfig,
         cursors: Arc<MemoryCursorStore>,
     ) -> Self {
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(clock_at_head());
         let adapter = TronAdapter::new(
             Arc::<FakeNode>::clone(fake),
             Arc::<MemoryCursorStore>::clone(&cursors),
@@ -419,13 +419,25 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
     harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
+/// The time of the block `now_block.json` holds.
+const HEAD_MILLIS: i64 = 1_786_585_806_000;
+
+pub(crate) const fn clock_at_head() -> FakeClock {
+    FakeClock::new(HEAD_MILLIS.unsigned_abs())
+}
+
+/// Moves the clock on with the head [`head_after`] answers.
+pub(crate) fn set_clock_after(clock: &FakeClock, secs: i64) {
+    clock.set_unix_millis((HEAD_MILLIS + secs * 1_000).unsigned_abs());
+}
+
 /// The tip `now_block.json` holds, some seconds on.
 pub(crate) fn head_json(secs: i64) -> String {
     format!(
         r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
             "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
         85_304_913 + secs / 3,
-        1_786_585_806_000 + secs * 1_000
+        HEAD_MILLIS + secs * 1_000
     )
 }
 

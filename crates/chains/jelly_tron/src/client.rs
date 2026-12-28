@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, Deadline, Token, TokenFacts};
+use jelly_core::{Amount, Clock, Deadline, EndpointLabel, Token, TokenFacts};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -24,6 +24,10 @@ use crate::rpc::{
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
 
+/// A head this far behind the local clock leaves half the default window.
+const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
+const MAX_HEAD_LEAD_MILLIS: i64 = 300_000;
+
 /// Stops an indexer whose fingerprints never run out. 1000 rows is far more than one
 /// account sends in a block.
 const PARENT_PAGES: u32 = 5;
@@ -37,6 +41,7 @@ pub(crate) struct Lookup<T> {
     pub(crate) row: T,
     /// Whether an empty row means the transaction is in no block up to the head.
     pub(crate) is_conclusive: bool,
+    pub(crate) endpoint: EndpointLabel,
 }
 
 #[derive(Debug)]
@@ -56,11 +61,19 @@ impl TronClient {
         self.head(&Request::now_block()).await
     }
 
-    pub(crate) async fn head_since(&self, oldest_millis: i64) -> Result<BlockRef, TronError> {
-        let wanted = Wanted::HeadSince { timestamp_millis: oldest_millis };
+    /// A head that isn't close to `now_millis` is one no send can be built on, or one that keeps a
+    /// send alive for up to the day java-tron allows.
+    pub(crate) async fn head_near(&self, now_millis: i64) -> Result<BlockRef, TronError> {
+        let oldest_millis = now_millis.saturating_sub(MAX_HEAD_AGE_MILLIS);
+        let newest_millis = now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS);
+        let wanted = Wanted::Head { oldest_millis, newest_millis };
         let head = self.head(&Request::now_block().wanting(wanted)).await?;
-        if head.block.timestamp_millis < oldest_millis {
+        let head_millis = head.block.timestamp_millis;
+        if head_millis < oldest_millis {
             return Err(TronError::HeadTooOld);
+        }
+        if head_millis > newest_millis {
+            return Err(TronError::HeadTooNew);
         }
         Ok(head.block)
     }
@@ -198,6 +211,17 @@ impl TronClient {
         self.look_up(Request::transaction_info_by_id(txid), mined_millis, head).await
     }
 
+    pub(crate) async fn receipt_from_another(
+        &self,
+        txid: &str,
+        mined_millis: i64,
+        head: &Head,
+        first: &EndpointLabel,
+    ) -> Result<Lookup<TransactionInfo>, TronError> {
+        let request = Request::transaction_info_by_id(txid).but(first);
+        self.look_up(request, Some(mined_millis), head).await
+    }
+
     pub(crate) async fn receipt_everywhere(
         &self,
         txid: &str,
@@ -247,7 +271,8 @@ impl TronClient {
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
         let answer = self.node.call(&request.wanting(wanted)).await?;
         let is_conclusive = !is_kept || *answer.endpoint() == head.endpoint;
-        Ok(Lookup { row: answer.decode()?, is_conclusive })
+        let endpoint = answer.endpoint().clone();
+        Ok(Lookup { row: answer.decode()?, is_conclusive, endpoint })
     }
 
     pub(crate) async fn history<T: DeserializeOwned + Row>(

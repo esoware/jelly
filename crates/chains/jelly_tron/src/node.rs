@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{EndpointLabel, SecretText};
+use jelly_core::{EndpointLabel, RetryPolicy, SecretText};
 use jelly_net::{
     BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool,
     Standing,
@@ -15,7 +15,7 @@ use serde::{
 };
 use zeroize::Zeroizing;
 
-use crate::broadcast;
+use crate::broadcast::BroadcastReply;
 use crate::error::TronError;
 use crate::route::{Request, Route, Wanted};
 use crate::rpc::NowBlock;
@@ -59,7 +59,9 @@ const fn classify_unbounded(error: &NetError) -> Outcome {
 /// has no such transaction.
 ///
 /// A broadcast tries `fallback` on the same endpoint only when `preferred` answers 404 or 405,
-/// since any other failure leaves the outcome unknown.
+/// since any other failure leaves the outcome unknown. An endpoint that refuses the bytes can still
+/// keep them and land them later, so they are refused only once every endpoint asked refuses them. A
+/// pin's word is enough, since it is there to keep other hosts from learning of the payment.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -76,20 +78,21 @@ pub struct Answered {
     endpoint: EndpointLabel,
     route: Route,
     body: String,
-    is_reoffer: bool,
+    can_be_held: bool,
 }
 
 impl Answered {
     pub const fn new(endpoint: EndpointLabel, route: Route, body: String) -> Self {
-        Self { endpoint, route, body, is_reoffer: false }
+        Self { endpoint, route, body, can_be_held: false }
     }
 
     pub(crate) const fn endpoint(&self) -> &EndpointLabel {
         &self.endpoint
     }
 
-    pub(crate) const fn is_reoffer(&self) -> bool {
-        self.is_reoffer
+    /// Whether another endpoint may have taken a transaction this one refused.
+    pub(crate) const fn can_be_held(&self) -> bool {
+        self.can_be_held
     }
 
     fn fault(&self) -> Option<String> {
@@ -113,12 +116,15 @@ impl Answered {
                 return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
             }
             None => match wanted {
-                Wanted::HeadSince { timestamp_millis } => {
+                Wanted::Head { oldest_millis, newest_millis } => {
                     let block: NowBlock = serde_json::from_str(&self.body).ok()?;
-                    if block.timestamp_millis() >= timestamp_millis {
+                    if block.timestamp_millis() < oldest_millis {
+                        "the newest block is old"
+                    } else if block.timestamp_millis() > newest_millis {
+                        "the newest block is ahead of the clock"
+                    } else {
                         return None;
                     }
-                    "the newest block is old"
                 }
                 Wanted::Transaction if self.is_empty() => "there is no such transaction",
                 Wanted::Anything | Wanted::Transaction => return None,
@@ -177,6 +183,16 @@ impl PooledNode {
         Self { pool, api_key }
     }
 
+    fn has_another(&self, first: &EndpointLabel) -> bool {
+        let mut endpoints = self.pool.endpoints().iter();
+        !self.is_pinned() && endpoints.any(|endpoint| endpoint.label() != first)
+    }
+
+    fn is_pinned(&self) -> bool {
+        let mut endpoints = self.pool.endpoints().iter();
+        endpoints.any(|endpoint| endpoint.origin() == EndpointOrigin::Pinned)
+    }
+
     async fn exchange(
         &self,
         endpoint: &HttpEndpoint,
@@ -214,6 +230,10 @@ impl TronNode for PooledNode {
         let standing = if route.is_indexer() { indexer_standing } else { wallet_standing };
         let is_unbounded = route.is_indexer() || matches!(route, Route::TransactionInfoById);
         let classify = if is_unbounded { classify_unbounded } else { classify };
+        let left_out = request.left_out().filter(|first| self.has_another(first));
+        let standing = |endpoint: &Endpoint| {
+            if left_out == Some(endpoint.label()) { Standing::Excluded } else { standing(endpoint) }
+        };
         let best = BestAnswer::default();
         let called = self
             .pool
@@ -239,61 +259,154 @@ impl TronNode for PooledNode {
         preferred: &Request,
         fallback: &Request,
     ) -> Result<Answered, TronError> {
-        let has_offered = AtomicBool::new(false);
-        self.pool
+        let is_pinned = self.is_pinned();
+        let can_be_held = AtomicBool::new(false);
+        let refusals = BestAnswer::default();
+        let sent = self
+            .pool
             .broadcast_once_ranked(
                 preferred.route().as_str(),
                 classify,
                 wallet_standing,
                 async |endpoint: Arc<HttpEndpoint>| {
-                    let is_reoffer = has_offered.load(Ordering::Relaxed);
                     let exchanged = match self.exchange(&endpoint, preferred).await {
                         Err(NetError::Status { status: 404 | 405, .. }) => {
                             self.exchange(&endpoint, fallback).await
                         }
                         other => other,
                     };
-                    let is_unsent = exchanged.as_ref().is_err_and(NetError::is_unsent);
-                    has_offered.fetch_or(!is_unsent, Ordering::Relaxed);
                     let answer = exchanged?;
-                    if answer.is_busy() || broadcast::is_turned_away(&answer) {
+                    if answer.is_busy() {
                         return Err(answer.turned_away());
                     }
-                    Ok(Answered { is_reoffer, ..answer })
+                    let Ok(BroadcastReply::Refused { rejection, can_be_held: is_held }) =
+                        BroadcastReply::read(&answer)
+                    else {
+                        return Ok(answer);
+                    };
+                    can_be_held.fetch_or(is_held, Ordering::Relaxed);
+                    if rejection.retry == RetryPolicy::TryAnotherEndpoint {
+                        return Err(answer.turned_away());
+                    }
+                    if is_pinned {
+                        return Ok(answer);
+                    }
+                    Err(refusals.set_aside(endpoint.label(), 0, answer))
                 },
             )
-            .await
-            .map_err(TronError::Net)
+            .await;
+        let answered = match sent {
+            Err(error) if error.is_unsent() => refusals.settle(Err(error)),
+            sent => sent,
+        };
+        let can_be_held = can_be_held.into_inner();
+        answered.map(|answer| Answered { can_be_held, ..answer }).map_err(TronError::Net)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use jelly_core::{ChainId, Transport, test_util::FakeClock};
-    use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool};
+    use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool, http_pool_over};
 
     use super::*;
-    use crate::fixtures::answered;
+    use crate::client::TronClient;
+    use crate::fixtures::{answered, body, header};
+    use crate::test_util::{OWNER, RECIPIENT};
+    use crate::{broadcast, raw};
+
+    const TAKEN: &str = r#"{"result":true}"#;
+    const TAPOS: &str = r#"{"result":false,"code":"TAPOS_ERROR"}"#;
+    const BUSY: &str = r#"{"result":false,"code":"SERVER_BUSY"}"#;
+    /// java-tron's answer when no peer takes a transaction it has put in its pool.
+    const UNRELAYED: &str = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
+    const THROWN: &str = r#"{"result":false,"code":"OTHER_ERROR"}"#;
+    /// Stands for a connection that ended before the answer.
+    const LOST: &str = "";
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Offer {
+        Taken,
+        /// Nobody has it.
+        Refused,
+        Unknown,
+    }
+
+    /// The first endpoint is the user's pin if `is_pinned`.
+    async fn node_over(
+        replies: &[&'static str],
+        is_pinned: bool,
+    ) -> (PooledNode, Vec<LoopbackHttp>) {
+        let mut servers = Vec::new();
+        for reply in replies {
+            let reply = *reply;
+            let status = if reply == LOST { "502 Bad Gateway" } else { "200 OK" };
+            let server = LoopbackHttp::start(move |_| (status, reply.to_owned())).await;
+            servers.push(server.expect("a loopback server"));
+        }
+        let endpoint = |(index, server): (usize, &LoopbackHttp)| {
+            let origin =
+                if is_pinned && index == 0 { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+            Endpoint::parse(ChainId::Tron, Transport::TronHttp, server.url())
+                .expect("an endpoint url")
+                .with_origin(origin)
+        };
+        let endpoints = servers.iter().enumerate().map(endpoint).collect();
+        let clock = Arc::new(FakeClock::default());
+        let pool = http_pool_over(ChainId::Tron, Transport::TronHttp, clock, endpoints);
+        (PooledNode::new(pool, None), servers)
+    }
+
+    async fn offer(replies: &[&'static str], is_pinned: bool) -> (Offer, Vec<usize>) {
+        let (node, servers) = node_over(replies, is_pinned).await;
+        let client = TronClient::new(Arc::new(node));
+        let raw_data =
+            raw::transfer(&header(), &body(OWNER), &body(RECIPIENT), 1).expect("a transfer builds");
+        let signed = raw::signed_bytes(&raw_data, &[7; raw::SIGNATURE_BYTES]);
+        let outcome = match broadcast::deliver(&client, &signed).await {
+            Ok(BroadcastReply::Accepted { .. }) => Offer::Taken,
+            Ok(BroadcastReply::Refused { rejection, .. }) if rejection.retry.proves_absent() => {
+                Offer::Refused
+            }
+            Ok(BroadcastReply::Refused { .. }) | Err(_) => Offer::Unknown,
+        };
+        (outcome, servers.iter().map(|server| server.requests().len()).collect())
+    }
 
     #[tokio::test]
-    async fn only_an_endpoint_that_read_a_broadcast_counts_as_offered_it() {
-        let turned_away = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
-        for (status, body, is_reoffer) in
-            [("429 Too Many Requests", "{}", false), ("200 OK", turned_away, true)]
+    async fn a_second_opinion_comes_from_another_endpoint_unless_there_is_none_or_one_is_pinned() {
+        for (count, is_pinned, asked) in
+            [(2, false, &[1, 1][..]), (1, false, &[2]), (2, true, &[2, 0])]
         {
-            let first = LoopbackHttp::start(move |_| (status, body.to_owned())).await.unwrap();
-            let second =
-                LoopbackHttp::start(|_| ("200 OK", r#"{"result":true}"#.to_owned())).await.unwrap();
-            let clock = Arc::new(FakeClock::default());
-            let urls = [first.url(), second.url()];
-            let pool = http_pool(ChainId::Tron, Transport::TronHttp, clock, &urls);
-            let node = PooledNode::new(pool, None);
-            let [preferred, fallback] =
-                [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
-            let answer = node.broadcast(&preferred, &fallback).await.unwrap();
-            assert_eq!(answer.is_reoffer(), is_reoffer, "{status}");
-            assert_eq!(first.requests().len(), 1, "{status}");
+            let (node, servers) = node_over(&[TAKEN; 2][..count], is_pinned).await;
+            let request = Request::transaction_info_by_id("aa");
+            let first = node.call(&request).await.unwrap();
+            node.call(&request.but(first.endpoint())).await.unwrap();
+            let requests: Vec<usize> =
+                servers.iter().map(|server| server.requests().len()).collect();
+            assert_eq!(requests, asked, "{count} endpoints, pinned: {is_pinned}");
         }
+    }
+
+    #[tokio::test]
+    async fn bug_a_send_is_refused_only_once_every_endpoint_asked_refuses_it() {
+        for (replies, outcome, asked) in [
+            (&[TAPOS, TAKEN][..], Offer::Taken, &[1, 1][..]),
+            (&[TAPOS, TAPOS], Offer::Refused, &[1, 1]),
+            (&[TAPOS], Offer::Refused, &[1]),
+            (&[TAPOS, LOST], Offer::Unknown, &[1, 1]),
+            (&[LOST, TAPOS], Offer::Unknown, &[1, 0]),
+            (&[BUSY, TAPOS], Offer::Refused, &[1, 1]),
+            (&[TAPOS, BUSY], Offer::Refused, &[1, 1]),
+            (&[UNRELAYED, TAPOS], Offer::Unknown, &[1, 1]),
+            (&[TAPOS, UNRELAYED], Offer::Unknown, &[1, 1]),
+            (&[THROWN, TAPOS], Offer::Unknown, &[1, 1]),
+            (&[UNRELAYED], Offer::Unknown, &[1]),
+        ] {
+            assert_eq!(offer(replies, false).await, (outcome, asked.to_vec()), "{replies:?}");
+        }
+        let pinned = offer(&[TAPOS, TAKEN], true).await;
+        assert_eq!(pinned, (Offer::Refused, vec![1, 0]), "no other host learns of the payment");
     }
 
     #[tokio::test]
@@ -312,7 +425,6 @@ mod tests {
                 [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
             let answer = node.broadcast(&preferred, &fallback).await.unwrap();
             assert_eq!(answer.body, r#"{"result":true}"#, "{status}");
-            assert!(!answer.is_reoffer(), "{status}");
             let requests = server.requests();
             let paths: Vec<&str> = requests.iter().map(ServedRequest::path).collect();
             assert_eq!(paths, [preferred.path(), fallback.path()], "{status}");

@@ -19,8 +19,8 @@ use tokio::time::sleep;
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
-    balances_only, base, body_of, fixture, funded, history_page, key_material, pass, quiet_history,
-    ready, request, sender, transfer_row, watched, watching_owner,
+    balances_only, base, body_of, clock_at_head, fixture, funded, history_page, key_material, pass,
+    quiet_history, ready, request, sender, transfer_row, watched, watching_owner,
 };
 
 #[tokio::test]
@@ -403,7 +403,7 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
         .on(Route::NativeHistory, Answer::body(fixture!("native_page2")))
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let cursors = Arc::new(MemoryCursorStore::new());
     let slow = Arc::new(SlowNode {
         inner: fake,
@@ -443,7 +443,7 @@ async fn token_balances_stop_at_the_deadline_and_the_next_pass_starts_one_addres
         TRX_OWNER,
         account(TRX_OWNER, 5),
     );
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let slow = Arc::new(SlowNode {
         inner: Arc::clone(&fake),
         clock: Arc::clone(&clock),
@@ -630,7 +630,7 @@ async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, history_page(&page, None))
         .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85200000}"#));
-    let clock = Arc::new(FakeClock::default());
+    let clock = Arc::new(clock_at_head());
     let slow = Arc::new(SlowNode {
         inner: fake,
         clock: Arc::clone(&clock),

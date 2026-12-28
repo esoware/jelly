@@ -1,4 +1,4 @@
-use jelly_core::wire_enum;
+use jelly_core::{EndpointLabel, wire_enum};
 use serde::Serialize;
 
 use crate::abi;
@@ -45,8 +45,9 @@ const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Anything,
-    HeadSince {
-        timestamp_millis: i64,
+    Head {
+        oldest_millis: i64,
+        newest_millis: i64,
     },
     /// A node answers `{}` for a transaction in a block it has dropped, as for one it never saw.
     Transaction,
@@ -60,6 +61,7 @@ pub struct Request {
     query: String,
     body: Option<String>,
     wanted: Wanted,
+    but: Option<EndpointLabel>,
     max_response_bytes: usize,
 }
 
@@ -84,6 +86,17 @@ impl Request {
         self.wanted
     }
 
+    pub(crate) const fn left_out(&self) -> Option<&EndpointLabel> {
+        self.but.as_ref()
+    }
+
+    /// Asks an endpoint other than one that has given its word already, unless there is none or the
+    /// user pinned one.
+    pub(crate) fn but(mut self, endpoint: &EndpointLabel) -> Self {
+        self.but = Some(endpoint.clone());
+        self
+    }
+
     pub(crate) const fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
     }
@@ -100,6 +113,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
+            but: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
@@ -132,6 +146,7 @@ impl Request {
             query,
             body: None,
             wanted: Wanted::Anything,
+            but: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }

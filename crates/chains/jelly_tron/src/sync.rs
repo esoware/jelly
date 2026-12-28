@@ -166,15 +166,30 @@ async fn follow_up_send(
     }
     let mined_millis = entry.expiration_millis;
     let has_expired = pending::has_expired(&tip, mined_millis);
+    // The head comes from one endpoint, which can make up its time.
+    let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+    let is_past_clock = now_millis.is_some_and(|now| now >= mined_millis);
     // Bytes that can't be read can't be told dead either.
     let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
     // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
     // fork can put it there.
-    let is_over = has_expired && tip.has_settled(last_height);
+    let is_over = has_expired && is_past_clock && tip.has_settled(last_height);
     let receipt = if is_over {
         inputs.client.receipt_everywhere(&entry.txid, mined_millis, head).await?
     } else {
         inputs.client.receipt(&entry.txid, Some(mined_millis), head).await?
+    };
+    let receipt = if receipt.row.height().is_some() && !receipt.row.result().is_success() {
+        // A user told that a payment failed pays again, so it takes a second endpoint to say so.
+        let first = &receipt.endpoint;
+        let second =
+            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await?;
+        if second.row.height().is_none() {
+            return Ok(FollowedUp::Waiting);
+        }
+        second
+    } else {
+        receipt
     };
     let is_missing = receipt.row.height().is_none() && receipt.is_conclusive;
     let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
@@ -246,7 +261,7 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
             txid = %entry.txid,
             "resent a transaction that has not landed yet"
         ),
-        Ok(BroadcastReply::Refused(rejection)) => tracing::debug!(
+        Ok(BroadcastReply::Refused { rejection, .. }) => tracing::debug!(
             target: TARGET,
             txid = %entry.txid,
             kind = rejection.kind.as_str(),

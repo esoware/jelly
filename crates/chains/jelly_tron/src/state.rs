@@ -335,6 +335,12 @@ impl States {
         Ok(())
     }
 
+    pub(crate) fn is_followed(&self, txid: &str) -> bool {
+        let addresses = self.addresses.lock();
+        let mut pending = addresses.values().flat_map(|state| &state.pending);
+        pending.any(|held| held.is_sent && held.txid == txid)
+    }
+
     pub(crate) fn has_sent(&self, txid: &str) -> bool {
         self.sent_txids.lock().contains(txid)
             || self.pending().iter().any(|held| held.is_sent && held.txid == txid)

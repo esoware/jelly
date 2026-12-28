@@ -18,9 +18,6 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
 
-/// A head this far behind the local clock leaves half the default window.
-const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
-
 /// Holds only what the bytes can't state. The rest is read back through
 /// [`crate::payload::Facts`].
 #[derive(Debug, Clone)]
@@ -84,8 +81,10 @@ pub(crate) async fn resolve(
 
     let client = inputs.client;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-    let oldest_millis = now_millis.map_or(i64::MIN, |now| now - MAX_HEAD_AGE_MILLIS);
-    let tip = client.head_since(oldest_millis).await?;
+    let tip = match now_millis {
+        Some(now_millis) => client.head_near(now_millis).await?,
+        None => client.now_block().await?.block,
+    };
     let resources = client.resources(&sender.address).await?;
     let account = client.account(&sender.address).await?;
     if !account.can_sign_alone(&sender.body) {
