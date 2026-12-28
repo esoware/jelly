@@ -151,6 +151,9 @@ curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["
 # The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
 # curve25519-dalek 4 and rand_core 0.6.
 monero-seed       = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
+polyseed          = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
+# The crates.io cuprate-cryptonight is an empty placeholder too.
+cuprate-cryptonight = { git = "https://github.com/Cuprate/cuprate", rev = "9b561eaccda2c899ce6c081e82b7a6406bf6505f" }
 
 tauri                         = "2.13.0"
 tauri-build                   = "2.8.0"

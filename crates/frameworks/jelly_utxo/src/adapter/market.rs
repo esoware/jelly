@@ -9,7 +9,7 @@ use crate::adapter::client::UtxoClient;
 use crate::error::UtxoError;
 use crate::fee::rate_from_histogram;
 use crate::fee_api::FeeApi;
-use crate::params::{Auction, BumpMethod, FeeMarket, UtxoParams};
+use crate::params::{Auction, FeeMarket, UtxoParams};
 
 const TARGET: &str = "jelly::utxo::fee";
 
@@ -24,9 +24,16 @@ const OUTAGE_LIMIT: Duration = Duration::from_secs(600);
 /// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
 pub(super) const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
 
+/// mempool.space recommends the medians of its next three projected blocks.
+const FEE_API_BLOCKS: [u16; 3] = [3, 2, 1];
+
+/// Core's `estimatesmartfee` answers a one-block target with its two-block estimate.
+const MIN_ESTIMATED_BLOCKS: u16 = 2;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FeeContext {
     levels: [FeeRate; 3],
+    target_blocks: Option<[u16; 3]>,
     /// Floored only at the relay floor, so a custom rate is judged slow against what
     /// the network takes, not what this wallet pays.
     pub(super) slow_market: FeeRate,
@@ -42,6 +49,7 @@ impl FeeContext {
     fn settle(
         params: &UtxoParams,
         market: [FeeRate; 3],
+        target_blocks: Option<[u16; 3]>,
         relay_floor: FeeRate,
         incremental_relay_fee: FeeRate,
     ) -> Self {
@@ -51,6 +59,7 @@ impl FeeContext {
         let fast = fast_market.max(normal);
         Self {
             levels: [slow, normal, fast],
+            target_blocks,
             slow_market,
             relay_floor,
             incremental_relay_fee,
@@ -60,6 +69,10 @@ impl FeeContext {
 
     pub(super) const fn level(&self, level: FeeLevel) -> FeeRate {
         level.pick(self.levels)
+    }
+
+    pub(super) fn target_blocks(&self, level: FeeLevel) -> Option<u16> {
+        self.target_blocks.map(|targets| level.pick(targets))
     }
 
     pub(super) fn rate_of(
@@ -99,6 +112,7 @@ async fn flat(params: &UtxoParams, client: &UtxoClient) -> FeeContext {
     FeeContext::settle(
         params,
         [params.min_tx_fee; 3],
+        None,
         params.relay_floor(stated.and_then(MempoolInfo::relay_floor), limit),
         params.incremental_relay_floor(increment, limit),
     )
@@ -136,18 +150,18 @@ async fn bid(
     // Core has always used one default for both, and an old server states only the first.
     let increment = observed.and_then(|info| info.incremental_relay_fee.or(info.min_relay_tx_fee));
     let incremental_relay_fee = params.incremental_relay_floor(increment, limit);
-    let settle = |market: [FeeRate; 3]| {
+    let settle = |market: [FeeRate; 3], target_blocks| {
         let market = market.map(|rate| rate.min(MAX_MARKET_RATE));
-        FeeContext::settle(params, market, relay_floor, incremental_relay_fee)
+        FeeContext::settle(params, market, target_blocks, relay_floor, incremental_relay_fee)
     };
 
     if let Some(fees) = recommended {
-        return settle([fees.hour, fees.half_hour, fees.fastest]);
+        return settle([fees.hour, fees.half_hour, fees.fastest], Some(FEE_API_BLOCKS));
     }
 
     // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
     // wallet picks the mode the same way.
-    let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
+    let mode = if params.can_replace() {
         EstimationMode::Economical
     } else {
         EstimationMode::Conservative
@@ -167,17 +181,18 @@ async fn bid(
         }
     }
     if let [Some(slow), Some(normal), Some(fast)] = estimates {
-        return settle([slow, normal, fast]);
+        let targets = auction.target_blocks.map(|blocks| blocks.max(MIN_ESTIMATED_BLOCKS));
+        return settle([slow, normal, fast], Some(targets));
     }
 
     match client.fee_histogram().await {
-        Ok(buckets) if buckets.is_empty() => return settle([relay_floor; 3]),
+        Ok(buckets) if buckets.is_empty() => return settle([relay_floor; 3], None),
         Ok(buckets) => {
             let read = auction
                 .target_blocks
                 .map(|target_blocks| rate_from_histogram(target_blocks, &buckets));
             if let [Some(slow), Some(normal), Some(fast)] = read {
-                return settle([slow, normal, fast]);
+                return settle([slow, normal, fast], Some(auction.target_blocks));
             }
             tracing::debug!(target: TARGET, chain, "the mempool histogram is out of order");
         }
@@ -186,7 +201,7 @@ async fn bid(
         }
     }
 
-    FeeContext { is_market_read: false, ..settle([relay_floor; 3]) }
+    FeeContext { is_market_read: false, ..settle([relay_floor; 3], None) }
 }
 
 #[derive(Debug)]

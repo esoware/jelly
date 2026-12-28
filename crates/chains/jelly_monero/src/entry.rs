@@ -1,20 +1,22 @@
 use std::ops::RangeInclusive;
 
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, Transport,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
 };
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::address::{self, request_target};
 use crate::params::{self, CHAIN, FEE_RATE_UNIT};
+use crate::seed;
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
     slip44: 128,
     key_kind: KeyKind::MoneroSpend,
     default_path: "m/44'/128'/{index}'",
+    search_paths: &[],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 10,
@@ -33,6 +35,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::MoneroRpc],
     can_bump_fee: false,
     can_cancel: false,
+    can_sign_messages: false,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -75,6 +79,14 @@ impl ChainEntry for MoneroEntry {
         minor: u32,
     ) -> Result<String, KeyError> {
         Ok(MoneroAccount::try_from(account)?.address(major, minor))
+    }
+
+    fn import_account(
+        &self,
+        words: &str,
+        passphrase: Option<&SecretText>,
+    ) -> Result<ImportedAccount, KeyError> {
+        seed::import(words, passphrase)
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

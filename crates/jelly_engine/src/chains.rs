@@ -10,9 +10,9 @@ use arc_swap::ArcSwap;
 use futures_util::FutureExt as _;
 use jelly_core::{
     AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, ChainSyncProgress, Clock,
-    CoreError, CustomToken, Deadline,
+    CoreError, CursorScope, CustomToken, Deadline, ScanAdvance, ScanStream,
 };
-use jelly_store::ChainStateRow;
+use jelly_store::{ChainStateRow, SyncBatch};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::sleep;
@@ -44,6 +44,8 @@ pub(crate) struct ChainSlot {
     next_hurry: Mutex<Option<Deadline>>,
     /// The sends that pause the chain's passes.
     pauses: watch::Sender<usize>,
+    /// Held by the running pass until its last await is over.
+    pub(crate) turn: AsyncMutex<()>,
     /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
     /// because in-flight progress moves it before the pass that found the block returns.
     announced_tip: Mutex<Option<u64>>,
@@ -384,6 +386,36 @@ impl WalletEngine {
         }
     }
 
+    /// Adds what earlier reads missed and deletes nothing.
+    pub async fn read_history_again(&self, chain: ChainId) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        let entry = self.inner.table.entry(chain);
+        if !entry.spec().can_reread_history {
+            return Err(CoreError::Unsupported(
+                "this chain checks its whole history on every pass",
+            ));
+        }
+        self.adapter(chain)?;
+        let slot = self.inner.chains.slot(chain);
+        // Both are held until the new adapter is in place, because the old one can hold its scans
+        // in memory and store them again.
+        let _paused = PassPause::new(Arc::clone(&slot));
+        let _turn = slot.turn.lock().await;
+        self.inner.events.settled().await?;
+        let store = &self.inner.store;
+        let rows = store.list_addresses(session.wallet_id(), Some(chain)).await?;
+        let address_ids: Vec<i64> = rows.into_iter().map(|row| row.id).collect();
+        let scopes = address_ids.iter().copied().map(CursorScope::Address).collect();
+        let scans = store.load_scans(scopes, ScanStream::ALL.to_vec()).await?;
+        let rewound = scans.into_iter().filter_map(|scan| {
+            entry.rewind_scan(&scan.cursor).map(|cursor| ScanAdvance { cursor, ..scan })
+        });
+        let batch = SyncBatch { scans: rewound.collect(), ..SyncBatch::default() };
+        store.forget_reconstructible_scans(address_ids).await?;
+        store.apply_sync_batch(batch).await?;
+        self.rebuild_chains(&[chain]).await
+    }
+
     /// Only wakes the loops and never spawns a pass, so passes can't stack.
     pub async fn sync_now(&self, chain: Option<ChainId>) -> Result<Vec<ChainId>, CoreError> {
         self.require_session().await?;
@@ -560,6 +592,7 @@ impl WalletEngine {
                 proxy,
                 restore_heights: restore_heights(&states),
                 account_keys: session.account_keys(),
+                imported_accounts: session.imported_accounts().clone(),
                 tokens,
             },
             states,

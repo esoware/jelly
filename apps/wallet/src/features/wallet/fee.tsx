@@ -9,7 +9,7 @@ import {
     withEstimatedGas,
 } from "@/features/wallet/fee-form.ts"
 import type { FeeForm } from "@/features/wallet/fee-form.ts"
-import type { ChainId, FeeLevel, FeeQuote, FeeSelection } from "@/ipc/bindings.gen.ts"
+import type { ChainId, FeeLevel, FeeQuote, FeeSelection, LevelFee } from "@/ipc/bindings.gen.ts"
 import { hasCode } from "@/ipc/client.ts"
 import { chainMeta, nativeAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
@@ -389,6 +389,23 @@ function levelLabel(choice: LevelChoice, isUnread: boolean): string {
     return isUnread ? "Lowest" : LEVEL_LABELS[choice]
 }
 
+interface LevelCostProps {
+    chain: ChainId
+    row: LevelFee
+}
+
+function LevelCost({ chain, row }: LevelCostProps) {
+    const { fee, targetBlocks } = row
+    return (
+        <>
+            {targetBlocks === null
+                ? null
+                : `${String(targetBlocks)} ${targetBlocks === 1 ? "block" : "blocks"} · `}
+            <CryptoAmount amount={fee} asset={nativeAsset(chain)} />
+        </>
+    )
+}
+
 interface LevelSelectProps {
     chain: ChainId
     fee: FeeSelection
@@ -400,7 +417,6 @@ interface LevelSelectProps {
 function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProps) {
     const { feeLevels, customFee } = chainMeta(chain)
     const choice: LevelChoice = fee.kind === "level" ? fee.level : "custom"
-    const native = nativeAsset(chain)
     const isUnread = isMarketUnread(chain, quote)
     const lowestLevel = choice === "custom" ? "normal" : choice
     return (
@@ -425,14 +441,14 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
                 </SelectTrigger>
                 <SelectPopup>
                     {(isUnread ? [lowestLevel] : feeLevels).map((level) => {
-                        const cost = quoteOf(quote)?.levels.find((row) => row.level === level)?.fee
+                        const priced = quoteOf(quote)?.levels.find((row) => row.level === level)
                         return (
                             <SelectItem
                                 key={level}
                                 value={level}
                                 description={
-                                    cost === undefined ? undefined : (
-                                        <CryptoAmount amount={cost} asset={native} />
+                                    priced === undefined ? undefined : (
+                                        <LevelCost chain={chain} row={priced} />
                                     )
                                 }
                             >

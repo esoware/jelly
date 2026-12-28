@@ -48,6 +48,7 @@ pub(crate) async fn seed_wallet(engine: &WalletEngine, name: &str) -> WalletReco
             password(),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap()

@@ -53,6 +53,11 @@ export const commands = {
 	validateAddress: (chain: ChainId, value: string) => typedError<string, IpcError>(__TAURI_INVOKE("validate_address", { chain, value })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
+	/**
+	 *  Proves control of the address and moves nothing. Takes the wallet password even while the wallet
+	 *  is open.
+	 */
+	signMessage: (addressId: number, text: string, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("sign_message", { addressId, text, password })),
 	/**  Sorted by chain, then address. */
 	listContacts: () => typedError<ContactRecord[], IpcError>(__TAURI_INVOKE("list_contacts")),
 	addContact: (chain: ChainId, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_contact", { chain, address, name, note })),
@@ -115,6 +120,11 @@ export const commands = {
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
 	listTxs: (query: TxQuery) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query })),
+	/**
+	 *  Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
+	 *  file manager, and returns its name.
+	 */
+	saveHistoryFile: () => typedError<string, IpcError>(__TAURI_INVOKE("save_history_file")),
 	openTxExplorer: (txid: TxId) => typedError<null, IpcError>(__TAURI_INVOKE("open_tx_explorer", { txid })),
 	listBalances: () => typedError<BalanceRecord[], IpcError>(__TAURI_INVOKE("list_balances")),
 	listBalanceTotals: () => typedError<AssetTotal[], IpcError>(__TAURI_INVOKE("list_balance_totals")),
@@ -144,6 +154,8 @@ export const commands = {
 	setRestoreHeight: (chain: ChainId, height: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_height", { chain, height })),
 	/**  Stores a height some months before the date, since a block's time is only estimated. */
 	setRestoreDate: (chain: ChainId, firstUsedUnixSecs: number) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_date", { chain, firstUsedUnixSecs })),
+	/**  Adds what earlier reads missed and deletes nothing. */
+	readHistoryAgain: (chain: ChainId) => typedError<null, IpcError>(__TAURI_INVOKE("read_history_again", { chain })),
 	/**  Includes disabled endpoints, pinned first, then custom, then shipped. */
 	listEndpoints: (chain: ChainId) => typedError<EndpointRecord[], IpcError>(__TAURI_INVOKE("list_endpoints", { chain })),
 	/**
@@ -343,6 +355,13 @@ export type ChainSpec = {
 	explorerAddressUrl: string | null,
 	canBumpFee: boolean,
 	canCancel: boolean,
+	/**  A signed message proves control of an address. Never of a taproot one. */
+	canSignMessages: boolean,
+	/**
+	 *  The user can have the history read again, which adds what was missed and deletes nothing.
+	 *  False when passes check the whole history anyway or the scan has a restore height.
+	 */
+	canRereadHistory: boolean,
 	canDeleteAccount: boolean,
 	hasDestinationTags: boolean,
 	hasComments: boolean,
@@ -506,6 +525,11 @@ export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imp
 export type LevelFee = {
 	level: FeeLevel,
 	fee: Amount,
+	/**
+	 *  How soon the source of the price expects it to confirm. `None` when it doesn't say, or when
+	 *  the levels cost the same.
+	 */
+	targetBlocks: number | null,
 };
 
 export type LoadingChainsChanged = null;
@@ -788,6 +812,11 @@ export type TxQuery = {
 	addressId: number | null,
 	txid: string | null,
 	direction: TxDirection | null,
+	/**
+	 *  Any part of a txid or a counterparty's address, or a whole address in any spelling its
+	 *  chain reads.
+	 */
+	search: string | null,
 	cursor: string | null,
 };
 

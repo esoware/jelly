@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
-    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxRequest,
-    Undelivered, UnsignedTx, WatchedAddress, sole_key,
+    Address, AddressSearch, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
+    CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts,
+    TokenReader, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -222,6 +222,10 @@ impl ChainAdapter for TronAdapter {
         self.states.sends.submit(tx, async |_send| self.deliver(tx).await).await
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
     }
@@ -236,6 +240,44 @@ impl TokenReader for TronAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let contract = address::Body::parse("the token", contract)?;
         Ok(self.client.token_facts(&contract).await?)
+    }
+}
+
+#[async_trait]
+impl AddressSearch for TronAdapter {
+    /// Keyless endpoints take a few requests a second, and each address takes several.
+    fn gap_limit(&self) -> u32 {
+        5
+    }
+
+    /// Tokens alone don't activate an account.
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let now_millis = self.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+        let head = self.client.newest_head(now_millis).await?;
+        for address in addresses {
+            let body = address::Body::parse("searched address", address.value())?;
+            let account = self.client.account(address.value(), &head).await?;
+            let mut is_used = account.is_activated();
+            for &token in self.tokens.all() {
+                if is_used {
+                    break;
+                }
+                is_used = match self.client.token_balance(&body, token, &head).await {
+                    Ok(balance) => !balance.is_zero(),
+                    // The contract's own fault.
+                    Err(TronError::CallFailed { .. }) => false,
+                    Err(error) => return Err(error.into()),
+                };
+            }
+            if is_used {
+                found(address.clone());
+            }
+        }
+        Ok(())
     }
 }
 

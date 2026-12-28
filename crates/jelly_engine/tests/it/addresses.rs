@@ -25,7 +25,7 @@ async fn import(harness: &Harness, phrase: &str, passphrase: PassphraseInput) {
     let (password, phrase) = (secret(PASSWORD), secret(phrase));
     harness
         .engine
-        .import_seed_wallet("imported", WalletColor::default(), password, phrase, passphrase)
+        .import_seed_wallet("imported", WalletColor::default(), password, phrase, passphrase, None)
         .await
         .expect("the wallet imports");
 }
@@ -226,6 +226,7 @@ async fn a_seed_phrase_opens_the_monero_account_a_trezor_opens() {
             secret(PASSWORD),
             SecretText::new(PHRASE.to_owned()),
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();

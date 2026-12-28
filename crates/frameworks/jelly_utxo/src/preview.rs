@@ -204,10 +204,15 @@ fn warnings(
     warnings.extend(waiting_warning(params, decoded, quote.waiting));
 
     if let Some(replaced) = intent.replaces {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Replacement,
-            format!("This replaces {}, which is still unconfirmed.", replaced.txid),
-        ));
+        let message = if replaced.is_canceled {
+            format!(
+                "This cancels {} by returning its coins to you. Only one of the two can confirm. If the original confirms first, this one never runs and costs nothing.",
+                replaced.txid
+            )
+        } else {
+            format!("This replaces {}, which is still unconfirmed.", replaced.txid)
+        };
+        warnings.push(TxWarning::new(TxWarningKind::Replacement, message));
         // Bitcoin Core refuses a bump that evicts descendants. This allows it and says
         // what it cancels.
         match quote.evicted {

@@ -60,19 +60,13 @@ impl UtxoAdapter {
                 .collect()
         };
         let mut followed = self.follow(&mut scripts);
-        // Two servers a block apart are both current.
-        let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
         let mined = scripts
             .iter()
             .filter_map(|entry| entry.cursor.as_ref())
             .flat_map(SyncCursor::mined)
             .map(|(_, height)| height)
             .max();
-        let horizon = Horizon {
-            highest_seen: last_tip.max(mined).unwrap_or(0),
-            now_unix_seconds: self.clock.now_secs().ok(),
-            block_interval_seconds: params.block_interval_seconds,
-        };
+        let horizon = self.horizon(mined);
         let mut snapshot = self.client.snapshot(&scripts, horizon, fetched).await?;
         snapshot.forget_reshared(&mut scripts);
         for sent in followed.iter().filter(|sent| !snapshot.lists(&sent.txid())) {
@@ -184,6 +178,16 @@ impl UtxoAdapter {
             }
         }
         followed
+    }
+
+    pub(super) fn horizon(&self, mined: Option<u32>) -> Horizon {
+        // Two servers a block apart are both current.
+        let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
+        Horizon {
+            highest_seen: last_tip.max(mined).unwrap_or(0),
+            now_unix_seconds: self.clock.now_secs().ok(),
+            block_interval_seconds: self.params.block_interval_seconds,
+        }
     }
 
     /// False when time ran out first. What it did fetch stays in `fetched`.

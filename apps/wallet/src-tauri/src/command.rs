@@ -16,12 +16,14 @@ pub(crate) mod tx;
 pub(crate) mod wallet;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use jelly_core::CoreError;
 use jelly_engine::WalletEngine;
 use serde::{Serialize, Serializer};
 use specta::Type;
+use tauri::{AppHandle, Manager as _};
 use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
@@ -75,6 +77,32 @@ where
 {
     let services = state.services().await?;
     tokio::spawn(work(services)).await?
+}
+
+/// Hands `write` the downloads folder, shows the file it wrote in the file manager, and returns
+/// the file's name.
+async fn save_file<Fut>(
+    app: &AppHandle,
+    state: &AppState,
+    write: impl FnOnce(WalletEngine, PathBuf) -> Fut,
+) -> Result<String, IpcError>
+where
+    Fut: Future<Output = Result<PathBuf, CoreError>> + Send + 'static,
+{
+    // Linux names no downloads folder without an XDG configuration.
+    let directory =
+        app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| {
+            IpcError::internal("Jelly could not find a folder to save the file in.")
+        })?;
+    let path = with_engine(state, |engine| write(engine, directory)).await?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    spawn_blocking(move || {
+        if tauri_plugin_opener::reveal_item_in_dir(&path).is_err() {
+            tracing::warn!(target: TARGET, "the file manager could not show the saved file");
+        }
+    })
+    .await?;
+    Ok(name)
 }
 
 /// Launching the browser can block.

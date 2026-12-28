@@ -5,6 +5,7 @@ mod holdings;
 mod market;
 mod quote;
 mod replacing;
+mod search;
 mod send;
 mod state;
 mod sync;
@@ -19,9 +20,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::{Transaction, Txid};
 use jelly_core::{
-    Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
-    Deadline, EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker, ScriptProbe,
-    SendBook, SignedTx, TxDirection, TxPreview, TxRequest, Undelivered, UnsignedTx, WatchedAddress,
+    Address, AddressSearch, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker,
+    ScriptProbe, SendBook, SignedTx, TxCancel, TxDirection, TxPreview, TxRequest, Undelivered,
+    UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -241,7 +243,7 @@ impl UtxoAdapter {
             } else {
                 TxDirection::Outgoing
             },
-            to: to.clone(),
+            to: Some(to.clone()),
             amount,
         };
         let signed = sent.signed();
@@ -367,7 +369,15 @@ impl ChainAdapter for UtxoAdapter {
         self.params.bump_method.is_some().then_some::<&dyn FeeBump>(self)
     }
 
+    fn tx_cancel(&self) -> Option<&dyn TxCancel> {
+        self.params.can_replace().then_some::<&dyn TxCancel>(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
+        Some(self)
+    }
+
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
         Some(self)
     }
 

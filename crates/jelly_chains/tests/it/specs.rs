@@ -1,6 +1,6 @@
 use jelly_chains::chains;
-use jelly_core::{ChainId, CustomFee, FeeLevel, ScriptKind};
-use jelly_keypair::{PathTemplate, stored_path};
+use jelly_core::{ChainId, CursorBytes, CustomFee, FeeLevel, ScriptKind};
+use jelly_keypair::{PathTemplate, parse_path, stored_path};
 
 #[test]
 fn every_chain_derives_under_its_expected_coin_type() {
@@ -26,6 +26,29 @@ fn every_chain_derives_under_its_expected_coin_type() {
     assert_eq!(expected.map(|(chain, _)| chain), ChainId::ALL);
     for (chain, slip44) in expected {
         assert_eq!(chains().spec(chain).slip44, slip44, "{}", chain.as_str());
+    }
+}
+
+#[test]
+fn every_search_path_is_one_the_chain_can_derive_and_the_default_one_comes_first() {
+    for chain in ChainId::ALL {
+        let spec = chains().spec(chain);
+        let Some(first) = spec.search_paths.first() else {
+            assert!(spec.has_subaddresses, "{chain} names no path to look at");
+            continue;
+        };
+        assert_eq!(first.script, spec.default_script, "{chain}");
+        assert_eq!(first.branches(0)[0], spec.default_path, "{chain}");
+        for path in spec.search_paths {
+            assert_eq!(spec.resolve_script(None, path.script).unwrap(), path.script, "{path:?}");
+            for template in path.branches(1) {
+                if template.contains("{index}") {
+                    PathTemplate::parse(&template).path_at(1).unwrap();
+                } else {
+                    parse_path(&template).unwrap();
+                }
+            }
+        }
     }
 }
 
@@ -98,14 +121,16 @@ fn exactly_the_byte_priced_chains_name_a_fee_rate_unit() {
     }
 }
 
-/// EVM chains replace by nonce, which can also cancel.
+/// EVM chains replace by nonce, and Bitcoin and Dogecoin by outbidding, which can also cancel.
 #[test]
 fn capability_flags_agree_with_the_chains_that_have_them() {
     for chain in ChainId::ALL {
         let spec = chains().spec(chain);
         let can_cancel = matches!(
             chain,
-            ChainId::Ethereum
+            ChainId::Bitcoin
+                | ChainId::Dogecoin
+                | ChainId::Ethereum
                 | ChainId::Arbitrum
                 | ChainId::Base
                 | ChainId::Optimism
@@ -114,13 +139,21 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
                 | ChainId::Avalanche
         );
         assert_eq!(spec.can_cancel, can_cancel, "{}", chain.as_str());
+        let is_bitcoin_family = matches!(
+            chain,
+            ChainId::Bitcoin | ChainId::Litecoin | ChainId::Dogecoin | ChainId::BitcoinCash
+        );
+        let is_evm = matches!(spec.custom_fee, Some(CustomFee::FeeCap | CustomFee::GasPrice));
+        let is_rechecked = is_bitcoin_family || matches!(chain, ChainId::Zcash | ChainId::Monero);
+        assert_eq!(spec.can_reread_history, !is_rechecked, "{}", chain.as_str());
+        assert_eq!(spec.can_sign_messages, is_bitcoin_family || is_evm, "{}", chain.as_str());
+        let rewound = chains().entry(chain).rewind_scan(&CursorBytes::copied(b"unreadable"));
+        assert_eq!(rewound.is_some(), is_evm, "{}", chain.as_str());
         let is_xrp = chain == ChainId::Xrp;
         assert_eq!(spec.can_delete_account, is_xrp, "{}", chain.as_str());
         assert_eq!(spec.has_destination_tags, is_xrp, "{}", chain.as_str());
         let is_monero = chain == ChainId::Monero;
         assert_eq!(spec.needs_account_key, is_monero, "{}", chain.as_str());
-        let is_evm = spec.custom_fee == Some(CustomFee::FeeCap)
-            || spec.custom_fee == Some(CustomFee::GasPrice);
         assert_eq!(spec.can_pin_nonce, is_evm, "{}", chain.as_str());
         assert_eq!(spec.can_carry_data, is_evm, "{}", chain.as_str());
     }

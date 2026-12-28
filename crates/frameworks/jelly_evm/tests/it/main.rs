@@ -8,6 +8,7 @@ mod keys;
 mod native_logs;
 mod network;
 mod pending;
+mod search;
 mod send;
 mod sign;
 mod spec;

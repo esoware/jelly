@@ -8,6 +8,11 @@ use crate::script::ScriptKind;
 use crate::secret::KeyKind;
 use crate::transport::Transport;
 
+const ACCOUNT_PLACEHOLDER: &str = "{account}";
+
+/// How many of each there are.
+const BRANCH_PLACEHOLDERS: [(&str, u32); 2] = [("{change}", 2), ("{scope}", 3)];
+
 /// Templates use `{index}`, `{txid}`, and `{address}` placeholders.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -19,6 +24,10 @@ pub struct ChainSpec {
     #[serde(skip)]
     pub key_kind: KeyKind,
     pub default_path: &'static str,
+    /// Where this wallet and others keep the addresses of a phrase, likeliest first. Empty when
+    /// nothing can look for them.
+    #[serde(skip)]
+    pub search_paths: &'static [SearchPath],
     pub script_kinds: &'static [ScriptKind],
     pub default_script: Option<ScriptKind>,
     /// Where a reversal stops being a practical concern, short of exchange finality. The
@@ -53,6 +62,11 @@ pub struct ChainSpec {
     pub transports: &'static [Transport],
     pub can_bump_fee: bool,
     pub can_cancel: bool,
+    /// A signed message proves control of an address. Never of a taproot one.
+    pub can_sign_messages: bool,
+    /// The user can have the history read again, which adds what was missed and deletes nothing.
+    /// False when passes check the whole history anyway or the scan has a restore height.
+    pub can_reread_history: bool,
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,
@@ -61,6 +75,40 @@ pub struct ChainSpec {
     pub has_tokens: bool,
     #[serde(skip)]
     pub needs_account_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPath {
+    /// With any of these placeholders:
+    ///
+    /// - `{account}` counts up for as long as the account before was used.
+    /// - `{change}` is 0 for receive addresses and 1 for change.
+    /// - `{scope}` is Zcash's `{change}`, where 2 is for the addresses a payment passes through.
+    /// - `{index}` counts up until too many in a row are unused.
+    pub template: &'static str,
+    pub script: Option<ScriptKind>,
+}
+
+impl SearchPath {
+    pub const fn new(template: &'static str, script: Option<ScriptKind>) -> Self {
+        Self { template, script }
+    }
+
+    pub fn has_accounts(&self) -> bool {
+        self.template.contains(ACCOUNT_PLACEHOLDER)
+    }
+
+    /// The templates of one account, where only `{index}` can still be open.
+    pub fn branches(&self, account: u32) -> Vec<String> {
+        let template = self.template.replace(ACCOUNT_PLACEHOLDER, &account.to_string());
+        let branch = BRANCH_PLACEHOLDERS.iter().find(|(name, _)| template.contains(name));
+        match branch {
+            Some(&(name, count)) => {
+                (0..count).map(|branch| template.replace(name, &branch.to_string())).collect()
+            }
+            None => vec![template],
+        }
+    }
 }
 
 impl ChainSpec {

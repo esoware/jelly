@@ -17,6 +17,8 @@ pub(crate) struct PaymentReduction {
 pub(crate) struct Replaced {
     pub(crate) txid: Txid,
     pub(crate) reduced_payment: Option<PaymentReduction>,
+    /// Nobody gets paid in its place.
+    pub(crate) is_canceled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

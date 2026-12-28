@@ -7,6 +7,7 @@ mod history;
 mod internal;
 mod pending;
 mod routing;
+mod search;
 mod send;
 mod sign;
 mod sync;

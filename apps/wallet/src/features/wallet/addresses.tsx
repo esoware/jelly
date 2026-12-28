@@ -9,6 +9,7 @@ import {
     NewAddressDialog,
     RemoveAddressDialog,
 } from "@/features/wallet/address-dialogs.tsx"
+import { SignMessageDialog } from "@/features/wallet/sign-message.tsx"
 import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import {
@@ -66,6 +67,7 @@ type AddressDialog =
     | { kind: "generate" }
     | { kind: "import" }
     | { kind: "details"; addressId: number }
+    | { kind: "sign"; addressId: number }
     | { kind: "export"; addressId: number }
     | { kind: "remove"; addressId: number }
     | { kind: "delete-key"; addressId: number }
@@ -131,7 +133,7 @@ interface AddressMenuProps {
 
 function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
     const isStandalone = isStandaloneKey(row.source)
-    const { hasSubaddresses } = chainMeta(row.chain)
+    const { hasSubaddresses, canSignMessages } = chainMeta(row.chain)
     return (
         <Menu>
             <MenuTrigger render={<Button variant="ghost" size="icon-xs" />}>
@@ -147,6 +149,16 @@ function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
                         <Icon name="info" />
                         Details
                     </MenuItem>
+                    {canSignMessages && row.scriptKind !== "p2tr" ? (
+                        <MenuItem
+                            onClick={() => {
+                                onOpen({ kind: "sign", addressId: row.id })
+                            }}
+                        >
+                            <Icon name="rename" />
+                            Sign message...
+                        </MenuItem>
+                    ) : null}
                     {hasSubaddresses ? null : (
                         <MenuItem
                             onClick={() => {
@@ -548,6 +560,11 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
             return address === undefined ? null : (
                 <AddressDetailsDialog {...dialog.props} address={address} />
             )
+        }
+        case "sign": {
+            const { addressId } = dialog.payload
+            const row = rows.find((entry) => entry.id === addressId)
+            return row === undefined ? null : <SignMessageDialog {...dialog.props} row={row} />
         }
         case "export": {
             const { addressId } = dialog.payload

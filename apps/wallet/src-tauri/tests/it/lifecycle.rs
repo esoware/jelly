@@ -220,6 +220,7 @@ async fn shutting_down_takes_the_engine_and_checkpoints_the_database() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();
@@ -412,6 +413,7 @@ async fn bug_nothing_goes_out_before_the_first_wallet_is_open() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();

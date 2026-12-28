@@ -27,14 +27,15 @@ pub(crate) struct SentTx {
     pub(crate) decoded: Arc<Decoded>,
     /// As a pass records it.
     pub(crate) direction: TxDirection,
-    pub(crate) to: String,
+    /// `None` for an output that has no address.
+    pub(crate) to: Option<String>,
     pub(crate) amount: Amount,
 }
 
 /// On disk, in Bitcoin's own encoding, after a version and a count in little-endian `u32`s.
 ///
 /// The chain, the transaction, the outputs it spends in input order, the address id, the direction,
-/// the recipient, and the amount.
+/// the recipient or nothing, and the amount.
 type Stored = (String, Transaction, Vec<TxOut>, u64, u8, String, u64);
 
 impl SentTx {
@@ -70,14 +71,17 @@ impl SentTx {
     pub(crate) fn record(&self) -> TxRecord {
         let txid = TxId::new(self.chain, self.txid().to_string());
         let asset = AssetId::Native(self.chain);
-        let record = TxRecord::builder(asset, self.address_id, txid, self.direction, self.amount)
-            .counterparty(self.to.clone())
-            .outcome(TxOutcome::Unknown)
-            .source(TxSource::Broadcast);
-        match self.fee() {
-            Some(fee) => record.fee(fee).build(),
-            None => record.build(),
+        let mut record =
+            TxRecord::builder(asset, self.address_id, txid, self.direction, self.amount)
+                .outcome(TxOutcome::Unknown)
+                .source(TxSource::Broadcast);
+        if let Some(to) = &self.to {
+            record = record.counterparty(to);
         }
+        if let Some(fee) = self.fee() {
+            record = record.fee(fee);
+        }
+        record.build()
     }
 
     /// Whether signing `unsigned` made it.
@@ -110,7 +114,7 @@ impl BookedPayment for SentTx {
                 spent.cloned().collect(),
                 payment.address_id.cast_unsigned(),
                 direction,
-                payment.to.clone(),
+                payment.to.clone().unwrap_or_default(),
                 to_u64(payment.amount).expect("an amount is one output's value"),
             );
             encoded.extend(serialize(&stored));
@@ -146,7 +150,7 @@ impl BookedPayment for SentTx {
                 address_id: address_id.cast_signed(),
                 decoded: Arc::new(Decoded::new(tx.clone(), &PrevoutMap::of(spends.zip(spent)))),
                 direction,
-                to,
+                to: (!to.is_empty()).then_some(to),
                 amount: Amount::from(amount),
             };
             if payment.fee().is_none() {
@@ -185,7 +189,7 @@ mod tests {
             address_id: 7,
             decoded: Arc::new(Decoded::new(tx, &PrevoutMap::index([&funding]))),
             direction: TxDirection::Outgoing,
-            to: "ltc1recipient".to_owned(),
+            to: Some("ltc1recipient".to_owned()),
             amount: units(100_000),
         }
     }
@@ -197,7 +201,8 @@ mod tests {
 
     #[test]
     fn a_stored_payment_comes_back_whole_and_its_layout_stays() {
-        let to_itself = SentTx { address_id: 9, direction: TxDirection::SelfTransfer, ..sent() };
+        let to_itself =
+            SentTx { address_id: 9, direction: TxDirection::SelfTransfer, to: None, ..sent() };
         let both = [sent(), to_itself];
         let read = SentTx::decode(7, &encoded(&both)).unwrap();
         let payments: Vec<SentTx> = read.iter().map(|(payment, _)| payment.clone()).collect();

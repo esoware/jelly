@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
@@ -6,6 +7,7 @@ import type { SendController } from "@/features/wallet/send-state.ts"
 import type { PendingTxId, TxPreview, TxWarningKind } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
+import { addressQueries } from "@/query/address.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -24,7 +26,7 @@ import {
 } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-import { AddressList } from "@/widgets/address.tsx"
+import { AddressList, AddressOption } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatAmount, FiatValue } from "@/widgets/amounts.tsx"
 import { CopyButton, DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
@@ -44,6 +46,21 @@ function SourceList({ sources }: SourceListProps) {
                 </span>
             ))}
         </span>
+    )
+}
+
+interface SourceNamesProps {
+    preview: TxPreview
+}
+
+function SourceNames({ preview }: SourceNamesProps) {
+    const rows = useQuery(addressQueries.list(preview.chain)).data ?? []
+    const sole = preview.from.length === 1 ? preview.from.at(0) : undefined
+    const row = rows.find((entry) => entry.address === sole)
+    return row === undefined ? (
+        <AddressList addresses={preview.from} className="font-mono select-text" />
+    ) : (
+        <AddressOption row={row} hasTooltip className="font-mono select-text" />
     )
 }
 
@@ -247,7 +264,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                         <span className="truncate">{chainName(preview.chain)}</span>
                     </ReviewRow>
                     <ReviewRow label="From">
-                        <AddressList addresses={preview.from} className="font-mono select-text" />
+                        <SourceNames preview={preview} />
                     </ReviewRow>
                     <ReviewRow label="To">
                         <MonoWithCopy value={preview.to} />

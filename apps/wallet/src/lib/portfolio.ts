@@ -79,6 +79,15 @@ export function balanceCoverage(
     return readRows.length === 0 ? "none" : "some"
 }
 
+export function holdsAsset(
+    balances: readonly BalanceRecord[],
+    addressId: number,
+    asset: AssetId,
+): boolean {
+    const balance = addressBalance(balances, addressId, asset)
+    return balance !== undefined && !isZeroAmount(balance.amount)
+}
+
 export function holdsFunds(
     balances: readonly BalanceRecord[],
     addressIds: readonly number[],

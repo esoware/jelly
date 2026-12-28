@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -18,6 +18,13 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 145,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/145'/0'/0/{index}",
+    search_paths: &[
+        SearchPath::new("m/44'/145'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        // Coins from before the split from Bitcoin.
+        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        // Where wallets for Simple Ledger Protocol tokens keep their coins.
+        SearchPath::new("m/44'/245'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+    ],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
@@ -37,6 +44,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: false,
     can_cancel: false,
+    can_sign_messages: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -105,6 +114,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // A plain spend leaves SLP coins alone, as Electron Cash does, so a wallet on the same
     // keys keeps its tokens.
     has_slp_tokens: true,
+    message_magic: "Bitcoin Signed Message:\n",
     // The proposal for the upgrade of 15 May 2027. It is ten minutes until then.
     block_interval_seconds: 60,
     coinbase_maturity: 100,

@@ -38,16 +38,20 @@ import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo } from "@/widgets/logos.tsx"
 
+const ALL_ADDRESSES = "all"
+
 interface SourceOptionsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
+    canChooseAll: boolean
     balanceFor: (addressId: number, asset: AssetId) => Amount | null
 }
 
-function SourceOptions({ chain, addresses, balanceFor }: SourceOptionsProps) {
+function SourceOptions({ chain, addresses, canChooseAll, balanceFor }: SourceOptionsProps) {
     const native = nativeAsset(chain)
     return (
         <SelectPopup shouldMatchAnchor>
+            {canChooseAll ? <SelectItem value={ALL_ADDRESSES}>All addresses</SelectItem> : null}
             {addresses.map((row) => {
                 const rowBalance = balanceFor(row.id, native)
                 return (
@@ -66,6 +70,20 @@ function SourceOptions({ chain, addresses, balanceFor }: SourceOptionsProps) {
             })}
         </SelectPopup>
     )
+}
+
+function pickedSourceIds(
+    picked: readonly string[],
+    addresses: readonly AddressRecord[],
+    wasAll: boolean,
+): number[] {
+    const hasAll = picked.includes(ALL_ADDRESSES)
+    if (hasAll && !wasAll) {
+        return addresses.map((row) => row.id)
+    }
+    return wasAll && !hasAll
+        ? addresses.slice(0, 1).map((row) => row.id)
+        : picked.filter((value) => value !== ALL_ADDRESSES).map(Number)
 }
 
 function poolHint(sourceCount: number): string {
@@ -100,16 +118,23 @@ export function SourceFields({
     const assets = useVisibleAssets(chain)
     const { canPoolSources } = chainMeta(chain)
     const first = sources.at(0) ?? null
-    const sourceLabel =
-        first === null ? (
-            <span className="truncate font-mono text-caption">Choose an address</span>
-        ) : (
-            <AddressList
-                addresses={sources.map((row) => row.address)}
-                hasTooltip={false}
-                className="font-mono text-caption"
-            />
-        )
+    const canChooseAll = canPoolSources && addresses.length > 1
+    const isAll = canChooseAll && sources.length === addresses.length
+    const sourceValues = sources.map((row) => String(row.id))
+    let sourceLabel = (
+        <AddressList
+            addresses={sources.map((row) => row.address)}
+            hasTooltip={false}
+            className="font-mono text-caption"
+        />
+    )
+    if (first === null) {
+        sourceLabel = <span className="truncate font-mono text-caption">Choose an address</span>
+    } else if (isAll) {
+        sourceLabel = <span className="truncate text-caption">All addresses</span>
+    } else if (sources.length === 1) {
+        sourceLabel = <AddressOption row={first} className="font-mono text-caption" />
+    }
 
     return (
         <div className="flex gap-3">
@@ -121,15 +146,16 @@ export function SourceFields({
             >
                 {canPoolSources ? (
                     <MultiSelect
-                        values={sources.map((row) => String(row.id))}
+                        values={isAll ? [ALL_ADDRESSES, ...sourceValues] : sourceValues}
                         onValuesChange={(next) => {
-                            onSourcesChange(next.map(Number))
+                            onSourcesChange(pickedSourceIds(next, addresses, isAll))
                         }}
                     >
                         <SelectTrigger className="w-full">{sourceLabel}</SelectTrigger>
                         <SourceOptions
                             chain={chain}
                             addresses={addresses}
+                            canChooseAll={canChooseAll}
                             balanceFor={balanceFor}
                         />
                     </MultiSelect>
@@ -144,6 +170,7 @@ export function SourceFields({
                         <SourceOptions
                             chain={chain}
                             addresses={addresses}
+                            canChooseAll={canChooseAll}
                             balanceFor={balanceFor}
                         />
                     </Select>

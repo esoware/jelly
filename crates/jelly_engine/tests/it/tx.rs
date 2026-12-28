@@ -868,7 +868,7 @@ async fn zcash_wallet() -> (Harness, [i64; 2]) {
     let color = WalletColor::default();
     harness
         .engine
-        .import_seed_wallet("zcash", color, password, phrase, PassphraseInput::None)
+        .import_seed_wallet("zcash", color, password, phrase, PassphraseInput::None, None)
         .await
         .expect("the wallet imports");
     test_util::wait_for_pass(&harness.engine, ZCASH, 0).await;

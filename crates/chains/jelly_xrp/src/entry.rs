@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, encode_secret_hex, is_secret_hex,
@@ -16,6 +16,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 144,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/144'/0'/0/{index}",
+    search_paths: &[SearchPath::new("m/44'/144'/0'/0/{index}", None)],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 1,
@@ -34,6 +35,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     transports: &[Transport::HttpJsonrpc],
     can_bump_fee: false,
     can_cancel: false,
+    can_sign_messages: false,
+    can_reread_history: true,
     can_delete_account: true,
     has_destination_tags: true,
     has_comments: false,

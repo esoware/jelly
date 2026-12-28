@@ -129,6 +129,8 @@ async fn every_chain_builds_from_the_curated_defaults() {
         assert_eq!(built.token_reader().is_some(), spec.has_tokens, "{chain}");
         assert_eq!(built.pending_tracker().is_some(), chain != ChainId::Monero, "{chain}");
         assert_eq!(built.script_probe().is_some(), spec.script_kinds.len() > 1, "{chain}");
+        let has_paths = !spec.search_paths.is_empty();
+        assert_eq!(built.address_search().is_some(), has_paths, "{chain}");
     }
 }
 

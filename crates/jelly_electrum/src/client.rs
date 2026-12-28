@@ -140,6 +140,14 @@ impl ElectrumClient {
         self.read(async |connection| connection.histories(scripts).await).await
     }
 
+    /// Leaves out what makes [`Self::histories`] cheap to repeat, for addresses nobody watches.
+    pub async fn histories_once(
+        &self,
+        scripts: &[ScriptBuf],
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
+        self.read(async |connection| connection.histories_once(scripts).await).await
+    }
+
     pub async fn unspents(
         &self,
         scripts: &[ScriptBuf],

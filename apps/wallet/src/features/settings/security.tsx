@@ -343,29 +343,32 @@ function ExportSecrets() {
     )
 }
 
-function SaveContacts() {
-    const save = useIpcMutation<string>({
-        mutationFn: ipc.saveContactsFile,
+interface SaveFileProps {
+    title: string
+    description: string
+    icon: IconName
+    save: () => Promise<string>
+}
+
+function SaveFile({ title, description, icon, save }: SaveFileProps) {
+    const saveFile = useIpcMutation<string>({
+        mutationFn: save,
         errorTitle: "Could not save the file",
         successToast: (name) => `Saved ${name}`,
     })
 
     return (
         <div className="space-y-3 pt-3">
-            <SectionHeader
-                level="subsection"
-                title="Contacts and labels"
-                description="Save this wallet's contacts and address labels to a file. It holds no keys, and Jelly cannot read it back in."
-            />
+            <SectionHeader level="subsection" title={title} description={description} />
             <Button
                 variant="secondary"
                 size="sm"
-                isLoading={save.isPending}
+                isLoading={saveFile.isPending}
                 onClick={() => {
-                    save.mutate()
+                    saveFile.mutate()
                 }}
             >
-                <Icon name="contacts" />
+                <Icon name={icon} />
                 Save to a file
             </Button>
         </div>
@@ -389,7 +392,18 @@ export function SecurityView() {
                     phrase and each standalone key instead.
                 </Callout>
                 <ExportSecrets />
-                <SaveContacts />
+                <SaveFile
+                    title="Contacts and labels"
+                    description="Save this wallet's contacts and address labels to a file. It holds no keys, and Jelly cannot read it back in."
+                    icon="contacts"
+                    save={ipc.saveContactsFile}
+                />
+                <SaveFile
+                    title="Transaction history"
+                    description="Save every confirmed transaction of this wallet to a CSV file, with those on switched-off chains and of hidden tokens. Pending transactions and fiat values are left out."
+                    icon="tokens"
+                    save={ipc.saveHistoryFile}
+                />
             </div>
         </>
     )

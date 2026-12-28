@@ -44,10 +44,12 @@ import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import type { ListState } from "@/widgets/list-status.tsx"
 import { AssetLogo } from "@/widgets/logos.tsx"
+import { SearchInput } from "@/widgets/search-input.tsx"
 
 type TxFilter = Pick<TxQuery, "asset" | "addressId" | "direction">
 
@@ -65,9 +67,11 @@ interface TxStream {
     loadMore: () => void
 }
 
-function useTxStream(chain: ChainId | null, filter: TxFilter): TxStream {
+function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
-        ...txQueries.stream(txPageQuery({ chain, ...filter })),
+        ...txQueries.stream(
+            txPageQuery({ chain, ...filter, search: search === "" ? null : search }),
+        ),
         placeholderData: keepPreviousData,
         select: (data) => data.pages.flatMap((page) => page.rows),
     })
@@ -420,6 +424,7 @@ function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListPr
 }
 
 const SKELETON_ROWS = 4
+const SEARCH_DELAY_MS = 300
 
 function blocksLeftText(count: number | null): string {
     if (count === null || count === 0) {
@@ -432,12 +437,21 @@ function blocksLeftText(count: number | null): string {
 interface ActivityListProps {
     chain: ChainId | null
     filter?: TxFilter | undefined
+    search: string
     emptyAction?: ReactNode | undefined
 }
 
-export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: ActivityListProps) {
+export function ActivityList({
+    chain,
+    filter = NO_TX_FILTER,
+    search,
+    emptyAction,
+}: ActivityListProps) {
     const detail = useDialogPayload<TxEntry>()
-    const feed = useTxStream(chain, filter)
+    const typed = search.trim()
+    const settled = useSettled(typed, SEARCH_DELAY_MS)
+    const term = typed === "" ? "" : settled
+    const feed = useTxStream(chain, filter, term)
     const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const sentinelRef = useRef<HTMLDivElement>(null)
     const { canLoadMore, loadMore } = feed
@@ -458,7 +472,8 @@ export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: Acti
         }
     }, [canLoadMore, loadMore])
 
-    const isFiltered = isTxFiltered(filter)
+    const isSearching = term !== ""
+    const isFiltered = isSearching || isTxFiltered(filter)
     const loadingChains = useQuery(chainQueries.loading()).data ?? {}
     const isLoading =
         chain === null ? Object.keys(loadingChains).length > 0 : loadingChains[chain] !== undefined
@@ -466,10 +481,15 @@ export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: Acti
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
-        emptyTitle = "Nothing matches these filters"
-        emptyDescription = isLoading
-            ? `Some activity is still loading.${scanText}`
+        emptyTitle = isSearching
+            ? "No transactions match your search"
+            : "Nothing matches these filters"
+        emptyDescription = isSearching
+            ? "Search by address or transaction ID."
             : "Remove a filter to see everything."
+        if (isLoading) {
+            emptyDescription = `Some activity is still loading.${scanText}`
+        }
     } else if (isLoading) {
         emptyTitle = "Loading activity"
         emptyDescription = `Transactions will show up here as they load.${scanText}`
@@ -525,6 +545,7 @@ interface ActivityPanelProps {
 
 export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     const [chosenFilter, setChosenFilter] = useState<TxFilter>(NO_TX_FILTER)
+    const [search, setSearch] = useState("")
     const addresses = useQuery(addressQueries.list(chain))
     const isChosenAddressGone =
         chosenFilter.addressId !== null &&
@@ -544,10 +565,15 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                         onFilterChange={setChosenFilter}
                     />
                 }
-            />
+            >
+                <div className="flex min-w-0 flex-1 justify-end">
+                    <SearchInput value={search} onValueChange={setSearch} />
+                </div>
+            </PanelHeader>
             <ActivityList
                 chain={chain}
                 filter={filter}
+                search={search}
                 emptyAction={
                     <Button size="sm" variant="secondary" onClick={onReceive}>
                         <Icon name="receive" />

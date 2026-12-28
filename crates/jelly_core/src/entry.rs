@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use zeroize::Zeroizing;
 
 use crate::address::{Address, AddressError};
+use crate::cursor::CursorBytes;
 use crate::error::KeyError;
 use crate::script::ScriptKind;
 use crate::secret::{KeyMaterial, SecretText};
@@ -14,6 +15,13 @@ pub struct ImportedKey {
     pub material: KeyMaterial,
     /// Set when the encoding names one, as Electrum's `p2wpkh:` prefix does.
     pub named_script: Option<ScriptKind>,
+}
+
+#[derive(Debug)]
+pub struct ImportedAccount {
+    pub key: KeyMaterial,
+    /// Set when the words carry one.
+    pub birthday_unix_secs: Option<i64>,
 }
 
 /// How other wallets read the public key of an account.
@@ -114,6 +122,16 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         Err(KeyError::NoSubaddresses { chain: self.spec().chain })
     }
 
+    /// Reads the seed words of the chain's own wallets. Every passphrase opens an account, so a
+    /// mistyped one opens another.
+    fn import_account(
+        &self,
+        _words: &str,
+        _passphrase: Option<&SecretText>,
+    ) -> Result<ImportedAccount, KeyError> {
+        Err(KeyError::NoSeedWords { chain: self.spec().chain })
+    }
+
     fn account_seed_words(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Err(KeyError::NoSeedWords { chain: self.spec().chain })
     }
@@ -121,6 +139,24 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// Shows every payment into the account and spends none.
     fn account_view_key(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Err(KeyError::NoViewKey { chain: self.spec().chain })
+    }
+
+    /// Signs `text` behind the prefix that keeps it from being a transaction. It takes no bytes and
+    /// reads no hex, since a hash passed off as a message can be a payment. `script` comes resolved
+    /// as in [`Self::address`].
+    fn sign_message(
+        &self,
+        _key: &KeyMaterial,
+        _script: Option<ScriptKind>,
+        _text: &str,
+    ) -> Result<String, KeyError> {
+        Err(KeyError::NoMessages { chain: self.spec().chain })
+    }
+
+    /// The scan cursor to read the history again with, where passes need more of the old one than
+    /// how far it got. `None` keeps nothing.
+    fn rewind_scan(&self, _cursor: &CursorBytes) -> Option<CursorBytes> {
+        None
     }
 
     /// What the chain's height can have been at a time. Its start is a safe restore height for a

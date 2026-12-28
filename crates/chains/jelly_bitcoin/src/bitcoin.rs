@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -17,6 +17,29 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 0,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/84'/0'/0'/0/{index}",
+    search_paths: &[
+        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/86'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2tr)),
+        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        // The rest are the others in Electrum's `bip39_wallet_formats.json`.
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        SearchPath::new("m/84'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        SearchPath::new("m/49'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/44'/0'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        // Samourai's: change of a mix, before and after a mix, and Ricochet.
+        SearchPath::new("m/84'/0'/2147483644'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/84'/0'/2147483645'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/84'/0'/2147483646'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/44'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        SearchPath::new("m/49'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/84'/0'/2147483647'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+    ],
     script_kinds: &[
         ScriptKind::P2tr,
         ScriptKind::P2wpkh,
@@ -39,7 +62,9 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
     can_bump_fee: true,
-    can_cancel: false,
+    can_cancel: true,
+    can_sign_messages: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -129,6 +154,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
+    message_magic: "Bitcoin Signed Message:\n",
     block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,

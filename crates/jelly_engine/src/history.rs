@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, TxDetection, TxDirection, TxOutcome, confirmations,
+    Amount, AssetId, ChainId, ChainTable, CoreError, TxDetection, TxDirection, TxOutcome,
+    confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ pub struct TxQuery {
     pub address_id: Option<i64>,
     pub txid: Option<String>,
     pub direction: Option<TxDirection>,
+    /// Any part of a txid or a counterparty's address, or a whole address in any spelling its
+    /// chain reads.
+    pub search: Option<String>,
     pub cursor: Option<String>,
 }
 
@@ -74,6 +78,8 @@ impl WalletEngine {
             })
             .transpose()?;
         let wallet_id = session.wallet_id();
+        let search =
+            query.search.and_then(|text| search_text(self.inner.table, query.chain, &text));
         let (entries, next_cursor) = if let Some(address_id) = query.address_id {
             let filter = TxFilter {
                 wallet_id,
@@ -82,6 +88,7 @@ impl WalletEngine {
                 address_id: Some(address_id),
                 txid: query.txid,
                 direction: query.direction,
+                search,
                 cursor,
             };
             let page = self.inner.store.list_txs(filter).await?;
@@ -95,6 +102,7 @@ impl WalletEngine {
                 asset: query.asset,
                 txid: query.txid,
                 direction: query.direction,
+                search,
                 cursor,
             };
             let page = self.inner.store.list_tx_groups(filter).await?;
@@ -123,6 +131,21 @@ impl WalletEngine {
             next_cursor: next_cursor.map(PageCursor::token),
         })
     }
+}
+
+/// A whole address is looked for as history spells it.
+fn search_text(table: &ChainTable, chain: Option<ChainId>, text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let listed = chain.and_then(|chain| {
+        let address = table.contact_address(chain, text).ok()?.into_value();
+        let entry = table.entry(chain);
+        let listed = entry.script_pubkey(&address).and_then(|script| entry.address_of(&script));
+        Some(listed.unwrap_or(address))
+    });
+    Some(listed.unwrap_or_else(|| text.to_owned()))
 }
 
 enum Entry {
@@ -173,7 +196,10 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
 
 /// A spending row records what it sent away and a receiving row what arrived, so what
 /// reached others is the first total less the second.
-fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
+pub(crate) fn entry_of_group(
+    group: TxGroup,
+    tips: &BTreeMap<ChainId, u64>,
+) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
     let lead = &members[0].row;
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };

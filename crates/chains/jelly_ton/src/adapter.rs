@@ -3,10 +3,10 @@ use std::{iter, mem};
 
 use async_trait::async_trait;
 use jelly_core::{
-    Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SendBookError,
-    SignedTx, TokenFacts, TokenReader, TxPayload, TxRequest, Undelivered, UnsignedTx,
-    WatchedAddress, sole_key,
+    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker,
+    ScriptProbe, SendBookError, SignedTx, TokenFacts, TokenReader, TxPayload, TxRequest,
+    Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -156,6 +156,10 @@ impl ChainAdapter for TonAdapter {
         sends.submit(tx, attempt).await
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
     }
@@ -183,6 +187,22 @@ impl PendingTracker for TonAdapter {
         let payment = Payment::of(tx)?;
         self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl AddressSearch for TonAdapter {
+    /// Keyless servers take a request a second, and each address takes several.
+    fn gap_limit(&self) -> u32 {
+        5
+    }
+
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        self.find_used(addresses, found).await
     }
 }
 

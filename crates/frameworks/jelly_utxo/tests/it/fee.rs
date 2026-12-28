@@ -15,8 +15,9 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    AUCTIONED, BITCOIN, BITCOIN_CASH, CHANGE_VOUT, DOGECOIN, FakeFeeApi, Harness, Ledger, Setup,
-    Wallet, at, decode, drain, every_level_at, fee_rate_vectors, number, quoted_rate, synced, text,
+    AUCTIONED, BITCOIN, BITCOIN_CASH, CHANGE_VOUT, DOGECOIN, FakeFeeApi, Harness, LITECOIN, Ledger,
+    Setup, Wallet, at, decode, drain, every_level_at, fee_rate_vectors, number, quoted_rate,
+    synced, text,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -87,6 +88,56 @@ async fn a_quote_prices_every_level_at_the_fee_it_builds_at() {
             assert_eq!(built.preview.fee, row.fee, "{} {}", params.chain, row.level);
             tracker.discard(&built).await.unwrap();
         }
+    }
+}
+
+fn targets_of(quote: &FeeQuote) -> Vec<Option<u16>> {
+    quote.levels.iter().map(|row| row.target_blocks).collect()
+}
+
+/// The fee service prices its next three projected blocks, whatever the chain asks an estimator.
+#[tokio::test]
+async fn a_level_names_the_blocks_its_own_source_aims_at() {
+    for (params, estimated, read) in
+        [(BITCOIN, [6, 3, 2], [6, 3, 1]), (LITECOIN, [24, 6, 2], [24, 6, 2])]
+    {
+        let api = Arc::new(FakeFeeApi::answering(recommended()));
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(targets_of(&quote), [3, 2, 1].map(Some), "{}", params.chain);
+
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        for rate in ["0.00015", "0.0002", "0.0003"] {
+            harness.chain.server.on(Method::EstimateFee, Answer::Result(rate.to_owned()));
+        }
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(targets_of(&quote), estimated.map(Some), "{}", params.chain);
+
+        let (harness, wallet) =
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        harness.serve(Method::EstimateFee, "-1");
+        harness.serve(Method::FeeHistogram, "[[90,1000000],[60,2000000],[30,3000000]]");
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(targets_of(&quote), read.map(Some), "{}", params.chain);
+    }
+}
+
+#[tokio::test]
+async fn levels_that_cost_the_same_name_no_target() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::answering(every_level_at(kwu(1), Some(kwu(1)))));
+        let (floored, wallet) =
+            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        let quote = quote_over(&floored, &wallet).await.unwrap();
+        assert_eq!(targets_of(&quote), [None; 3], "{}", params.chain);
+
+        let (empty, wallet) = synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        empty.serve(Method::EstimateFee, "-1");
+        empty.serve(Method::FeeHistogram, "[]");
+        let quote = quote_over(&empty, &wallet).await.unwrap();
+        assert_eq!(targets_of(&quote), [None; 3], "{}", params.chain);
     }
 }
 

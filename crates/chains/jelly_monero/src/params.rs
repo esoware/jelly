@@ -60,6 +60,9 @@ pub(crate) const MAX_ANSWER_TRANSACTIONS: u64 = 20_000;
 /// phrase in October 2018, so nothing was paid to one before.
 pub(crate) const FIRST_DERIVED_BLOCK: u64 = 1_600_000;
 
+/// From January 2017. `monero-wallet` reads `RingCT` outputs only, and no block before has any.
+pub(crate) const FIRST_RINGCT_BLOCK: u64 = 1_220_516;
+
 /// wallet2's `get_approximate_blockchain_height`, which counts from the last hard fork, with 90
 /// days on each side instead of wallet2's 30, for a clock set wrong.
 pub(crate) fn height_range_at(unix_secs: i64) -> RangeInclusive<u64> {

@@ -98,6 +98,7 @@ async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();
@@ -109,6 +110,7 @@ async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
             secret(PASSWORD),
             SecretText::new(seed.phrase.to_string()),
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();
@@ -156,6 +158,7 @@ async fn a_one_character_password_is_accepted() {
             secret("J"),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();
@@ -180,6 +183,7 @@ async fn an_imported_phrase_reproduces_the_same_wallet() {
             secret(PASSWORD),
             SecretText::new(phrase),
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();
@@ -234,6 +238,7 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await;
     assert!(
@@ -334,6 +339,7 @@ async fn a_wallet_whose_vault_fails_leaves_nothing_behind() {
             secret(PASSWORD),
             PhraseLength::Twelve,
             PassphraseInput::None,
+            None,
         )
         .await;
     assert!(
@@ -503,6 +509,7 @@ async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
                 secret(""),
                 PhraseLength::Twelve,
                 PassphraseInput::None,
+                None,
             )
             .await
             .map(|created| created.wallet),
@@ -514,6 +521,7 @@ async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
                 secret(""),
                 SecretText::new(String::new()),
                 PassphraseInput::None,
+                None,
             )
             .await,
     ] {

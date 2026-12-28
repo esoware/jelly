@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxPayload, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
+    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, Deadline, EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee,
+    PendingTracker, SendAmount, SignedTx, TxPayload, TxRequest, Undelivered, UnsignedTx,
+    WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -97,7 +98,11 @@ impl ChainAdapter for XrpAdapter {
             max_amount: (request.amount == SendAmount::Max)
                 .then(|| Amount::from(payment.amount_drops)),
             levels: normal_fee_drops
-                .map(|drops| LevelFee { level: FeeLevel::Normal, fee: Amount::from(drops) })
+                .map(|drops| LevelFee {
+                    level: FeeLevel::Normal,
+                    fee: Amount::from(drops),
+                    target_blocks: None,
+                })
                 .into_iter()
                 .collect(),
         })
@@ -148,8 +153,30 @@ impl ChainAdapter for XrpAdapter {
         sends.submit(tx, attempt).await
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+}
+
+#[async_trait]
+impl AddressSearch for XrpAdapter {
+    /// The ledger keeps an account until its owner deletes it.
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let ledger = self.client.ledger().await?;
+        for address in addresses {
+            if self.client.account(address.value(), &ledger).await?.is_some() {
+                found(address.clone());
+            }
+        }
+        Ok(())
     }
 }
 

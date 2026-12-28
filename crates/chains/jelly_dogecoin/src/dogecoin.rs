@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -16,6 +16,10 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 3,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/3'/0'/0/{index}",
+    search_paths: &[SearchPath::new(
+        "m/44'/3'/{account}'/{change}/{index}",
+        Some(ScriptKind::P2pkh),
+    )],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
@@ -33,7 +37,9 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_address_url: Some("https://dogechain.info/address/{address}"),
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: true,
-    can_cancel: false,
+    can_cancel: true,
+    can_sign_messages: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -87,6 +93,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
+    message_magic: "Dogecoin Signed Message:\n",
     block_interval_seconds: 60,
     // `COINBASE_MATURITY` has been 240 since block 145000.
     coinbase_maturity: 240,

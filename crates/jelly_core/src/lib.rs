@@ -37,7 +37,8 @@ mod wire;
 pub mod test_util;
 
 pub use crate::adapter::{
-    ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel, sole_key,
+    AddressSearch, ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel,
+    sole_key,
 };
 pub use crate::address::{Address, AddressError, DerivationPath, KeySource, WatchedAddress};
 pub use crate::amount::{Amount, DecimalError, FeeRate};
@@ -56,7 +57,7 @@ pub use crate::endpoint::{
     EndpointAttempt, EndpointHealth, EndpointHealthRecord, EndpointLabel, EndpointOverride,
     FailureKind,
 };
-pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedKey};
+pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedAccount, ImportedKey};
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };
@@ -80,7 +81,7 @@ pub use crate::send::{
     TxWarning, TxWarningKind, UnsignedTx,
 };
 pub use crate::send_book::{BookedPayment, SendBook, SendBookError, Undelivered};
-pub use crate::spec::ChainSpec;
+pub use crate::spec::{ChainSpec, SearchPath};
 pub use crate::table::ChainTable;
 pub use crate::token::{
     CustomToken, Token, TokenFacts, TokenId, TokenLogo, TokenReader, clean_label,

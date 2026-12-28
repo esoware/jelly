@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::WalletEngine;
 use crate::error::{blocking, derivation_slot, task_error};
+use crate::search::Searches;
 use crate::seed::SeedKeys;
 
 const TARGET: &str = "jelly::engine::session";
@@ -92,6 +93,7 @@ pub(crate) struct Session {
     last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
+    pub(crate) searches: Searches,
 }
 
 impl fmt::Debug for Session {
@@ -116,6 +118,7 @@ impl Session {
             last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
+            searches: Searches::default(),
         }
     }
 
@@ -160,6 +163,10 @@ impl Session {
 
     pub(crate) fn account_keys(&self) -> BTreeMap<ChainId, Arc<KeyMaterial>> {
         self.keys.account_keys.clone()
+    }
+
+    pub(crate) const fn imported_accounts(&self) -> &BTreeSet<ChainId> {
+        &self.keys.imported_accounts
     }
 
     /// Runs `work` on the blocking pool, because key derivation takes too long for a runtime

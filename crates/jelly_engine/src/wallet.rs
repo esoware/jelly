@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
 use zeroize::Zeroizing;
 
+use crate::account::AccountInput;
 use crate::chains::{enabled_chains, poll_overrides, restore_heights};
 use crate::error::{blocking, derivation_slot};
 use crate::seed::{self, NewSeed, OpenedSeed, SeedSource};
@@ -190,8 +191,10 @@ impl WalletEngine {
         password: SecretText,
         words: PhraseLength,
         passphrase: PassphraseInput,
+        account: Option<AccountInput>,
     ) -> Result<CreatedWallet, CoreError> {
-        self.create_seed(name, color, password, SeedSource::Generate(words), passphrase).await
+        let source = SeedSource::Generate(words);
+        self.create_seed(name, color, password, source, passphrase, account).await
     }
 
     pub async fn import_seed_wallet(
@@ -201,10 +204,10 @@ impl WalletEngine {
         password: SecretText,
         phrase: SecretText,
         passphrase: PassphraseInput,
+        account: Option<AccountInput>,
     ) -> Result<WalletRecord, CoreError> {
-        let created =
-            self.create_seed(name, color, password, SeedSource::Phrase(phrase), passphrase).await?;
-        Ok(created.wallet)
+        let source = SeedSource::Phrase(phrase);
+        Ok(self.create_seed(name, color, password, source, passphrase, account).await?.wallet)
     }
 
     /// The chain whose own wallets could have made `phrase` too. One BIP-39 phrase of 24 words in
@@ -421,6 +424,7 @@ impl WalletEngine {
         password: SecretText,
         source: SeedSource,
         passphrase: PassphraseInput,
+        account: Option<AccountInput>,
     ) -> Result<CreatedWallet, CoreError> {
         require_new_password(&password)?;
         let new = NewWallet {
@@ -429,11 +433,19 @@ impl WalletEngine {
             passphrase_policy: passphrase.policy(),
             is_backed_up: true,
         };
-        let birthdays = match source {
+        let mut birthdays = match source {
             SeedSource::Generate(_) => self.birthdays(),
             SeedSource::Phrase(_) => BTreeMap::new(),
         };
-        let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
+        let account = match account {
+            Some(input) => Some(self.open_account(input).await?),
+            None => None,
+        };
+        if let Some(account) = &account {
+            self.note_birthday(&mut birthdays, account);
+        }
+        let (phrase, seed) =
+            seed::derive_seed(source, passphrase, account, self.inner.table).await?;
         let password = VaultPassword::new(password);
         let wallet = self.create_wallet(&new, password, seed, &birthdays).await?;
         Ok(CreatedWallet { wallet, phrase })
@@ -742,6 +754,7 @@ mod tests {
                         password(),
                         PhraseLength::Twelve,
                         PassphraseInput::None,
+                        None,
                     )
                     .await
             })
@@ -765,6 +778,7 @@ mod tests {
                 password(),
                 PhraseLength::Twelve,
                 passphrase,
+                None,
             )
             .await
             .unwrap();

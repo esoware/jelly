@@ -36,14 +36,14 @@ fn wallet() -> Wallet {
 }
 
 /// A block's time says which block it is.
-fn holding(mined: &[(&Transaction, u32, u32)]) -> FakeBlocks {
+pub(crate) fn holding(mined: &[(&Transaction, u32, u32)]) -> FakeBlocks {
     mined.iter().fold(FakeBlocks::up_to(TIP), |blocks, (tx, height, unix_seconds)| {
         blocks.mined(*height, *unix_seconds, &[Txid::all_zeros(), tx.compute_txid()])
     })
 }
 
 /// Only the blocks up to [`CHECKPOINT`] have to be the ones served later.
-fn proven_by(blocks: &FakeBlocks) -> UtxoParams {
+pub(crate) fn proven_by(blocks: &FakeBlocks) -> UtxoParams {
     let mut root = blocks.proof(CHECKPOINT).root.to_byte_array();
     root.reverse();
     let block_proof =

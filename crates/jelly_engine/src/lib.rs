@@ -1,6 +1,7 @@
 //! Only the engine holds the database handle, so only a surviving engine clone can keep
 //! shutdown from checkpointing it.
 
+mod account;
 mod address;
 mod balance;
 mod chains;
@@ -16,9 +17,12 @@ mod export;
 #[cfg(test)]
 mod fixtures;
 mod history;
+mod history_file;
+mod message;
 mod pending;
 mod pin;
 mod pump;
+mod search;
 mod secret_cursor;
 mod seed;
 mod session;
@@ -31,6 +35,7 @@ mod token;
 mod tx;
 mod wallet;
 
+pub use crate::account::{AccountInput, AccountPreview};
 pub use crate::address::{AddressRecord, UnlistedKey};
 pub use crate::balance::{AssetTotal, BalanceRecord};
 pub use crate::config::EngineConfig;
@@ -39,6 +44,7 @@ pub use crate::engine::{DatabaseRebuilt, EngineDeps, StartFailure, Started, Wall
 pub use crate::error::StartupError;
 pub use crate::history::{TxEntry, TxPage, TxQuery};
 pub use crate::pending::PreparedTx;
+pub use crate::search::{SearchEnding, SearchOutcome, SearchProgress};
 pub use crate::session::{LockReason, LockState};
 pub use crate::settings::{AmountEntry, AppSettings, BackdropSetting};
 pub use crate::status::{LoadingChains, StaleChain};

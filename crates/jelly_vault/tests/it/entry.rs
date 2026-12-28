@@ -8,6 +8,7 @@ fn blob_kinds_keep_their_persisted_spellings() {
         "seed_passphrase",
         "passphrase_verifier",
         "private_key",
+        "account_key",
         "monero_scan_state",
     ];
     assert_eq!(BlobKind::COUNT, spellings.len());
