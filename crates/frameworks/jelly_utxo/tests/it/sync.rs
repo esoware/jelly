@@ -2217,3 +2217,39 @@ async fn bug_an_upgrade_forgets_the_forged_transaction_a_released_version_stored
         }
     }
 }
+
+#[tokio::test]
+async fn bug_a_pass_asks_only_for_the_histories_that_changed() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, other, theirs] = [1, 3, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 10_000); 3]);
+    let pay = |vout, key: &TestKey, sat| tx_spending(&funding, vout, &[(key.script_pubkey(), sat)]);
+    let (mined, waiting, later) =
+        (pay(0, &ours, 9_000), pay(1, &ours, 8_000), pay(2, &other, 7_000));
+    let keys = [&ours, &other];
+    let ledger = ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&mined, MINED_AT, &[&ours])
+        .unspent(&mined, 0, MINED_AT)
+        .pending(&waiting, &[&ours])
+        .unspent(&waiting, 0, 0);
+    let addresses = [watched(&BITCOIN, 7, ours.address()), watched(&BITCOIN, 8, other.address())];
+    harness.watch(&addresses).await.unwrap();
+    let asked_after = async |ledger: &ScriptLedger| {
+        ledger.serve(&harness, &keys);
+        ledger.announce(&harness, &keys);
+        harness.forget_calls();
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        let reported: Vec<Amount> =
+            balances(&harness.drain()).into_iter().map(|(_, _, balance)| balance).collect();
+        (harness.calls(Method::GetHistory), reported)
+    };
+    let held = |first, second| vec![units(first), units(second)];
+    assert_eq!(asked_after(&ledger).await, (2, held(17_000, 0)));
+    assert_eq!(asked_after(&ledger).await, (0, held(17_000, 0)));
+    let moved = ledger.confirmed(&later, TIP, &[&other]).unspent(&later, 0, TIP);
+    assert_eq!(asked_after(&moved).await, (1, held(17_000, 7_000)));
+    assert_eq!(asked_after(&moved).await, (0, held(17_000, 7_000)));
+    let request = harness.request(theirs.address(), 5_000, "2");
+    harness.adapter.build_tx(&request).await.expect("the coins are as spendable as before");
+}

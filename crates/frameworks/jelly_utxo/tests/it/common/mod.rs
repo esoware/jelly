@@ -570,17 +570,24 @@ impl ScriptLedger {
         self.serve_on(&harness.chain, keys);
     }
 
-    pub(crate) fn serve_on(&self, chain: &FakeChain, keys: &[&TestKey]) {
-        chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        chain.header(BLOCK_UNIX_SECONDS);
-        let histories: Vec<(ScriptBuf, Vec<(Txid, i32)>)> = keys
-            .iter()
-            .map(|key| {
-                let script = key.script_pubkey();
+    /// Without it a client has to ask for every history again. Goes with [`Self::serve`].
+    pub(crate) fn announce(&self, harness: &Harness, keys: &[&TestKey]) {
+        harness.chain.statuses(&self.histories_of(keys));
+    }
+
+    fn histories_of(&self, keys: &[&TestKey]) -> Vec<(ScriptBuf, Vec<(Txid, i32)>)> {
+        let scripts = keys.iter().map(|key| key.script_pubkey());
+        scripts
+            .map(|script| {
                 let entries = self.histories.get(&script).cloned().unwrap_or_default();
                 (script, entries)
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn serve_on(&self, chain: &FakeChain, keys: &[&TestKey]) {
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        chain.header(BLOCK_UNIX_SECONDS);
         let unspents: Vec<(ScriptBuf, Vec<ListedUnspent>)> = keys
             .iter()
             .map(|key| {
@@ -589,7 +596,7 @@ impl ScriptLedger {
                 (script, entries)
             })
             .collect();
-        chain.histories(&histories);
+        chain.histories(&self.histories_of(keys));
         chain.unspents(&unspents);
         chain.transactions(&self.known);
     }

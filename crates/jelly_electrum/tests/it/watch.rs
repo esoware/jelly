@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::ScriptBuf;
 use jelly_electrum::{
     ElectrumError, Method,
-    test_util::{Answer, FakeElectrum, bitcoin_genesis_header},
+    test_util::{Answer, FakeElectrum, bitcoin_genesis_header, script_hash},
 };
 use tokio::time::{sleep, timeout};
 
@@ -79,6 +80,22 @@ async fn a_refused_script_registration_degrades_to_headers_instead_of_failing() 
         client.watch(&[script()]).await.expect("a refusal costs granularity, not the watch");
         assert!(fake.has_been_called(Method::HeadersSubscribe), "the header registration stands");
     }
+}
+
+#[tokio::test]
+async fn bug_a_script_the_server_refuses_never_keeps_the_later_ones_from_registering() {
+    let scripts: Vec<ScriptBuf> =
+        (0..25).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect();
+    // The fake writes this in place of a result, so it ends that field and adds the error.
+    let refused = r#"null,"error":{"code":1,"message":"history too large"}"#;
+    let answers = scripts.iter().enumerate().map(|(index, script)| {
+        (script_hash(script), if index == 0 { refused } else { "null" }.to_owned())
+    });
+    let fake = watching_fake();
+    fake.always(Method::ScripthashSubscribe, Answer::Keyed(answers.collect()));
+    let client = fake.client().await.expect("the fake negotiates");
+    client.watch(&scripts).await.expect("one refusal costs one address its pushes");
+    assert_eq!(fake.calls_to(Method::ScripthashSubscribe).len(), scripts.len());
 }
 
 #[tokio::test(start_paused = true)]

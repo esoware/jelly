@@ -1,6 +1,6 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::{deserialize, serialize};
-use bitcoin::hashes::Hash as _;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
@@ -342,6 +342,24 @@ impl FakeChain {
             .map(|(script, entries)| (script_hash(script), history_json(entries)))
             .collect();
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
+    }
+
+    /// Announces the status of each history, which lets a client skip those it already read.
+    pub fn statuses(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
+        let status_of = |entries: &[(Txid, i32)]| {
+            let listed: Vec<String> =
+                entries.iter().map(|(txid, height)| format!("{txid}:{height}:")).collect();
+            if listed.is_empty() {
+                "null".to_owned()
+            } else {
+                format!("\"{}\"", sha256::Hash::hash(listed.concat().as_bytes()))
+            }
+        };
+        let answers = by_script
+            .iter()
+            .map(|(script, entries)| (script_hash(script), status_of(entries)))
+            .collect();
+        self.server.always(Method::ScripthashSubscribe, Answer::Keyed(answers));
     }
 
     pub fn unspent(&self, entries: &[ListedUnspent]) {

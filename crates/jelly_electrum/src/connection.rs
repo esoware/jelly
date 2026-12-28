@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
 use jelly_net::{NetError, Sockets};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -10,7 +13,7 @@ use crate::chain::ElectrumChain;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
 use crate::header::{Tip, header_from_hex, is_linked};
-use crate::history::{HistoryEntry, without_repeats};
+use crate::history::{HistoryEntry, Listing};
 use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
@@ -26,6 +29,14 @@ pub(crate) struct Connection {
     version: ServerVersion,
     chain: ElectrumChain,
     registration: AsyncMutex<Option<Registration>>,
+    read_histories: Mutex<HashMap<ScriptBuf, ReadHistory>>,
+}
+
+struct ReadHistory {
+    /// The one announced for it. Servers disagree on the order a status covers, so it means nothing
+    /// on another connection.
+    status: Option<String>,
+    entries: Vec<HistoryEntry>,
 }
 
 struct Registration {
@@ -43,7 +54,13 @@ impl Connection {
     ) -> Result<Self, ElectrumError> {
         let socket = RpcSocket::open(sockets.open().await?, sockets.label().clone());
         let version = ServerVersion::negotiate(&socket).await?;
-        Ok(Self { socket, version, chain, registration: AsyncMutex::new(None) })
+        Ok(Self {
+            socket,
+            version,
+            chain,
+            registration: AsyncMutex::new(None),
+            read_histories: Mutex::default(),
+        })
     }
 
     fn label(&self) -> &EndpointLabel {
@@ -114,26 +131,27 @@ impl Connection {
         }
     }
 
-    /// The statuses go unread because the protocol's status hash isn't our history digest.
     /// A refusal is fine, since the header subscription still wakes the watch every block.
     async fn register_scripts(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        let statuses: Result<Vec<Option<String>>, ElectrumError> =
-            self.socket.call_many(Method::ScripthashSubscribe, &script_hashes(scripts)).await;
-        match statuses {
-            Ok(_) => Ok(()),
-            Err(
-                error @ (ElectrumError::Rpc { .. }
-                | ElectrumError::Net(NetError::RateLimited { .. })),
-            ) => {
+        match self.statuses(scripts).await {
+            Err(error @ ElectrumError::Net(NetError::RateLimited { .. })) => {
                 tracing::debug!(
                     target: TARGET,
                     %error,
-                    "a script registration was refused; watching headers only"
+                    "the script registrations were refused; watching headers only"
                 );
                 Ok(())
             }
-            Err(other) => Err(other),
+            answered => answered.map(drop),
         }
+    }
+
+    /// Asking again is allowed, and answers with the status as it is now.
+    async fn statuses(
+        &self,
+        scripts: &[ScriptBuf],
+    ) -> Result<Vec<Result<Option<String>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::ScripthashSubscribe, &script_hashes(scripts)).await
     }
 
     /// The blocks are the proof. `server.features` names a genesis too, but that is only a claim.
@@ -174,23 +192,58 @@ impl Connection {
         Ok(headers)
     }
 
+    /// Leaves out what this server lists as it did before. A busy address's history is megabytes,
+    /// and a pass asks twice a minute.
     pub(crate) async fn histories(
         &self,
         scripts: &[ScriptBuf],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
-        let histories: Vec<Result<Vec<HistoryEntry>, ElectrumError>> =
-            self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await?;
-        histories
-            .into_iter()
-            .map(|listed| match listed.map(without_repeats) {
-                Ok(Some(history)) => Ok(Ok(history)),
-                Ok(None) => {
-                    let detail = "it lists a transaction twice in one history";
-                    Err(NetError::passed_over(self.label(), detail).into())
+        // Before the histories, so a change in between costs one more read and is never missed.
+        let statuses = self.statuses(scripts).await?;
+        let known: Vec<Option<Vec<HistoryEntry>>> = {
+            let read = self.read_histories.lock();
+            let matching = scripts.iter().zip(&statuses).map(|(script, status)| {
+                let known = read.get(script)?;
+                let is_same = status.as_ref().is_ok_and(|status| *status == known.status);
+                is_same.then(|| known.entries.clone())
+            });
+            matching.collect()
+        };
+        let asked: Vec<ScriptBuf> = scripts
+            .iter()
+            .zip(&known)
+            .filter(|(_, known)| known.is_none())
+            .map(|(script, _)| script.clone())
+            .collect();
+        let listings: Vec<Result<Listing, ElectrumError>> =
+            self.socket.call_each(Method::GetHistory, &script_hashes(&asked)).await?;
+
+        let mut listings = listings.into_iter();
+        let mut histories = Vec::with_capacity(scripts.len());
+        for ((script, status), known) in scripts.iter().zip(statuses).zip(known) {
+            if let Some(history) = known {
+                histories.push(Ok(history));
+                continue;
+            }
+            let listing = match listings.next().expect("one answer for each one asked for") {
+                Ok(listing) => listing,
+                Err(error) => {
+                    histories.push(Err(error));
+                    continue;
                 }
-                Err(error) => Ok(Err(error)),
-            })
-            .collect()
+            };
+            let own_status = listing.status();
+            let entries = listing.into_history().ok_or_else(|| {
+                let detail = "it lists a transaction twice in one history";
+                NetError::passed_over(self.label(), detail)
+            })?;
+            if status.is_ok_and(|status| status == own_status) {
+                let read = ReadHistory { status: own_status, entries: entries.clone() };
+                self.read_histories.lock().insert(script.clone(), read);
+            }
+            histories.push(Ok(entries));
+        }
+        Ok(histories)
     }
 
     pub(crate) async fn unspents(

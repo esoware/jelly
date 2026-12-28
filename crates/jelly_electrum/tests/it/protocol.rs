@@ -1,4 +1,5 @@
 use bitcoin::consensus::deserialize;
+use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::{Transaction, Txid};
 use jelly_electrum::{
     ElectrumError, HistoryEntry, Method, Tip,
@@ -117,6 +118,59 @@ mod scripts {
                 "{heights:?}: {error}"
             );
         }
+    }
+
+    /// The protocol's status is the SHA-256 of `txid:height:` for each entry in the server's order.
+    fn status_of(entries: &[(&str, i32)]) -> String {
+        let listed: Vec<String> =
+            entries.iter().map(|(txid, height)| format!("{txid}:{height}:")).collect();
+        quoted(&sha256::Hash::hash(listed.concat().as_bytes()).to_string())
+    }
+
+    fn listing(entries: &[(&str, i32)]) -> Answer {
+        let rows: Vec<String> = entries
+            .iter()
+            .map(|(txid, height)| format!(r#"{{"tx_hash":"{txid}","height":{height}}}"#))
+            .collect();
+        Answer::Result(format!("[{}]", rows.join(",")))
+    }
+
+    #[tokio::test]
+    async fn bug_a_history_whose_status_has_not_changed_is_not_asked_for_again() {
+        let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        let mined = (GENESIS_COINBASE_TXID, 900_000);
+        let waiting = (LITECOIN_HOGEX_TXID, -1);
+        let asked = async |entries: &[(&str, i32)], status: &str| {
+            fake.always(Method::GetHistory, listing(entries));
+            fake.always(Method::ScripthashSubscribe, Answer::Result(status.to_owned()));
+            fake.forget_calls();
+            let histories = client.histories(&[script()]).await.expect("a history");
+            let history = histories[0].as_ref().expect("one script, one history");
+            assert_eq!(history.len(), entries.len());
+            fake.calls_to(Method::GetHistory).len()
+        };
+        let one = status_of(&[mined]);
+        assert_eq!(asked(&[mined], &one).await, 1, "nothing is known yet");
+        assert_eq!(asked(&[mined], &one).await, 0);
+        let both = status_of(&[mined, waiting]);
+        assert_eq!(asked(&[mined, waiting], &both).await, 1, "something changed");
+        assert_eq!(asked(&[mined, waiting], &both).await, 0);
+        assert_eq!(asked(&[], "null").await, 1);
+        assert_eq!(asked(&[], "null").await, 0);
+
+        // It changed between the two answers, or the server is confused.
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined, waiting], &one).await, 1);
+        }
+        let refused = r#"null,"error":{"code":1,"message":"subscription limit reached"}"#;
+        for _ in 0..2 {
+            assert_eq!(asked(&[mined], refused).await, 1, "without a status it has to ask");
+        }
+
+        assert_eq!(asked(&[mined], &one).await, 1);
+        fake.on(Method::ScripthashSubscribe, Answer::HangUp);
+        assert_eq!(asked(&[mined], &one).await, 1, "a new socket can be another server");
     }
 
     #[tokio::test]

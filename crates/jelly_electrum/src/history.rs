@@ -1,7 +1,9 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use bitcoin::Txid;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 /// A mempool transaction is listed at 0, or at -1 when it spends an unconfirmed one.
 pub(crate) fn mined_height(listed: i32) -> Option<u32> {
@@ -14,31 +16,52 @@ pub struct HistoryEntry {
     pub height: Option<u32>,
 }
 
-impl<'de> Deserialize<'de> for HistoryEntry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            tx_hash: Txid,
-            height: i32,
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self { txid: wire.tx_hash, height: mined_height(wire.height) })
-    }
+#[derive(Debug, Deserialize)]
+struct ListedTx {
+    tx_hash: Txid,
+    height: i32,
 }
 
-/// `ElectrumX` can list a transaction that was just mined in its block and still in the mempool.
-/// `None` for any other repeat, which no chain state explains.
-pub(crate) fn without_repeats(mut listed: Vec<HistoryEntry>) -> Option<Vec<HistoryEntry>> {
-    let (mut mined, mut waiting) = (HashSet::new(), HashSet::new());
-    for entry in &listed {
-        let seen = if entry.height.is_some() { &mut mined } else { &mut waiting };
-        if !seen.insert(entry.txid) {
+/// A history as the server lists it. The status the protocol announces for it covers that order,
+/// and tells a height of 0 from -1.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Listing(Vec<ListedTx>);
+
+impl Listing {
+    /// `None` for an address nothing ever paid.
+    pub(crate) fn status(&self) -> Option<String> {
+        if self.0.is_empty() {
             return None;
         }
+        let mut preimage = String::new();
+        for ListedTx { tx_hash, height } in &self.0 {
+            let _ = write!(preimage, "{tx_hash}:{height}:");
+        }
+        Some(hex::encode(Sha256::digest(preimage.as_bytes())))
     }
-    listed.retain(|entry| entry.height.is_some() || !mined.contains(&entry.txid));
-    Some(listed)
+
+    /// `ElectrumX` can list a transaction that was just mined in its block and still in the
+    /// mempool. `None` for any other repeat, which no chain state explains.
+    pub(crate) fn into_history(self) -> Option<Vec<HistoryEntry>> {
+        let mut entries: Vec<HistoryEntry> = self
+            .0
+            .into_iter()
+            .map(|listed| HistoryEntry {
+                txid: listed.tx_hash,
+                height: mined_height(listed.height),
+            })
+            .collect();
+        let (mut mined, mut waiting) = (HashSet::new(), HashSet::new());
+        for entry in &entries {
+            let seen = if entry.height.is_some() { &mut mined } else { &mut waiting };
+            if !seen.insert(entry.txid) {
+                return None;
+            }
+        }
+        entries.retain(|entry| entry.height.is_some() || !mined.contains(&entry.txid));
+        Some(entries)
+    }
 }
 
 #[cfg(test)]
