@@ -2,20 +2,19 @@ use std::fmt;
 
 use alloy::primitives::Address as EvmAddress;
 use jelly_core::{
-    Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, PaymentUri, ScriptKind, SecretText, payment_uri,
+    Address, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
+    PaymentUri, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
 use crate::abi;
-use crate::address::{self, EvmCodec};
+use crate::address;
 use crate::params::EvmParams;
 
 pub struct EvmEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static EvmParams,
-    pub codec: &'static EvmCodec,
     pub default_endpoints: &'static str,
 }
 
@@ -29,10 +28,6 @@ impl fmt::Debug for EvmEntry {
 impl ChainEntry for EvmEntry {
     fn spec(&self) -> &'static ChainSpec {
         self.spec
-    }
-
-    fn codec(&self) -> &'static dyn AddressCodec {
-        self.codec
     }
 
     fn default_endpoints(&self) -> &'static str {
@@ -53,10 +48,11 @@ impl ChainEntry for EvmEntry {
         if uri.is_some() && target.is_empty() {
             return Err(AddressError::UnsupportedRequest { chain });
         }
-        if address::parse(chain, target)?.is_zero() {
+        let address = address::parse(chain, target)?;
+        if address.is_zero() {
             return Err(AddressError::Invalid { chain });
         }
-        self.codec.validate(target)
+        Ok(Address::assume_canonical(chain, address.to_checksum(None)))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

@@ -187,7 +187,7 @@ fn token_payment_uris_are_refused_instead_of_becoming_native_payments() {
 
 #[test]
 fn solana_addresses_have_no_script() {
-    assert_eq!(ENTRY.codec().script_pubkey(ADDRESS), None);
+    assert_eq!(ENTRY.script_pubkey(ADDRESS), None);
     assert_eq!(SPEC.resolve_script(Some(44), None).expect("no script"), None);
     assert!(matches!(
         SPEC.resolve_script(None, Some(ScriptKind::P2wpkh)),

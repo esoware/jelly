@@ -133,7 +133,7 @@ pub fn assert_address_vectors(
 
     assert_eq!(vectors.scripts.len(), script_count, "the script rows");
     for ScriptRow { address, script_pubkey } in &vectors.scripts {
-        let script = entry.codec().script_pubkey(address).expect("a script row has a script");
+        let script = entry.script_pubkey(address).expect("a script row has a script");
         assert_eq!(hex::encode(script), *script_pubkey, "{address}");
         for spelling in [address.clone(), format!("  {address}  ")] {
             let validated = entry.validate_address(&spelling).expect("a script row validates");
@@ -145,12 +145,12 @@ pub fn assert_address_vectors(
     for Canonical { input, output, why } in &vectors.canonical {
         let validated = entry.validate_address(input).expect("a canonical row validates");
         assert_eq!(validated.value(), output, "{input:?}: {why}");
-        let validated = entry.codec().validate(input).expect("the codec reads it too");
-        assert_eq!(validated.value(), output, "{input:?}: {why}");
+        let script = entry.script_pubkey(input).expect("the codec reads it too");
+        assert_eq!(entry.script_pubkey(output), Some(script), "{input:?}: {why}");
     }
     for row in &vectors.invalid {
         assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
-        assert!(entry.codec().validate(&row.address).is_err(), "{}: {}", row.address, row.why);
+        assert_eq!(entry.script_pubkey(&row.address), None, "{}: {}", row.address, row.why);
     }
     for blank in ["", "   "] {
         assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");

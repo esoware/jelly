@@ -34,7 +34,6 @@ mod watched;
 mod wiring;
 
 pub use crate::adapter::{EvmAdapter, EvmAdapterBuilder};
-pub use crate::address::EvmCodec;
 pub use crate::config::EvmConfig;
 pub use crate::entry::EvmEntry;
 pub use crate::error::EvmError;

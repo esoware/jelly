@@ -1,11 +1,11 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::address::{Body, CODEC};
+use crate::address::{self, Body};
 use crate::config::CHAIN;
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -51,10 +51,6 @@ impl ChainEntry for TronEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
@@ -69,7 +65,11 @@ impl ChainEntry for TronEntry {
             }
             None => value.trim(),
         };
-        CODEC.validate(target)
+        address::validate(target)
+    }
+
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        address::validate(value).map(Address::into_value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

@@ -72,7 +72,7 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_largest() {
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 2);
     assert_eq!(u64::from(bundle.vout()[1].value()), 98_000);
-    let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
+    let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
     assert_eq!(
         bundle.vout()[1].script_pubkey().0.0,
         owner_script,
@@ -110,7 +110,7 @@ async fn bug_a_source_with_no_coin_spent_is_not_tied_to_the_payment_by_its_chang
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 1);
-    let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
+    let owner_script = ENTRY.script_pubkey(OWNER).unwrap();
     assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script);
     assert_eq!(u64::from(bundle.vout()[1].value()), 498_000);
 }

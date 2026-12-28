@@ -38,9 +38,7 @@ pub mod test_util;
 pub use crate::adapter::{
     ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel, sole_key,
 };
-pub use crate::address::{
-    Address, AddressCodec, AddressError, DerivationPath, KeySource, WatchedAddress,
-};
+pub use crate::address::{Address, AddressError, DerivationPath, KeySource, WatchedAddress};
 pub use crate::amount::{Amount, DecimalError, FeeRate};
 pub use crate::asset::AssetId;
 pub use crate::build::{

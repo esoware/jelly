@@ -6,7 +6,7 @@ use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{CODEC, is_key_address, script};
+use crate::address::{self, is_key_address, script};
 use crate::config::{DUST_ZAT, MAX_INPUTS, branch_at, expiry_at};
 use crate::entry::ENTRY;
 use crate::error::ZcashError;
@@ -164,7 +164,7 @@ impl Payment {
     /// Holds a sent payment only to its own numbers. The release that built it can have known other
     /// upgrades, expiries, and fees than this one.
     pub(crate) fn validate_stored(&self) -> Result<(), ZcashError> {
-        let is_payable = |address: &str| CODEC.script_pubkey(address).is_some();
+        let is_payable = |address: &str| address::script_pubkey(address).is_some();
         if self.sources.is_empty()
             || self.inputs.is_empty()
             || !self.sources.iter().all(|source| is_payable(&source.address))

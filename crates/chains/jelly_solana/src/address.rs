@@ -1,23 +1,16 @@
 use bs58::decode::Error as Base58Error;
-use jelly_core::{Address, AddressCodec, AddressError};
+use jelly_core::{Address, AddressError};
 use solana_pubkey::Pubkey;
 
 use crate::config::CHAIN;
 use crate::error::SolanaError;
 
-pub(crate) const CODEC: &dyn AddressCodec = &SolanaCodec;
-
 /// What thirty-two bytes take in Base58 at most.
 const MAX_ADDRESS_CHARS: usize = 44;
 
-#[derive(Debug)]
-struct SolanaCodec;
-
-impl AddressCodec for SolanaCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        address_bytes(value)?;
-        Ok(Address::assume_canonical(CHAIN, value.trim()))
-    }
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    address_bytes(value)?;
+    Ok(Address::assume_canonical(CHAIN, value.trim()))
 }
 
 /// Program-derived addresses are off the curve by design, so this doesn't check the curve. The

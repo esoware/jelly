@@ -1,21 +1,14 @@
-use jelly_core::{Address, AddressCodec, AddressError};
+use jelly_core::{Address, AddressError};
 use tonlib_core::types::TonAddress;
 use url::form_urlencoded;
 
 use crate::config::{CHAIN, MAX_COMMENT_BYTES};
 
-pub(crate) const CODEC: &dyn AddressCodec = &TonCodec;
-
-#[derive(Debug)]
-struct TonCodec;
-
-impl AddressCodec for TonCodec {
-    /// A raw address stays raw, since it has no bounce flag and the recipient's state picks
-    /// one at send time.
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let destination = TonDestination::parse(value)?;
-        Ok(Address::assume_canonical(CHAIN, destination.spelling()))
-    }
+/// A raw address stays raw, since it has no bounce flag and the recipient's state picks
+/// one at send time.
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    let destination = TonDestination::parse(value)?;
+    Ok(Address::assume_canonical(CHAIN, destination.spelling()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,7 +100,7 @@ mod tests {
         let raw = TonDestination::parse(&address.to_hex()).unwrap();
         assert_eq!((raw.address.clone(), raw.is_bounceable), (address.clone(), None));
         assert_eq!(raw.spelling(), address.to_hex());
-        assert_eq!(CODEC.validate(&address.to_hex()).unwrap().value(), address.to_hex());
+        assert_eq!(validate(&address.to_hex()).unwrap().value(), address.to_hex());
     }
 
     /// wallet-core's `ton_address.rs`.
@@ -135,7 +128,7 @@ mod tests {
                 "EQCmGW-z-UL00FmnhWaMvJq_i86YY5GlJP3uJW19KC5Tzq4C",
             ),
         ] {
-            assert_eq!(CODEC.validate(value).unwrap().value(), spelling);
+            assert_eq!(validate(value).unwrap().value(), spelling);
         }
         let invalid = AddressError::Invalid { chain: CHAIN };
         let wrong_network = AddressError::WrongNetwork { chain: CHAIN };
@@ -160,7 +153,7 @@ mod tests {
             ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsormVH", invalid, "swapped checksum"),
             ("EQCKhieGGl3ZbJ2zzggHsSLaXtRzk0znVopbSxw2HLsorpcF", invalid, "wrong checksum"),
         ] {
-            assert_eq!(CODEC.validate(value), Err(refusal), "{what}: {value}");
+            assert_eq!(validate(value), Err(refusal), "{what}: {value}");
         }
     }
 

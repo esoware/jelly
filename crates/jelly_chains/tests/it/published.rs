@@ -79,7 +79,7 @@ fn published_addresses_give_their_published_scripts() {
             "a914ef8b3e86db855eb48bcf0b7585a90b6b9ece75c087",
         ),
     ] {
-        let paid = chains().entry(chain).codec().script_pubkey(address).unwrap();
+        let paid = chains().entry(chain).script_pubkey(address).unwrap();
         assert_eq!(hex::encode(paid), script, "{address}");
         assert_eq!(chains().validate_address(chain, address).unwrap().value(), address);
     }

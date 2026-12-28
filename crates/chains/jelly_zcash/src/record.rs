@@ -6,7 +6,7 @@ use zcash_primitives::transaction::coinbase::is_coinbase;
 use zcash_protocol::value::{BalanceError, Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{CODEC, is_pay_to_pubkey, script};
+use crate::address::{self, is_pay_to_pubkey, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
 use crate::entry::SPEC;
@@ -66,7 +66,7 @@ impl Record {
     /// nothing of the TEX address that was paid.
     pub(crate) fn spelled(mut self, spelling: Option<String>) -> Self {
         if let (Some(named), Some(spelling)) = (&mut self.counterparty, spelling)
-            && CODEC.script_pubkey(named) == CODEC.script_pubkey(&spelling)
+            && address::script_pubkey(named) == address::script_pubkey(&spelling)
         {
             *named = spelling;
         }
@@ -164,7 +164,7 @@ pub(crate) fn summarize(
                 is_spender = true;
                 ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
-                sender = CODEC.address_of(&output.script_pubkey().0.0);
+                sender = address::address_of(&output.script_pubkey().0.0);
             }
             match owner {
                 Some(owner) => {
@@ -186,7 +186,7 @@ pub(crate) fn summarize(
             is_receiver = true;
             ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
-            let named = CODEC.address_of(&output.script_pubkey().0.0);
+            let named = address::address_of(&output.script_pubkey().0.0);
             if recipient.is_none() {
                 recipient.clone_from(&named);
             }

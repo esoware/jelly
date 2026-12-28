@@ -72,22 +72,21 @@ fn a_seed_phrase_derives_the_addresses_other_wallets_show() {
 
 #[test]
 fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
-    let codec = ENTRY.codec();
-    let script = codec.script_pubkey(OWNER).unwrap();
+    let script = ENTRY.script_pubkey(OWNER).unwrap();
     assert_eq!(hex::encode(&script), "76a9148c6f453157897ce2e6de413f329d995fe0d8f90288ac");
-    assert_eq!(codec.address_of(&script).as_deref(), Some(OWNER));
-    let script = codec.script_pubkey(SCRIPT_HASH).unwrap();
+    assert_eq!(ENTRY.address_of(&script).as_deref(), Some(OWNER));
+    let script = ENTRY.script_pubkey(SCRIPT_HASH).unwrap();
     assert_eq!(script.len(), 23);
-    assert_eq!(codec.address_of(&script).as_deref(), Some(SCRIPT_HASH));
-    assert_eq!(codec.script_pubkey(TEX).unwrap(), codec.script_pubkey(RECIPIENT).unwrap());
-    assert_eq!(codec.address_of(&[0x6a, 0x01, 0x00]), None);
+    assert_eq!(ENTRY.address_of(&script).as_deref(), Some(SCRIPT_HASH));
+    assert_eq!(ENTRY.script_pubkey(TEX).unwrap(), ENTRY.script_pubkey(RECIPIENT).unwrap());
+    assert_eq!(ENTRY.address_of(&[0x6a, 0x01, 0x00]), None);
 }
 
 #[test]
 fn bug_a_tex_address_keeps_its_own_spelling() {
     // The first is in wallet-core's `zcash_address.rs`.
     let published = "tex1auz6gx89x2wcku6gswdvaz2nf9x3seex6px6v0";
-    let script = ENTRY.codec().script_pubkey(published).unwrap();
+    let script = ENTRY.script_pubkey(published).unwrap();
     assert_eq!(hex::encode(script), "76a914ef05a418e5329d8b7348839ace8953494d18672688ac");
     for tex in [published, TEX] {
         for spelling in [tex, &tex.to_uppercase(), &format!("zcash:{tex}?amount=1")] {
@@ -110,7 +109,7 @@ fn a_unified_address_pays_its_transparent_receiver_and_keeps_its_spelling() {
         (UNIFIED, "7bb83570b8fae146e03c5331a020b1e0892f631d"),
         (all_receivers, "cad268758c5e71493066446b98e71df9d1d6a5ca"),
     ] {
-        let script = ENTRY.codec().script_pubkey(address).unwrap();
+        let script = ENTRY.script_pubkey(address).unwrap();
         assert_eq!(hex::encode(script), format!("76a914{hash}88ac"));
         for spelling in [address, &address.to_uppercase(), &format!("zcash:{address}?amount=1")] {
             assert_eq!(ENTRY.validate_address(spelling).unwrap().value(), address);
@@ -122,7 +121,7 @@ fn a_unified_address_pays_its_transparent_receiver_and_keeps_its_spelling() {
     let items = [script_hash, sapling].map(Uitem::Data).to_vec();
     let address = Address::try_from_items(Revision::R0, items).unwrap();
     let address = ZcashAddress::from_unified(NetworkType::Main, address).encode();
-    let script = ENTRY.codec().script_pubkey(&address).unwrap();
+    let script = ENTRY.script_pubkey(&address).unwrap();
     assert_eq!(hex::encode(script), format!("a914{}87", "07".repeat(20)));
 }
 

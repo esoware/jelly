@@ -1,13 +1,13 @@
 use std::ops::RangeInclusive;
 
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, Transport,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, KeyError, KeyKind,
+    KeyMaterial, ScriptKind, Transport,
 };
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
-use crate::address::{CODEC, request_target};
+use crate::address::{self, request_target};
 use crate::params::{self, CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -52,16 +52,12 @@ impl ChainEntry for MoneroEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        CODEC.validate(request_target(value)?)
+        address::validate(request_target(value)?)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

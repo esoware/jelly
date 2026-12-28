@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 
 use zeroize::Zeroizing;
 
-use crate::address::{Address, AddressCodec, AddressError};
+use crate::address::{Address, AddressError};
 use crate::error::KeyError;
 use crate::script::ScriptKind;
 use crate::secret::{KeyMaterial, SecretText};
@@ -33,8 +33,6 @@ impl AccountKeyFormat {
 pub trait ChainEntry: Send + Sync + fmt::Debug {
     fn spec(&self) -> &'static ChainSpec;
 
-    fn codec(&self) -> &'static dyn AddressCodec;
-
     /// The contents of the chain's `endpoints.json`.
     fn default_endpoints(&self) -> &'static str;
 
@@ -57,10 +55,19 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         self.validate_address(value)
     }
 
-    /// The one spelling of a token's contract. Called only where the spec has tokens. Override
-    /// where a contract is spelled unlike a payee, or to refuse one that is the native coin.
-    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        self.codec().validate(value).map(Address::into_value)
+    /// The output script that pays `address`, on a chain that has them.
+    fn script_pubkey(&self, _address: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// How history spells the address that `script_pubkey` pays.
+    fn address_of(&self, _script_pubkey: &[u8]) -> Option<String> {
+        None
+    }
+
+    /// The one spelling of a token's contract. Refuses one that is the native coin.
+    fn token_contract(&self, _value: &str) -> Result<String, AddressError> {
+        Err(AddressError::NoTokens { chain: self.spec().chain })
     }
 
     /// `script` comes resolved through [`ChainSpec::resolve_script`], so it's `Some` exactly

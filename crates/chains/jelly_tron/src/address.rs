@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Address, AddressCodec, AddressError};
+use jelly_core::{Address, AddressError};
 use jelly_keypair::Secp256k1Key;
 
 use crate::config::CHAIN;
@@ -15,17 +15,10 @@ const MAX_BASE58_CHARS: usize = 35;
 
 pub(crate) const TAIL_BYTES: usize = 20;
 
-pub(crate) const CODEC: &dyn AddressCodec = &TronCodec;
-
-#[derive(Debug)]
-struct TronCodec;
-
-impl AddressCodec for TronCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let trimmed = value.trim();
-        decode_base58(trimmed)?;
-        Ok(Address::assume_canonical(CHAIN, trimmed))
-    }
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    let trimmed = value.trim();
+    decode_base58(trimmed)?;
+    Ok(Address::assume_canonical(CHAIN, trimmed))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

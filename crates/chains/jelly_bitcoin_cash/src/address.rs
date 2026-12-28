@@ -2,8 +2,10 @@ use bitcoin::bech32::{Fe32, segwit};
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
 use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
-use jelly_utxo::{AddressRefusal, Base58Versions, Legacy, check_refusals, decode_base58};
+use jelly_core::{Address, AddressError, ChainId};
+use jelly_utxo::{
+    AddressCodec, AddressRefusal, Base58Versions, Legacy, check_refusals, decode_base58,
+};
 
 use crate::bitcoin_cash::SPEC;
 use crate::cashaddr::{self, CashAddr};

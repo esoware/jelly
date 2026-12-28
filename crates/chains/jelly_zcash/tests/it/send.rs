@@ -291,7 +291,7 @@ async fn a_payment_to_a_unified_address_names_the_transparent_receiver_it_pays()
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let paid = &decoded.transparent_bundle().unwrap().vout()[0];
-    assert_eq!(paid.script_pubkey().0.0, ENTRY.codec().script_pubkey(receiver).unwrap());
+    assert_eq!(paid.script_pubkey().0.0, ENTRY.script_pubkey(receiver).unwrap());
     adapter.broadcast(&signed).await.unwrap();
 }
 

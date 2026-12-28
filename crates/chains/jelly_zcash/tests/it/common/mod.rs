@@ -71,7 +71,7 @@ pub(crate) fn transaction(input: OutPoint, address: &str, value_zat: u64) -> Tra
 }
 
 pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64) -> Transaction {
-    let script = ENTRY.codec().script_pubkey(address).expect("a fixture address has a script");
+    let script = ENTRY.script_pubkey(address).expect("a fixture address has a script");
     spending(HEIGHT, inputs, script, value_zat)
 }
 
@@ -107,7 +107,7 @@ fn listed(transactions: &BTreeMap<String, Value>, txid: &str) -> Value {
             let parent = TxId::from_bytes(*point.hash()).to_string();
             let tx = decoded(transactions.get(&parent)?)?;
             let output = tx.transparent_bundle()?.output(point.n())?.legacy()?;
-            let owner = ENTRY.codec().address_of(&output.script_pubkey().0.0)?;
+            let owner = ENTRY.address_of(&output.script_pubkey().0.0)?;
             Some(json!({"txid":parent,"vout":point.n(),"addresses":[owner],
                 "value":u64::from(output.value()).to_string()}))
         })
@@ -162,7 +162,7 @@ impl Node {
 
     pub(crate) fn at(height: u32) -> Arc<Self> {
         let paying = |input: OutPoint, address: &str, value_zat: u64| {
-            let script = ENTRY.codec().script_pubkey(address).expect("the address has a script");
+            let script = ENTRY.script_pubkey(address).expect("the address has a script");
             spending(height, vec![input], script, value_zat)
         };
         let parent = paying(OutPoint::NULL, RECIPIENT, 1_010_000);

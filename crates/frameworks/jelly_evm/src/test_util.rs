@@ -15,7 +15,6 @@ use jelly_net::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crate::address::EvmCodec;
 use crate::entry::EvmEntry;
 use crate::error::EvmError;
 use crate::etherscan;
@@ -202,7 +201,6 @@ pub async fn assert_one_pass_lists(
     let entry: &dyn ChainEntry = Box::leak(Box::new(EvmEntry {
         spec,
         params,
-        codec: Box::leak(Box::new(EvmCodec::new(spec.chain))),
         default_endpoints: endpoints.to_string().leak(),
     }));
     let network = Network::start(

@@ -239,7 +239,7 @@ fn stored_send(node: &Node, branch: BranchId, target_height: u32, fee_zat: u64) 
     let expiry_height = target_height + 120;
     let point = OutPoint::new(*node.funding.txid().as_ref(), 0);
     let amount_zat = 1_000_000 - fee_zat;
-    let script = ENTRY.codec().script_pubkey(RECIPIENT).expect("the recipient has a script");
+    let script = ENTRY.script_pubkey(RECIPIENT).expect("the recipient has a script");
     let paid = Zatoshis::from_u64(amount_zat).expect("the amount is within the supply");
     let tx = TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
@@ -311,7 +311,7 @@ async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review_and_in_activity()
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let paid = &tx.transparent_bundle().unwrap().vout()[0];
-    assert_eq!(paid.script_pubkey().0.0, ENTRY.codec().script_pubkey(RECIPIENT).unwrap());
+    assert_eq!(paid.script_pubkey().0.0, ENTRY.script_pubkey(RECIPIENT).unwrap());
     adapter.broadcast(&signed).await.unwrap();
 
     let sink = FakeEventSink::new();
@@ -343,7 +343,7 @@ async fn a_payment_to_the_tex_spelling_of_its_own_address_is_a_transfer_to_onese
     let node = Node::new();
     let adapter = node.adapter().await;
     let own_tex = "tex133h52v2h397w9ek7gyln98vetlsd37gzcddkaa";
-    assert_eq!(ENTRY.codec().script_pubkey(own_tex), ENTRY.codec().script_pubkey(OWNER));
+    assert_eq!(ENTRY.script_pubkey(own_tex), ENTRY.script_pubkey(OWNER));
     let request = TxRequest { to: own_tex.to_owned(), ..request() };
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();

@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, pubkey_address};
+use crate::address::{self, pubkey_address};
 use crate::config::CHAIN;
 
 /// zcashd kept Bitcoin's WIF version byte.
@@ -59,10 +59,6 @@ impl ChainEntry for ZcashEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
@@ -71,7 +67,7 @@ impl ChainEntry for ZcashEntry {
     /// the parameters of any payment after the first. Only a shielded payee can receive a memo.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return CODEC.validate(value.trim());
+            return address::validate(value.trim());
         };
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
         if uri
@@ -90,7 +86,15 @@ impl ChainEntry for ZcashEntry {
         if target.is_empty() {
             return Err(unsupported);
         }
-        CODEC.validate(target)
+        address::validate(target)
+    }
+
+    fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
+        address::script_pubkey(address)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        address::address_of(script_pubkey)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

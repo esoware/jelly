@@ -1,7 +1,9 @@
+use std::fmt;
+
 use bitcoin::bech32::primitives::decode::SegwitHrpstringError;
 use bitcoin::bech32::{Fe32, Hrp, segwit};
 use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressError, ChainId};
 
 use crate::legacy::{Base58Versions, Legacy, decode_base58};
 
@@ -20,6 +22,15 @@ pub fn check_refusals(refusals: &[AddressRefusal], trimmed: &str) -> Result<(), 
         Some(refusal) => Err(AddressError::Refused { message: refusal.message }),
         None => Ok(()),
     }
+}
+
+pub trait AddressCodec: Send + Sync + fmt::Debug {
+    /// Returns the canonical form.
+    fn validate(&self, value: &str) -> Result<Address, AddressError>;
+
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>>;
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String>;
 }
 
 #[derive(Debug)]

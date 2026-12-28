@@ -79,7 +79,7 @@ fn an_entry_renders_the_subaddresses_the_account_scans_for() {
 #[test]
 fn a_monero_address_has_no_script_pubkey() {
     let address = ENTRY.address(&hd_account(0), None).unwrap();
-    assert_eq!(ENTRY.codec().script_pubkey(&address), None);
+    assert_eq!(ENTRY.script_pubkey(&address), None);
 }
 
 #[test]

@@ -264,7 +264,7 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
 fn a_keystore_imports_the_documented_key_and_address() {
     let suite = keystore();
     let password = SecretText::new(suite.password.clone());
-    let want = ETHEREUM.codec().validate(&suite.address).unwrap();
+    let want = ETHEREUM.validate_address(&suite.address).unwrap();
     for document in [&suite.pbkdf2, &suite.scrypt] {
         assert_eq!(ETHEREUM.recognize_key(document), Some(KEYSTORE_FORMAT));
         let imported = ETHEREUM.import_key(document, Some(&password)).unwrap();

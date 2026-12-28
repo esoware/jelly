@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressCodec, AddressError, payment_uri};
+use jelly_core::{Address, AddressError, payment_uri};
 use monero_address::{MoneroAddress, Network};
 use monero_wallet::ed25519::Point;
 
@@ -6,15 +6,8 @@ use crate::entry::SPEC;
 use crate::error::MoneroError;
 use crate::params::CHAIN;
 
-pub(crate) const CODEC: &dyn AddressCodec = &MoneroCodec;
-
-#[derive(Debug)]
-struct MoneroCodec;
-
-impl AddressCodec for MoneroCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        Ok(Address::assume_canonical(CHAIN, parse(value)?.to_string()))
-    }
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    Ok(Address::assume_canonical(CHAIN, parse(value)?.to_string()))
 }
 
 fn parse(value: &str) -> Result<MoneroAddress, AddressError> {

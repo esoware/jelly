@@ -13,7 +13,7 @@ use zcash_protocol::{
 };
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
-use crate::address::{CODEC, is_pay_to_pubkey, script};
+use crate::address::{self, is_pay_to_pubkey, script};
 use crate::config::branch_at;
 use crate::error::ZcashError;
 use crate::node::{ZcashNode, block_hash_of};
@@ -324,7 +324,7 @@ impl ListedTx {
                     return None;
                 }
                 let owner = match row.addresses.as_slice() {
-                    [address] => CODEC.validate(address).ok()?.into_value(),
+                    [address] => address::validate(address).ok()?.into_value(),
                     _ => return None,
                 };
                 let value = zatoshis(decimal_zat(&row.value?).ok()?);

@@ -1,6 +1,6 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
-use jelly_core::{Address, AddressCodec, AddressError, KeyError};
+use jelly_core::{Address, AddressError, KeyError};
 use zcash_address::unified::{self, Container as _, Receiver};
 use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
 use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
@@ -15,27 +15,20 @@ use zcash_transparent::{
 
 use crate::config::CHAIN;
 
-pub(crate) const CODEC: &dyn AddressCodec = &ZcashCodec;
-
 /// The longest is a unified address, about 210 characters with every receiver defined so far.
 const MAX_ADDRESS_LENGTH: usize = 1_024;
 
-#[derive(Debug)]
-struct ZcashCodec;
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    Ok(Address::assume_canonical(CHAIN, parse(value)?.spelling()))
+}
 
-impl AddressCodec for ZcashCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        Ok(Address::assume_canonical(CHAIN, parse(value)?.spelling()))
-    }
+pub(crate) fn script_pubkey(value: &str) -> Option<Vec<u8>> {
+    Some(parse(value).ok()?.payee().script().to_bytes())
+}
 
-    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
-        Some(parse(value).ok()?.payee().script().to_bytes())
-    }
-
-    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
-        let script = script::PubKey::parse(&Code(script_pubkey.to_vec())).ok()?;
-        TransparentAddress::from_script_pubkey(&script).map(encode)
-    }
+pub(crate) fn address_of(script_pubkey: &[u8]) -> Option<String> {
+    let script = script::PubKey::parse(&Code(script_pubkey.to_vec())).ok()?;
+    TransparentAddress::from_script_pubkey(&script).map(encode)
 }
 
 /// Each kind keeps its spelling, or the review would name an address the user never entered.
@@ -207,7 +200,7 @@ mod tests {
     #[test]
     fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || sender.send(CODEC.validate(&"z".repeat(4_000_000)).is_err()));
+        thread::spawn(move || sender.send(validate(&"z".repeat(4_000_000)).is_err()));
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(5)),
             Ok(true),

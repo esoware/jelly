@@ -1,5 +1,3 @@
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainId;
@@ -27,19 +25,6 @@ impl Address {
 
     pub fn into_value(self) -> String {
         self.value
-    }
-}
-
-pub trait AddressCodec: Send + Sync + fmt::Debug {
-    /// Returns the canonical form.
-    fn validate(&self, value: &str) -> Result<Address, AddressError>;
-
-    fn script_pubkey(&self, _value: &str) -> Option<Vec<u8>> {
-        None
-    }
-
-    fn address_of(&self, _script_pubkey: &[u8]) -> Option<String> {
-        None
     }
 }
 

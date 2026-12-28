@@ -1,23 +1,5 @@
 use alloy::primitives::Address as EvmAddress;
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EvmCodec {
-    chain: ChainId,
-}
-
-impl EvmCodec {
-    pub const fn new(chain: ChainId) -> Self {
-        Self { chain }
-    }
-}
-
-impl AddressCodec for EvmCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let address = parse(self.chain, value)?;
-        Ok(Address::assume_canonical(self.chain, address.to_checksum(None)))
-    }
-}
+use jelly_core::{AddressError, ChainId};
 
 /// Accepts single-case input without a checksum, as other wallets do, which alloy's
 /// `parse_checksummed` would refuse.

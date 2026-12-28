@@ -1,13 +1,13 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, encode_secret_hex, is_secret_hex,
 };
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, pubkey_address};
+use crate::address::{self, pubkey_address};
 use crate::config::CHAIN;
 use crate::secret::{self, Format};
 
@@ -54,10 +54,6 @@ impl ChainEntry for XrpEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
@@ -68,7 +64,7 @@ impl ChainEntry for XrpEntry {
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        CODEC.validate(value)
+        address::validate(value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

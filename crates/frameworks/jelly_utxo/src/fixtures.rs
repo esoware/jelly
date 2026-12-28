@@ -3,8 +3,9 @@ use std::sync::LazyLock;
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
-use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
+use jelly_core::{Address, AddressError, Amount, FeeRate, ScriptKind, SendAmount};
 
+use crate::address::AddressCodec;
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
 use crate::cpfp::Waiting;
 use crate::error::UtxoError;
@@ -51,6 +52,23 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     },
 };
 
+#[derive(Debug)]
+struct ShippedCodec(&'static dyn jelly_utxo::AddressCodec);
+
+impl AddressCodec for ShippedCodec {
+    fn validate(&self, value: &str) -> Result<Address, AddressError> {
+        self.0.validate(value)
+    }
+
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
+        self.0.script_pubkey(value)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        self.0.address_of(script_pubkey)
+    }
+}
+
 /// The chain crates link this crate's library build, whose `UtxoParams` is a different
 /// type from the one these tests see.
 fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
@@ -87,7 +105,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
     } = *params;
     UtxoParams {
         chain,
-        codec,
+        codec: Box::leak(Box::new(ShippedCodec(codec))),
         script_kinds,
         fee_rate_unit,
         genesis,

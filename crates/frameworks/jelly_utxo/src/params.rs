@@ -4,11 +4,11 @@ use bitcoin::{
     WitnessVersion,
 };
 use jelly_core::{
-    AddressCodec, AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream,
-    ScriptKind, TxId,
+    AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId,
 };
 use jelly_electrum::{Checkpoint, ElectrumChain};
 
+use crate::address::AddressCodec;
 use crate::error::UtxoError;
 use crate::script::{SpendableScript, UtxoScript};
 use crate::token;

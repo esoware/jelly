@@ -68,14 +68,9 @@ impl ChainTable {
     }
 
     pub fn token_contract(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
-        if !self.spec(chain).has_tokens {
-            return Err(KeyError::Address(AddressError::NoTokens { chain }));
-        }
         let trimmed = trim_pasted(value);
         self.entry(chain).token_contract(trimmed).map_err(|error| {
-            self.explain(chain, trimmed, error, |entry| {
-                entry.spec().has_tokens && entry.token_contract(trimmed).is_ok()
-            })
+            self.explain(chain, trimmed, error, |entry| entry.token_contract(trimmed).is_ok())
         })
     }
 

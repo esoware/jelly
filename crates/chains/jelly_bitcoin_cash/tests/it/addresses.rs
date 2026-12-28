@@ -33,7 +33,6 @@ fn each_address_vector_gives_its_recorded_result() {
 fn a_legacy_key_hash_pays_the_script_of_its_cashaddr_and_a_script_hash_is_refused() {
     let file: Translations = serde_json::from_str(CASHADDR_JSON).unwrap();
     assert_eq!(file.legacy.len(), 6);
-    let codec = ENTRY.codec();
     let (script_hashes, legacy): (Vec<&Translation>, Vec<&Translation>) =
         file.legacy.iter().partition(|row| row.legacy.starts_with('3'));
     assert_eq!((script_hashes.len(), legacy.len()), (3, 3));
@@ -47,10 +46,10 @@ fn a_legacy_key_hash_pays_the_script_of_its_cashaddr_and_a_script_hash_is_refuse
         ENTRY.validate_address(&row.cashaddr).expect("the form to ask for");
     }
     for row in legacy {
-        let script_pubkey = codec.script_pubkey(&row.legacy).unwrap();
-        assert_eq!(script_pubkey, codec.script_pubkey(&row.cashaddr).unwrap(), "{}", row.legacy);
+        let script_pubkey = ENTRY.script_pubkey(&row.legacy).unwrap();
+        assert_eq!(script_pubkey, ENTRY.script_pubkey(&row.cashaddr).unwrap(), "{}", row.legacy);
         assert_eq!(
-            codec.address_of(&script_pubkey).as_deref(),
+            ENTRY.address_of(&script_pubkey).as_deref(),
             Some(row.cashaddr.as_str()),
             "{}",
             row.legacy
@@ -92,7 +91,7 @@ fn bug_a_legacy_address_of_a_32_byte_script_hash_pays_its_script() {
     let legacy = "Brc3AngqMnEgM3xi4ANgu1coWvSRwgXvK3uMxidgWALk72ihur";
     let script = "aa209597d6599cfcec094a56d68a262f351e1377bd3015f946daf11053301e6501c087";
     assert_eq!(
-        ENTRY.codec().script_pubkey(legacy).map(hex::encode).as_deref(),
+        ENTRY.script_pubkey(legacy).map(hex::encode).as_deref(),
         Some(script),
         "a script hash address with a 32-byte hash pays P2SH32, as in Bitcoin Cash Node"
     );

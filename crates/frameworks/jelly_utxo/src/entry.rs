@@ -1,8 +1,8 @@
 use std::fmt;
 
 use jelly_core::{
-    AccountKeyFormat, Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, payment_uri,
+    AccountKeyFormat, Address, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
@@ -39,10 +39,6 @@ impl ChainEntry for UtxoEntry {
         self.spec
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        self.params.codec
-    }
-
     fn default_endpoints(&self) -> &'static str {
         self.default_endpoints
     }
@@ -55,6 +51,14 @@ impl ChainEntry for UtxoEntry {
             return self.params.codec.validate(with_scheme(trimmed, target));
         }
         self.params.codec.validate(target)
+    }
+
+    fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
+        self.params.codec.script_pubkey(address)
+    }
+
+    fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
+        self.params.codec.address_of(script_pubkey)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

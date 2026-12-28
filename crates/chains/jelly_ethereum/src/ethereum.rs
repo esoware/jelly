@@ -4,7 +4,7 @@ use std::time::Duration;
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
+use jelly_evm::{EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
@@ -49,7 +49,6 @@ pub const PARAMS: EvmParams = EvmParams {
 pub const ENTRY: &dyn ChainEntry = &EvmEntry {
     spec: &SPEC,
     params: &PARAMS,
-    codec: &EvmCodec::new(SPEC.chain),
     default_endpoints: include_str!("../endpoints.json"),
 };
 

@@ -159,7 +159,7 @@ fn a_generated_key_produces_an_address_the_codec_accepts() {
     let material = generate_key(SPEC.key_kind).unwrap();
     let address = ENTRY.address(&material, DEFAULT).unwrap();
     assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
-    assert_eq!(ENTRY.codec().validate(&address).unwrap().chain(), ChainId::Ton);
+    assert_eq!(ENTRY.validate_address(&address).unwrap().chain(), ChainId::Ton);
     let request = format!("ton://transfer/{address}?amount=1&text=order%207");
     assert_eq!(ENTRY.validate_address(&request).unwrap().value(), address);
 }

@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, phrase_words,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, ScriptKind, SecretText, Transport, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{CODEC, TonDestination};
+use crate::address::{self, TonDestination};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -57,10 +57,6 @@ impl ChainEntry for TonEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
@@ -68,7 +64,7 @@ impl ChainEntry for TonEntry {
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         // The codec reads the whole `ton://transfer/` request, whose comment often identifies
         // the payment.
-        CODEC.validate(value)
+        address::validate(value)
     }
 
     /// An exchange credits a deposit by its comment.
@@ -77,7 +73,7 @@ impl ChainEntry for TonEntry {
         if destination.comment.is_some() {
             return Err(AddressError::HasComment);
         }
-        CODEC.validate(value)
+        address::validate(value)
     }
 
     /// In the bounceable form explorers and issuers print, whatever form was pasted.
@@ -90,7 +86,7 @@ impl ChainEntry for TonEntry {
     }
 
     fn payment_target(&self, value: &str) -> Result<String, AddressError> {
-        CODEC.validate(value)?;
+        address::validate(value)?;
         Ok(value.trim().to_owned())
     }
 

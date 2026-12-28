@@ -49,6 +49,6 @@ fn bug_an_mweb_address_is_refused_by_name_wherever_it_is_entered() {
                 assert!(refused.to_string().contains("MWEB"), "{spelling}: {refused}");
             }
         }
-        assert_eq!(ENTRY.codec().script_pubkey(address), None, "nothing pays {address}");
+        assert_eq!(ENTRY.script_pubkey(address), None, "nothing pays {address}");
     }
 }

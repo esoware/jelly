@@ -37,7 +37,7 @@ mod wif;
 mod wiring;
 
 pub use crate::adapter::UtxoAdapter;
-pub use crate::address::{AddressRefusal, UtxoCodec, check_refusals};
+pub use crate::address::{AddressCodec, AddressRefusal, UtxoCodec, check_refusals};
 pub use crate::entry::UtxoEntry;
 pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};

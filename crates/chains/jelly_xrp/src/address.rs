@@ -1,24 +1,18 @@
 use bitcoin::hashes::{Hash as _, hash160};
 use bs58::Alphabet;
-use jelly_core::{Address, AddressCodec, AddressError};
+use jelly_core::{Address, AddressError};
 
 use crate::config::CHAIN;
 
-pub(crate) const CODEC: &dyn AddressCodec = &XrpCodec;
 const INVALID: AddressError = AddressError::Invalid { chain: CHAIN };
 
-#[derive(Debug)]
-struct XrpCodec;
-
-impl AddressCodec for XrpCodec {
-    fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let XrpDestination { account, tag } = XrpDestination::parse(value)?;
-        let canonical = match tag {
-            Some(tag) => x_address(&account, tag),
-            None => classic_address(&account),
-        };
-        Ok(Address::assume_canonical(CHAIN, canonical))
-    }
+pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
+    let XrpDestination { account, tag } = XrpDestination::parse(value)?;
+    let canonical = match tag {
+        Some(tag) => x_address(&account, tag),
+        None => classic_address(&account),
+    };
+    Ok(Address::assume_canonical(CHAIN, canonical))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +133,7 @@ mod tests {
         assert_eq!(classic_address(&destination.account), CLASSIC);
         for tag in [0, 1, u32::MAX] {
             let request = format!("xrpl:{CLASSIC}?dt={tag}");
-            let canonical = CODEC.validate(&request).unwrap();
+            let canonical = validate(&request).unwrap();
             assert!(canonical.value().starts_with('X'));
             assert_eq!(
                 XrpDestination::parse(canonical.value()).unwrap(),
@@ -152,7 +146,7 @@ mod tests {
     fn only_the_exact_classic_spelling_names_a_classic_account() {
         let account = XrpDestination::parse(CLASSIC).unwrap().account;
         assert_eq!(classic_account(CLASSIC), Some(account));
-        let tagged = CODEC.validate(&format!("xrpl:{CLASSIC}?dt=0")).unwrap().into_value();
+        let tagged = validate(&format!("xrpl:{CLASSIC}?dt=0")).unwrap().into_value();
         for spelling in [&format!(" {CLASSIC} "), &format!("xrpl:{CLASSIC}"), &tagged] {
             assert_eq!(classic_account(spelling), None, "{spelling}");
         }

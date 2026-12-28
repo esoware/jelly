@@ -99,8 +99,8 @@ pub(crate) async fn own_spelling(
     chain: ChainId,
     address: String,
 ) -> String {
-    let codec = inner.table.entry(chain).codec();
-    let listed = codec.script_pubkey(&address).and_then(|script| codec.address_of(&script));
+    let entry = inner.table.entry(chain);
+    let listed = entry.script_pubkey(&address).and_then(|script| entry.address_of(&script));
     let Some(listed) = listed.filter(|listed| *listed != address) else { return address };
     match inner.store.list_addresses(wallet_id, Some(chain)).await {
         Ok(rows) if rows.iter().any(|row| row.address == listed) => listed,

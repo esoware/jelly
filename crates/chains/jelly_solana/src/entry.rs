@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -9,7 +9,7 @@ use spl_token_2022_interface::native_mint::ID as NATIVE_MINT_2022;
 use spl_token_interface::native_mint::ID as NATIVE_MINT;
 use zeroize::Zeroizing;
 
-use crate::address::CODEC;
+use crate::address;
 use crate::config::CHAIN;
 use crate::keypair;
 
@@ -55,10 +55,6 @@ impl ChainEntry for SolanaEntry {
         &SPEC
     }
 
-    fn codec(&self) -> &'static dyn AddressCodec {
-        CODEC
-    }
-
     fn default_endpoints(&self) -> &'static str {
         include_str!("../endpoints.json")
     }
@@ -76,11 +72,11 @@ impl ChainEntry for SolanaEntry {
             }
             None => value.trim(),
         };
-        CODEC.validate(target)
+        address::validate(target)
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        let mint = CODEC.validate(value)?.into_value();
+        let mint = address::validate(value)?.into_value();
         // Relay lists SOL at the system program. A native mint's accounts hold their balance as
         // lamports, which would read as rent.
         if [SYSTEM_PROGRAM, NATIVE_MINT, NATIVE_MINT_2022]
