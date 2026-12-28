@@ -40,7 +40,7 @@ import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { assetLabel } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { addressBalance } from "@/lib/portfolio.ts"
+import { addressBalance, holdsAsset } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
@@ -108,10 +108,21 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const currency = useFiatCurrency()
 
     const sourceAddresses = addresses.data ?? []
-    const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
+    const balanceRows = balances.data ?? []
+
+    function sourceIdsFor(wanted: AssetId): number[] {
+        const holder =
+            sourceAddresses.find((row) => holdsAsset(balanceRows, row.id, wanted)) ??
+            sourceAddresses.at(0)
+        return holder === undefined ? [] : [holder.id]
+    }
+
+    if (chosenFromIds === null && sourceAddresses.length > 0 && !balances.isPending) {
+        setChosenFromIds(sourceIdsFor(asset))
+    }
+    const fromIds = chosenFromIds ?? sourceIdsFor(asset)
     const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
 
-    const balanceRows = balances.data ?? []
     function balanceFor(addressId: number, wanted: AssetId): Amount | null {
         return addressBalance(balanceRows, addressId, wanted)?.amount ?? null
     }
@@ -242,6 +253,10 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 asset={asset}
                                 onAssetChange={(next) => {
                                     setChosenAsset(next)
+                                    if (!fromIds.some((id) => holdsAsset(balanceRows, id, next))) {
+                                        setChosenFromIds(sourceIdsFor(next))
+                                        setNonce("")
+                                    }
                                     setAmountInput(emptyAmount(entry))
                                     setData("")
                                     setFee(withEstimatedGas(fee))
