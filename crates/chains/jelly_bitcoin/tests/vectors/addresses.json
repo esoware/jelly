@@ -3,8 +3,9 @@
         "derived": "BIP-84 and BIP-86 test vectors, verbatim from the BIP texts. The legacy and wrapped rows have no published mainnet vector and were reproduced by an independent implementation. Derived from the all-abandon BIP-39 phrase.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46. The taproot row is the key of input 0 in BIP-341's wallet-test-vectors.json, whose output has no script tree.",
         "scripts": "The BIP-86 and BIP-84 first receive addresses, the m/49' and m/44' derived rows, the BIP-173 P2WSH example, the BIP-173 key hash under witness version two, and the valid mainnet addresses of BIP-173 and BIP-350 in lower case.",
+        "canonical": "Spellings of the BIP-173 example address and of the P2PKH address of the same key, the secp256k1 generator point.",
         "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
-        "invalid": "Every invalid address of BIP-173 and BIP-350."
+        "invalid": "Every invalid address of BIP-173 and BIP-350, and a few that somebody could paste by mistake."
     },
     "derived": [
         {
@@ -109,7 +110,35 @@
             "why": "the generator point's x coordinate as the output key"
         }
     ],
+    "canonical": [
+        {
+            "input": "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4",
+            "output": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "why": "bech32 is case insensitive on the wire and lowercase in canonical form"
+        },
+        {
+            "input": "  1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  ",
+            "output": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "why": "surrounding whitespace is trimmed"
+        }
+    ],
     "invalid": [
+        {
+            "address": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "why": "testnet, which this build never talks to"
+        },
+        {
+            "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9",
+            "why": "litecoin, whose bech32 prefix is not bitcoin's"
+        },
+        {
+            "address": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMG",
+            "why": "the base58 checksum does not match"
+        },
+        {
+            "address": "not an address",
+            "why": "not an encoding at all"
+        },
         {
             "address": "tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty",
             "why": "invalid human-readable part"

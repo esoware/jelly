@@ -71,19 +71,6 @@ pub(crate) fn quoted(text: &str) -> String {
     format!("\"{text}\"")
 }
 
-pub(crate) fn address_vectors(params: &UtxoParams) -> Value {
-    let (_, text) = [
-        (ChainId::Bitcoin, include_str!("../../vectors/bitcoin/addresses.json")),
-        (ChainId::Litecoin, include_str!("../../vectors/litecoin/addresses.json")),
-        (ChainId::BitcoinCash, include_str!("../../vectors/bitcoin_cash/addresses.json")),
-        (ChainId::Dogecoin, include_str!("../../vectors/dogecoin/addresses.json")),
-    ]
-    .into_iter()
-    .find(|&(chain, _)| chain == params.chain)
-    .expect("every table has address vectors");
-    serde_json::from_str(text).expect("the address vectors parse")
-}
-
 pub(crate) fn fee_rate_vectors(params: &UtxoParams) -> Value {
     let text = if params.chain == ChainId::Litecoin {
         include_str!("../../vectors/litecoin/fee_rates.json")
@@ -104,10 +91,6 @@ pub(crate) fn kind_of(params: &UtxoParams) -> ScriptKind {
 pub(crate) fn header_vector(name: &str) -> String {
     let file: Value = serde_json::from_str(HEADERS).expect("the header vectors parse");
     text(&file, name)
-}
-
-pub(crate) fn rows(value: &Value, pointer: &str) -> Vec<Value> {
-    value.pointer(pointer).and_then(Value::as_array).cloned().unwrap_or_else(|| panic!("{pointer}"))
 }
 
 pub(crate) fn text(value: &Value, key: &str) -> String {

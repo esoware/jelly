@@ -3,6 +3,7 @@
         "derived": "No published vector. Reproduced by an independent implementation and pinned here as a regression. Every row but the change address and the taproot ones was also cross-checked against Electrum-LTC and litecoinspace.org, and the taproot ones against bip_utils. Derived from the all-abandon BIP-39 phrase.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46.",
         "scripts": "Litecoin's own derived addresses plus four of Bitcoin's witness programs re-encoded under Litecoin's human-readable part by the BIP-173 and BIP-350 reference implementations, so their scripts are the Bitcoin bytes by construction, and Electrum-LTC's copy of the BIPs' own valid addresses in lower case.",
+        "canonical": "Spellings of the addresses of the all-abandon BIP-39 phrase at SLIP-44 coin type 2.",
         "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
         "invalid": "Bitcoin addresses, a testnet one, and Electrum-LTC's copy of the invalid addresses of BIP-173 and BIP-350 under Litecoin's human-readable part."
     },
@@ -46,6 +47,16 @@
         }
     ],
     "scripts": [
+        {
+            "address": "ltc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzywff7",
+            "script_pubkey": "51200000000000000000000000000000000000000000000000000000000000000000",
+            "why": "a well formed segwit version one address over an all-zero program: litecoin relays taproot, so it is paid"
+        },
+        {
+            "address": "ltc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgnwq3z",
+            "script_pubkey": "00200000000000000000000000000000000000000000000000000000000000000000",
+            "why": "a well formed segwit v0 pay-to-witness-script-hash address: paid like any other script, and never an input a single-key wallet signs for, so it is a recipient and never a watched row"
+        },
         {
             "address": "ltc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxq4arnzx",
             "script_pubkey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
@@ -102,7 +113,44 @@
             "why": "the generator point's x coordinate as the output key"
         }
     ],
+    "canonical": [
+        {
+            "input": "LTC1QJMXNZ78NMC8NQ77WUXH25N2ES7RZM5C2RKK4WH",
+            "output": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+            "why": "bech32 is case insensitive on the wire and lowercase in canonical form"
+        },
+        {
+            "input": "  LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez  ",
+            "output": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
+            "why": "surrounding whitespace is trimmed"
+        },
+        {
+            "input": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "output": "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ",
+            "why": "the deprecated 3... script-hash form, the same script hash as M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM under version byte 0x05; read as written and never produced"
+        }
+    ],
     "invalid": [
+        {
+            "address": "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH",
+            "why": "bitcoin pay-to-public-key-hash, whose version byte is not litecoin's"
+        },
+        {
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "why": "an ethereum address"
+        },
+        {
+            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wx",
+            "why": "the bech32 checksum does not match"
+        },
+        {
+            "address": "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ex",
+            "why": "the base58check checksum does not match"
+        },
+        {
+            "address": "not an address",
+            "why": "not an encoding at all"
+        },
         {
             "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
             "why": "bitcoin"

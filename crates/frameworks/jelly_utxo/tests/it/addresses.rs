@@ -7,14 +7,15 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, CHAINS, DOGECOIN, Harness, LITECOIN, Setup, TABLES, address_vectors,
-    kind_of, payload, rows, synced, text, watched,
+    BITCOIN, BITCOIN_CASH, CHAINS, DOGECOIN, Harness, LITECOIN, Setup, kind_of, payload, synced,
+    watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 
-const WITH_UNWATCHABLE_ROWS: [UtxoParams; 3] = [BITCOIN, BITCOIN_CASH, DOGECOIN];
+/// Encodes two public keys, as Litecoin Core's `key_io.cpp` does.
+const MWEB_ADDRESS: &str = "ltcmweb1qqfwtmurydewmf64rnrektuh20g8r6svm0cpnpcuuay4ammw2cnumcqmhftnlsk9fgy09aapyddcvvk4v2eyeszl9c9ufrwlvz7y4mgqgev6am6al";
 
 fn p2wsh(params: &UtxoParams) -> String {
     let script_pubkey = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
@@ -22,47 +23,15 @@ fn p2wsh(params: &UtxoParams) -> String {
 }
 
 #[test]
-fn an_address_is_canonicalised_before_it_is_used() {
-    for params in TABLES {
-        for row in &rows(&address_vectors(&params), "/canonical") {
-            let input = text(row, "input");
-            assert_eq!(
-                params.canonical(&input).unwrap(),
-                text(row, "output"),
-                "{}: {}",
-                params.chain,
-                text(row, "note")
-            );
-        }
-    }
-}
-
-#[test]
-fn an_address_from_another_network_or_a_broken_one_is_refused() {
-    for params in TABLES {
-        for row in &rows(&address_vectors(&params), "/invalid") {
-            let address = text(row, "address");
-            assert!(
-                params.canonical(&address).is_err(),
-                "{}: {address} was accepted but {}",
-                params.chain,
-                text(row, "note")
-            );
-        }
-    }
-}
-
-#[test]
 fn an_address_this_build_cannot_spend_from_is_still_a_valid_address() {
-    let mut cases = vec![(LITECOIN, p2wsh(&LITECOIN))];
-    for params in WITH_UNWATCHABLE_ROWS {
-        let unwatchable = rows(&address_vectors(&params), "/unwatchable");
-        assert!(!unwatchable.is_empty(), "{}", params.chain);
-        cases.extend(unwatchable.iter().map(|row| (params, text(row, "address"))));
-    }
-    for (params, address) in cases {
+    for (params, address) in [
+        (BITCOIN, "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"),
+        (LITECOIN, "ltc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgnwq3z"),
+        (BITCOIN_CASH, "bitcoincash:pz70adegkkzz202l8acteduqa8hjrzng7s9tg65l3m"),
+        (DOGECOIN, "A9faqPqnCRNQcZjkcFTviEQiLrkLPctjsJ"),
+    ] {
         let chain = params.chain;
-        let canonical = params.canonical(&address).unwrap();
+        let canonical = params.canonical(address).unwrap();
         assert_eq!(canonical, address, "{chain}");
         let script_pubkey = params.script_pubkey(&canonical).unwrap();
         assert_eq!(
@@ -77,22 +46,14 @@ fn an_address_this_build_cannot_spend_from_is_still_a_valid_address() {
 #[tokio::test]
 async fn the_form_litecoin_will_not_pay_is_refused_by_name() {
     let (harness, _wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-    let refused = rows(&address_vectors(&LITECOIN), "/refused");
-    assert_eq!(refused.len(), 1);
-    for row in &refused {
-        let address = text(row, "address");
-        let note = text(row, "note");
-        for spelling in [address.clone(), format!("  {}", address.to_uppercase())] {
-            let error = harness
-                .adapter
-                .build_tx(&harness.request(&spelling, PAYMENT_SAT, "1"))
-                .await
-                .err()
-                .ok_or_else(|| format!("{spelling} was accepted but {note}"))
-                .unwrap();
-            assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
-            assert!(error.to_string().contains("MWEB"), "{error}");
-        }
+    for spelling in [MWEB_ADDRESS.to_owned(), format!("  {}", MWEB_ADDRESS.to_uppercase())] {
+        let error = harness
+            .adapter
+            .build_tx(&harness.request(&spelling, PAYMENT_SAT, "1"))
+            .await
+            .expect_err("an MWEB address is no output script");
+        assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
+        assert!(error.to_string().contains("MWEB"), "{error}");
     }
     assert!(claimed(&harness.adapter).is_empty());
 }
@@ -111,18 +72,24 @@ async fn a_recipient_that_is_not_an_address_is_refused_before_a_coin_is_claimed(
 
 #[tokio::test]
 async fn a_form_litecoin_derives_no_key_for_is_still_paid() {
-    let payable = rows(&address_vectors(&LITECOIN), "/payable");
-    assert_eq!(payable.len(), 2);
-    for row in &payable {
+    for (address, script_pubkey) in [
+        (
+            "ltc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzywff7",
+            "51200000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            "ltc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgnwq3z",
+            "00200000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ] {
         // One wallet per row, because a build holds a claim on the coin it selected.
         let (harness, wallet) =
             synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let address = text(row, "address");
-        let expected = LITECOIN.script_pubkey(&address).unwrap();
-        assert_eq!(hex::encode(expected.as_bytes()), text(row, "scriptPubkey"), "{address}");
+        let expected = LITECOIN.script_pubkey(address).unwrap();
+        assert_eq!(hex::encode(expected.as_bytes()), script_pubkey, "{address}");
 
         let unsigned =
-            harness.adapter.build_tx(&harness.request(&address, PAYMENT_SAT, "1")).await.unwrap();
+            harness.adapter.build_tx(&harness.request(address, PAYMENT_SAT, "1")).await.unwrap();
         let payload = payload(&unsigned);
         assert_eq!(payload.to, address);
         assert_eq!(unsigned.preview.to, address, "the preview names the recipient as written");
@@ -148,18 +115,11 @@ fn the_only_script_kinds_each_chain_derives_are_the_ones_it_declares() {
 
 #[tokio::test]
 async fn a_recipient_in_litecoins_ambiguous_legacy_form_is_paid_with_a_warning() {
-    let legacy = rows(&address_vectors(&LITECOIN), "/canonical")
-        .into_iter()
-        .find_map(|row| {
-            let address = text(&row, "output");
-            address.starts_with('3').then_some(address)
-        })
-        .expect("the vectors carry a 3... address");
-
+    let legacy = "31jkZShyVAMkVz5cQpu4qp73DrAXtFP3rZ";
     for (params, is_warned) in [(LITECOIN, true), (BITCOIN, false)] {
         let (harness, _wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let unsigned =
-            harness.adapter.build_tx(&harness.request(&legacy, PAYMENT_SAT, "1")).await.unwrap();
+            harness.adapter.build_tx(&harness.request(legacy, PAYMENT_SAT, "1")).await.unwrap();
         assert_eq!(
             unsigned
                 .preview
@@ -174,7 +134,7 @@ async fn a_recipient_in_litecoins_ambiguous_legacy_form_is_paid_with_a_warning()
 
         let payload = payload(&unsigned);
         assert_eq!(payload.to, legacy);
-        let expected = params.script_pubkey(&legacy).unwrap();
+        let expected = params.script_pubkey(legacy).unwrap();
         assert!(
             payload.tx.output.iter().any(|txout| txout.script_pubkey == expected),
             "the recipient output pays the script the 3... address names"
@@ -184,6 +144,9 @@ async fn a_recipient_in_litecoins_ambiguous_legacy_form_is_paid_with_a_warning()
 
 #[tokio::test]
 async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
+    let testnet = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+    let bitcoin_checksum = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5";
+    let litecoin_checksum = "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ex";
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let chain = params.chain;
@@ -195,10 +158,9 @@ async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
             .expect_err("another chain is refused");
         assert!(matches!(error, ChainError::InvalidInput { .. }), "{chain}: {error}");
 
-        for row in &rows(&address_vectors(&params), "/invalid") {
-            let address = text(row, "address");
+        for address in ["", "not an address", testnet, bitcoin_checksum, litecoin_checksum] {
             assert!(
-                harness.watch(&[watched(&params, 9, &address)]).await.is_err(),
+                harness.watch(&[watched(&params, 9, address)]).await.is_err(),
                 "{chain}: {address}"
             );
         }
@@ -222,12 +184,11 @@ async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
 #[tokio::test]
 async fn an_address_litecoin_refuses_by_name_cannot_be_watched_either() {
     let harness = Harness::new(Setup::on(&LITECOIN));
-    let file = address_vectors(&LITECOIN);
-    let mweb = text(&rows(&file, "/refused")[0], "address");
-    let error = harness.watch(&[watched(&LITECOIN, 10, &mweb)]).await.expect_err("mweb is refused");
+    let error =
+        harness.watch(&[watched(&LITECOIN, 10, MWEB_ADDRESS)]).await.expect_err("mweb is refused");
     assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
     assert!(
-        harness.watch(&[watched(&LITECOIN, 10, &mweb.to_uppercase())]).await.is_err(),
+        harness.watch(&[watched(&LITECOIN, 10, &MWEB_ADDRESS.to_uppercase())]).await.is_err(),
         "bech32 permits an all-uppercase spelling"
     );
 }

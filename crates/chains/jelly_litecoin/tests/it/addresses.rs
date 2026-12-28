@@ -6,7 +6,7 @@ const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
 #[test]
 fn each_address_vector_gives_its_recorded_result() {
-    assert_address_vectors(ENTRY, VECTORS_JSON, 7, 12);
+    assert_address_vectors(ENTRY, VECTORS_JSON, 7, 14);
 }
 
 #[test]
