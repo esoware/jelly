@@ -1,8 +1,8 @@
 use alloy::hex;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
-    FeeSelection, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxRequest, TxWarningKind,
-    UnsignedTx,
+    FeeSelection, ReplacedTx, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxRequest,
+    TxWarningKind, UnsignedTx,
 };
 use jelly_evm::Method;
 
@@ -236,7 +236,8 @@ async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     let sent = sent().await;
     sent.harness.node.forget_calls();
     let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(cancel.replaces.as_ref(), Some(&sent.signed.txid));
+    let replaced = |is_canceled| Some(ReplacedTx { txid: sent.signed.txid.clone(), is_canceled });
+    assert_eq!(cancel.replaces, replaced(true));
     let preview = &cancel.preview;
     assert_eq!(preview.from, [SIGNER]);
     assert_eq!(preview.to, SIGNER, "a cancel pays the sender itself");
@@ -271,7 +272,7 @@ async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     assert!(!params.contains("value") && !params.contains("input"), "{params}");
 
     let bump = sent.bump(&FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(bump.replaces.as_ref(), Some(&sent.signed.txid));
+    assert_eq!(bump.replaces, replaced(false));
 }
 
 #[tokio::test]

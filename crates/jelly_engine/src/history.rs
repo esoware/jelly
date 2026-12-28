@@ -61,6 +61,8 @@ pub struct TxEntry {
     /// The txid of the pending transaction it was sent to take the place of. While neither has
     /// confirmed, a list shows only this one.
     pub replaced_txid: Option<String>,
+    /// It pays nobody in place of that one.
+    pub is_cancel: bool,
     /// The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
     /// looked, and for a link from an address that this wallet never paid.
     pub reference: Option<String>,
@@ -264,6 +266,7 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         lookalike_of: None,
         pays_for: row.pays_for,
         replaced_txid: row.replaced_txid,
+        is_cancel: row.is_cancel,
         reference: row.reference,
         note: row.note,
         call: row.call,
@@ -373,6 +376,7 @@ pub(crate) fn entry_of_group(
         lookalike_of: None,
         pays_for,
         replaced_txid,
+        is_cancel: members.iter().any(|member| member.row.is_cancel),
         reference,
         note: lead.note.clone(),
         call: members.iter().find_map(|member| member.row.call),
@@ -411,6 +415,7 @@ mod tests {
             counterparty: None,
             pays_for: None,
             replaced_txid: None,
+            is_cancel: false,
             reference: None,
             call: None,
             height: None,

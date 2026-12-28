@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, Clock as _, TokenId, TxCall, TxDetection, TxDirection, TxHeight,
-    TxId, TxOutcome, TxRecord, TxSource,
+    Amount, AssetId, ChainId, Clock as _, ReplacedTx, TokenId, TxCall, TxDetection, TxDirection,
+    TxHeight, TxId, TxOutcome, TxRecord, TxSource,
 };
 use jelly_store::{
     Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxRow, TxWrite,
@@ -1368,7 +1368,8 @@ async fn a_sighting_that_says_nothing_of_a_reference_or_a_replacement_keeps_the_
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
     let mut known = record(address.id, "payment", None);
     known.reference = Some(String::from("invoice 7"));
-    known.replaced = Some(TxId::new(ChainId::Bitcoin, "stuck"));
+    known.replaced =
+        Some(ReplacedTx { txid: TxId::new(ChainId::Bitcoin, "stuck"), is_canceled: false });
     let sighting = record(address.id, "payment", Some(1_700_000_000));
     let mut read = sighting.clone();
     read.reference = Some(String::new());
@@ -1430,7 +1431,10 @@ async fn a_pending_payment_and_its_replacements_are_listed_as_the_newest_until_o
     let at = |txid: &str, original: Option<&str>, height| {
         let mut record = record(address.id, txid, None);
         record.direction = TxDirection::Outgoing;
-        record.replaced = original.map(|txid| TxId::new(ChainId::Bitcoin, txid));
+        record.replaced = original.map(|txid| {
+            let txid = TxId::new(ChainId::Bitcoin, txid);
+            ReplacedTx { txid, is_canceled: false }
+        });
         record.height = height;
         record
     };
@@ -1475,7 +1479,7 @@ async fn a_replacement_takes_a_copy_of_the_note_and_keeps_its_own() {
     write(store, vec![record(address.id, "first", None)]).await.unwrap();
     store.set_tx_note(wallet.id, first.clone(), rent()).await.unwrap();
     let mut replacement = record(address.id, "second", None);
-    replacement.replaced = Some(first);
+    replacement.replaced = Some(ReplacedTx { txid: first, is_canceled: false });
     write(store, vec![replacement.clone()]).await.unwrap();
     let notes = async || -> Vec<String> {
         store.list_tx_notes(wallet.id).await.unwrap().into_iter().map(|row| row.note).collect()

@@ -15,7 +15,8 @@ macro_rules! columns {
         "t.address_id AS address_id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
          t.direction AS direction, t.outcome AS outcome, t.detection AS detection, \
          t.amount AS amount, t.fee AS fee, t.rent AS rent, t.counterparty AS counterparty, \
-         t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.reference AS reference, \
+         t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.is_cancel AS is_cancel, \
+         t.reference AS reference, \
          t.call AS call, \
          t.height AS height, t.has_stand_in_height AS has_stand_in_height, \
          CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp, \
@@ -252,6 +253,8 @@ pub struct TxRow {
     pub pays_for: Option<String>,
     /// The transaction this one was sent to take the place of.
     pub replaced_txid: Option<String>,
+    /// It pays nobody in place of that one.
+    pub is_cancel: bool,
     /// The comment or destination tag it carries. Empty for none, `None` when nobody looked.
     pub reference: Option<String>,
     pub call: Option<TxCall>,
@@ -414,6 +417,7 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
         counterparty: row.get("counterparty")?,
         pays_for: row.get("pays_for")?,
         replaced_txid: row.get("replaced_txid")?,
+        is_cancel: row.get("is_cancel")?,
         reference: row.get("reference")?,
         call: codec::optional_wire(row, CALL, TxCall::parse)?,
         height: codec::optional_int(row, HEIGHT)?,

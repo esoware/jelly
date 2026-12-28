@@ -11,10 +11,10 @@ use jelly_core::{
     AdapterBuilder, AdapterSet, Address, AddressSearch, Amount, AssetId, BalanceUpdate,
     BuildRequest, ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes,
     CursorScope, CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial,
-    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, Resender, ReservationSlot,
-    RetryPolicy, ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason,
-    Subaddresses, TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview,
-    TxRecord, TxRequest, UnseenTx, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, ReplacedTx, Resender,
+    ReservationSlot, RetryPolicy, ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx,
+    SkipReason, Subaddresses, TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload,
+    TxPreview, TxRecord, TxRequest, UnseenTx, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -693,7 +693,7 @@ impl TxCancel for FakeAdapter {
         Ok(UnsignedTx {
             preview: self.preview(&to, from, Amount::ZERO),
             payload: TxPayload::new("a fake plan"),
-            replaces: Some(txid.clone()),
+            replaces: Some(ReplacedTx { txid: txid.clone(), is_canceled: true }),
         })
     }
 }
@@ -718,7 +718,7 @@ impl FeeBump for FakeAdapter {
                 Amount::from_base_units(10_000),
             ),
             payload: TxPayload::new("a fake plan"),
-            replaces: Some(txid.clone()),
+            replaces: Some(ReplacedTx { txid: txid.clone(), is_canceled: false }),
         })
     }
 }

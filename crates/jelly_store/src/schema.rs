@@ -299,6 +299,7 @@ CREATE TABLE held_balances (
 ALTER TABLE txs ADD COLUMN has_stand_in_height INTEGER NOT NULL DEFAULT 0
   CHECK (has_stand_in_height IN (0,1));
 ALTER TABLE txs ADD COLUMN replaced_txid TEXT;
+ALTER TABLE txs ADD COLUMN is_cancel INTEGER NOT NULL DEFAULT 0 CHECK (is_cancel IN (0,1));
 ALTER TABLE txs ADD COLUMN reference TEXT;
 ALTER TABLE txs ADD COLUMN call TEXT;
 CREATE INDEX idx_txs_pending ON txs (wallet_id, sort_time DESC, id DESC) WHERE height IS NULL;

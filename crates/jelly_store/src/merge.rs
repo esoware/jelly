@@ -16,6 +16,7 @@ pub(crate) struct Facts {
     pub(crate) height: TxHeight,
     pub(crate) timestamp_unix_secs: Option<i64>,
     pub(crate) replaced_txid: Option<String>,
+    pub(crate) is_cancel: bool,
     pub(crate) reference: Option<String>,
     pub(crate) call: Option<TxCall>,
 }
@@ -37,7 +38,8 @@ impl Facts {
             pays_for: record.pays_for.as_ref().map(value),
             height: record.height,
             timestamp_unix_secs: record.timestamp,
-            replaced_txid: record.replaced.as_ref().map(value),
+            replaced_txid: record.replaced.as_ref().map(|replaced| value(&replaced.txid)),
+            is_cancel: record.replaced.as_ref().is_some_and(|replaced| replaced.is_canceled),
             reference: record.reference.clone(),
             call: record.call,
         }
@@ -45,11 +47,10 @@ impl Facts {
 
     pub(crate) fn merged(&self, record: &TxRecord) -> Self {
         // Only the send itself knows these, and it can be filed after a pass saw it.
+        let sent = Self::of(record);
         let stored = Self {
-            replaced_txid: self
-                .replaced_txid
-                .clone()
-                .or_else(|| record.replaced.as_ref().map(value)),
+            replaced_txid: self.replaced_txid.clone().or(sent.replaced_txid),
+            is_cancel: self.is_cancel || sent.is_cancel,
             reference: record.reference.clone().or_else(|| self.reference.clone()),
             call: record.call.or(self.call),
             ..self.clone()
@@ -100,6 +101,7 @@ impl Facts {
                 seen.timestamp_unix_secs.or(stored.timestamp_unix_secs)
             },
             replaced_txid: stored.replaced_txid,
+            is_cancel: stored.is_cancel,
             reference: stored.reference,
             call: stored.call,
         }
@@ -108,7 +110,7 @@ impl Facts {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{AssetId, ChainId, TxRecordBuilder};
+    use jelly_core::{AssetId, ChainId, ReplacedTx, TxRecordBuilder};
 
     use super::*;
 
@@ -198,11 +200,13 @@ mod tests {
     fn a_broadcast_says_what_it_replaced_and_carries_whenever_it_is_filed() {
         let original = TxId::new(ChainId::Ethereum, "stuck");
         let sent = record(ChainId::Ethereum).source(TxSource::Broadcast);
-        let mut sent = sent.replaced(Some(original)).build();
+        let replaced = ReplacedTx { txid: original, is_canceled: true };
+        let mut sent = sent.replaced(Some(replaced)).build();
         sent.reference = Some(String::from("rent"));
         for height in [TxHeight::Unknown, TxHeight::Block(1)] {
             let merged = Facts::of(&at(ChainId::Ethereum, height).build()).merged(&sent);
             assert_eq!(merged.replaced_txid.as_deref(), Some("stuck"), "{height:?}");
+            assert!(merged.is_cancel, "{height:?}");
             assert_eq!(merged.reference.as_deref(), Some("rent"), "{height:?}");
         }
     }

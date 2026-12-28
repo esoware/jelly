@@ -134,7 +134,7 @@ CREATE TABLE txs (
   timestamp    INTEGER,
   created_at   INTEGER NOT NULL,
   sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED, has_stand_in_height INTEGER NOT NULL DEFAULT 0
-  CHECK (has_stand_in_height IN (0,1)), replaced_txid TEXT, reference TEXT, call TEXT,
+  CHECK (has_stand_in_height IN (0,1)), replaced_txid TEXT, is_cancel INTEGER NOT NULL DEFAULT 0 CHECK (is_cancel IN (0,1)), reference TEXT, call TEXT,
   UNIQUE (address_id, asset, txid)
 ) STRICT;
 

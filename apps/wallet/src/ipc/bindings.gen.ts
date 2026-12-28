@@ -928,6 +928,8 @@ export type TxEntry = {
 	 *  confirmed, a list shows only this one.
 	 */
 	replacedTxid: string | null,
+	/**  It pays nobody in place of that one. */
+	isCancel: boolean,
 	/**
 	 *  The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
 	 *  looked, and for a link from an address that this wallet never paid.
