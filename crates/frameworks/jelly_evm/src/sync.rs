@@ -144,10 +144,10 @@ pub(crate) async fn run(
     let ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
     let mut cursors = load_cursors(inputs.cursors, &ids).await?;
     let stored = cursors.clone();
-    let custom_tokens = inputs.tokens.custom_keys();
+    let later_tokens = inputs.tokens.later_keys();
     for id in &ids {
         let cursor = cursors.entry(*id).or_default();
-        cursor.cover(&custom_tokens);
+        cursor.cover(&later_tokens);
         if inputs.params.has_native_transfer_logs {
             cursor.count_coin_once();
         }

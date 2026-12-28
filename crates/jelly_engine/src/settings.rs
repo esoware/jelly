@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token,
-    TokenId, wire_enum,
+    wire_enum,
 };
 use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
@@ -134,12 +134,9 @@ impl Default for StoredSettings {
 }
 
 impl StoredSettings {
-    /// A token the user added can be one this version lists itself.
     fn adopt_listed(&mut self) {
-        let listed = |token: Token| {
-            TokenId::at(token.chain(), token.contract()).map_or(token, Token::Listed)
-        };
-        self.shown_tokens = take(&mut self.shown_tokens).into_iter().map(listed).collect();
+        let shown = take(&mut self.shown_tokens);
+        self.shown_tokens = shown.into_iter().map(Token::or_listed).collect();
     }
 
     fn show_asset(&mut self, asset: AssetId) {
@@ -297,7 +294,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::CustomToken;
+    use jelly_core::{CustomToken, TokenId};
 
     use super::*;
 

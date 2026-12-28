@@ -80,8 +80,10 @@ tokens! {
         XautErc20 => "xaut_erc20", Xaut on Ethereum, 6, "0x68749665FF8D2d112Fa859AA293F07A622782F38";
         PaxgErc20 => "paxg_erc20", Paxg on Ethereum, 18, "0x45804880De22913dAFE09f4980848ECE6EcbAf78";
 
-        // Issuer deployments, not the bridged USDC.e. LINK and WETH are the canonical bridge's.
+        // Issuer deployments, not the bridged USDC.e. LINK, WBTC, and WETH are the canonical
+        // bridge's.
         LinkArbitrum => "link_arbitrum", Link on Arbitrum, 18, "0xf97f4df75117a78c1A5a0DBb814Af92458539FB4";
+        WbtcArbitrum => "wbtc_arbitrum", Wbtc on Arbitrum, 8, "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f";
         WethArbitrum => "weth_arbitrum", Weth on Arbitrum, 18, "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1";
         EnaArbitrum => "ena_arbitrum", Ena on Arbitrum, 18, LAYERZERO_ENA;
         ArbArbitrum => "arb_arbitrum", Arb on Arbitrum, 18, "0x912CE59144191C1204E64559FE8253a0e49E6548";
@@ -100,8 +102,10 @@ tokens! {
         UsdsBase => "usds_base", Usds on Base, 18, "0x820C137fa70C8691f0e44Dc420a5e53c168921Dc";
 
         // Issuer deployments, not the bridged USDC.e or the standard bridge's USDT. WETH is the OP
-        // Stack predeploy.
+        // Stack predeploy. WBTC is the standard bridge's, not BitGo's LayerZero copy at
+        // `0x0555E30da8f98308EdB960aa94C0Db47230d2B9c`, which few hold.
         LinkOptimism => "link_optimism", Link on Optimism, 18, "0x350a791Bfc2C21F9Ed5d10980Dad2e2638ffa7f6";
+        WbtcOptimism => "wbtc_optimism", Wbtc on Optimism, 8, "0x68f180fcCe6836688e9084f035309E29Bf0A2095";
         WethOptimism => "weth_optimism", Weth on Optimism, 18, OP_STACK_WETH;
         EnaOptimism => "ena_optimism", Ena on Optimism, 18, LAYERZERO_ENA;
         OpOptimism => "op_optimism", Op on Optimism, 18, "0x4200000000000000000000000000000000000042";
@@ -119,9 +123,10 @@ tokens! {
         UsdcBep20 => "usdc_bep20", Usdc on Bsc, 18, "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d";
         XautBep20 => "xaut_bep20", Xaut on Bsc, 6, "0x21cAef8A43163Eea865baeE23b9C2E327696A3bf";
 
-        // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK and WETH are
-        // the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
+        // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK, WBTC, and
+        // WETH are the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
         LinkPolygon => "link_polygon", Link on Polygon, 18, "0x53E0bca35eC356BD5ddDFebbD1Fc0fD03FaBad39";
+        WbtcPolygon => "wbtc_polygon", Wbtc on Polygon, 8, "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6";
         WethPolygon => "weth_polygon", Weth on Polygon, 18, "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619";
         UsdtPolygon => "usdt_polygon", Usdt on Polygon, 6, "0xc2132D05D31c914a87C6611C10748AEb04B58e8F";
         UsdcPolygon => "usdc_polygon", Usdc on Polygon, 6, "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359";
@@ -317,6 +322,12 @@ impl Token {
             Self::Listed(token) => token.contract(),
             Self::Custom(token) => token.contract(),
         }
+    }
+
+    /// A token the user added can be one this version lists itself.
+    #[must_use]
+    pub fn or_listed(self) -> Self {
+        TokenId::at(self.chain(), self.contract()).map_or(self, Self::Listed)
     }
 }
 
