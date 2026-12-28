@@ -3,14 +3,16 @@ use std::time::Duration;
 use alloy::primitives::U256;
 use alloy::sol_types::SolValue as _;
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts, TokenReader as _,
-    TxDetection, TxDirection, WalletEvent, test_util::records,
+    AssetId, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
+    CustomToken, ScanStream, TokenFacts, TokenReader as _, TxDetection, TxDirection, WalletEvent,
+    test_util::records,
 };
 use jelly_evm::{Method, test_util::FakeHistory};
 
 use crate::common::{
-    Answer, ENTRIES, ETH, ETHEREUM, GWEI, Harness, NETWORKS, OWNER, PEER, POLYGON, Setup, TIP_HEX,
-    USDT, aggregate_rows, detail, fixture, pinned, quantity, sheet, word,
+    ARBITRUM, Answer, BASE, ENTRIES, ETH, ETHEREUM, GWEI, Harness, NETWORKS, OPTIMISM, OWNER, PEER,
+    POLYGON, Setup, TIP_HEX, USDT, aggregate_rows, detail, fixture, pinned, quantity, sheet,
+    sheets_on, word,
 };
 
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
@@ -140,6 +142,32 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
         if update.asset == asset && update.balance.base_units() == 7_000)));
 
     assert_each_adapter_read_everything_once(&harness).await;
+}
+
+/// Version 0.5.0 listed no WBTC on Arbitrum and OP Mainnet, and its cursors don't say so.
+#[tokio::test]
+async fn a_cursor_of_0_5_0_reads_the_logs_again_once_where_a_token_was_listed_since() {
+    for (network, is_read_again) in [(ARBITRUM, true), (OPTIMISM, true), (BASE, false)] {
+        let read = Harness::new(Setup::on(network).one_window());
+        read.watch_owner().await.unwrap();
+        read.node.quiet(&sheets_on(network, 1, 5 * ETH));
+        read.sync().await.unwrap();
+        let mut cursor = read.stored_cursor().await;
+        cursor.as_object_mut().expect("a cursor").remove("customTokens");
+
+        let harness = Harness::new(Setup::on(network).one_window());
+        let stored = CursorBytes::new(cursor.to_string().into_bytes());
+        let scope = CursorScope::Address(7);
+        harness.cursors.advance(scope, ScanStream::EvmLogScan, stored).await.unwrap();
+        harness.watch_owner().await.unwrap();
+        harness.node.quiet(&sheets_on(network, 1, 5 * ETH));
+        for is_first in [true, false] {
+            harness.node.forget_calls();
+            harness.sync().await.unwrap();
+            let is_asked = !harness.node.calls_to(Method::GetLogs).is_empty();
+            assert_eq!(is_asked, is_first && is_read_again, "{}: {is_first}", network.chain);
+        }
+    }
 }
 
 #[tokio::test]

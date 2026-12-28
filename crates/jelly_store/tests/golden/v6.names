@@ -34,6 +34,7 @@ token pyusd_erc20
 token xaut_erc20
 token paxg_erc20
 token link_arbitrum
+token wbtc_arbitrum
 token weth_arbitrum
 token ena_arbitrum
 token arb_arbitrum
@@ -49,6 +50,7 @@ token ena_base
 token usdc_base
 token usds_base
 token link_optimism
+token wbtc_optimism
 token weth_optimism
 token ena_optimism
 token op_optimism
@@ -62,6 +64,7 @@ token usdt_bep20
 token usdc_bep20
 token xaut_bep20
 token link_polygon
+token wbtc_polygon
 token weth_polygon
 token usdt_polygon
 token usdc_polygon

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::mem::take;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -483,6 +485,107 @@ impl CursorStore for MemoryCursorStore {
         }
         Ok(())
     }
+}
+
+/// The rows of a store as a release wrote them, in `tests/stored/<release>/<name>.txt` of the
+/// crate that wrote them.
+///
+/// Each line is an address or `wallet`, a stream or slot, and a payload, which is in hex unless it
+/// is JSON.
+pub struct StoredCase {
+    pub release: String,
+    pub name: String,
+    rows: String,
+}
+
+impl fmt::Debug for StoredCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.release, self.name)
+    }
+}
+
+impl StoredCase {
+    pub async fn restore(&self, cursors: &dyn CursorStore) {
+        for line in self.rows.lines() {
+            let mut fields = line.splitn(3, ' ');
+            let mut field = || fields.next().expect("a row has three fields");
+            let scope = match field() {
+                "wallet" => CursorScope::Wallet,
+                address_id => CursorScope::Address(address_id.parse().expect("an address id")),
+            };
+            let (name, payload) = (field(), field());
+            let bytes = if payload.starts_with('{') {
+                payload.as_bytes().to_vec()
+            } else {
+                hex::decode(payload).expect("a payload is json or hex")
+            };
+            let payload = CursorBytes::new(bytes);
+            let written = if let Some(stream) = ScanStream::parse(name) {
+                cursors.advance(scope, stream, payload).await
+            } else {
+                let slot = ReservationSlot::parse(name).expect("a stream or a slot");
+                cursors.reserve(scope, slot, payload).await
+            };
+            written.expect("the store takes it");
+        }
+    }
+}
+
+fn stored_rows(cursors: &MemoryCursorStore) -> String {
+    let scans = cursors.scans.lock();
+    let reservations = cursors.reservations.lock();
+    let scans = scans.iter().map(|((scope, stream), bytes)| (scope, stream.as_str(), bytes));
+    let sends = reservations.iter().map(|((scope, slot), bytes)| (scope, slot.as_str(), bytes));
+    let mut lines: Vec<String> = scans
+        .chain(sends)
+        .map(|(scope, name, payload)| {
+            let owner =
+                scope.address_id().map_or_else(|| String::from("wallet"), |id| id.to_string());
+            let payload = payload.with_bytes(|bytes| match str::from_utf8(bytes) {
+                Ok(text) if text.starts_with('{') => text.to_owned(),
+                _ => hex::encode(bytes),
+            });
+            format!("{owner} {name} {payload}\n")
+        })
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
+/// Leaves a release that is recorded alone, because this version writes other bytes.
+pub fn record_stored(directory: &str, release: &str, cases: &[(&str, &MemoryCursorStore)]) {
+    let directory = Path::new(directory).join(release);
+    if directory.exists() {
+        return;
+    }
+    fs::create_dir_all(&directory).expect("the directory is made");
+    for (name, cursors) in cases {
+        fs::write(directory.join(format!("{name}.txt")), stored_rows(cursors))
+            .expect("the rows are written");
+    }
+}
+
+/// What each release up to and including `latest` stored.
+pub fn stored_cases(directory: &str, latest: &str) -> Vec<StoredCase> {
+    let is_recorded = Path::new(directory).join(latest).exists();
+    assert!(is_recorded, "record what {latest} stores with `just stored`");
+    let sorted = |directory: &Path| {
+        let entries = fs::read_dir(directory).expect("the directory is there");
+        let mut paths: Vec<PathBuf> =
+            entries.map(|entry| entry.expect("its entries read").path()).collect();
+        paths.sort();
+        paths
+    };
+    let stem = |path: &Path| path.file_stem().expect("a name").to_string_lossy().into_owned();
+    sorted(Path::new(directory))
+        .iter()
+        .flat_map(|release| sorted(release).into_iter().map(move |file| (release.clone(), file)))
+        .map(|(release, file)| StoredCase {
+            release: release.file_name().expect("a name").to_string_lossy().into_owned(),
+            name: stem(&file),
+            rows: fs::read_to_string(&file).expect("the rows read"),
+        })
+        .collect()
 }
 
 /// Those of `addresses` that `adapter` finds in use, as it hands them out, and how it ends.

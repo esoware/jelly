@@ -10,6 +10,7 @@ mod rings;
 mod send;
 mod sign;
 mod state;
+mod stored;
 mod sync;
 mod vectors;
 mod wiring;

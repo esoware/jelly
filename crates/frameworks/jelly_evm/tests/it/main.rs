@@ -12,6 +12,7 @@ mod search;
 mod send;
 mod sign;
 mod spec;
+mod stored;
 mod sync;
 mod tokens;
 mod watch;

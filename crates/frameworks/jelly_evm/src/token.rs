@@ -4,6 +4,11 @@ use jelly_core::{AssetId, ChainId, CustomToken, Token, TokenId};
 use crate::error::EvmError;
 use crate::params::EvmParams;
 
+/// Listed after 0.5.0, whose cursors name only tokens the user added. A token that is listed from
+/// now on belongs here too, or its older transfers are never read.
+const LISTED_LATER: [TokenId; 3] =
+    [TokenId::WbtcArbitrum, TokenId::WbtcOptimism, TokenId::WbtcPolygon];
+
 /// Decimals come from the registry or from when the user added the token, never from a later
 /// read, because a contract controls what it reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +86,15 @@ impl TokenTable {
         self.weth9
     }
 
-    pub(crate) fn custom_keys(&self) -> Vec<String> {
+    /// Asset keys of the tokens that a cursor of 0.5.0 doesn't cover unless it says so.
+    pub(crate) fn later_keys(&self) -> Vec<String> {
+        let is_later = |token| match token {
+            Token::Custom(_) => true,
+            Token::Listed(token) => LISTED_LATER.contains(&token),
+        };
         self.tokens
             .iter()
-            .filter(|known| matches!(known.token, Token::Custom(_)))
+            .filter(|known| is_later(known.token))
             .map(|known| known.asset().key())
             .collect()
     }
@@ -170,7 +180,7 @@ mod tests {
         let token = table.at(contract.parse().unwrap()).expect("the token is in the table");
         assert_eq!(token.asset(), AssetId::Token(added.into()));
         assert_eq!(table.all().last(), Some(&token), "after every listed token");
-        assert_eq!(table.custom_keys(), [AssetId::Token(added.into()).key()]);
+        assert_eq!(table.later_keys(), [AssetId::Token(added.into()).key()]);
 
         let rescaled = CustomToken::new(ChainId::Ethereum, contract, 6).unwrap();
         assert!(
@@ -180,6 +190,24 @@ mod tests {
             ),
             "a request at another scale would send a different amount"
         );
+    }
+
+    #[test]
+    fn a_token_listed_since_0_5_0_is_named_in_the_cursors_that_cover_it() {
+        let listed_by_0_5_0 = NETWORKS.map(|params| {
+            let table = TokenTable::new(&params, &[]);
+            (params.chain, table.all().len() - table.later_keys().len())
+        });
+        let expected = [
+            (ChainId::Ethereum, 18),
+            (ChainId::Arbitrum, 10),
+            (ChainId::Base, 5),
+            (ChainId::Optimism, 7),
+            (ChainId::Bsc, 6),
+            (ChainId::Polygon, 6),
+            (ChainId::Avalanche, 6),
+        ];
+        assert_eq!(listed_by_0_5_0, expected);
     }
 
     #[test]
@@ -204,6 +232,7 @@ mod tests {
             (TokenId::XautErc20, "0x68749665FF8D2d112Fa859AA293F07A622782F38", 6),
             (TokenId::PaxgErc20, "0x45804880De22913dAFE09f4980848ECE6EcbAf78", 18),
             (TokenId::LinkArbitrum, "0xf97f4df75117a78c1A5a0DBb814Af92458539FB4", 18),
+            (TokenId::WbtcArbitrum, "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f", 8),
             (TokenId::WethArbitrum, "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", 18),
             (TokenId::EnaArbitrum, "0x58538e6A46E07434d7E7375Bc268D3cb839C0133", 18),
             (TokenId::ArbArbitrum, "0x912CE59144191C1204E64559FE8253a0e49E6548", 18),
@@ -219,6 +248,7 @@ mod tests {
             (TokenId::UsdcBase, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", 6),
             (TokenId::UsdsBase, "0x820C137fa70C8691f0e44Dc420a5e53c168921Dc", 18),
             (TokenId::LinkOptimism, "0x350a791Bfc2C21F9Ed5d10980Dad2e2638ffa7f6", 18),
+            (TokenId::WbtcOptimism, "0x68f180fcCe6836688e9084f035309E29Bf0A2095", 8),
             (TokenId::WethOptimism, "0x4200000000000000000000000000000000000006", 18),
             (TokenId::EnaOptimism, "0x58538e6A46E07434d7E7375Bc268D3cb839C0133", 18),
             (TokenId::OpOptimism, "0x4200000000000000000000000000000000000042", 18),
@@ -232,6 +262,7 @@ mod tests {
             (TokenId::UsdcBep20, "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", 18),
             (TokenId::XautBep20, "0x21cAef8A43163Eea865baeE23b9C2E327696A3bf", 6),
             (TokenId::LinkPolygon, "0x53E0bca35eC356BD5ddDFebbD1Fc0fD03FaBad39", 18),
+            (TokenId::WbtcPolygon, "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6", 8),
             (TokenId::WethPolygon, "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", 18),
             (TokenId::UsdtPolygon, "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6),
             (TokenId::UsdcPolygon, "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", 6),

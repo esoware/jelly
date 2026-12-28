@@ -17,12 +17,11 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Ending, Gate, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt,
+    BUSY, Ending, Gate, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt,
     request, row, three_passes, watched, watched_as,
 };
 
 const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
-const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
