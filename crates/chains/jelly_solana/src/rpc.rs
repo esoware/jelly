@@ -32,15 +32,28 @@ wire_enum! {
     }
 }
 
+/// A node behind `min_context_slot` refuses the read. One that doesn't know the field ignores it.
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CommitmentQuery {
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
+}
+
+impl CommitmentQuery {
+    pub(crate) const fn at(commitment: Commitment) -> Self {
+        Self { commitment, min_context_slot: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -49,7 +62,6 @@ pub(crate) struct PageQuery<'a> {
     pub(crate) commitment: Commitment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<&'a str>,
-    /// A node whose history isn't complete up to this slot refuses.
     #[serde(rename = "minContextSlot", skip_serializing_if = "Option::is_none")]
     pub(crate) min_context_slot: Option<u64>,
 }
@@ -59,6 +71,8 @@ pub(crate) struct PageQuery<'a> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatusQuery {
     pub(crate) search_transaction_history: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 /// Without `maxSupportedTransactionVersion` a node refuses every versioned transaction. A
@@ -69,6 +83,8 @@ pub(crate) struct TxQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
     pub(crate) max_supported_transaction_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

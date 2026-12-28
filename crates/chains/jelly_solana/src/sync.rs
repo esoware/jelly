@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use crate::broadcast::Attempt;
 use crate::client::{Holdings, SolanaClient, Source, Tip};
 use crate::config::{CHAIN, NATIVE, SolanaConfig};
-use crate::cursor::{PageRequest, Walk};
+use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
 use crate::rpc::{SignatureRow, TransactionRow};
@@ -24,6 +24,9 @@ const TARGET: &str = "jelly::solana::sync";
 
 /// About ten minutes of slots. A node missing an older transaction has pruned it.
 const UNROOTED_SLOTS: u64 = 1_500;
+
+/// Two nodes behind one name don't share a tip.
+const STATE_LAG_SLOTS: u64 = 32;
 
 /// The official endpoint, the only free one with the whole ledger, refuses about the tenth call of
 /// a method within ten seconds. A pass starts every eight.
@@ -45,11 +48,12 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
-    let tip = inputs.client.tip().await?;
+    let tip = inputs.client.tip(inputs.states.least_slot(inputs.clock)).await?;
+    inputs.states.accept_slot(tip.slot, inputs.clock);
     inputs.states.set_block_height(tip.block_height);
     inputs.states.cap_expiries(tip.block_height);
 
-    let holdings = emit_balances(inputs, watched, events).await?;
+    let holdings = emit_balances(inputs, watched, tip, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
 
     if !deadline.is_expired(inputs.clock) {
@@ -73,12 +77,14 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
 async fn emit_balances(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
+    tip: Tip,
     events: &dyn EventSink,
 ) -> Result<Vec<Holdings>, SolanaError> {
+    let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
     let mut holdings_by_owner = Vec::with_capacity(watched.len());
     for entries in watched.chunks(inputs.client.owners_per_batch(inputs.tokens)) {
         let owners: Vec<Pubkey> = entries.iter().map(|entry| entry.owner).collect();
-        let read = inputs.client.holdings(&owners, inputs.tokens).await?;
+        let read = inputs.client.holdings(&owners, inputs.tokens, least_slot).await?;
         for (entry, holdings) in entries.iter().zip(&read) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
@@ -116,7 +122,8 @@ async fn follow_up(
 
     let mut touched: Vec<i64> = Vec::new();
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
-    let readings = inputs.client.statuses(&signatures).await?;
+    let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
+    let readings = inputs.client.statuses(&signatures, least_slot).await?;
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
         let verdict = pending::verdict(&reading, tip, entry.expiry_height);
@@ -294,7 +301,7 @@ async fn walk(
             Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
-    let listed = list(inputs, &targets, &mut walks, deadline).await;
+    let listed = list(inputs, &targets, &mut walks, tip, deadline).await;
 
     let found = interleave(&walks);
     let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
@@ -366,8 +373,10 @@ async fn list(
     inputs: &PassInputs<'_>,
     targets: &[Target<'_>],
     walks: &mut [Walk],
+    tip: Tip,
     deadline: Deadline,
 ) -> Result<(), SolanaError> {
+    let least_slot = tip.slot.saturating_sub(TIP_LAG_SLOTS);
     let deadline = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
     let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
     loop {
@@ -383,7 +392,7 @@ async fn list(
             // Before it asks, so a batch that fails on every pass can't hold up the ones after it.
             let (next, _) = requests.get((index + 1) * batch_size).unwrap_or(&requests[0]);
             inputs.states.set_first_listed(Some(next));
-            let pages = inputs.client.signature_pages(batch, Source::Any).await?;
+            let pages = inputs.client.signature_pages(batch, least_slot, Source::Any).await?;
             for (walk, page) in walks.iter_mut().zip(pages) {
                 walk.accept(page);
             }
@@ -403,7 +412,7 @@ async fn list(
                 let share = u32::try_from(share).expect("a share is at most the read budget");
                 page.limit = page.limit.min(share);
             }
-            match inputs.client.signature_pages(&requests, Source::Archive).await {
+            match inputs.client.signature_pages(&requests, least_slot, Source::Archive).await {
                 Ok(pages) => {
                     for (walk, page) in asking.into_iter().zip(pages) {
                         walk.accept(page);
@@ -542,10 +551,9 @@ async fn read_transaction(
     tip: Tip,
     archive_reads: &mut usize,
 ) -> Result<Served, SolanaError> {
-    let signature = row.signature.as_str();
     let is_recent = tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS;
     if !is_archive_row {
-        if let Some(found) = inputs.client.transaction(signature, Source::Any).await? {
+        if let Some(found) = inputs.client.transaction(row, Source::Any).await? {
             return Ok(Served::Transaction(Box::new(found)));
         }
         if is_recent {
@@ -556,7 +564,7 @@ async fn read_transaction(
         return Ok(Served::Unanswered);
     }
     *archive_reads += 1;
-    Ok(match inputs.client.transaction(signature, Source::Archive).await {
+    Ok(match inputs.client.transaction(row, Source::Archive).await {
         Ok(Some(found)) => Served::Transaction(Box::new(found)),
         Ok(None) if is_recent => Served::NotYet,
         Ok(None) => Served::Nowhere,

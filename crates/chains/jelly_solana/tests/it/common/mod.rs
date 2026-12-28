@@ -158,8 +158,8 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn seed(&mut self, count: usize, prefix: &str) {
-        let top = self.rows.first().map_or(0, |(_, slot)| *slot);
+    fn seed(&mut self, count: usize, prefix: &str, above_slot: u64) {
+        let top = self.rows.first().map_or(0, |(_, slot)| *slot).max(above_slot);
         let mut fresh: Vec<(String, u64)> = (0..count)
             .map(|index| (format!("{prefix}{index:05}"), top + (count - index) as u64))
             .collect();
@@ -292,12 +292,13 @@ impl FakeNode {
     }
 
     pub(crate) fn seed_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig");
+        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig", 0);
         self
     }
 
+    /// Even an address with no other history gets these in later slots than any it had elsewhere.
     pub(crate) fn prepend_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "new");
+        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "new", 1_000);
         self
     }
 

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use jelly_core::{AssetId, ChainId, Token, TokenId};
 use solana_pubkey::Pubkey;
 
+use crate::cursor::Marker;
 use crate::pending::Tracked;
 use crate::rpc::RawAccount;
 use crate::test_util::{TokenState, token_account_data};
@@ -41,6 +42,11 @@ pub(crate) fn listed(id: TokenId) -> SolanaToken {
     let asset = AssetId::Token(Token::Listed(id));
     let tokens = listed_tokens();
     tokens.iter().copied().find(|token| token.asset() == asset).expect("a carried token")
+}
+
+/// As 0.5.0 stored one.
+pub(crate) fn marker(signature: &str) -> Marker {
+    Marker { signature: signature.to_owned(), slot: None }
 }
 
 pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {

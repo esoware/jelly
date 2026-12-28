@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::AssetId;
-use jelly_net::WsSubscription;
+use jelly_core::{AssetId, FailureKind};
+use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -35,8 +35,11 @@ const READ_COMMITMENT: Commitment = Commitment::Confirmed;
 /// History is stored for good, so it waits for rooted blocks.
 const HISTORY_COMMITMENT: Commitment = Commitment::Finalized;
 
-const ACCOUNT_QUERY: AccountQuery =
-    AccountQuery { encoding: Encoding::Base64, commitment: READ_COMMITMENT };
+const ACCOUNT_QUERY: AccountQuery = AccountQuery {
+    encoding: Encoding::Base64,
+    commitment: READ_COMMITMENT,
+    min_context_slot: None,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
@@ -125,16 +128,16 @@ impl SolanaClient {
         (self.batch_size / (tokens.len() + 1)).max(1)
     }
 
-    pub(crate) async fn tip(&self) -> Result<Tip, SolanaError> {
-        self.tip_at(READ_COMMITMENT).await
+    pub(crate) async fn tip(&self, least_slot: u64) -> Result<Tip, SolanaError> {
+        self.tip_at(READ_COMMITMENT, least_slot).await
     }
 
     pub(crate) async fn finalized_tip(&self) -> Result<Tip, SolanaError> {
-        self.tip_at(HISTORY_COMMITMENT).await
+        self.tip_at(HISTORY_COMMITMENT, 0).await
     }
 
-    async fn tip_at(&self, commitment: Commitment) -> Result<Tip, SolanaError> {
-        let call = RpcCall::new(Method::GetEpochInfo, &(CommitmentQuery { commitment },));
+    async fn tip_at(&self, commitment: Commitment, least_slot: u64) -> Result<Tip, SolanaError> {
+        let call = RpcCall::epoch_info(commitment, least_slot);
         let info: EpochInfo = self.node.call(&call).await?.decode(Method::GetEpochInfo)?;
         Ok(Tip { slot: info.absolute_slot, block_height: info.block_height })
     }
@@ -145,8 +148,11 @@ impl SolanaClient {
         &self,
         owners: &[Pubkey],
         tokens: &[SolanaToken],
+        least_slot: u64,
     ) -> Result<Vec<Holdings>, SolanaError> {
-        let query = CommitmentQuery { commitment: READ_COMMITMENT };
+        let min_context_slot = Some(least_slot);
+        let query = CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot };
+        let account_query = AccountQuery { min_context_slot, ..ACCOUNT_QUERY };
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -161,7 +167,10 @@ impl SolanaClient {
                 .iter()
                 .map(|(owner, token)| match token {
                     None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
-                    Some(token) => account_call(&token.account_of(owner)),
+                    Some(token) => {
+                        let account = token.account_of(owner).to_string();
+                        RpcCall::new(Method::GetAccountInfo, &(account, account_query))
+                    }
                 })
                 .collect();
             let answered = self.node.batch(&calls).await?;
@@ -202,7 +211,7 @@ impl SolanaClient {
         block_height: u64,
         sends: &[Tracked],
     ) -> Result<BuildReads, SolanaError> {
-        let query = CommitmentQuery { commitment: READ_COMMITMENT };
+        let query = CommitmentQuery::at(READ_COMMITMENT);
         let mut calls = vec![
             RpcCall::blockhash(READ_COMMITMENT, block_height),
             RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query)),
@@ -218,7 +227,7 @@ impl SolanaClient {
         let statuses_index = calls.len();
         if !sends.is_empty() {
             let signatures: Vec<&str> = sends.iter().map(|send| send.signature.as_str()).collect();
-            calls.push(statuses_call(&signatures));
+            calls.push(statuses_call(&signatures, None));
         }
         calls.push(RpcCall::block_height(READ_COMMITMENT));
         let answered = self.node.batch(&calls).await?;
@@ -354,11 +363,12 @@ impl SolanaClient {
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],
+        least_slot: u64,
         source: Source,
     ) -> Result<Vec<SignaturePage>, SolanaError> {
         let mut calls = Vec::with_capacity(requests.len() + 1);
         for (address, page) in requests {
-            calls.push(signatures_call(address, page.limit, page.before.as_deref(), None));
+            calls.push(signatures_call(address, page.limit, page.before.as_deref(), least_slot));
         }
         let (answered, first_slot) = match source {
             Source::Any => {
@@ -408,7 +418,7 @@ impl SolanaClient {
         let limit = SolanaConfig::MAX_SIGNATURE_PAGE;
         let calls = [
             first_block_call(),
-            signatures_call(&entry.payer, limit, None, Some(through_slot)),
+            signatures_call(&entry.payer, limit, None, through_slot),
             first_block_call(),
         ];
         let answered = match source {
@@ -428,10 +438,11 @@ impl SolanaClient {
     pub(crate) async fn statuses(
         &self,
         signatures: &[&str],
+        least_slot: u64,
     ) -> Result<Vec<StatusReading>, SolanaError> {
         let mut found = Vec::with_capacity(signatures.len());
         for group in signatures.chunks(MAX_STATUS_SIGNATURES) {
-            let answered = self.node.call(&statuses_call(group)).await?;
+            let answered = self.node.call(&statuses_call(group, Some(least_slot))).await?;
             let read = statuses_at(&answered, 0, group.len())?;
             let slot = read.context.slot;
             found.extend(read.value.into_iter().map(|status| StatusReading { status, slot }));
@@ -458,26 +469,37 @@ impl SolanaClient {
         self.node.broadcast(&call).await
     }
 
+    /// `None` from a node that hasn't rooted it, or has none.
+    ///
     /// Not batched, because public endpoints refuse a batch with more than one `getTransaction`.
     ///
     /// A v1 answer adds only an unread `transactionConfig` and names every account inline. Its
     /// `meta.fee` already includes the priority fee.
     pub(crate) async fn transaction(
         &self,
-        signature: &str,
+        row: &SignatureRow,
         source: Source,
     ) -> Result<Option<TransactionRow>, SolanaError> {
         let query = TxQuery {
             encoding: Encoding::JsonParsed,
             commitment: HISTORY_COMMITMENT,
             max_supported_transaction_version: 1,
+            min_context_slot: (source == Source::Any).then_some(row.slot),
         };
-        let call = RpcCall::new(Method::GetTransaction, &(signature, query));
+        let call = RpcCall::new(Method::GetTransaction, &(&row.signature, query));
         let answered = match source {
-            Source::Any => self.node.call(&call).await?,
-            Source::Archive => self.node.archive(&[call]).await?,
+            Source::Any => self.node.call(&call).await,
+            Source::Archive => self.node.archive(&[call]).await,
         };
-        answered.decode(Method::GetTransaction)
+        match answered {
+            Err(SolanaError::Net(NetError::AllFailed { ref attempts, .. }))
+                if source == Source::Any
+                    && attempts.iter().any(|attempt| attempt.kind == FailureKind::MissingData) =>
+            {
+                Ok(None)
+            }
+            answered => answered?.decode(Method::GetTransaction),
+        }
     }
 }
 
@@ -489,18 +511,14 @@ fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
 }
 
-fn signatures_call(
-    address: &str,
-    limit: u32,
-    before: Option<&str>,
-    min_context_slot: Option<u64>,
-) -> RpcCall {
+fn signatures_call(address: &str, limit: u32, before: Option<&str>, least_slot: u64) -> RpcCall {
+    let min_context_slot = Some(least_slot);
     let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before, min_context_slot };
     RpcCall::new(Method::GetSignaturesForAddress, &(address, query))
 }
 
-fn statuses_call(signatures: &[&str]) -> RpcCall {
-    let query = StatusQuery { search_transaction_history: true };
+fn statuses_call(signatures: &[&str], min_context_slot: Option<u64>) -> RpcCall {
+    let query = StatusQuery { search_transaction_history: true, min_context_slot };
     RpcCall::new(Method::GetSignatureStatuses, &(signatures, query))
 }
 

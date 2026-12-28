@@ -8,7 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind};
 use jelly_net::{
-    Endpoint, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool, Standing,
+    BestAnswer, Endpoint, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool,
+    Standing,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -16,7 +17,10 @@ use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
-use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
+use crate::error::{
+    self, ANCHOR_NOT_FOUND, INVALID_REQUEST, MIN_CONTEXT_SLOT_NOT_REACHED, NODE_UNHEALTHY,
+    PARSE_ERROR, SolanaError,
+};
 use crate::method::Method;
 use crate::pending::BLOCKHASH_BLOCKS;
 use crate::rpc::{
@@ -39,22 +43,29 @@ pub struct RpcCall {
     method: Method,
     params: Box<RawValue>,
     least_expiry_height: u64,
+    least_slot: u64,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params, least_expiry_height: 0 }
+        Self { method, params, least_expiry_height: 0, least_slot: 0 }
     }
 
     pub(crate) fn block_height(commitment: Commitment) -> Self {
-        Self::new(Method::GetBlockHeight, &(CommitmentQuery { commitment },))
+        Self::new(Method::GetBlockHeight, &(CommitmentQuery::at(commitment),))
+    }
+
+    /// An endpoint below `least_slot` answers only when no other is past it.
+    pub(crate) fn epoch_info(commitment: Commitment, least_slot: u64) -> Self {
+        let query = (CommitmentQuery::at(commitment),);
+        Self { least_slot, ..Self::new(Method::GetEpochInfo, &query) }
     }
 
     /// A node behind the network hands out a blockhash that is already dead at `block_height`.
     pub(crate) fn blockhash(commitment: Commitment, block_height: u64) -> Self {
-        let query = (CommitmentQuery { commitment },);
+        let query = (CommitmentQuery::at(commitment),);
         Self { least_expiry_height: block_height, ..Self::new(Method::GetLatestBlockhash, &query) }
     }
 
@@ -191,7 +202,10 @@ impl PooledNode {
         let height_request = (method == Method::GetLatestBlockhash)
             .then(|| self.document(&RpcCall::block_height(Commitment::Confirmed)))
             .transpose()?;
-        self.pool
+        let behind = BestAnswer::default();
+        let set_aside = &behind;
+        let answered = self
+            .pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let (request, height_request) = (request.clone(), height_request.clone());
                 async move {
@@ -201,11 +215,18 @@ impl PooledNode {
                         let block_height = endpoint.rpc(&height_request, REQUEST_TIMEOUT).await?;
                         check_expiry(endpoint.label(), &result, block_height)?;
                     }
-                    Ok(Answered::new(endpoint.label().clone(), vec![result]))
+                    let slot = (method == Method::GetEpochInfo)
+                        .then(|| slot_of(endpoint.label(), &result))
+                        .transpose()?;
+                    let answered = Answered::new(endpoint.label().clone(), vec![result]);
+                    match slot.filter(|slot| *slot < call.least_slot) {
+                        Some(slot) => Err(set_aside.set_aside(endpoint.label(), slot, answered)),
+                        None => Ok(answered),
+                    }
                 }
             })
-            .await
-            .map_err(|error| SolanaError::from_net(method, error))
+            .await;
+        behind.settle(answered).map_err(|error| SolanaError::from_net(method, error))
     }
 
     async fn sequentially(
@@ -328,7 +349,13 @@ impl SolanaNode for PooledNode {
                             .send("", HttpRequest::post_json(request.as_str(), REQUEST_TIMEOUT))
                             .await?
                             .into_body()?;
-                        Ok(BroadcastReply::read(label, &body)?)
+                        match BroadcastReply::read(label, &body) {
+                            // Agave checks its health before it forwards anything.
+                            Err(SolanaError::Rpc { code: NODE_UNHEALTHY, .. }) => {
+                                Err(NetError::passed_over(label, "it is behind the network"))
+                            }
+                            reply => Ok(reply?),
+                        }
                     }
                 },
             )
@@ -349,6 +376,9 @@ fn usable(
         | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
             return Ok(RawValue::NULL.to_owned());
         }
+        (_, Err(NetError::Rpc { code: MIN_CONTEXT_SLOT_NOT_REACHED, .. })) => {
+            return Err(NetError::passed_over(endpoint, "it is behind the slot the read is for"));
+        }
         (_, answer) => answer?,
     };
     check_shape(method, &result)
@@ -360,6 +390,12 @@ fn usable(
         return Err(NetError::passed_over(endpoint, "its newest blockhash has already expired"));
     }
     Ok(result)
+}
+
+fn slot_of(endpoint: &EndpointLabel, result: &RawValue) -> Result<u64, SolanaError> {
+    let info: EpochInfo = serde_json::from_str(result.get())
+        .map_err(|source| SolanaError::unreadable(endpoint, Method::GetEpochInfo, &source))?;
+    Ok(info.absolute_slot)
 }
 
 /// One set too high keeps a dead send's coins aside for good, and one too low calls a send dead that
@@ -483,9 +519,11 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EndpointAttempt,
-        ScanStream, SystemClock, Transport,
-        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
+        Amount, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
+        EndpointAttempt, RejectionKind, ScanStream, SystemClock, Transport,
+        test_util::{
+            FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
+        },
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool};
     use serde_json::{Value, json};
@@ -493,7 +531,7 @@ mod tests {
     use super::*;
     use crate::adapter::SolanaAdapter;
     use crate::client::{SolanaClient, Source, Tip};
-    use crate::config::SolanaConfig;
+    use crate::config::{NATIVE, SolanaConfig};
     use crate::cursor::{SignatureCursor, Walk};
     use crate::fixtures::{OWNER, tracked};
     use crate::route::Route;
@@ -622,7 +660,7 @@ mod tests {
         let config = SolanaConfig::default();
         let mut walk = Walk::new(SignatureCursor::default(), &config, 10_000_000);
         let request = walk.next_page().expect("a first page");
-        let pages = client.signature_pages(&[("address", request)], Source::Any).await.unwrap();
+        let pages = client.signature_pages(&[("address", request)], 0, Source::Any).await.unwrap();
         assert_eq!(archive.requests().len(), 1, "the second call failed over");
         for page in pages {
             walk.accept(page);
@@ -655,7 +693,8 @@ mod tests {
 
             let mut walk = Walk::new(SignatureCursor::default(), &config, 10_000_000);
             let request = walk.next_page().expect("a first page");
-            let pages = client.signature_pages(&[("address", request)], Source::Any).await.unwrap();
+            let pages =
+                client.signature_pages(&[("address", request)], 0, Source::Any).await.unwrap();
             let requests = server.requests().len();
             let case = format!("code {code}, batching: {is_batching}, single: {is_single}");
             assert_eq!(requests, asked, "{case}");
@@ -716,7 +755,7 @@ mod tests {
         let broken = answering(|_, _| Ok(Value::Null)).await;
         let working = answering(|_, _| Ok(json!({ "absoluteSlot": 7, "blockHeight": 6 }))).await;
         let node = node(&[broken.url(), working.url()]);
-        let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip().await;
+        let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip(0).await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.slot == 7),
             "a null is no answer, and the next endpoint has one: {tip:?}"
@@ -854,7 +893,7 @@ mod tests {
         let behind = serving(&[(Method::GetSignatureStatuses, NO_STATUS)]).await;
         let node = node(&[ahead.url(), behind.url()]);
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
-        let readings = client.statuses(&["signature"]).await.unwrap();
+        let readings = client.statuses(&["signature"], 0).await.unwrap();
         assert_eq!((readings.len(), readings[0].slot), (1, 7));
     }
 
@@ -873,6 +912,154 @@ mod tests {
         let tip = Tip { slot: 1_000, block_height: 1_000 };
         let listing = client.listing(&tracked("sig", 7), tip, 900, Source::Any).await.unwrap();
         assert_eq!(listing.first_slot, Some(500));
+    }
+
+    /// What one node knows, shared with the test that moves it on.
+    #[derive(Debug)]
+    struct View {
+        slot: AtomicU64,
+        lamports: AtomicU64,
+    }
+
+    impl View {
+        const fn new(slot: u64, lamports: u64) -> Self {
+            Self { slot: AtomicU64::new(slot), lamports: AtomicU64::new(lamports) }
+        }
+
+        /// Serves a wallet without history, and refuses a read for a slot past its own.
+        async fn serve(self: &Arc<Self>) -> LoopbackHttp {
+            let view = Arc::clone(self);
+            answering(move |method, params| {
+                let slot = view.slot.load(Ordering::SeqCst);
+                let query = params.as_array().and_then(|params| params.last());
+                let wanted = query.and_then(|query| query["minContextSlot"].as_u64());
+                if wanted.is_some_and(|wanted| wanted > slot) {
+                    return Err(-32016);
+                }
+                let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
+                Ok(match method {
+                    "getEpochInfo" => json!({ "absoluteSlot": slot, "blockHeight": slot / 2 }),
+                    "getFirstAvailableBlock" => json!(0),
+                    "getBalance" => value(json!(view.lamports.load(Ordering::SeqCst))),
+                    "getAccountInfo" => value(Value::Null),
+                    "getSignatureStatuses" => value(json!([null])),
+                    "getTransaction" => Value::Null,
+                    _ => json!([]),
+                })
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_balance_from_a_node_behind_the_tip_is_asked_of_the_next_endpoint() {
+        let (behind, current) = (Arc::new(View::new(900, 1)), Arc::new(View::new(1_000, 2)));
+        let servers = [behind.serve().await, current.serve().await];
+        let node = node(&servers.each_ref().map(LoopbackHttp::url));
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        for (least_slot, lamports) in [(900, 1), (901, 2)] {
+            let holdings = client.holdings(&[OWNER], &[], least_slot).await.unwrap();
+            assert_eq!(holdings[0].lamports, lamports, "a read for slot {least_slot}");
+        }
+        assert!(client.holdings(&[OWNER], &[], 1_001).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_transaction_no_node_has_rooted_yet_reads_like_one_it_has_not_got() {
+        let view = Arc::new(View::new(900, 0));
+        let server = view.serve().await;
+        let asking =
+            |url: &str| SolanaClient::new(Arc::new(node(&[url])), &SolanaConfig::default());
+        let client = asking(server.url());
+        for slot in [900, 901] {
+            let row = SignatureRow { signature: String::from("sig"), slot };
+            assert!(client.transaction(&row, Source::Any).await.unwrap().is_none(), "{slot}");
+        }
+        let row = SignatureRow { signature: String::from("sig"), slot: 1 };
+        let busy = serving(&[]).await;
+        asking(busy.url()).transaction(&row, Source::Any).await.expect_err("nobody answered");
+    }
+
+    /// Runs a pass and gives the balance it reported.
+    async fn balance_of_a_pass(adapter: &SolanaAdapter) -> Amount {
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
+        let balances = balances(&events.drain());
+        balances.iter().find(|(_, asset, _)| *asset == NATIVE).expect("a SOL balance").2
+    }
+
+    async fn adapter_over(servers: &[&LoopbackHttp], clock: &Arc<FakeClock>) -> SolanaAdapter {
+        let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
+        let clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(clock);
+        let pool = http_pool(ChainId::Solana, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
+        let node = PooledNode::new(pool, Arc::clone(&clock));
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = SolanaAdapter::builder(Arc::new(node), cursors, clock).build();
+        let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
+        adapter.set_watch_set(&[owner]).await.expect("the owner is watched");
+        adapter
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_that_stopped_is_passed_over_for_one_that_goes_on() {
+        let (stopped, current) = (Arc::new(View::new(10_000, 1)), Arc::new(View::new(10_000, 1)));
+        let clock = Arc::new(FakeClock::default());
+        let (first, second) = (stopped.serve().await, current.serve().await);
+        let adapter = adapter_over(&[&first, &second], &clock).await;
+        assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(1_u64));
+
+        current.slot.store(10_300, Ordering::SeqCst);
+        current.lamports.store(2, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(1_u64), "slots can be skipped");
+        clock.advance(Duration::from_secs(30));
+        for _ in 0..2 {
+            assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(2_u64));
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_behind_the_last_tip_answers_only_when_no_other_does() {
+        let (ahead, behind) = (Arc::new(View::new(10_300, 2)), Arc::new(View::new(10_000, 1)));
+        let clock = Arc::new(FakeClock::default());
+        let (first, second) = (ahead.serve().await, behind.serve().await);
+        let adapter = adapter_over(&[&first, &second], &clock).await;
+        assert_eq!(balance_of_a_pass(&adapter).await, Amount::from(2_u64));
+
+        ahead.slot.store(9_000, Ordering::SeqCst);
+        ahead.lamports.store(0, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(
+                balance_of_a_pass(&adapter).await,
+                Amount::from(1_u64),
+                "the furthest of those behind, whether or not the last tip was right"
+            );
+        }
+    }
+
+    /// Both bodies are Agave's, from `test_rpc_send_transaction_preflight`.
+    #[tokio::test]
+    async fn bug_a_node_that_is_behind_passes_the_broadcast_on() {
+        const UNHEALTHY: &str = r#"{"jsonrpc":"2.0","error":{"code":-32005,"message":"Node is behind by 42 slots","data":{"numSlotsBehind":42}},"id":1}"#;
+        const STALE: &str = r#"{"jsonrpc":"2.0","error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found","data":{"accounts":null,"err":"BlockhashNotFound","fee":null,"innerInstructions":null,"loadedAccountsDataSize":0,"loadedAddresses":null,"logs":[],"postBalances":null,"postTokenBalances":null,"preBalances":null,"preTokenBalances":null,"replacementBlockhash":null,"returnData":null,"unitsConsumed":0}},"id":1}"#;
+        const ACCEPTED: &str = r#"{"jsonrpc":"2.0","result":"sig","id":1}"#;
+        let replying = async |body: &'static str| {
+            LoopbackHttp::start(move |_| ("200 OK", body.to_owned())).await.expect("a server")
+        };
+        let call = RpcCall::new(Method::SendTransaction, &("bytes",));
+
+        let (behind, current) = (replying(UNHEALTHY).await, replying(ACCEPTED).await);
+        let reply = node(&[behind.url(), current.url()]).broadcast(&call).await.unwrap();
+        assert!(matches!(reply, BroadcastReply::Accepted { .. }), "{reply:?}");
+        assert_eq!(current.requests()[0].body, behind.requests()[0].body, "the same bytes");
+
+        let error = node(&[behind.url()]).broadcast(&call).await.unwrap_err();
+        assert!(matches!(error, SolanaError::Net(NetError::AllFailed { .. })), "{error:?}");
+
+        let stale = replying(STALE).await;
+        let reply = node(&[stale.url()]).broadcast(&call).await.unwrap();
+        let BroadcastReply::Refused(rejection) = reply else { panic!("{reply:?}") };
+        assert_eq!(rejection.kind, RejectionKind::StaleReference);
     }
 
     fn answered(results: &[&str]) -> Answered {
@@ -895,7 +1082,7 @@ mod tests {
             Method::GetBalance,
             &(
                 "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
-                CommitmentQuery { commitment: Commitment::Confirmed },
+                CommitmentQuery::at(Commitment::Confirmed),
             ),
         );
         assert_eq!(call.method(), Method::GetBalance);

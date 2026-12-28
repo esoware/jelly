@@ -27,6 +27,9 @@ const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
+/// About 300 slots.
+const STALLED_AFTER_MILLIS: u64 = 60_000;
+
 /// Far more than an honest node trails by. A right expiry lowered under one would call a send dead
 /// that can still land.
 const TIP_LAG_BLOCKS: u64 = 1_500;
@@ -132,6 +135,13 @@ impl SendsWire {
     }
 }
 
+/// The last pass's tip, and when it was first read.
+#[derive(Debug, Clone, Copy)]
+struct AcceptedSlot {
+    slot: u64,
+    at_elapsed_millis: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -148,6 +158,7 @@ pub(crate) struct States {
     handed_out: Mutex<BTreeSet<String>>,
     /// The last read, not the highest ever, so one wrong answer blocks sends only until the next.
     block_height: AtomicU64,
+    accepted_slot: Mutex<Option<AcceptedSlot>>,
     built: Mutex<BTreeMap<Vec<u8>, u64>>,
 }
 
@@ -164,6 +175,7 @@ impl States {
             read_through: Mutex::default(),
             handed_out: Mutex::default(),
             block_height: AtomicU64::new(0),
+            accepted_slot: Mutex::default(),
             built: Mutex::default(),
         }
     }
@@ -174,6 +186,22 @@ impl States {
 
     pub(crate) fn set_block_height(&self, block_height: u64) {
         self.block_height.store(block_height, Ordering::Relaxed);
+    }
+
+    /// A node behind the last pass's tip is behind the network, and so is one whose tip has stood
+    /// still since.
+    pub(crate) fn least_slot(&self, clock: &dyn Clock) -> u64 {
+        self.accepted_slot.lock().map_or(0, |accepted| {
+            let millis_since = clock.elapsed_millis().saturating_sub(accepted.at_elapsed_millis);
+            accepted.slot.saturating_add(u64::from(millis_since >= STALLED_AFTER_MILLIS))
+        })
+    }
+
+    pub(crate) fn accept_slot(&self, slot: u64, clock: &dyn Clock) {
+        let mut accepted = self.accepted_slot.lock();
+        if accepted.is_none_or(|accepted| accepted.slot != slot) {
+            *accepted = Some(AcceptedSlot { slot, at_elapsed_millis: clock.elapsed_millis() });
+        }
     }
 
     /// No blockhash outlives the tip by more, so a later expiry was made up by the node that gave it.
@@ -626,7 +654,7 @@ mod tests {
 
     use super::*;
     use crate::config::CHAIN;
-    use crate::fixtures::{listed, listed_tokens, tracked, usdc};
+    use crate::fixtures::{listed, listed_tokens, marker, tracked, usdc};
 
     #[derive(Debug, Default)]
     struct GatedStore {
@@ -685,7 +713,7 @@ mod tests {
         states.set_scan(
             7,
             None,
-            SignatureCursor { newest: Some("latest".to_owned()), ..SignatureCursor::default() },
+            SignatureCursor { newest: Some(marker("latest")), ..SignatureCursor::default() },
         );
         let blocked = store.writes.lock().await;
         tokio::select! {
@@ -701,7 +729,7 @@ mod tests {
         assert_eq!(store.stored.advance_count(), 1, "a quiet pass adds no write");
         let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
-        assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("latest"));
+        assert_eq!(fresh.scan(7, None).newest, Some(marker("latest")));
     }
 
     #[tokio::test]
@@ -743,7 +771,7 @@ mod tests {
             7,
             None,
             SignatureCursor {
-                newest: Some(String::from("sig")),
+                newest: Some(marker("sig")),
                 is_backfill_complete: true,
                 ..SignatureCursor::default()
             },
@@ -751,7 +779,7 @@ mod tests {
         states.set_scan(
             7,
             Some(usdc),
-            SignatureCursor { newest: Some(String::from("token")), ..SignatureCursor::default() },
+            SignatureCursor { newest: Some(marker("token")), ..SignatureCursor::default() },
         );
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         states.persist_scan(7).await.expect("progress is recorded");
@@ -761,8 +789,8 @@ mod tests {
 
         let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
-        assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("sig"));
-        assert_eq!(fresh.scan(7, Some(usdc)).newest.as_deref(), Some("token"));
+        assert_eq!(fresh.scan(7, None).newest, Some(marker("sig")));
+        assert_eq!(fresh.scan(7, Some(usdc)).newest, Some(marker("token")));
         assert!(
             !fresh.is_complete(7, &listed_tokens()),
             "a token account's history is still unread"
@@ -776,7 +804,7 @@ mod tests {
         let wire =
             ScanWire::decode(br#"{"version":2,"scan":{"newest":"a","backfillComplete":true}}"#)
                 .expect("a sparse current blob");
-        assert_eq!(wire.scan.newest.as_deref(), Some("a"));
+        assert_eq!(wire.scan.newest, Some(marker("a")));
         assert!(wire.tokens.is_empty());
     }
 
@@ -784,7 +812,7 @@ mod tests {
     async fn a_token_walk_missing_from_the_stored_scan_starts_fresh_and_holds_back_completion() {
         let (states, store) = states();
         let complete = SignatureCursor {
-            newest: Some("latest".to_owned()),
+            newest: Some(marker("latest")),
             is_backfill_complete: true,
             ..SignatureCursor::default()
         };
@@ -811,7 +839,7 @@ mod tests {
         let added = CustomToken::new(CHAIN, mint, 5).unwrap();
         let key = AssetId::Token(added.into()).key();
         let complete = SignatureCursor {
-            newest: Some(String::from("latest")),
+            newest: Some(marker("latest")),
             is_backfill_complete: true,
             ..SignatureCursor::default()
         };
