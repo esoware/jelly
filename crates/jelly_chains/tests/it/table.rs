@@ -70,11 +70,6 @@ fn an_address_is_accepted_by_its_own_family_and_named_by_every_other_chain() {
                 checked.unwrap_or_else(|error| panic!("{address} on {chain:?}: {error}"));
                 continue;
             }
-            // Bitcoin Cash has its own advice for any text that starts with 3.
-            if chain == ChainId::BitcoinCash && address.starts_with('3') {
-                checked.unwrap_err();
-                continue;
-            }
             let expected =
                 AddressError::OtherChain { found: family[0], is_shared: family.len() > 1, chain };
             assert_eq!(checked.unwrap_err().to_string(), expected.to_string(), "{chain:?}");
