@@ -249,10 +249,16 @@ impl Connection {
         target_blocks: u16,
         mode: EstimationMode,
     ) -> Result<Option<FeeRate>, ElectrumError> {
-        let raw: Box<RawValue> = if self.protocol() >= ProtocolVersion::V1_6 {
-            self.socket.call(Method::EstimateFee, &(target_blocks, mode)).await?
-        } else {
-            self.socket.call(Method::EstimateFee, &(target_blocks,)).await?
+        let answer: Result<Box<RawValue>, ElectrumError> =
+            if self.protocol() >= ProtocolVersion::V1_6 {
+                self.socket.call(Method::EstimateFee, &(target_blocks, mode)).await
+            } else {
+                self.socket.call(Method::EstimateFee, &(target_blocks,)).await
+            };
+        let raw = match answer {
+            // The protocol's word for no estimate is -1, but electrs sends an error.
+            Err(ElectrumError::Rpc { .. }) => return Ok(None),
+            answer => answer?,
         };
         read_btc_per_kvb(raw.get()).map(FeeReading::rate).ok_or_else(|| {
             ElectrumError::protocol(
@@ -268,15 +274,22 @@ impl Connection {
     }
 
     pub(crate) async fn mempool_info(&self) -> Result<MempoolInfo, ElectrumError> {
-        if self.protocol() < ProtocolVersion::V1_6 {
-            return Err(ElectrumError::MethodUnavailable {
-                endpoint: self.label().clone(),
-                method: Method::MempoolInfo,
-                since: ProtocolVersion::V1_6,
-                negotiated: self.protocol(),
-            });
+        if self.protocol() >= ProtocolVersion::V1_6 {
+            return self.socket.call(Method::MempoolInfo, &[(); 0]).await;
         }
-        self.socket.call(Method::MempoolInfo, &[(); 0]).await
+        let raw: Box<RawValue> = self.socket.call(Method::RelayFee, &[(); 0]).await?;
+        let relay_fee = read_btc_per_kvb(raw.get()).ok_or_else(|| {
+            ElectrumError::protocol(
+                self.label(),
+                Method::RelayFee,
+                "the relay fee is not a number this build can read",
+            )
+        })?;
+        Ok(MempoolInfo {
+            mempool_min_fee: None,
+            min_relay_tx_fee: relay_fee.rate(),
+            incremental_relay_fee: None,
+        })
     }
 
     fn header(&self, method: Method, text: &str) -> Result<block::Header, ElectrumError> {

@@ -571,13 +571,16 @@ async fn answer_each(
 fn is_batch_refused(answered: &Result<Vec<Result<Box<RawValue>, NetError>>, NetError>) -> bool {
     match answered {
         Ok(answers) => answers.iter().all(|answer| answer.as_ref().is_err_and(is_document_error)),
-        Err(error) => matches!(
-            *error,
-            NetError::RateLimited { .. }
-                | NetError::Status { status: 413, .. }
-                | NetError::Protocol { .. }
-                | NetError::TooLarge { .. }
-        ),
+        Err(error) => {
+            is_document_error(error)
+                || matches!(
+                    *error,
+                    NetError::RateLimited { .. }
+                        | NetError::Status { status: 413, .. }
+                        | NetError::Protocol { .. }
+                        | NetError::TooLarge { .. }
+                )
+        }
     }
 }
 

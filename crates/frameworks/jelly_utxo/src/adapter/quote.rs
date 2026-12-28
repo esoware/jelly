@@ -19,7 +19,7 @@ fn price(
             let paid = value_of(&built.payload.unsigned_tx().output[0]);
             Ok((built.payload.fee(), plan.is_send_max().then_some(paid)))
         }
-        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Unconfirmed { .. })
+        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Held { .. })
             if !plan.is_send_max() =>
         {
             let change = plan.change_script();
@@ -49,6 +49,9 @@ pub(super) fn level_fees(
     fee_context: &FeeContext,
     fee_at: impl Fn(FeeRate) -> Result<Amount, UtxoError>,
 ) -> Vec<LevelFee> {
+    if !fee_context.is_market_read {
+        return Vec::new();
+    }
     params
         .fee_levels()
         .iter()

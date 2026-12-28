@@ -26,6 +26,8 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) tip_height: u32,
     pub(crate) descendant_fee: Amount,
     pub(crate) incremental_relay_fee: FeeRate,
+    /// What the transactions it waits for lack to reach the rate.
+    pub(crate) lift: Amount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,11 +105,9 @@ pub(crate) fn build_replacement(
 ) -> Result<BuiltTx, UtxoError> {
     let PlannedReplacement { inputs, outputs, priced } =
         plan_replacement(params, original, request)?;
-    weight::check_standard_weight(priced.weight, inputs.len())?;
-    fee::check_fee_ceiling(params, priced.fee)?;
-
     let tx = assemble(params, &inputs, outputs, request.tip_height)?;
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &inputs,
         &Intent {
@@ -230,7 +230,7 @@ impl Planner<'_> {
         let scripts = once(self.payment.script_pubkey.as_script())
             .chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
-        let by_rate = fee::fee_for(self.request.fee_rate, weight);
+        let by_rate = sum([fee::fee_for(self.request.fee_rate, weight), self.request.lift]);
         let by_rule_four =
             fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
         (weight, by_rate.max(by_rule_four))
@@ -300,6 +300,7 @@ mod tests {
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
                 incremental_relay_fee: self.scene.params.incremental_relay_fee,
+                lift: Amount::ZERO,
             }
         }
 

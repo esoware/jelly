@@ -27,6 +27,9 @@ pub struct UtxoParams {
     pub dust: DustRule,
     pub min_relay_fee: FeeRate,
     pub incremental_relay_fee: FeeRate,
+    /// The most a server is believed when nothing vouches for the floors it states, as Electrum's
+    /// `FEERATE_MAX_RELAY` bounds them.
+    pub max_stated_floor: FeeRate,
     /// Core's `MAX_MONEY`.
     pub max_money: Amount,
     /// Core's `-mintxfee`. No fee level goes below it.
@@ -54,7 +57,6 @@ pub struct UtxoParams {
     /// Litecoin Core's `PEGOUT_MATURITY`, for an output a `HogEx` pays out of MWEB.
     pub pegout_maturity: u32,
     pub address_notes: &'static [AddressNote],
-    pub address_refusals: &'static [AddressRefusal],
     pub fee_ceiling: Amount,
     pub long_term_fee_rate: FeeRate,
 }
@@ -68,7 +70,10 @@ pub struct KnownBlock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpMethod {
-    Replace,
+    Replace {
+        /// The least a fee level adds to the rate of what it replaces.
+        level_step: FeeRate,
+    },
     ChildPaysForParent,
 }
 
@@ -96,14 +101,6 @@ pub struct Auction {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AddressNote {
-    pub prefix: &'static str,
-    /// Copy the interface renders verbatim.
-    pub message: &'static str,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AddressRefusal {
-    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
     pub prefix: &'static str,
     /// Copy the interface renders verbatim.
     pub message: &'static str,
@@ -163,12 +160,6 @@ impl UtxoParams {
 
     /// Every external address, watch rows and recipients alike, passes through here.
     pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
-        let lowered = address.trim().to_ascii_lowercase();
-        if let Some(refusal) =
-            self.address_refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
-        {
-            return Err(UtxoError::RefusedAddress { message: refusal.message });
-        }
         Ok(self.codec.validate(address)?.into_value())
     }
 
@@ -210,12 +201,17 @@ impl UtxoParams {
         }
     }
 
-    pub(crate) fn relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
-        observed.map_or(self.min_relay_fee, |rate| rate.max(self.min_relay_fee))
+    pub(crate) fn relay_floor(&self, stated: Option<FeeRate>, limit: FeeRate) -> FeeRate {
+        stated.map_or(self.min_relay_fee, |rate| rate.min(limit).max(self.min_relay_fee))
     }
 
-    pub(crate) fn incremental_relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
-        observed.map_or(self.incremental_relay_fee, |rate| rate.max(self.incremental_relay_fee))
+    pub(crate) fn incremental_relay_floor(
+        &self,
+        stated: Option<FeeRate>,
+        limit: FeeRate,
+    ) -> FeeRate {
+        let compiled = self.incremental_relay_fee;
+        stated.map_or(compiled, |rate| rate.min(limit).max(compiled))
     }
 
     pub fn format_rate(&self, rate: FeeRate) -> String {
@@ -243,30 +239,44 @@ fn display_hash(display: [u8; 32]) -> BlockHash {
 
 #[cfg(test)]
 mod tests {
-    use crate::fixtures::{BITCOIN, DOGECOIN, LITECOIN};
+    use crate::fixtures::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN};
     use crate::test_util::kwu;
 
     #[test]
     fn the_relay_floor_never_drops_below_the_chains_own_minimum() {
-        assert_eq!(BITCOIN.relay_floor(None), BITCOIN.min_relay_fee);
-        assert_eq!(BITCOIN.relay_floor(Some(kwu(1))), BITCOIN.min_relay_fee);
-        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000))), kwu(9_000));
+        let limit = BITCOIN.max_stated_floor;
+        assert_eq!(BITCOIN.relay_floor(None, limit), BITCOIN.min_relay_fee);
+        assert_eq!(BITCOIN.relay_floor(Some(kwu(1)), limit), BITCOIN.min_relay_fee);
+        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000)), limit), kwu(9_000));
+        assert_eq!(BITCOIN.relay_floor(Some(kwu(9_000)), kwu(1)), BITCOIN.min_relay_fee);
+    }
+
+    #[test]
+    fn a_stated_floor_counts_only_up_to_the_limit() {
+        for table in [&BITCOIN, &LITECOIN, &BITCOIN_CASH, &DOGECOIN] {
+            let limit = table.max_stated_floor;
+            assert!(limit > table.min_tx_fee, "{}", table.chain);
+            assert_eq!(table.relay_floor(Some(kwu(u64::MAX)), limit), limit);
+            assert_eq!(table.incremental_relay_floor(Some(kwu(u64::MAX)), limit), limit);
+        }
     }
 
     #[test]
     fn a_reported_incremental_fee_below_the_compiled_floor_never_lowers_it() {
-        assert_eq!(BITCOIN.incremental_relay_floor(Some(kwu(1))), BITCOIN.incremental_relay_fee);
+        let floor = BITCOIN.incremental_relay_floor(Some(kwu(1)), BITCOIN.max_stated_floor);
+        assert_eq!(floor, BITCOIN.incremental_relay_fee);
     }
 
     #[test]
     fn a_reported_incremental_fee_above_the_compiled_floor_raises_it() {
         for table in [&BITCOIN, &LITECOIN] {
+            let limit = table.max_stated_floor;
             assert_eq!(
-                table.incremental_relay_floor(None),
+                table.incremental_relay_floor(None, limit),
                 table.incremental_relay_fee,
                 "no report leaves the compiled floor alone"
             );
-            assert_eq!(table.incremental_relay_floor(Some(kwu(1_000))), kwu(1_000));
+            assert_eq!(table.incremental_relay_floor(Some(kwu(1_000)), limit), kwu(1_000));
         }
     }
 

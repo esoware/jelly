@@ -2,7 +2,8 @@
 //! the process allocate fields nothing uses.
 
 use alloy::primitives::{Address, B256, Bytes, U256};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::EvmError;
 use crate::{abi, units};
@@ -90,10 +91,28 @@ pub(crate) struct Receipt {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) l1_fee: Option<u128>,
     #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) operator_fee_scalar: Option<u128>,
+    #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) operator_fee_constant: Option<u128>,
+    #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) logs: Option<Vec<ReceiptLog>>,
+}
+
+/// What an OP Stack chain can charge on top of gas and data. OP Mainnet and Base charge nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OperatorFee {
+    pub(crate) scalar: u128,
+    pub(crate) constant_wei: u128,
+}
+
+impl OperatorFee {
+    /// In Jovian's form. Isthmus divided by a million instead, while neither chain charged one.
+    pub(crate) fn wei(self, gas: u64) -> Option<u128> {
+        self.scalar.checked_mul(100)?.checked_mul(gas.into())?.checked_add(self.constant_wei)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +130,8 @@ impl Receipt {
             gas_used: None,
             effective_gas_price: None,
             l1_fee: None,
+            operator_fee_scalar: None,
+            operator_fee_constant: None,
             block_number: Some(landing.height),
             block_hash: landing.block_hash,
             logs: None,
@@ -145,7 +166,14 @@ impl Receipt {
     pub(crate) fn fee_wei(&self) -> Option<u128> {
         let used = self.gas_used?;
         let price = self.effective_gas_price?;
-        price.checked_mul(u128::from(used))?.checked_add(self.l1_fee.unwrap_or(0))
+        let operator_fee = OperatorFee {
+            scalar: self.operator_fee_scalar.unwrap_or(0),
+            constant_wei: self.operator_fee_constant.unwrap_or(0),
+        };
+        price
+            .checked_mul(u128::from(used))?
+            .checked_add(self.l1_fee.unwrap_or(0))?
+            .checked_add(operator_fee.wei(used)?)
     }
 }
 
@@ -164,6 +192,15 @@ pub(crate) struct KnownTx {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
+    /// What an OP Stack deposit creates for its sender before it moves the value.
+    #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) mint: Option<u128>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct BlockHead {
+    #[serde(with = "alloy::serde::quantity")]
+    pub(crate) timestamp: u64,
 }
 
 impl Landing {
@@ -183,22 +220,24 @@ pub(crate) enum Execution {
 }
 
 /// `gasUsedRatio` is a float, so it isn't read.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct FeeHistory {
-    /// Some providers omit the trailing prediction for the next block.
-    #[serde(default)]
-    pub(crate) base_fee_per_gas: Vec<U256>,
+    /// Some providers omit the trailing prediction for the next block. One that names no base fee at
+    /// all has no block to report.
+    #[serde(rename = "baseFeePerGas", deserialize_with = "last_of")]
+    next_base_fee: U256,
     /// Some providers omit this, and empty blocks give all-zero rows.
     pub(crate) reward: Option<Vec<Vec<U256>>>,
 }
 
+fn last_of<'de, D: Deserializer<'de>>(source: D) -> Result<U256, D::Error> {
+    let fees: Vec<U256> = Vec::deserialize(source)?;
+    fees.last().copied().ok_or_else(|| D::Error::invalid_length(0, &"a base fee"))
+}
+
 impl FeeHistory {
     pub(crate) fn predicted_base_fee(&self) -> Result<u128, EvmError> {
-        match self.base_fee_per_gas.last() {
-            Some(value) => units::to_u128("base fee", *value),
-            None => Ok(0),
-        }
+        units::to_u128("base fee", self.next_base_fee)
     }
 
     /// Drops all-zero rows, because empty blocks don't make the chain free. A zero in a
@@ -281,6 +320,18 @@ mod tests {
         assert_eq!(receipt.fee_wei(), Some(0x3dcdb * 0xdce_291f + 0x3cfa_998f));
     }
 
+    /// A vector of `MetaMask`'s.
+    #[test]
+    fn an_op_stack_receipt_counts_its_operator_fee_in_the_fee() {
+        let body = r#"{
+            "transactionHash":"0x1f1a0a2f5568b22f6c1b539336ebe1c09b471df2c2097506feaa7275b747f676",
+            "status":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x3b9aca00","l1Fee":"0x64",
+            "operatorFeeScalar":"0x1","operatorFeeConstant":"0xa","daFootprintGasScalar":"0x190"
+        }"#;
+        let receipt: Receipt = serde_json::from_str(body).expect("it decodes");
+        assert_eq!(receipt.fee_wei(), Some(21_000_002_100_110));
+    }
+
     #[test]
     fn a_receipt_with_no_status_reports_an_unknown_execution_rather_than_a_failure() {
         let body = r#"{
@@ -323,7 +374,8 @@ mod tests {
         assert_eq!(history.column(1).expect("a column"), vec![2_000_000_000, 2_000_000_000]);
         assert!(history.column(7).expect("a missing column").is_empty());
 
-        let bare: FeeHistory = serde_json::from_str("{}").expect("it decodes");
+        let bare: FeeHistory =
+            serde_json::from_str(r#"{"baseFeePerGas":["0x0"]}"#).expect("it decodes");
         assert_eq!(bare.predicted_base_fee().expect("zero"), 0);
         assert!(bare.column(0).expect("no rewards").is_empty());
     }

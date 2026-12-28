@@ -51,6 +51,7 @@ struct Vectors {
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     scripts: Vec<ScriptRow>,
+    canonical: Vec<Canonical>,
     invalid: Vec<Invalid>,
     uris: Uris,
 }
@@ -73,6 +74,13 @@ struct Raw {
 struct ScriptRow {
     address: String,
     script_pubkey: String,
+}
+
+#[derive(Deserialize)]
+struct Canonical {
+    input: String,
+    output: String,
+    why: String,
 }
 
 #[derive(Deserialize)]
@@ -132,8 +140,15 @@ pub fn assert_address_vectors(
         }
     }
 
+    for Canonical { input, output, why } in &vectors.canonical {
+        let validated = entry.validate_address(input).expect("a canonical row validates");
+        assert_eq!(validated.value(), output, "{input:?}: {why}");
+        let validated = entry.codec().validate(input).expect("the codec reads it too");
+        assert_eq!(validated.value(), output, "{input:?}: {why}");
+    }
     for row in &vectors.invalid {
         assert!(entry.validate_address(&row.address).is_err(), "{}: {}", row.address, row.why);
+        assert!(entry.codec().validate(&row.address).is_err(), "{}: {}", row.address, row.why);
     }
     for blank in ["", "   "] {
         assert!(entry.validate_address(blank).is_err(), "{blank:?} is not an address");
@@ -261,7 +276,9 @@ pub fn signed_by(
         replaces: None,
         pays_for: None,
     };
-    let payload = UtxoPayload::assemble(tx, &spent, &intent).expect("the inputs cover the outputs");
+    let unlimited = UtxoParams { fee_ceiling: Amount::MAX, ..*params };
+    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, &intent)
+        .expect("the inputs cover the outputs");
     let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
     let signed = sign_tx(params, &payload, &materials).expect("the keys own every input");
     deserialize(&signed.raw).expect("a signed transaction decodes")

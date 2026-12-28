@@ -40,13 +40,21 @@ impl ChainEntry for EvmEntry {
     }
 
     /// Drops payment parameters such as `value`. The send form asks for those itself.
+    ///
+    /// Refuses the zero address, which explorers name as the sender of every minted token, so it
+    /// gets copied by mistake.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let Some(uri) = payment_uri(self.spec.uri_scheme, value) else {
-            return self.codec.validate(value);
+        let chain = self.params.chain;
+        let uri = payment_uri(self.spec.uri_scheme, value);
+        let target = match &uri {
+            Some(uri) => request_target(self.params, uri)?.trim(),
+            None => value,
         };
-        let target = request_target(self.params, &uri)?.trim();
-        if target.is_empty() {
-            return Err(AddressError::UnsupportedRequest { chain: self.params.chain });
+        if uri.is_some() && target.is_empty() {
+            return Err(AddressError::UnsupportedRequest { chain });
+        }
+        if address::parse(chain, target)?.is_zero() {
+            return Err(AddressError::Invalid { chain });
         }
         self.codec.validate(target)
     }

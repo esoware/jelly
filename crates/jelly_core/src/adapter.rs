@@ -122,6 +122,12 @@ pub trait PendingTracker: Send + Sync + fmt::Debug {
 pub trait ScriptProbe: Send + Sync + fmt::Debug {
     /// Returns those with a balance, a deployed contract, or any history.
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError>;
+
+    /// Whether to look after deriving an address too, and not only after importing a key. Looking
+    /// takes time and shows a server which addresses belong together.
+    fn should_check_derived_keys(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]

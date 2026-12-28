@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ impl PacerPolicy {
         backoff_floor: Duration::from_millis(500),
         backoff_ceiling: Duration::from_secs(60),
     };
+
+    /// Keyless Routescan allows two requests a second, and a free Etherscan key three.
+    const HISTORY: Self =
+        Self { min_interval: Duration::from_millis(500), burst: 1, ..Self::DEFAULT };
 
     #[cfg(any(test, feature = "test-util"))]
     pub const UNTHROTTLED: Self = Self {
@@ -93,30 +97,41 @@ pub(crate) struct Refusal {
 #[derive(Debug)]
 pub(crate) struct Pacer {
     policy: PacerPolicy,
+    history_urls: Mutex<HashSet<String>>,
     clock: Arc<dyn Clock>,
     lanes: Mutex<HashMap<String, Lane>>,
 }
 
 impl Pacer {
     pub(crate) fn new(policy: PacerPolicy, clock: Arc<dyn Clock>) -> Self {
-        Self { policy, clock, lanes: Mutex::new(HashMap::new()) }
+        Self { policy, history_urls: Mutex::default(), clock, lanes: Mutex::default() }
+    }
+
+    pub(crate) fn note_history_service(&self, url: &str) {
+        self.history_urls.lock().insert(url.to_owned());
+    }
+
+    fn policy_of(&self, url: &str) -> PacerPolicy {
+        if self.history_urls.lock().contains(url) { PacerPolicy::HISTORY } else { self.policy }
     }
 
     #[cfg(test)]
     pub(crate) fn ready_in(&self, url: &str) -> Duration {
+        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.refill(&self.policy, now_millis);
-        lane.wait(&self.policy, now_millis)
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        lane.wait(&policy, now_millis)
     }
 
     pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
+        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.refill(&self.policy, now_millis);
-        let wait = lane.wait(&self.policy, now_millis);
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        let wait = lane.wait(&policy, now_millis);
         if wait > Duration::ZERO {
             let is_short_of_tokens =
                 lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0;
@@ -124,28 +139,30 @@ impl Pacer {
         }
         let slot = Arc::clone(&lane.slots)
             .try_acquire_owned()
-            .map_err(|_| Refusal { wait: self.policy.min_interval, is_short_of_tokens: false })?;
+            .map_err(|_| Refusal { wait: policy.min_interval, is_short_of_tokens: false })?;
         lane.tokens -= 1;
         Ok(slot)
     }
 
     /// Leaves a cooldown running, since the request went out before it began.
     pub(crate) fn record_success(&self, url: &str) {
+        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
         lane.consecutive_failures = 0;
     }
 
     /// A request that fails during a cooldown was sent before it began, so the longer wait holds.
     pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
+        let policy = self.policy_of(url);
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
         lane.consecutive_failures += 1;
         let wait = retry_after.map_or_else(
-            || backoff(&self.policy, lane.consecutive_failures),
+            || backoff(&policy, lane.consecutive_failures),
             |value| value.resolve(now_unix_secs),
         );
         lane.cooldown_until_millis =
@@ -176,8 +193,13 @@ fn backoff(policy: &PacerPolicy, failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use jelly_core::test_util::FakeClock;
+    use jelly_core::{ChainId, Transport};
 
     use super::*;
+    use crate::connect::NoIdentity;
+    use crate::endpoint::Endpoint;
+    use crate::http::{HttpClient, HttpConnector};
+    use crate::runtime::NetRuntime;
 
     const URL: &str = "https://a.example";
 
@@ -204,6 +226,29 @@ mod tests {
         clock.advance(Duration::from_millis(200));
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
         drop(pacer.try_acquire(URL).expect("the bucket refilled"));
+    }
+
+    #[test]
+    fn a_history_service_is_asked_no_faster_than_it_allows() {
+        let clock = Arc::new(FakeClock::default());
+        let runtime = NetRuntime::new(Arc::<FakeClock>::clone(&clock));
+        let http = HttpClient::new(None).expect("a client without a proxy builds");
+        let connector = Arc::new(HttpConnector::new(http, Arc::new(NoIdentity)));
+        let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::HistoryApi, URL).unwrap();
+        let url = endpoint.url().to_owned();
+        runtime.pool(ChainId::Ethereum, Transport::HistoryApi, connector, vec![endpoint]);
+
+        let pacer = runtime.pacer();
+        for has_been_reset in [false, true] {
+            if has_been_reset {
+                pacer.reset();
+            }
+            for _ in 0..3u8 {
+                drop(pacer.try_acquire(&url).expect("one request"));
+                assert_eq!(pacer.ready_in(&url), Duration::from_millis(500));
+                clock.advance(Duration::from_millis(500));
+            }
+        }
     }
 
     #[test]

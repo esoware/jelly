@@ -47,6 +47,7 @@ pub(crate) struct TokenTable {
     chain: ChainId,
     tokens: Vec<TokenMeta>,
     weth9: Option<Address>,
+    first_block: u64,
 }
 
 impl TokenTable {
@@ -58,7 +59,14 @@ impl TokenTable {
             .weth9
             .map(|contract| contract.parse().expect("a unit test pins every WETH9 address"))
             .filter(|contract| tokens.iter().any(|token| token.address == *contract));
-        Self { chain: params.chain, tokens, weth9 }
+        let has_custom = tokens.len() > params.tokens.len();
+        let first_block = if has_custom { 0 } else { params.backfill_floor };
+        Self { chain: params.chain, tokens, weth9, first_block }
+    }
+
+    /// Where a log walk stops. Nobody knows when a token the user added was deployed.
+    pub(crate) const fn first_block(&self) -> u64 {
+        self.first_block
     }
 
     pub(crate) fn all(&self) -> &[TokenMeta] {

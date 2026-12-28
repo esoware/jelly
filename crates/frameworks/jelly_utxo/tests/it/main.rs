@@ -10,6 +10,7 @@ mod entries;
 mod fee;
 mod fee_api;
 mod pending;
+mod probe;
 mod replacement;
 mod send;
 mod sign;

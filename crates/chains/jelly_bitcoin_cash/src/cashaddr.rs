@@ -54,12 +54,15 @@ impl CashAddr {
         text
     }
 
+    /// The spec refuses a mix of cases across the separator too. A prefix typed or linked as a URI
+    /// scheme has no case, though, and a browser writes it in lower case before an upper case
+    /// payload.
     pub(crate) fn decode(text: &str, default_prefix: &str) -> Result<Self, Error> {
-        check_case(text)?;
         let (prefix, payload, offset) = match text.split_once(SEPARATOR) {
             Some((prefix, payload)) => (prefix.to_ascii_lowercase(), payload, prefix.len() + 1),
             None => (default_prefix.to_owned(), text, 0),
         };
+        check_case(payload, offset)?;
         let values = payload
             .char_indices()
             .map(|(index, character)| {
@@ -84,13 +87,13 @@ impl CashAddr {
 }
 
 /// The spec allows upper case for QR alphanumeric mode but refuses mixed case.
-fn check_case(text: &str) -> Result<(), Error> {
-    let mut letters = text.bytes().enumerate().filter(|(_, byte)| byte.is_ascii_alphabetic());
+fn check_case(payload: &str, offset: usize) -> Result<(), Error> {
+    let mut letters = payload.bytes().enumerate().filter(|(_, byte)| byte.is_ascii_alphabetic());
     let Some((_, first)) = letters.next() else {
         return Ok(());
     };
     match letters.find(|(_, byte)| byte.is_ascii_uppercase() != first.is_ascii_uppercase()) {
-        Some((position, _)) => Err(Error::MixedCase { position }),
+        Some((index, _)) => Err(Error::MixedCase { position: offset + index }),
         None => Ok(()),
     }
 }

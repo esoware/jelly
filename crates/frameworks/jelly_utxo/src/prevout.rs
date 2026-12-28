@@ -5,7 +5,7 @@ use jelly_core::Amount;
 
 use crate::utxo::{sum, value_of};
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PrevoutMap {
     known: HashMap<OutPoint, TxOut>,
 }
@@ -22,6 +22,12 @@ impl PrevoutMap {
             })
             .collect();
         Self { known }
+    }
+
+    pub(crate) fn spent_by(&self, tx: &Transaction) -> Self {
+        let spent = tx.input.iter().map(|txin| txin.previous_output);
+        let known = spent.filter_map(|outpoint| Some((outpoint, self.get(outpoint)?.clone())));
+        Self { known: known.collect() }
     }
 
     #[cfg(test)]

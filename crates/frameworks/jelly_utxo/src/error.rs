@@ -6,6 +6,8 @@ use jelly_core::{
 use jelly_electrum::ElectrumError;
 use jelly_net::{NetError, Outcome};
 
+use crate::select::HeldCoins;
+
 /// No variant carries a secret, and every endpoint inside is an [`EndpointLabel`], so a
 /// `Debug` print is safe to log.
 #[derive(Debug, thiserror::Error)]
@@ -43,12 +45,8 @@ pub enum UtxoError {
          or first send the maximum to your own address to combine coins."
     )]
     TooManyInputs { inputs: usize },
-    #[error(
-        "{} of the balance comes from payments that are not confirmed yet. Send it once they \
-         confirm.",
-        chain.format_amount(*amount)
-    )]
-    Unconfirmed { amount: Amount, chain: ChainId },
+    #[error("{}", reasons(held, *chain))]
+    Held { held: HeldCoins, chain: ChainId },
     #[error("{} sends cannot be sped up.", chain.display_name())]
     NoBumpMethod { chain: ChainId },
     #[error("Transaction {txid} did not enable fee replacement.")]
@@ -105,8 +103,6 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
-    #[error("{message}")]
-    RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
     ForeignAsset { asset: AssetId, chain: ChainId },
     #[error(
@@ -150,8 +146,6 @@ pub enum UtxoError {
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
     UnnameableRecipient { txid: Txid },
-    #[error("the fee of {txid}, which a replacement would evict, is unknown")]
-    UnpricedDescendant { txid: Txid },
 }
 
 impl UtxoError {
@@ -200,7 +194,7 @@ impl UtxoError {
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
@@ -220,7 +214,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -234,8 +227,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
-            | Self::UnnameableRecipient { .. }
-            | Self::UnpricedDescendant { .. } => None,
+            | Self::UnnameableRecipient { .. } => None,
         }
     }
 
@@ -250,7 +242,7 @@ impl UtxoError {
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NoBumpMethod { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
@@ -269,7 +261,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -283,8 +274,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
-            | Self::UnnameableRecipient { .. }
-            | Self::UnpricedDescendant { .. } => Outcome::Fail,
+            | Self::UnnameableRecipient { .. } => Outcome::Fail,
         }
     }
 
@@ -311,18 +301,16 @@ impl UtxoError {
             error @ Self::Overflow { .. } => ChainError::internal("utxo arithmetic", error),
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
-            | Self::OriginalOverspends { .. }
-            | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
+            | Self::OriginalOverspends { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }
             | Self::UnnameableRecipient { .. }) => ChainError::unsupported(error),
-            error @ (Self::RefusedAddress { .. }
-            | Self::AboveMaxMoney { .. }
+            error @ (Self::AboveMaxMoney { .. }
             | Self::Dust { .. }
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }
             | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
+            | Self::Held { .. }
             | Self::NotReplaceable { .. }
             | Self::RateNotIncreased { .. }
             | Self::RecipientNotFound
@@ -344,6 +332,35 @@ impl UtxoError {
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
         }
     }
+}
+
+fn reasons(held: &HeldCoins, chain: ChainId) -> String {
+    let reason = |amount: Amount, before: &str, after: &str| {
+        (!amount.is_zero()).then(|| format!("{before}{}{after}", chain.format_amount(amount)))
+    };
+    let maturing = format!(" of the balance for {}.", held.wait());
+    [
+        reason(
+            held.unconfirmed,
+            "",
+            " of the balance comes from payments that are not confirmed yet. Send it once they confirm.",
+        ),
+        reason(held.maturing, "The network locks ", &maturing),
+        reason(
+            held.with_tokens,
+            "",
+            " of the balance is on coins that also hold tokens. Jelly never spends them, since that would destroy the tokens.",
+        ),
+        reason(
+            held.below_fee,
+            "",
+            " of the balance is in coins worth less than the fee to spend them.",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<String>>()
+    .join(" ")
 }
 
 impl From<UtxoError> for NetError {
@@ -383,11 +400,24 @@ mod tests {
             ),
             (
                 UtxoError::FeeCeiling {
-                    fee: units(2_000_001),
-                    ceiling: units(2_000_000),
+                    fee: units(10_000_001),
+                    ceiling: units(10_000_000),
                     chain: ChainId::Litecoin,
                 },
-                "The fee of 0.02000001 LTC exceeds Jelly's limit of 0.02 LTC. Choose a lower fee rate.",
+                "The fee of 0.10000001 LTC exceeds Jelly's limit of 0.1 LTC. Choose a lower fee rate.",
+            ),
+            (
+                UtxoError::Held {
+                    held: HeldCoins {
+                        unconfirmed: units(400_000),
+                        maturing: units(300_000),
+                        blocks_left: 1,
+                        with_tokens: units(2_000),
+                        below_fee: units(600),
+                    },
+                    chain: ChainId::BitcoinCash,
+                },
+                "0.004 BCH of the balance comes from payments that are not confirmed yet. Send it once they confirm. The network locks 0.003 BCH of the balance for 1 more block. 0.00002 BCH of the balance is on coins that also hold tokens. Jelly never spends them, since that would destroy the tokens. 0.000006 BCH of the balance is in coins worth less than the fee to spend them.",
             ),
             (
                 UtxoError::AboveMaxMoney {

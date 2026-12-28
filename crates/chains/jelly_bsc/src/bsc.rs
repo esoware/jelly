@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Bsc,
     // Fast finality makes a block final once the next two carry validator votes.
     settled_confirmations: 3,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::GasPrice,
     // About $2.
     high_fee: Amount::from_base_units(2_700_000_000_000_000),
@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 56,
+    custom_fee: SPEC.custom_fee,
     // LINK and WETH are Binance's own copies, which exchanges trade, not the ERC-677 LINK
     // from Chainlink's PegSwap.
     tokens: &[
@@ -41,13 +42,15 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 100,
     // The base fee is near zero, so the tip decides inclusion.
     min_priority_fee_wei: 50_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 50_000_000_000,
+    new_slot_gas: 20_000,
     max_tx_gas: Some(16_777_216),
     // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
+    reads_balances_at_tip: false,
+    max_rescan_blocks: None,
     log_window_blocks: 1_000,
-    // USDT's deployment, the oldest supported contract.
-    backfill_floor: 176_416,
+    backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,
     has_keyless_history: false,

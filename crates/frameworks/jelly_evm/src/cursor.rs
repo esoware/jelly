@@ -92,110 +92,187 @@ pub(crate) struct Newest {
     pub(crate) txid: B256,
 }
 
-/// Keeps the last judged native balance and nonce, so a later pass can tell an
-/// unexplained native change from a cold start.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ScanCursor {
+/// Which blocks an address's history has been read for. Field names are a disk format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Frontiers {
     pub(crate) forward_to: Option<u64>,
     pub(crate) backfill_from: Option<u64>,
+    /// Read before the wallet was closed, below the gap that `backfill_from` walks down through.
+    /// Lowest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    older_spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Span {
+    from: u64,
+    to: u64,
+}
+
+impl Frontiers {
+    /// The window that ends at the tip, because the newest transfers are the ones a user looks for.
+    pub(crate) fn next_forward(&self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
+        let newest = tip.saturating_sub(window - 1);
+        let from = match self.forward_to {
+            None => newest,
+            Some(done) if done >= tip => return None,
+            Some(done) => newest.max((done + 1).saturating_sub(overlap)),
+        };
+        Some(Window { from, to: tip, frontier: Frontier::Forward })
+    }
+
+    pub(crate) fn next_backfill(&self, floor: u64, window: u64) -> Option<Window> {
+        let start = self.backfill_from?;
+        if start <= floor {
+            return None;
+        }
+        let to = start - 1;
+        let floor = self.older_spans.last().map_or(floor, |span| floor.max(span.to + 1));
+        let from = to.saturating_sub(window - 1).max(floor);
+        Some(Window { from, to, frontier: Frontier::Backfill })
+    }
+
+    /// Keeps what was read below a window that skips blocks, so only the gap is read. The last
+    /// `overlap` blocks are part of it, because a reorganization can have moved them.
+    pub(crate) fn leave_gap(&mut self, window: Window, overlap: u64) {
+        let Some((from, done)) = self.backfill_from.zip(self.forward_to) else { return };
+        let to = done.saturating_sub(overlap.min(window.blocks() - 1));
+        if window.from > to + 1 {
+            if from <= to {
+                self.older_spans.push(Span { from, to });
+            }
+            self.backfill_from = None;
+        }
+    }
+
+    pub(crate) fn apply(&mut self, window: Window) {
+        if window.frontier == Frontier::Forward {
+            self.forward_to = Some(window.to);
+        }
+        let mut from = self.backfill_from.map_or(window.from, |low| low.min(window.from));
+        while let Some(span) = self.older_spans.pop_if(|span| from <= span.to + 1) {
+            from = from.min(span.from);
+        }
+        self.backfill_from = Some(from);
+    }
+
+    pub(crate) const fn has_gap(&self) -> bool {
+        !self.older_spans.is_empty()
+    }
+
+    pub(crate) fn is_in_gap(&self, height: u64) -> bool {
+        self.older_spans.last().is_some_and(|span| height > span.to)
+            && self.backfill_from.is_some_and(|from| height < from)
+    }
+
+    /// For an address with nothing below the blocks it has read.
+    pub(crate) fn skip_backfill(&mut self) {
+        match self.older_spans.first_mut() {
+            Some(span) => span.from = HISTORY_FLOOR,
+            None => self.backfill_from = Some(HISTORY_FLOOR),
+        }
+    }
+
+    pub(crate) const fn is_backfill_complete(&self, floor: u64) -> bool {
+        match self.backfill_from {
+            Some(from) => from <= floor,
+            None => false,
+        }
+    }
+}
+
+/// Keeps the last judged native balance and nonce, so a later pass can tell an
+/// unexplained native change from a cold start. Field names are a disk format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanCursor {
+    version: Version,
+    /// Nothing wider than 64 bits can go in here, because serde can't flatten it.
+    #[serde(flatten)]
+    pub(crate) frontiers: Frontiers,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) native_balance: Option<u128>,
     /// Read with `native_balance`, so it says which of the address's own sends that
     /// balance reflects.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) native_nonce: Option<u64>,
     pub(crate) settled_through: u64,
     /// The history service, not a log walk, read up to `forward_to`. Logs leave out native
     /// transfers.
-    pub(crate) is_indexed: bool,
-    /// A pass found the address empty with nothing sent, so the backfill has nothing to find,
-    /// short of tokens that a relayer moved out.
-    pub(crate) has_been_unused: bool,
-    /// No higher than the block `native_balance` was first judged at.
-    pub(crate) native_since: Option<u64>,
-    /// Oldest first, and only those no transaction has named yet.
-    pub(crate) placeholders: Vec<Placeholder>,
-    /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
-    /// the scale, and a token added again at another one is a new asset with no records.
-    pub(crate) custom_tokens: Vec<String>,
-    pub(crate) newest: Vec<Newest>,
-    /// Native transactions `native_balance` already counts that the next indexed read lists again.
-    pub(crate) judged_txids: BTreeSet<B256>,
-    /// Payments from the wallet's other addresses that `native_balance` already counts and whose
-    /// sends are still tracked.
-    pub(crate) own_income: BTreeSet<B256>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Wire {
-    version: u8,
-    forward_to: Option<u64>,
-    backfill_from: Option<u64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    native_balance: Option<u128>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    native_nonce: Option<u64>,
-    settled_through: u64,
+    ///
     /// A cursor without it may have stepped over a transfer listed late, so it reads the whole
     /// history again.
     #[serde(rename = "indexed", default)]
-    is_indexed: bool,
-    #[serde(rename = "unused", default)]
-    has_been_unused: bool,
+    pub(crate) is_indexed: bool,
+    /// No higher than the block `native_balance` was first judged at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    native_since: Option<u64>,
+    pub(crate) native_since: Option<u64>,
+    /// Oldest first, and only those no transaction has named yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    placeholders: Vec<Placeholder>,
+    pub(crate) placeholders: Vec<Placeholder>,
+    /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
+    /// the scale, and a token added again at another one is a new asset with no records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    custom_tokens: Vec<String>,
+    pub(crate) custom_tokens: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    newest: Vec<Newest>,
+    pub(crate) newest: Vec<Newest>,
+    /// Native transactions `native_balance` already counts that the next indexed read lists again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    judged_txids: BTreeSet<B256>,
+    pub(crate) judged_txids: BTreeSet<B256>,
+    /// Payments from the wallet's other addresses that `native_balance` already counts and whose
+    /// sends are still tracked.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    own_income: BTreeSet<B256>,
+    pub(crate) own_income: BTreeSet<B256>,
+    /// The log walk left out what Bor's native token contract logs beside the movements themselves.
+    #[serde(default)]
+    pub(crate) counts_coin_once: bool,
+}
+
+/// Reads and writes only the version this build knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+struct Version;
+
+impl TryFrom<u8> for Version {
+    type Error = &'static str;
+
+    fn try_from(stored: u8) -> Result<Self, Self::Error> {
+        if stored == VERSION { Ok(Self) } else { Err("another version") }
+    }
+}
+
+impl From<Version> for u8 {
+    fn from(_: Version) -> Self {
+        VERSION
+    }
 }
 
 impl ScanCursor {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let wire = Wire {
-            version: VERSION,
-            forward_to: self.forward_to,
-            backfill_from: self.backfill_from,
-            native_balance: self.native_balance,
-            native_nonce: self.native_nonce,
-            settled_through: self.settled_through,
-            is_indexed: self.is_indexed,
-            has_been_unused: self.has_been_unused,
-            native_since: self.native_since,
-            placeholders: self.placeholders.clone(),
-            custom_tokens: self.custom_tokens.clone(),
-            newest: self.newest.clone(),
-            judged_txids: self.judged_txids.clone(),
-            own_income: self.own_income.clone(),
-        };
-        serde_json::to_vec(&wire).expect("a scan cursor is json")
+        serde_json::to_vec(self).expect("a scan cursor is json")
     }
 
+    /// Version 0.5.0 marked an address that was never used and went on walking its logs.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        let wire: Wire = serde_json::from_slice(bytes).ok()?;
-        if wire.version != VERSION {
-            return None;
+        #[derive(Deserialize)]
+        struct Mark {
+            #[serde(rename = "unused", default)]
+            has_been_unused: bool,
         }
-        Some(Self {
-            forward_to: wire.forward_to,
-            backfill_from: wire.backfill_from,
-            native_balance: wire.native_balance,
-            native_nonce: wire.native_nonce,
-            settled_through: wire.settled_through,
-            is_indexed: wire.is_indexed,
-            has_been_unused: wire.has_been_unused,
-            native_since: wire.native_since,
-            placeholders: wire.placeholders,
-            custom_tokens: wire.custom_tokens,
-            newest: wire.newest,
-            judged_txids: wire.judged_txids,
-            own_income: wire.own_income,
-        })
+        let mut cursor: Self = serde_json::from_slice(bytes).ok()?;
+        if serde_json::from_slice::<Mark>(bytes).ok()?.has_been_unused {
+            cursor.frontiers.skip_backfill();
+        }
+        Some(cursor)
+    }
+
+    /// Walks the logs again when version 0.5.0 did, which counted that contract's own logs too.
+    pub(crate) fn count_coin_once(&mut self) {
+        if !self.counts_coin_once && !self.is_indexed {
+            self.frontiers = Frontiers::default();
+        }
+        self.counts_coin_once = true;
     }
 
     /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
@@ -205,10 +282,8 @@ impl ScanCursor {
     /// service lists those, so a log walk doesn't start over.
     pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
-            self.forward_to = None;
-            self.backfill_from = None;
+            self.frontiers = Frontiers::default();
             self.is_indexed = false;
-            self.has_been_unused = false;
         } else if custom_tokens.len() < self.custom_tokens.len() {
             self.is_indexed = false;
         }
@@ -217,8 +292,9 @@ impl ScanCursor {
 
     /// One wrong height can put a frontier where no read moves it until the chain gets that far.
     pub(crate) fn forget_beyond(&mut self, highest: u64) {
-        self.forward_to = self.forward_to.filter(|to| *to <= highest);
-        self.backfill_from = self.backfill_from.filter(|from| *from <= highest);
+        self.frontiers.forward_to = self.frontiers.forward_to.filter(|to| *to <= highest);
+        self.frontiers.backfill_from = self.frontiers.backfill_from.filter(|from| *from <= highest);
+        self.frontiers.older_spans.retain(|span| span.to <= highest);
     }
 
     /// Two judgments can share a height, because a block can land between a balance read and the
@@ -267,58 +343,11 @@ impl ScanCursor {
         }
     }
 
-    pub(crate) fn next_forward(&self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
-        match self.forward_to {
-            None => Some(Window {
-                from: tip.saturating_sub(window - 1),
-                to: tip,
-                frontier: Frontier::Forward,
-            }),
-            Some(done) if done >= tip => None,
-            Some(done) => {
-                let from = (done + 1).saturating_sub(overlap.min(window - 1));
-                let to = tip.min(from.saturating_add(window - 1));
-                Some(Window { from, to, frontier: Frontier::Forward })
-            }
-        }
-    }
-
-    pub(crate) fn next_backfill(&self, floor: u64, window: u64) -> Option<Window> {
-        let start = self.backfill_from?;
-        if start <= floor {
-            return None;
-        }
-        let to = start - 1;
-        let from = to.saturating_sub(window - 1).max(floor);
-        Some(Window { from, to, frontier: Frontier::Backfill })
-    }
-
-    pub(crate) fn apply(&mut self, window: Window) {
-        if window.frontier == Frontier::Forward {
-            self.forward_to = Some(window.to);
-        }
-        self.backfill_from =
-            Some(self.backfill_from.map_or(window.from, |low| low.min(window.from)));
-    }
-
-    /// A group cursor carries no balance, so copying it whole would erase this
-    /// address's native balance.
-    pub(crate) const fn take_frontiers(&mut self, other: &Self) {
-        self.is_indexed = false;
-        self.forward_to = other.forward_to;
-        self.backfill_from = other.backfill_from;
-    }
-
-    pub(crate) const fn is_backfill_complete(&self, floor: u64) -> bool {
-        match self.backfill_from {
-            Some(from) => from <= floor,
-            None => false,
-        }
-    }
-
     /// How far the history service has already read the whole history.
     pub(crate) fn indexed_to(&self) -> Option<u64> {
-        self.forward_to.filter(|_| self.is_indexed && self.is_backfill_complete(HISTORY_FLOOR))
+        self.frontiers
+            .forward_to
+            .filter(|_| self.is_indexed && self.frontiers.is_backfill_complete(HISTORY_FLOOR))
     }
 
     pub(crate) fn history_from(&self, overlap: u64) -> u64 {
@@ -337,65 +366,82 @@ mod tests {
 
     fn indexed(cursor: &mut ScanCursor, from: u64, to: u64) {
         cursor.is_indexed = true;
-        cursor.apply(Window { from, to, frontier: Frontier::Forward });
+        cursor.frontiers.apply(Window { from, to, frontier: Frontier::Forward });
     }
 
     #[test]
     fn a_cold_cursor_starts_one_window_below_the_tip() {
         let cursor = ScanCursor::default();
-        let window = cursor.next_forward(1_000, 100, 0).expect("a first window");
+        let window = cursor.frontiers.next_forward(1_000, 100, 0).expect("a first window");
         assert_eq!((window.from, window.to, window.blocks()), (901, 1_000, 100));
         assert_eq!(window.frontier, Frontier::Forward);
-        assert_eq!(cursor.next_backfill(0, 100), None, "the backfill needs a starting point");
+        assert_eq!(
+            cursor.frontiers.next_backfill(0, 100),
+            None,
+            "the backfill needs a starting point"
+        );
     }
 
     #[test]
     fn forward_windows_advance_and_stop_at_the_tip_without_moving_the_floor() {
         let mut cursor = ScanCursor::default();
-        let first = cursor.next_forward(1_000, 100, 0).expect("a window");
-        cursor.apply(first);
-        assert_eq!(cursor.forward_to, Some(1_000));
-        assert_eq!(cursor.backfill_from, Some(901));
-        assert_eq!(cursor.next_forward(1_000, 100, 0), None);
+        let first = cursor.frontiers.next_forward(1_000, 100, 0).expect("a window");
+        cursor.frontiers.apply(first);
+        assert_eq!(cursor.frontiers.forward_to, Some(1_000));
+        assert_eq!(cursor.frontiers.backfill_from, Some(901));
+        assert_eq!(cursor.frontiers.next_forward(1_000, 100, 0), None);
 
-        let next = cursor.next_forward(1_150, 100, 0).expect("a window");
-        assert_eq!((next.from, next.to), (1_001, 1_100));
-        cursor.apply(next);
-        let last = cursor.next_forward(1_150, 100, 0).expect("a window");
-        assert_eq!((last.from, last.to), (1_101, 1_150));
-        cursor.apply(last);
-        assert_eq!(cursor.next_forward(1_150, 100, 0), None);
-        assert_eq!(cursor.backfill_from, Some(901), "walking forward never moves the floor");
+        for expected in [(1_001, 1_100), (1_101, 1_150)] {
+            let tip = expected.1;
+            let next = cursor.frontiers.next_forward(tip, 100, 0).expect("a window");
+            assert_eq!((next.from, next.to), expected);
+            cursor.frontiers.leave_gap(next, 0);
+            cursor.frontiers.apply(next);
+            assert_eq!(cursor.frontiers.next_forward(tip, 100, 0), None);
+        }
+        assert_eq!(
+            cursor.frontiers.backfill_from,
+            Some(901),
+            "walking forward never moves the floor"
+        );
     }
 
     #[test]
     fn the_backfill_walks_down_and_clamps_at_the_floor() {
         let mut cursor = ScanCursor::default();
-        cursor.apply(cursor.next_forward(1_000, 100, 0).expect("a window"));
+        cursor.frontiers.apply(cursor.frontiers.next_forward(1_000, 100, 0).expect("a window"));
 
         for expected in [(801, 900), (701, 800), (700, 700)] {
-            let window = cursor.next_backfill(700, 100).expect("a window");
+            let window = cursor.frontiers.next_backfill(700, 100).expect("a window");
             assert_eq!((window.from, window.to), expected);
             assert_eq!(window.frontier, Frontier::Backfill);
-            cursor.apply(window);
+            cursor.frontiers.apply(window);
         }
-        assert_eq!(cursor.next_backfill(700, 100), None);
-        assert!(cursor.is_backfill_complete(700));
-        assert_eq!(cursor.forward_to, Some(1_000), "the backfill never moves the tip frontier");
+        assert_eq!(cursor.frontiers.next_backfill(700, 100), None);
+        assert!(cursor.frontiers.is_backfill_complete(700));
+        assert_eq!(
+            cursor.frontiers.forward_to,
+            Some(1_000),
+            "the backfill never moves the tip frontier"
+        );
     }
 
     #[test]
     fn the_tip_ward_walk_re_reads_the_frontier_the_last_pass_left() {
         let mut cursor = ScanCursor::default();
-        cursor.apply(cursor.next_forward(1_000, 100, 0).expect("a window"));
-        assert_eq!(cursor.forward_to, Some(1_000));
+        cursor.frontiers.apply(cursor.frontiers.next_forward(1_000, 100, 0).expect("a window"));
+        assert_eq!(cursor.frontiers.forward_to, Some(1_000));
 
-        let next = cursor.next_forward(1_050, 100, 12).expect("a window");
+        let next = cursor.frontiers.next_forward(1_050, 100, 12).expect("a window");
         assert_eq!((next.from, next.to), (989, 1_050), "twelve blocks back, same upper edge");
 
-        cursor.apply(next);
-        assert_eq!(cursor.next_forward(1_050, 100, 12), None);
-        assert_eq!(cursor.backfill_from, Some(901), "walking forward never moves the floor");
+        cursor.frontiers.apply(next);
+        assert_eq!(cursor.frontiers.next_forward(1_050, 100, 12), None);
+        assert_eq!(
+            cursor.frontiers.backfill_from,
+            Some(901),
+            "walking forward never moves the floor"
+        );
     }
 
     #[test]
@@ -421,34 +467,44 @@ mod tests {
 
         cursor.cover(&[first.clone(), second.clone()]);
         assert_eq!(cursor.history_from(12), HISTORY_FLOOR);
-        assert_eq!((cursor.forward_to, cursor.backfill_from), (None, None), "logs start over too");
+        assert_eq!(
+            (cursor.frontiers.forward_to, cursor.frontiers.backfill_from),
+            (None, None),
+            "logs start over too"
+        );
         assert_eq!(cursor.native_balance, Some(5), "a judged balance is no token's");
 
         indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
         cursor.cover(from_ref(&first));
         assert_eq!(cursor.history_from(12), HISTORY_FLOOR);
-        assert_eq!(cursor.forward_to, Some(18_000_010), "logs list no calls to it");
+        assert_eq!(cursor.frontiers.forward_to, Some(18_000_010), "logs list no calls to it");
         cursor.cover(&[first, second]);
-        assert_eq!(cursor.forward_to, None, "it missed what happened while it was gone");
+        assert_eq!(cursor.frontiers.forward_to, None, "it missed what happened while it was gone");
     }
 
     #[test]
     fn a_frontier_past_the_chain_is_forgotten_and_the_backfill_goes_on() {
         let mut cursor = ScanCursor::default();
-        cursor.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });
+        cursor.frontiers.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });
         cursor.forget_beyond(9_000);
-        assert_eq!(cursor.forward_to, Some(9_000));
+        assert_eq!(cursor.frontiers.forward_to, Some(9_000));
 
         cursor.forget_beyond(1_000);
-        let window = cursor.next_forward(1_000, 100, 12).expect("the newest blocks are read again");
+        let window = cursor
+            .frontiers
+            .next_forward(1_000, 100, 12)
+            .expect("the newest blocks are read again");
         assert_eq!((window.from, window.to), (901, 1_000));
-        cursor.apply(window);
-        assert_eq!((cursor.forward_to, cursor.backfill_from), (Some(1_000), Some(700)));
+        cursor.frontiers.apply(window);
+        assert_eq!(
+            (cursor.frontiers.forward_to, cursor.frontiers.backfill_from),
+            (Some(1_000), Some(700))
+        );
 
         let mut unread = ScanCursor::default();
-        unread.apply(Window { from: 8_901, to: 9_000, frontier: Frontier::Forward });
+        unread.frontiers.apply(Window { from: 8_901, to: 9_000, frontier: Frontier::Forward });
         unread.forget_beyond(1_000);
-        assert_eq!((unread.forward_to, unread.backfill_from), (None, None));
+        assert_eq!((unread.frontiers.forward_to, unread.frontiers.backfill_from), (None, None));
     }
 
     #[test]
@@ -466,9 +522,8 @@ mod tests {
     fn history_a_log_walk_covered_is_read_again_from_the_floor() {
         let mut cursor = ScanCursor::default();
         indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
-        let walked = ScanCursor { forward_to: Some(18_000_100), ..cursor.clone() };
-        cursor.take_frontiers(&walked);
-        assert!(cursor.is_backfill_complete(HISTORY_FLOOR));
+        cursor.is_indexed = false;
+        assert!(cursor.frontiers.is_backfill_complete(HISTORY_FLOOR));
         assert_eq!(cursor.history_from(12), HISTORY_FLOOR, "logs name no native transfer");
     }
 
@@ -476,27 +531,72 @@ mod tests {
     fn a_cursor_from_before_the_marks_decodes_as_unmarked() {
         let stored = br#"{"version":1,"forwardTo":9,"backfillFrom":0,"nativeBalance":5,"nativeNonce":0,"settledThrough":0}"#;
         let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
-        assert_eq!(cursor.forward_to, Some(9));
+        assert_eq!(cursor.frontiers.forward_to, Some(9));
         assert!(!cursor.is_indexed);
-        assert!(!cursor.has_been_unused);
+    }
+
+    #[test]
+    fn an_address_an_older_version_marked_as_unused_has_nothing_left_to_walk() {
+        let stored = br#"{"version":1,"forwardTo":9000,"backfillFrom":8000,"nativeBalance":0,"nativeNonce":0,"settledThrough":0,"unused":true}"#;
+        let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
+        assert_eq!(cursor.frontiers.forward_to, Some(9_000));
+        assert_eq!(cursor.frontiers.next_backfill(700, 100), None);
+        assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
+    }
+
+    #[test]
+    fn the_blocks_a_walk_skipped_are_read_down_to_the_last_ones_it_had() {
+        let mut frontiers = Frontiers::default();
+        frontiers.apply(Window { from: 901, to: 1_000, frontier: Frontier::Forward });
+        for (tip, overlap) in [(1_350, 12), (1_700, 12)] {
+            let window = frontiers.next_forward(tip, 100, overlap).expect("a window");
+            assert_eq!((window.from, window.to), (tip - 99, tip));
+            frontiers.leave_gap(window, overlap);
+            frontiers.apply(window);
+            assert!(frontiers.has_gap());
+            assert!(!frontiers.is_backfill_complete(901));
+        }
+        assert!(frontiers.is_in_gap(1_500) && !frontiers.is_in_gap(1_300));
+        let mut read = Vec::new();
+        while let Some(window) = frontiers.next_backfill(901, 100) {
+            frontiers.apply(window);
+            read.push((window.from, window.to));
+        }
+        assert_eq!(
+            read,
+            [
+                (1_501, 1_600),
+                (1_401, 1_500),
+                (1_339, 1_400),
+                (1_151, 1_250),
+                (1_051, 1_150),
+                (989, 1_050)
+            ]
+        );
+        assert!(!frontiers.has_gap());
+        assert!(frontiers.is_backfill_complete(901));
     }
 
     #[test]
     fn a_cursor_round_trips_and_unreadable_formats_are_refused() {
         let cursor = ScanCursor {
-            forward_to: Some(21_000_000),
-            backfill_from: Some(20_999_000),
+            version: Version,
+            frontiers: Frontiers {
+                forward_to: Some(21_000_000),
+                backfill_from: Some(20_999_000),
+                older_spans: vec![Span { from: 9, to: 20_000_000 }],
+            },
             native_balance: Some(u128::MAX),
             native_nonce: Some(41),
             settled_through: 7,
             is_indexed: true,
-            has_been_unused: true,
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
             custom_tokens: vec![String::from("added")],
             newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
             own_income: BTreeSet::from([B256::repeat_byte(3)]),
+            counts_coin_once: true,
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

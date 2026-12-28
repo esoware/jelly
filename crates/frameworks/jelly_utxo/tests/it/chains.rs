@@ -47,8 +47,10 @@ fn each_table_carries_its_chains_published_constants() {
         "ten billion DOGE bounds one transaction, not the supply"
     );
 
-    for params in [BITCOIN, LITECOIN, BITCOIN_CASH] {
-        assert_eq!(params.fee_ceiling, Amount::from_base_units(2_000_000), "{}", params.chain);
+    for (params, ceiling) in
+        [(BITCOIN, 10_000_000), (LITECOIN, 10_000_000), (BITCOIN_CASH, 2_000_000)]
+    {
+        assert_eq!(params.fee_ceiling, Amount::from_base_units(ceiling), "{}", params.chain);
         assert_eq!(params.coinbase_maturity, 100, "{}", params.chain);
     }
     assert_eq!(DOGECOIN.fee_ceiling, Amount::from_base_units(100 * 100_000_000));
@@ -87,10 +89,10 @@ fn each_table_carries_its_reference_wallets_fee_policy() {
 #[test]
 fn each_table_signals_and_offers_replacement_as_its_nodes_honor_it() {
     for (params, should_signal, bump_method) in [
-        (BITCOIN, true, Some(BumpMethod::Replace)),
+        (BITCOIN, true, Some(BumpMethod::Replace { level_step: kwu(250) })),
         (LITECOIN, true, Some(BumpMethod::ChildPaysForParent)),
         (BITCOIN_CASH, false, None),
-        (DOGECOIN, true, Some(BumpMethod::Replace)),
+        (DOGECOIN, true, Some(BumpMethod::Replace { level_step: kwu(25_000) })),
     ] {
         assert_eq!(params.should_signal_replacement, should_signal, "{}", params.chain);
         assert_eq!(params.bump_method, bump_method, "{}", params.chain);
@@ -196,23 +198,9 @@ fn each_chain_warns_about_its_own_ambiguous_address_forms() {
     assert!(note.message.contains("Bitcoin"), "{}", note.message);
 
     let prefixes: Vec<&str> = BITCOIN_CASH.address_notes.iter().map(|note| note.prefix).collect();
-    assert_eq!(prefixes, ["1", "3"], "both legacy forms are Bitcoin's too");
+    assert_eq!(prefixes, ["1"], "a 3... address is refused");
     for note in BITCOIN_CASH.address_notes {
         assert!(note.message.contains("Bitcoin Cash"), "{}", note.message);
-    }
-}
-
-#[test]
-fn only_litecoin_refuses_an_address_form_by_name() {
-    for params in [BITCOIN, BITCOIN_CASH, DOGECOIN] {
-        assert!(params.address_refusals.is_empty(), "{}", params.chain);
-    }
-    let prefixes: Vec<&str> =
-        LITECOIN.address_refusals.iter().map(|refusal| refusal.prefix).collect();
-    assert_eq!(prefixes, ["ltcmweb", "ltc1g", "ltc1f"]);
-    for refusal in LITECOIN.address_refusals {
-        assert_eq!(refusal.prefix, refusal.prefix.to_ascii_lowercase());
-        assert!(refusal.message.contains("MWEB"), "{}", refusal.message);
     }
 }
 

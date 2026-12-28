@@ -45,6 +45,20 @@ fn no_chain_ships_a_default_url_twice() {
     }
 }
 
+/// A network that makes a block every second or two is polled instead of listened to, though it
+/// still takes a socket the user adds.
+fn is_polled(chain: ChainId) -> bool {
+    [
+        ChainId::Arbitrum,
+        ChainId::Base,
+        ChainId::Optimism,
+        ChainId::Polygon,
+        ChainId::Bsc,
+        ChainId::Avalanche,
+    ]
+    .contains(&chain)
+}
+
 #[test]
 fn every_chain_ships_defaults_on_exactly_its_declared_transports() {
     let registry = registry();
@@ -61,7 +75,8 @@ fn every_chain_ships_defaults_on_exactly_its_declared_transports() {
             assert!(spec.transports.contains(transport), "{chain:?} ships {transport}");
         }
         for transport in spec.transports {
-            assert!(present.contains(transport), "{chain:?} is missing {transport}");
+            let is_expected = *transport != Transport::WsJsonrpc || !is_polled(chain);
+            assert_eq!(present.contains(transport), is_expected, "{chain:?}: {transport}");
         }
     }
 }

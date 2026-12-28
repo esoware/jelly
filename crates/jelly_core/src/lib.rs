@@ -57,7 +57,7 @@ pub use crate::endpoint::{
     EndpointAttempt, EndpointHealth, EndpointHealthRecord, EndpointLabel, EndpointOverride,
     FailureKind,
 };
-pub use crate::entry::{ChainEntry, ImportedKey};
+pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedKey};
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };

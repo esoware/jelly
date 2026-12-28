@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
-
-use bitcoin::{Script, Txid};
+use bitcoin::Script;
 use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
-use crate::adapter::watched::{Watched, check_signed, sources_led_by, sources_of, spenders};
+use crate::adapter::watched::{
+    Watched, check_signed, first_unwatched, sources_led_by, sources_of, spenders,
+};
 use crate::build::BuiltTx;
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
@@ -47,9 +47,12 @@ impl Replacing {
         }
         check_signed(watched, &original, Commitment::Whole)?;
         let outputs = &original.tx().output;
-        let recipient_index = outputs
-            .iter()
-            .position(|txout| !spenders.iter().any(|entry| pays(entry, &txout.script_pubkey)))
+        let recipient_index = first_unwatched(watched, &original)
+            .or_else(|| {
+                outputs.iter().position(|txout| {
+                    !spenders.iter().any(|entry| pays(entry, &txout.script_pubkey))
+                })
+            })
             .unwrap_or(0);
         let recipient =
             &outputs.get(recipient_index).ok_or(UtxoError::RecipientNotFound)?.script_pubkey;
@@ -101,8 +104,8 @@ impl Replacing {
         }
     }
 
-    pub(super) const fn evicted(&self) -> &BTreeSet<Txid> {
-        &self.eviction.txids
+    pub(super) const fn eviction(&self) -> &Eviction {
+        &self.eviction
     }
 
     /// The minimum leaves out what the descendants paid, which the planner adds to the fee.
@@ -113,6 +116,7 @@ impl Replacing {
         extras: &[Utxo],
         tip_height: u32,
         rate: FeeRate,
+        lift: Amount,
     ) -> Result<BuiltTx, UtxoError> {
         if rate > self.original.rate() {
             let incremental = fee_context.incremental_relay_fee;
@@ -128,6 +132,7 @@ impl Replacing {
             tip_height,
             descendant_fee: self.eviction.descendant_fee,
             incremental_relay_fee: fee_context.incremental_relay_fee,
+            lift,
         };
         build_replacement(params, &self.original, &request)
     }
