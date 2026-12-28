@@ -77,6 +77,10 @@ export const commands = {
 	deleteAddress: (addressId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId })),
 	deleteKey: (addressId: number, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_key", { addressId, password, confirmation })),
 	readPaymentRequest: (chain: ChainId, value: string) => typedError<PaymentRequest, IpcError>(__TAURI_INVOKE("read_payment_request", { chain, value })),
+	/**  The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`. */
+	writePaymentLink: (chain: ChainId, address: string, amount: Amount) => typedError<string, IpcError>(__TAURI_INVOKE("write_payment_link", { chain, address, amount })),
+	/**  `image` is a PNG or JPEG file as a `data:` URL. The text of its code is unchecked. */
+	readQrCode: (image: string) => typedError<string, IpcError>(__TAURI_INVOKE("read_qr_code", { image })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
 	/**
@@ -433,6 +437,8 @@ export type ChainSpec = {
 	canDeleteAccount: boolean,
 	hasDestinationTags: boolean,
 	hasComments: boolean,
+	/**  Wallets agree on a link that asks for an amount of the coin. */
+	hasPaymentLinks: boolean,
 	hasSubaddresses: boolean,
 	/**  Anyone can deploy a token on the chain, and an address needs no setup to receive one. */
 	hasTokens: boolean,
@@ -612,6 +618,13 @@ export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; neede
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 
+/**  A contact, or an address of the wallet itself. */
+export type KnownParty = {
+	/**  Of the contact, or else the label of the wallet's own address. */
+	name: string | null,
+	isOwn: boolean,
+};
+
 export type LevelFee = {
 	level: FeeLevel,
 	fee: Amount,
@@ -682,6 +695,13 @@ export type PhraseLength = "twelve" | "twenty_four";
 export type PreparedTx = {
 	id: PendingTxId,
 	preview: TxPreview,
+	/**
+	 *  Whose address the preview's `to` is. Beside the preview, because a contact that is renamed
+	 *  changes nothing about the payment.
+	 */
+	payee: KnownParty | null,
+	/**  The wallet's whole history is known, and nothing in it went to this address. */
+	isFirstPayment: boolean,
 };
 
 export type Price = string;
@@ -894,6 +914,13 @@ export type TxEntry = {
 	rent: Amount | null,
 	/**  For a self-transfer, the address it went to. */
 	counterparty: string | null,
+	/**  Whose address `counterparty` is. */
+	party: KnownParty | null,
+	/**
+	 *  Another address that the sender of an incoming payment can be taken for, so it may be a trap
+	 *  for whoever copies it from the history.
+	 */
+	lookalikeOf: string | null,
 	/**  The parent txid of a child-pays-for-parent bump. */
 	paysFor: string | null,
 	/**
@@ -901,6 +928,8 @@ export type TxEntry = {
 	 *  confirmed, a list shows only this one.
 	 */
 	replacedTxid: string | null,
+	/**  It pays nobody in place of that one. */
+	isCancel: boolean,
 	/**
 	 *  The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
 	 *  looked, and for a link from an address that this wallet never paid.

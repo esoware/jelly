@@ -290,6 +290,33 @@ async fn a_new_subaddress_widens_the_scanner_window() {
 }
 
 #[tokio::test]
+async fn bug_the_address_that_gets_all_change_stays_while_the_account_is_in_use() {
+    let harness = harness().await;
+    harness.seed_wallet("monero").await;
+    let engine = &harness.engine;
+    let primary = engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let other = engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let is_refused = async || match engine.delete_address(primary.id).await {
+        Err(CoreError::InvalidInput { detail }) => detail.contains("change of every payment"),
+        outcome => panic!("{outcome:?}"),
+    };
+    assert!(is_refused().await, "the account has another address");
+    engine.delete_address(other.id).await.unwrap();
+
+    let asset = AssetId::Native(ChainId::Monero);
+    for units in [5, 0] {
+        let update = BalanceUpdate::new(primary.id, asset, Amount::from_base_units(units));
+        let events = test_util::event_sink(engine);
+        events.emit(WalletEvent::BalanceChanged(update)).await;
+        test_util::settled(engine).await;
+        if units > 0 {
+            assert!(is_refused().await, "it has a balance");
+        }
+    }
+    engine.delete_address(primary.id).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_removed_subaddress_is_the_next_one_handed_out_again() {
     let harness = harness().await;
     harness.seed_wallet("monero").await;

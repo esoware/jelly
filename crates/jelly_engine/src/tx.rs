@@ -15,6 +15,7 @@ use crate::address::own_spelling;
 use crate::chains::PassPause;
 use crate::error::task_error;
 use crate::events::announcement;
+use crate::party::{Original, Payee};
 use crate::pending::{PendingTx, PreparedTx};
 use crate::session::{Moment, Session};
 use crate::{WalletEngine, derive};
@@ -51,8 +52,12 @@ impl WalletEngine {
         let unsigned = session.until_locked(adapter.build_tx(&request)).await?;
         let holding = async {
             let signers = signers_of(&unsigned.preview, &sources)?;
+            let parties = self.parties(session.wallet_id()).await?;
+            let payee = parties.payee(&unsigned.preview).await?;
+            let original = parties.original_of(chain, &unsigned.preview.to, true).await?;
             let repeat = self.repeat_warning(session.wallet_id(), &unsigned.preview).await?;
-            self.hold(chain, signers, &adapter, &unsigned, repeat)
+            let warnings = original.iter().map(Original::warning).chain(repeat).collect();
+            self.hold(chain, signers, &adapter, &unsigned, payee, warnings)
         };
         let held = holding.await;
         self.discard_unless_held(chain, &adapter, &unsigned, held).await
@@ -244,7 +249,9 @@ impl WalletEngine {
         let signers = signers_of(&unsigned.preview, &rows)?;
         // These rows' keys sign the replacement, so verify them like a fresh send's.
         let signers = derive::verify_rows(session, signers).await?;
-        self.hold(chain, signers, adapter, unsigned, None)
+        let parties = self.parties(session.wallet_id()).await?;
+        let payee = parties.payee(&unsigned.preview).await?;
+        self.hold(chain, signers, adapter, unsigned, payee, Vec::new())
     }
 
     /// The preview's chain is what the user approves and what picks the adapter that signs
@@ -255,7 +262,8 @@ impl WalletEngine {
         signers: Vec<AddressRow>,
         adapter: &Arc<dyn ChainAdapter>,
         unsigned: &UnsignedTx,
-        repeat_warning: Option<TxWarning>,
+        payee: Payee,
+        mut warnings: Vec<TxWarning>,
     ) -> Result<PreparedTx, CoreError> {
         if unsigned.chain() != chain || signers.iter().any(|row| row.chain != chain) {
             return Err(CoreError::internal_without_source(
@@ -263,12 +271,12 @@ impl WalletEngine {
             ));
         }
         let spec = self.inner.table.spec(chain);
-        let fee_warning = high_fee_warning(spec, &unsigned.preview);
+        warnings.extend(high_fee_warning(spec, &unsigned.preview));
         let now = Moment::now(self.inner.clock.as_ref());
         let review = Duration::from_secs(spec.review_secs.into());
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
-        let warnings = fee_warning.into_iter().chain(repeat_warning).collect();
-        let pending = PendingTx::new(signers, unsigned.clone(), warnings, adapter, now, review);
+        let unsigned = unsigned.clone();
+        let pending = PendingTx::new(signers, unsigned, warnings, payee, adapter, now, review);
         let view = pending.view(id);
         self.inner.pending.hold(id, pending);
         Ok(view)
@@ -529,7 +537,7 @@ const fn fee_percent(preview: &TxPreview) -> Option<u128> {
 }
 
 /// As a record keeps it, and `None` on a chain whose payments carry no reference.
-fn reference_of(spec: &ChainSpec, preview: &TxPreview) -> Option<String> {
+pub(crate) fn reference_of(spec: &ChainSpec, preview: &TxPreview) -> Option<String> {
     let tag = preview.destination_tag.map(|tag| tag.to_string());
     let carried = tag.or_else(|| preview.comment.as_deref().map(clean_reference));
     carried.or_else(|| (spec.has_destination_tags || spec.has_comments).then(String::new))

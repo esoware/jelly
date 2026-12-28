@@ -204,14 +204,21 @@ pub(crate) async fn run(
     // A claim needs `from < height <= at`, so `native_since` is a lower bound on the sheets' block
     // and `at` an upper one.
     let judged_at = tip.max(sheets.height);
+    let now_unix_secs = inputs.clock.now_secs().ok();
     for change in changes {
         let cursor = cursors.entry(change.entry.address_id).or_default();
         let at = *carried
             .deltas
             .entry(change.entry.address_id)
             .or_insert_with(|| cursor.placeholder_height(judged_at));
-        let record =
-            record::of_balance_delta(&change.entry, native, change.previous, change.current, at);
+        let record = record::of_balance_delta(
+            &change.entry,
+            native,
+            change.previous,
+            change.current,
+            at,
+            now_unix_secs,
+        );
         cursor.remember(Placeholder {
             from: change.since,
             at,

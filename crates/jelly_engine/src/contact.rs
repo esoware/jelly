@@ -110,7 +110,7 @@ impl WalletEngine {
         Ok((tagged, String::new()))
     }
 
-    fn contact_record(&self, row: ContactRow) -> ContactRecord {
+    pub(crate) fn contact_record(&self, row: ContactRow) -> ContactRecord {
         let ContactRow { id, chain, address, reference, name, note } = row;
         let request = self.inner.table.payment_request(chain, &address).ok();
         let tagged = request.and_then(|request| Some((request.address, request.destination_tag?)));

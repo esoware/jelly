@@ -26,8 +26,8 @@ pub use crate::contact::{ContactEdit, ContactRow, NewContact};
 pub use crate::db::Recovered;
 pub use crate::error::{Refusal, StoreError};
 pub use crate::history::{
-    PageCursor, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxMember, TxPage,
-    TxRow,
+    PageCursor, SeenParty, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxMember,
+    TxPage, TxRow,
 };
 pub use crate::pin::PinRow;
 pub use crate::store::{Store, Writer};

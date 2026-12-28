@@ -99,9 +99,10 @@ pub(crate) async fn own_spelling(
     chain: ChainId,
     address: String,
 ) -> String {
-    let entry = inner.table.entry(chain);
-    let listed = entry.script_pubkey(&address).and_then(|script| entry.address_of(&script));
-    let Some(listed) = listed.filter(|listed| *listed != address) else { return address };
+    let listed = inner.table.entry(chain).listed_spelling(&address);
+    if listed == address {
+        return address;
+    }
     match inner.store.list_addresses(wallet_id, Some(chain)).await {
         Ok(rows) if rows.iter().any(|row| row.address == listed) => listed,
         Ok(_) => address,
@@ -395,10 +396,20 @@ impl WalletEngine {
     }
 
     /// Refuses the last address of a standalone key, so deleting an address never loses a
-    /// key. A row whose key isn't its own can go, and whatever key it names stays.
+    /// key, and the primary address of an account in use, which gets the change of every payment.
+    /// A row whose key isn't its own can go, and whatever key it names stays.
     pub async fn delete_address(&self, address_id: i64) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
+        if matches!(row.source, KeySource::Subaddress { major: 0, minor: 0 })
+            && self.is_account_in_use(&row).await?
+            && derive::verify_rows(&session, vec![row.clone()]).await.is_ok()
+        {
+            return Err(CoreError::invalid_input(
+                "The change of every payment goes to this address. It has to stay while the account \
+                 has other addresses or a balance.",
+            ));
+        }
         if matches!(row.source, KeySource::Imported { .. })
             && self.key_holders(session.wallet_id(), &row).await?.len() < 2
             && derive::verify_rows(&session, vec![row]).await.is_ok()
@@ -457,6 +468,16 @@ impl WalletEngine {
         let account_key =
             session.derive(move |session| session.seed().account_key_at(&account, format)).await?;
         Ok(Some(account_key))
+    }
+
+    async fn is_account_in_use(&self, primary: &AddressRow) -> Result<bool, CoreError> {
+        let AddressRow { id, wallet_id, chain, .. } = *primary;
+        let store = &self.inner.store;
+        if store.list_addresses(wallet_id, Some(chain)).await?.len() > 1 {
+            return Ok(true);
+        }
+        let balances = store.list_balances(wallet_id).await?;
+        Ok(balances.iter().any(|row| row.address_id == id && !row.balance.is_zero()))
     }
 
     async fn key_holders(

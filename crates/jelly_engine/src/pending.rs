@@ -9,6 +9,7 @@ use jelly_store::AddressRow;
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use crate::party::{KnownParty, Payee};
 use crate::session::Moment;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -17,6 +18,11 @@ use crate::session::Moment;
 pub struct PreparedTx {
     pub id: PendingTxId,
     pub preview: TxPreview,
+    /// Whose address the preview's `to` is. Beside the preview, because a contact that is renamed
+    /// changes nothing about the payment.
+    pub payee: Option<KnownParty>,
+    /// The wallet's whole history is known, and nothing in it went to this address.
+    pub is_first_payment: bool,
 }
 
 /// The user approves the preview by the ID handed out with it, which names this entry and no
@@ -32,6 +38,7 @@ pub(crate) struct PendingTx {
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
     engine_warnings: Vec<TxWarning>,
+    payee: Payee,
     /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
     /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
@@ -45,6 +52,7 @@ impl PendingTx {
         signers: Vec<AddressRow>,
         unsigned: UnsignedTx,
         engine_warnings: Vec<TxWarning>,
+        payee: Payee,
         adapter: &Arc<dyn ChainAdapter>,
         built_at: Moment,
         review: Duration,
@@ -55,6 +63,7 @@ impl PendingTx {
             record_address_id,
             unsigned,
             engine_warnings,
+            payee,
             adapter: Arc::downgrade(adapter),
             built_at,
             review,
@@ -76,7 +85,8 @@ impl PendingTx {
     pub(crate) fn view(&self, id: PendingTxId) -> PreparedTx {
         let mut preview = self.unsigned.preview.clone();
         preview.warnings.extend(self.engine_warnings.iter().cloned());
-        PreparedTx { id, preview }
+        let Payee { party, is_first_payment } = self.payee.clone();
+        PreparedTx { id, preview, payee: party, is_first_payment }
     }
 
     fn is_expired(&self, now: Moment) -> bool {
@@ -243,14 +253,30 @@ mod tests {
     }
 
     fn built(adapter: &Arc<dyn ChainAdapter>, built_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, at(built_millis), REVIEW)
+        PendingTx::new(
+            vec![row()],
+            unsigned(),
+            Vec::new(),
+            Payee::default(),
+            adapter,
+            at(built_millis),
+            REVIEW,
+        )
     }
 
     #[test]
     fn the_engines_warnings_are_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
         let warnings = vec![warning.clone()];
-        let held = PendingTx::new(vec![row()], unsigned(), warnings, &adapter(), at(0), REVIEW);
+        let held = PendingTx::new(
+            vec![row()],
+            unsigned(),
+            warnings,
+            Payee::default(),
+            &adapter(),
+            at(0),
+            REVIEW,
+        );
         assert_eq!(held.unsigned.preview, unsigned().preview);
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));

@@ -3848,6 +3848,7 @@ name = "jelly"
 version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
+ "image",
  "jelly",
  "jelly_chains",
  "jelly_core",
@@ -3858,6 +3859,7 @@ dependencies = [
  "jelly_vault",
  "jelly_win32",
  "parking_lot",
+ "quircs",
  "rusqlite",
  "rustix",
  "serde",
@@ -3976,6 +3978,7 @@ dependencies = [
  "jelly_xrp",
  "jelly_zcash",
  "parking_lot",
+ "proptest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -6253,6 +6256,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "quircs"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d71dee9e56835add6f9c26227e6c690b19eda9414f5affc666c3ec833ba140dc"
+dependencies = [
+ "num-derive 0.4.2",
+ "num-traits",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -242,6 +242,7 @@ async fn a_cancel_is_never_recorded_as_a_speed_up_of_what_it_waits_for() {
 
         let fee = at(scaled(&params, FeeRate::from_sat_per_kwu(5_000)));
         let unsigned = sent.cancel().build_cancel(&sent.id_of(&later), &fee).await.unwrap();
+        assert!(unsigned.replaces.as_ref().is_some_and(|replaced| replaced.is_canceled));
         let tx = sent.sign(&unsigned);
         let listed = sent.returning(sent.ledger().mempool(&sent.original).mempool(&tx), &tx);
         listed.serve(&sent.harness);

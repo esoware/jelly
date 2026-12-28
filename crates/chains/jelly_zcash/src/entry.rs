@@ -1,7 +1,7 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
     KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
-    payment_uri,
+    check_requestable, payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
@@ -10,7 +10,7 @@ use jelly_keypair::{
 use zeroize::Zeroizing;
 
 use crate::address::{self, pubkey_address};
-use crate::config::CHAIN;
+use crate::config::{CHAIN, DUST_ZAT};
 use zcash_protocol::value::MAX_MONEY;
 
 /// zcashd kept Bitcoin's WIF version byte.
@@ -41,6 +41,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "zcash",
+    address_family: CHAIN,
+    address_prefixes: &["t1", "t3"],
     explorer_tx_url: Some("https://blockbook.zec.zelcore.io/tx/{txid}"),
     explorer_address_url: Some("https://blockbook.zec.zelcore.io/address/{address}"),
     transports: &[Transport::Blockbook],
@@ -51,6 +53,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,
@@ -95,6 +98,11 @@ impl ChainEntry for ZcashEntry {
             return Err(AddressError::RequestedAmount { chain: CHAIN });
         }
         Ok(PaymentRequest::to(address).of_coin(amount))
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::from(DUST_ZAT), Amount::from(MAX_MONEY))?;
+        Ok(format!("zcash:{address}?amount={}", amount.format(CHAIN.native_decimals())))
     }
 
     fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {

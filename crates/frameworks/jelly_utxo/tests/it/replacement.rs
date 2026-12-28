@@ -8,8 +8,8 @@ use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, WScriptHash, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeQuote, FeeRate, FeeSelection,
-    ScriptKind, SignedTx, TxDirection, TxId, TxOutcome, TxWarning, TxWarningKind, UnsignedTx,
-    WalletEvent,
+    ReplacedTx, ScriptKind, SignedTx, TxDirection, TxId, TxOutcome, TxWarning, TxWarningKind,
+    UnsignedTx, WalletEvent,
     test_util::{balances, records},
 };
 use jelly_electrum::{
@@ -703,7 +703,8 @@ async fn a_transfer_of_everything_to_oneself_shrinks_and_stays_a_transfer() {
 
     let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
     let unsigned = bump.build_bump(&signed.txid, &at(HIGHER)).await.unwrap();
-    assert_eq!(unsigned.replaces.as_ref(), Some(&signed.txid));
+    let replaced = ReplacedTx { txid: signed.txid.clone(), is_canceled: false };
+    assert_eq!(unsigned.replaces.as_ref(), Some(&replaced), "though it pays the wallet itself");
     assert_eq!(unsigned.preview.to, ours);
     let replacement = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
     let replacement = decode(replacement.raw.as_bytes());

@@ -545,7 +545,7 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
     let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
     let [row] = rows.as_slice() else { panic!("only one of the two can confirm: {rows:?}") };
     assert_eq!(row.txid, canceled.value());
-    assert_eq!(row.replaced_txid.as_deref(), Some(sent.value()));
+    assert_eq!((row.replaced_txid.as_deref(), row.is_cancel), (Some(sent.value()), true));
     assert_eq!(row.direction, TxDirection::SelfTransfer, "the cancel is a send to itself");
     assert_eq!(row.amount, Amount::ZERO);
     assert_eq!(row.sender_ids, vec![from]);
@@ -569,7 +569,7 @@ async fn a_cancel_of_an_unknown_transaction_is_not_found() {
 }
 
 #[tokio::test]
-async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_paid() {
+async fn a_send_another_transaction_replaced_is_listed_with_its_amount_and_no_fee() {
     let (harness, from) = ready().await;
     let sent = send(&harness, request(from)).await;
 
@@ -598,7 +598,7 @@ async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_
         let rows = harness.engine.list_txs(query).await.unwrap().rows;
         let row = rows.first().expect("the send is listed");
         assert_eq!(row.outcome, TxOutcome::Replaced);
-        assert_eq!(row.amount, Amount::ZERO);
+        assert_eq!(row.amount, Amount::from_base_units(10_000));
         assert_eq!(row.fee, Some(Amount::ZERO), "the fee the send was previewed at was never paid");
     }
 }

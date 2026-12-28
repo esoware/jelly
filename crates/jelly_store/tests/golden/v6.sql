@@ -134,11 +134,17 @@ CREATE TABLE txs (
   timestamp    INTEGER,
   created_at   INTEGER NOT NULL,
   sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED, has_stand_in_height INTEGER NOT NULL DEFAULT 0
-  CHECK (has_stand_in_height IN (0,1)), replaced_txid TEXT, reference TEXT, call TEXT,
+  CHECK (has_stand_in_height IN (0,1)), replaced_txid TEXT, is_cancel INTEGER NOT NULL DEFAULT 0 CHECK (is_cancel IN (0,1)), reference TEXT, call TEXT,
   UNIQUE (address_id, asset, txid)
 ) STRICT;
 
 CREATE INDEX idx_txs_chain_txid ON txs (chain, txid);
+
+CREATE INDEX idx_txs_party
+  ON txs (wallet_id, lower(substr(counterparty, -4)), counterparty, chain)
+  WHERE counterparty IS NOT NULL;
+
+CREATE INDEX idx_txs_pending ON txs (wallet_id, sort_time DESC, id DESC) WHERE height IS NULL;
 
 CREATE INDEX idx_txs_replaced ON txs (wallet_id, chain, replaced_txid)
   WHERE replaced_txid IS NOT NULL;

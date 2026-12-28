@@ -46,6 +46,8 @@
         "allow-delete-address",
         "allow-delete-key",
         "allow-read-payment-request",
+        "allow-write-payment-link",
+        "allow-read-qr-code",
         "allow-get-xpub",
         "allow-get-xpub-for-address",
         "allow-sign-message",

@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
-    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, phrase_words,
+    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, check_requestable, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{TonDestination, master_address};
+use crate::address::{TonDestination, master_address, non_bounceable};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -46,6 +46,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "ton",
+    address_family: CHAIN,
+    address_prefixes: &["UQ", "EQ", "Uf", "Ef"],
     explorer_tx_url: Some("https://tonviewer.com/transaction/{txid}"),
     explorer_address_url: Some("https://tonviewer.com/{address}"),
     transports: &[Transport::HttpJsonrpc],
@@ -56,6 +58,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: true,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -77,6 +80,16 @@ impl ChainEntry for TonEntry {
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         TonDestination::parse(value).map(TonDestination::request)
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::ZERO, Amount::from(u64::MAX))?;
+        Ok(format!("ton://transfer/{address}?amount={amount}"))
+    }
+
+    fn listed_spelling(&self, address: &str) -> String {
+        TonDestination::parse(address)
+            .map_or_else(|_| address.to_owned(), |destination| non_bounceable(&destination.address))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

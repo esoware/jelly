@@ -93,6 +93,15 @@ impl TxHeight {
     }
 }
 
+/// The pending transaction whose place another one was sent to take. Only one of the two can
+/// confirm.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplacedTx {
+    pub txid: TxId,
+    /// Nobody gets paid in its place.
+    pub is_canceled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct TxRecord {
@@ -117,14 +126,14 @@ pub struct TxRecord {
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
     pub height: TxHeight,
-    /// The transaction this one was sent to take the place of.
-    pub replaced: Option<TxId>,
+    pub replaced: Option<ReplacedTx>,
     /// The comment or destination tag it carries, empty when it was read and carries none. A
     /// stranger can write anything here.
     pub reference: Option<String>,
     /// `None` too when nobody read the call.
     pub call: Option<TxCall>,
-    /// Unix seconds of the block, or of the first sighting while unmined.
+    /// Unix seconds of the block, of the first sighting while unmined, or of the pass that saw an
+    /// unexplained change of a balance.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
     pub confirmations: u32,
@@ -222,8 +231,8 @@ impl TxRecordBuilder {
         self
     }
 
-    pub fn replaced(mut self, txid: Option<TxId>) -> Self {
-        self.record.replaced = txid;
+    pub fn replaced(mut self, replaced: Option<ReplacedTx>) -> Self {
+        self.record.replaced = replaced;
         self
     }
 

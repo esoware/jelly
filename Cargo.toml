@@ -47,6 +47,7 @@ jelly_engine           = { path = "crates/jelly_engine" }
 jelly_win32            = { path = "crates/jelly_win32" }
 
 image      = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+quircs     = "0.10.3"
 serde      = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 

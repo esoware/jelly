@@ -54,6 +54,12 @@ pub struct ChainSpec {
     pub can_carry_data: bool,
     #[serde(skip)]
     pub uri_scheme: &'static str,
+    /// The first chain whose addresses are the same as this one's.
+    #[serde(skip)]
+    pub address_family: ChainId,
+    /// What addresses start with, whoever they belong to.
+    #[serde(skip)]
+    pub address_prefixes: &'static [&'static str],
     pub explorer_tx_url: Option<&'static str>,
     pub explorer_address_url: Option<&'static str>,
     /// [`ChainSpec::primary_transport`] first. The endpoint registry refuses an endpoint on
@@ -70,6 +76,8 @@ pub struct ChainSpec {
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,
+    /// Wallets agree on a link that asks for an amount of the coin.
+    pub has_payment_links: bool,
     pub has_subaddresses: bool,
     /// Anyone can deploy a token on the chain, and an address needs no setup to receive one.
     pub has_tokens: bool,

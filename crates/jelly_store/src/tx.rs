@@ -18,7 +18,7 @@ pub(crate) const TX: &str = "transaction";
 macro_rules! facts {
     () => {
         "direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
-         has_stand_in_height, timestamp, replaced_txid, reference, call"
+         has_stand_in_height, timestamp, replaced_txid, is_cancel, reference, call"
     };
 }
 
@@ -36,14 +36,14 @@ statements! {
             facts!(),
             ", wallet_id, chain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-               ?17, ?18, ?19, ?20)",
+               ?17, ?18, ?19, ?20, ?21)",
         );
 
     UPDATE =
         concat!(
             "UPDATE txs SET (",
             facts!(),
-            ") = (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+            ") = (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
              WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
         );
 
@@ -143,6 +143,7 @@ fn facts(row: &Row<'_>) -> Result<Facts, StoreError> {
         },
         timestamp_unix_secs: row.get("timestamp")?,
         replaced_txid: row.get("replaced_txid")?,
+        is_cancel: row.get("is_cancel")?,
         reference: row.get("reference")?,
         call: codec::optional_wire(row, CALL, TxCall::parse)?,
     })
@@ -198,7 +199,7 @@ impl Writer<'_> {
             };
         // Either of the two can still confirm, so the note stays on both.
         if let Some(original) = &record.replaced {
-            let notes = [original.value(), record.txid.value()];
+            let notes = [original.txid.value(), record.txid.value()];
             sql::run(
                 self.connection,
                 COPY_NOTE,
@@ -273,6 +274,7 @@ impl Writer<'_> {
             Value::from(matches!(facts.height, TxHeight::StandIn(_))),
             Value::from(facts.timestamp_unix_secs),
             Value::from(facts.replaced_txid.clone()),
+            Value::from(facts.is_cancel),
             Value::from(facts.reference.clone()),
             Value::from(facts.call.map(|call| call.as_str().to_owned())),
         ];

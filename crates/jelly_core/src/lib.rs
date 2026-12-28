@@ -74,8 +74,8 @@ pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;
 pub use crate::random::{EntropyError, full_jitter, random_bytes, random_fill};
 pub use crate::record::{
-    TxCall, TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
-    clean_reference, confirmations,
+    ReplacedTx, TxCall, TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder,
+    TxSource, clean_reference, confirmations,
 };
 pub use crate::request::{PaymentRequest, RequestedAsset};
 pub use crate::script::ScriptKind;
@@ -92,5 +92,5 @@ pub use crate::token::{
 };
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
-pub use crate::uri::{PaymentUri, payment_uri, requested_units};
+pub use crate::uri::{PaymentUri, check_requestable, payment_uri, requested_units};
 pub use crate::wallet::{DatabasePart, PassphrasePolicy, WalletColor};

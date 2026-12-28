@@ -19,6 +19,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::CoreError;
 use jelly_engine::WalletEngine;
 use serde::{Serialize, Serializer};
@@ -53,6 +55,12 @@ impl From<Zeroizing<String>> for RevealedSecret {
     fn from(secret: Zeroizing<String>) -> Self {
         Self(secret)
     }
+}
+
+/// Of a file that the page read as a `data:` URL.
+fn file_bytes(data_url: &str) -> Option<Vec<u8>> {
+    let encoded = data_url.rsplit_once(',').map_or(data_url, |(_, encoded)| encoded);
+    BASE64.decode(encoded).ok()
 }
 
 async fn with_engine<T, Fut>(

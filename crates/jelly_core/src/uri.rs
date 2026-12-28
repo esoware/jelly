@@ -72,3 +72,18 @@ pub fn payment_uri<'a>(scheme: &str, value: &'a str) -> Option<PaymentUri<'a>> {
     let (target, query) = rest.split_once('?').unwrap_or((rest, ""));
     Some(PaymentUri { target: target.trim(), query })
 }
+
+/// What a payment link may ask for.
+pub fn check_requestable(
+    chain: ChainId,
+    amount: Amount,
+    least: Amount,
+    most: Amount,
+) -> Result<(), AddressError> {
+    // No link asks for nothing.
+    let least = least.max(Amount::from_base_units(1));
+    if (least..=most).contains(&amount) {
+        return Ok(());
+    }
+    Err(AddressError::AmountOutOfRange { chain, least, most })
+}

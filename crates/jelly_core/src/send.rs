@@ -8,6 +8,7 @@ use crate::amount::Amount;
 use crate::asset::AssetId;
 use crate::chain::ChainId;
 use crate::fee::FeeSelection;
+use crate::record::ReplacedTx;
 use crate::txid::TxId;
 use crate::wire_enum;
 
@@ -177,8 +178,7 @@ impl fmt::Debug for RawTx {
 pub struct UnsignedTx {
     pub preview: TxPreview,
     pub payload: TxPayload,
-    /// The pending transaction whose place it takes. Only one of the two can confirm.
-    pub replaces: Option<TxId>,
+    pub replaces: Option<ReplacedTx>,
 }
 
 impl UnsignedTx {

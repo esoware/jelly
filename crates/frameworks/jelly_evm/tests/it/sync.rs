@@ -157,6 +157,7 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     assert_eq!(delta.direction, TxDirection::Incoming);
     assert_eq!(delta.amount.base_units(), 2 * ETH);
     assert_eq!(delta.address_id, 7);
+    assert_eq!(delta.timestamp, harness.clock.now_secs().ok(), "when the change was seen");
     assert!(delta.txid.value().starts_with("delta:"), "{}", delta.txid.value());
 }
 

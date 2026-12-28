@@ -15,7 +15,8 @@ macro_rules! columns {
         "t.address_id AS address_id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
          t.direction AS direction, t.outcome AS outcome, t.detection AS detection, \
          t.amount AS amount, t.fee AS fee, t.rent AS rent, t.counterparty AS counterparty, \
-         t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.reference AS reference, \
+         t.pays_for AS pays_for, t.replaced_txid AS replaced_txid, t.is_cancel AS is_cancel, \
+         t.reference AS reference, \
          t.call AS call, \
          t.height AS height, t.has_stand_in_height AS has_stand_in_height, \
          CASE WHEN t.height IS NULL THEN t.sort_time ELSE t.timestamp END AS timestamp, \
@@ -24,11 +25,38 @@ macro_rules! columns {
     };
 }
 
-/// Listed even when its token is hidden, since it can hold up every later send from its address.
+/// Listed first and even when its token is hidden, since it can hold up every later send from its
+/// address.
 macro_rules! is_pending_send {
-    () => {
-        "(t.height IS NULL AND t.direction IN ('outgoing','self') \
-           AND t.outcome IN ('success','unknown'))"
+    ($row:literal) => {
+        concat!(
+            "(",
+            $row,
+            ".height IS NULL AND ",
+            $row,
+            ".direction IN ('outgoing','self') AND ",
+            $row,
+            ".outcome IN ('success','unknown'))",
+        )
+    };
+}
+
+/// Another row of the group that `t` is in.
+macro_rules! other_member {
+    ($row:literal) => {
+        concat!(
+            "SELECT 1 FROM txs ",
+            $row,
+            " INDEXED BY idx_txs_chain_txid WHERE ",
+            $row,
+            ".chain = t.chain AND ",
+            $row,
+            ".txid = t.txid AND ",
+            $row,
+            ".wallet_id = t.wallet_id AND ",
+            $row,
+            ".asset = t.asset",
+        )
     };
 }
 
@@ -64,21 +92,23 @@ macro_rules! group_direction {
 
 pub(crate) use group_direction;
 
-statements! {
-    /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
-    /// taking a page's slots.
-    LIST =
+/// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
+/// taking a page's slots.
+macro_rules! list {
+    ($index:literal, $($part:tt)+) => {
         concat!(
             "SELECT t.id AS id, t.sort_time AS sort_time, ",
             columns!(),
-            " FROM txs t \
-             WHERE t.wallet_id = ?1 \
-               AND (?2 IS NULL OR t.chain = ?2) \
+            " FROM txs t ",
+            $index,
+            " WHERE t.wallet_id = ?1 AND ",
+            $($part)+,
+            " AND (?2 IS NULL OR t.chain = ?2) \
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
                AND (?3 IS NOT NULL OR ?5 IS NOT NULL OR ",
-            is_pending_send!(),
+            is_pending_send!("t"),
             " OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.address_id = ?4) \
@@ -92,42 +122,75 @@ statements! {
                AND (t.sort_time, t.id) < (?8, ?9) \
              ORDER BY t.sort_time DESC, t.id DESC \
              LIMIT ?10",
-        );
+        )
+    };
+}
 
-    /// The lead row is the earliest, so a group keeps its place as later rows arrive.
-    GROUP_LIST =
+macro_rules! group_list {
+    ($index:literal, $($lead:tt)+) => {
         concat!(
             "SELECT t.id AS id, t.chain AS chain, t.asset AS asset, t.txid AS txid, \
                t.sort_time AS sort_time, ",
             group_direction!(),
-            " AS direction \
-             FROM txs t \
-             WHERE t.wallet_id = ?1 \
-               AND (?2 IS NULL OR t.chain = ?2) \
+            " AS direction FROM txs t ",
+            $index,
+            " WHERE t.wallet_id = ?1 AND ",
+            $($lead)+,
+            " AND (?2 IS NULL OR t.chain = ?2) \
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
                AND (?3 IS NOT NULL OR ?4 IS NOT NULL OR ",
-            is_pending_send!(),
+            is_pending_send!("t"),
             " OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.txid = ?4) \
                AND (?4 IS NOT NULL OR NOT ",
             is_superseded!(),
             ") \
-               AND NOT EXISTS (SELECT 1 FROM txs e INDEXED BY idx_txs_chain_txid \
-                 WHERE e.chain = t.chain AND e.txid = t.txid AND e.wallet_id = t.wallet_id \
-                   AND e.asset = t.asset AND (e.sort_time, e.id) < (t.sort_time, t.id)) \
                AND (?5 IS NULL OR ",
             group_direction!(),
             " = ?5) \
-               AND (?6 IS NULL OR instr(lower(t.txid), ?6) > 0 \
-                 OR EXISTS (SELECT 1 FROM txs m INDEXED BY idx_txs_chain_txid \
-                   WHERE m.chain = t.chain AND m.txid = t.txid AND m.wallet_id = t.wallet_id \
-                     AND m.asset = t.asset AND instr(lower(m.counterparty), ?6) > 0)) \
+               AND (?6 IS NULL OR instr(lower(t.txid), ?6) > 0 OR EXISTS (",
+            other_member!("m"),
+            " AND instr(lower(m.counterparty), ?6) > 0)) \
                AND (t.sort_time, t.id) < (?7, ?8) \
              ORDER BY t.sort_time DESC, t.id DESC \
              LIMIT ?9",
+        )
+    };
+}
+
+statements! {
+    /// Leaves a pending send to [`PENDING`], but for one named by its txid.
+    LIST = list!("", "(?5 IS NOT NULL OR NOT ", is_pending_send!("t"), ")");
+
+    PENDING = list!("INDEXED BY idx_txs_pending", is_pending_send!("t"));
+
+    /// The lead row is the earliest, so a group keeps its place as later rows arrive.
+    GROUP_LIST =
+        group_list!(
+            "",
+            "NOT EXISTS (",
+            other_member!("e"),
+            " AND (e.sort_time, e.id) < (t.sort_time, t.id)) \
+               AND (?4 IS NOT NULL OR NOT EXISTS (",
+            other_member!("p"),
+            " AND ",
+            is_pending_send!("p"),
+            "))"
+        );
+
+    /// The lead row is the earliest that sent, since only one of a group's rows has to be pending.
+    PENDING_GROUPS =
+        group_list!(
+            "INDEXED BY idx_txs_pending",
+            is_pending_send!("t"),
+            " AND NOT EXISTS (",
+            other_member!("e"),
+            " AND ",
+            is_pending_send!("e"),
+            " AND (e.sort_time, e.id) < (t.sort_time, t.id))"
         );
 
     MEMBERS =
@@ -145,21 +208,28 @@ statements! {
     HAS_PENDING_SEND_FROM =
         concat!(
             "SELECT EXISTS (SELECT 1 FROM txs t WHERE t.address_id = ?1 AND ",
-            is_pending_send!(),
+            is_pending_send!("t"),
             ")",
         );
 
-    HAS_PAID =
-        "SELECT EXISTS (SELECT 1 FROM txs \
-           WHERE wallet_id = ?1 AND chain = ?2 AND counterparty = ?3 AND direction = 'outgoing' \
-             AND amount <> ?4)";
+    /// A transfer of nothing proves nothing, since anyone can log one from any address.
+    SEEN_PARTIES =
+        "SELECT t.chain AS chain, t.counterparty AS address, \
+           MIN(CASE WHEN t.height IS NOT NULL THEN t.sort_time END) AS first_mined, \
+           MAX(t.direction = 'outgoing' AND t.height IS NOT NULL) AS is_paid, \
+           MAX(t.direction = 'outgoing') AS has_been_sent_to \
+         FROM txs t INDEXED BY idx_txs_party \
+         WHERE t.wallet_id = ?1 AND lower(substr(t.counterparty, -4)) = lower(substr(?2, -4)) \
+           AND t.counterparty IS NOT NULL AND t.amount <> ?3 \
+           AND t.outcome IN ('success','unknown') \
+         GROUP BY t.counterparty, t.chain";
 
     HAS_PENDING_SEND =
         concat!(
             "SELECT EXISTS (SELECT 1 FROM txs t \
                WHERE t.wallet_id = ?1 AND t.asset = ?2 AND t.counterparty = ?3 AND t.amount = ?4 \
                  AND COALESCE(t.reference, '') = ?5 AND ",
-            is_pending_send!(),
+            is_pending_send!("t"),
             ")",
         );
 }
@@ -183,6 +253,8 @@ pub struct TxRow {
     pub pays_for: Option<String>,
     /// The transaction this one was sent to take the place of.
     pub replaced_txid: Option<String>,
+    /// It pays nobody in place of that one.
+    pub is_cancel: bool,
     /// The comment or destination tag it carries. Empty for none, `None` when nobody looked.
     pub reference: Option<String>,
     pub call: Option<TxCall>,
@@ -243,6 +315,17 @@ pub struct TxGroupFilter {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenParty {
+    pub chain: ChainId,
+    pub address: String,
+    pub first_mined_unix_secs: Option<i64>,
+    /// A payment to it is mined.
+    pub is_paid: bool,
+    /// It can still be pending.
+    pub has_been_sent_to: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxMember {
     pub row: TxRow,
     pub is_counterparty_own: bool,
@@ -257,12 +340,14 @@ pub struct TxGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxGroupPage {
+    /// Newest first. Before the first page come all pending sends, which no page has otherwise.
     pub groups: Vec<TxGroup>,
     pub next_cursor: Option<PageCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxPage {
+    /// In the order of [`TxGroupPage`].
     pub rows: Vec<TxRow>,
     pub next_cursor: Option<PageCursor>,
 }
@@ -332,6 +417,7 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
         counterparty: row.get("counterparty")?,
         pays_for: row.get("pays_for")?,
         replaced_txid: row.get("replaced_txid")?,
+        is_cancel: row.get("is_cancel")?,
         reference: row.get("reference")?,
         call: codec::optional_wire(row, CALL, TxCall::parse)?,
         height: codec::optional_int(row, HEIGHT)?,
@@ -354,7 +440,8 @@ impl Reader<'_> {
             direction.map(TxDirection::as_str),
             search.map(|text| text.to_ascii_lowercase()),
         ];
-        let (rows, next_cursor) = self.page(LIST, filters, cursor, map)?;
+        let pending = (cursor.is_none() && txid.is_none()).then_some(PENDING);
+        let (rows, next_cursor) = self.page(pending, LIST, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
     }
 
@@ -368,7 +455,8 @@ impl Reader<'_> {
             direction.map(TxDirection::as_str),
             search.map(|text| text.to_ascii_lowercase()),
         ];
-        let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, Lead::map)?;
+        let pending = (cursor.is_none() && txid.is_none()).then_some(PENDING_GROUPS);
+        let (leads, next_cursor) = self.page(pending, GROUP_LIST, filters, cursor, Lead::map)?;
         Ok(TxGroupPage { groups: self.groups(wallet_id, leads)?, next_cursor })
     }
 
@@ -423,40 +511,49 @@ impl Reader<'_> {
         )
     }
 
-    /// Whether the wallet ever sent anything of value to `address`.
-    pub(crate) fn has_paid(
+    /// The other side of each payment that moved something, where the last characters of the address
+    /// are those of `address` in either case.
+    pub(crate) fn seen_parties(
         &self,
         wallet_id: i64,
-        chain: ChainId,
         address: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Vec<SeenParty>, StoreError> {
         let nothing = codec::amount_to_blob(Amount::ZERO);
-        sql::required(
-            self.connection,
-            HAS_PAID,
-            params![wallet_id, chain.as_str(), address, nothing],
-            |row| row.get(0).map_err(StoreError::from),
-            "an existence check returned no row",
-        )
+        sql::all(self.connection, SEEN_PARTIES, params![wallet_id, address, nothing], |row| {
+            Ok(SeenParty {
+                chain: codec::wire(row, CHAIN, ChainId::parse)?,
+                address: row.get("address")?,
+                first_mined_unix_secs: row.get("first_mined")?,
+                is_paid: row.get("is_paid")?,
+                has_been_sent_to: row.get("has_been_sent_to")?,
+            })
+        })
     }
 
-    /// `list` must select `sort_time` and `id`, and bind the position and limit after
-    /// `filters`.
+    /// Both statements must select `sort_time` and `id`, and bind the position and limit after
+    /// `filters`. Everything `first` finds comes before the page.
     fn page<T>(
         &self,
+        first: Option<&str>,
         list: &str,
         filters: &[&dyn ToSql],
         cursor: Option<PageCursor>,
         mut map: impl FnMut(&Row<'_>) -> Result<T, StoreError>,
     ) -> Result<(Vec<T>, Option<PageCursor>), StoreError> {
+        const NO_LIMIT: i64 = -1;
+        let mut read = |sql: &str, PageCursor { sort_time, id }: PageCursor, limit: i64| {
+            let bounds = params![sort_time, id, limit];
+            let values = filters.iter().chain(bounds);
+            sql::all(self.connection, sql, params_from_iter(values), |row| {
+                Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?)))
+            })
+        };
+        let mut found = match first {
+            Some(first) => read(first, PageCursor::START, NO_LIMIT)?,
+            None => Vec::new(),
+        };
         let position = cursor.unwrap_or(PageCursor::START);
-        let probe = i64::from(TX_PAGE_SIZE) + 1;
-        let mut rows = sql::all(
-            self.connection,
-            list,
-            params_from_iter(filters.iter().chain(params![position.sort_time, position.id, probe])),
-            |row| Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?))),
-        )?;
+        let mut rows = read(list, position, i64::from(TX_PAGE_SIZE) + 1)?;
 
         let wanted = TX_PAGE_SIZE as usize;
         let next_cursor = if rows.len() > wanted {
@@ -465,7 +562,8 @@ impl Reader<'_> {
         } else {
             None
         };
-        Ok((rows.into_iter().map(|(item, _)| item).collect(), next_cursor))
+        found.append(&mut rows);
+        Ok((found.into_iter().map(|(item, _)| item).collect(), next_cursor))
     }
 }
 

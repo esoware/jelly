@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::address::{Address, AddressError};
+use crate::amount::Amount;
 use crate::chain::ChainId;
 use crate::entry::{ChainEntry, ImportedKey};
 use crate::error::KeyError;
@@ -54,6 +55,17 @@ impl ChainTable {
             .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
+    /// Asks for `amount` of the coin. `address` can be in any spelling.
+    pub fn payment_link(
+        &self,
+        chain: ChainId,
+        address: &str,
+        amount: Amount,
+    ) -> Result<String, KeyError> {
+        let address = self.validate_address(chain, address)?;
+        Ok(self.entry(chain).payment_link(address.value(), amount)?)
+    }
+
     pub fn payment_request(&self, chain: ChainId, value: &str) -> Result<PaymentRequest, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         self.entry(chain)
@@ -93,6 +105,7 @@ impl ChainTable {
             | AddressError::NoTokens { .. }
             | AddressError::UnsupportedRequest { .. }
             | AddressError::RequestedAmount { .. }
+            | AddressError::AmountOutOfRange { .. }
             | AddressError::Shielded => return KeyError::Address(error),
         }
         if value.contains('.') && !value.contains([':', '/', '?']) {

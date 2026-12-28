@@ -32,6 +32,8 @@ jelly_commands! {
         delete_address,
         delete_key,
         read_payment_request,
+        write_payment_link,
+        read_qr_code,
         get_xpub,
         get_xpub_for_address,
         sign_message,

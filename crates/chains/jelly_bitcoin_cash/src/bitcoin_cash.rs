@@ -39,6 +39,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_carry_data: false,
     // Also the `CashAddr` prefix, which the address checksum covers.
     uri_scheme: "bitcoincash",
+    address_family: ChainId::BitcoinCash,
+    address_prefixes: &["bitcoincash:q", "bitcoincash:p"],
     explorer_tx_url: Some("https://bchblockexplorer.com/tx/{txid}"),
     explorer_address_url: Some("https://bchblockexplorer.com/address/{address}"),
     transports: &[Transport::ElectrumSsl],
@@ -49,6 +51,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: false,
     needs_account_key: false,

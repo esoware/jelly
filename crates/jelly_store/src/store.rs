@@ -17,7 +17,7 @@ use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
-use crate::history::{TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxPage};
+use crate::history::{SeenParty, TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
 use crate::tx::TxNoteRow;
@@ -92,8 +92,8 @@ forward! { read =>
         |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount, &reference);
     fn has_pending_send_from(address_id: i64) -> bool =
         |reader| reader.has_pending_send_from(address_id);
-    fn has_paid(wallet_id: i64, chain: ChainId, address: String) -> bool =
-        |reader| reader.has_paid(wallet_id, chain, &address);
+    fn seen_parties(wallet_id: i64, address: String) -> Vec<SeenParty> =
+        |reader| reader.seen_parties(wallet_id, &address);
 
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);

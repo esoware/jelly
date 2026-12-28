@@ -27,14 +27,6 @@ const CALL_TITLES: Record<TxCall, string> = {
     revocation: "Approval revoked",
 }
 
-function isCancellation(row: TxEntry): boolean {
-    return (
-        row.replacedTxid !== null &&
-        row.direction === "self" &&
-        (chainMeta(assetChain(row.asset)).canPoolSources || isZeroAmount(row.amount))
-    )
-}
-
 function isContractCall(row: TxEntry): boolean {
     return (
         canAssetCarryData(row.asset) &&
@@ -50,7 +42,7 @@ export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean)
     if (row.call !== null) {
         return CALL_TITLES[row.call]
     }
-    if (isCancellation(row)) {
+    if (row.isCancel) {
         return "Cancellation"
     }
     if (isContractCall(row)) {

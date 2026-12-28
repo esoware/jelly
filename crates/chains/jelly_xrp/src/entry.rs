@@ -30,6 +30,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_pin_nonce: false,
     can_carry_data: false,
     uri_scheme: "xrpl",
+    address_family: CHAIN,
+    address_prefixes: &["r"],
     explorer_tx_url: Some("https://livenet.xrpl.org/transactions/{txid}"),
     explorer_address_url: Some("https://livenet.xrpl.org/accounts/{address}"),
     transports: &[Transport::HttpJsonrpc],
@@ -40,6 +42,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: true,
     has_destination_tags: true,
     has_comments: false,
+    has_payment_links: false,
     has_subaddresses: false,
     // An account can hold an issued currency only after a transaction that locks up reserve.
     has_tokens: false,

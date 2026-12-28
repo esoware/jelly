@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainError, FeeBump, FeeQuote, FeeSelection, SendAmount, TxCancel, TxId,
-    UnsignedTx,
+    Amount, AssetId, ChainError, FeeBump, FeeQuote, FeeSelection, ReplacedTx, SendAmount, TxCancel,
+    TxId, UnsignedTx,
 };
 
 use super::draft::Draft;
@@ -94,7 +94,8 @@ impl FeeBump for EvmAdapter {
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
-        Ok(UnsignedTx { replaces: Some(txid.clone()), ..self.prepare(&draft).await? })
+        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: false });
+        Ok(UnsignedTx { replaces, ..self.prepare(&draft).await? })
     }
 }
 
@@ -111,6 +112,7 @@ impl TxCancel for EvmAdapter {
         fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.cancel(self.params.native(), fee)?;
-        Ok(UnsignedTx { replaces: Some(txid.clone()), ..self.prepare(&draft).await? })
+        let replaces = Some(ReplacedTx { txid: txid.clone(), is_canceled: true });
+        Ok(UnsignedTx { replaces, ..self.prepare(&draft).await? })
     }
 }
