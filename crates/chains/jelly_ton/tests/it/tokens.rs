@@ -28,20 +28,22 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, Ending, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
-    jetton_request, key, outbound, replay_usdt, request, row, transfer, watched, watched_as,
+    ADDED_SEED, Ending, FakeJetton, NOT_CONTENT, Node, RECIPIENT, USDT_SECRET, USDT_WALLET,
+    ZERO_HASH, encoded, jetton_request, key, outbound, replay_usdt, request, row, transfer,
+    watched, watched_as,
 };
 
 const NOT: &str = "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT";
 
-/// Mainnet content cells. Notcoin keeps its scale on chain and links to its labels, and Hydra
-/// keeps everything on chain.
-const NOT_CONTENT: &str = "te6cckEBBgEAiQABAwDAAQIBIAIDAUO/+HLr21FNnJfCg7fwrlF5Ap4rYRnDlGJxnk9G7Y90E+ZABAFDv/dAfpePAaQHEUEbGst3Opa92T+oO7XKhDUBPIxLOskfQAUAXgBodHRwczovL2Nkbi5qb2luY29tbXVuaXR5Lnh5ei9jbGlja2VyL25vdC5qc29uAAQAOYPYoig=";
+/// A mainnet content cell that keeps everything on chain.
 const HYDRA_CONTENT: &str = "te6cckECEgEAAyUAAQMAwAECASACAwFDv/CC62Y7V6ABkvSmrEZyiN8t/t252hvuKPZSHIvr0h8ewAQCASAFBgCaAGh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9TaGFkb3dUaS90b2tlbl9zb255YS9tYWluL0xPR09fMjU2XzI1Ni5wbmcCASAHCAIBIAsMAUG/RUam/+G3nP3Ya609uHQxPc3i+wXmp0qn81UtlhfHnRMJAUG/btT5QqeEjOLLBmt3oRKMah/4xD9Dii3OJGErqf+riwMKAAwASHlkcmEADABIWURSQQFBv1II3vRvWh1Pnc5mqzCfSoUTBfFm+R73nZI+9Y40+aIJDQFBv10B+l48BpAcRQRsay3c6lr3ZP6g7tcqENQE8jEs6yR9EQH+AE9ubHkgMC42NiUgb2YgdGhlIHRva2VucyBmcm9tIHRoZSB0b3RhbCB2b2x1bWUgYXJlIHByb3ZpZGVkIGZvciBzYWxlLCB3aGlsZSB0aGUgcmVzdCBvZiB0aGUgdG9rZW5zIHdpbGwgYmUgaW50ZW5kZWQgZm9yIGZhcm1pbg4B/GcuIFRoZSB1bmlxdWVuZXNzIG9mIG91ciBmYXJtaW5nIGxpZXMgaW4gaXRzIGxvbmctdGVybSBwZXJzcGVjdGl2ZSAtIGRlc2lnbmVkIGZvciBkZWNhZGVzLiBUaGlzIG1lYW5zIHRoYXQgZWFjaCBwYXJ0aWNpcGFudCBpbg8B/HZlc3RpbmcgaW4gYWdyaWN1bHR1cmUgcGxheXMgYSBrZXkgcm9sZSBpbiBzaGFwaW5nIHRoZSBzdXN0YWluYWJpbGl0eSBhbmQgZ3Jvd3RoIG9mIHRoZSB0b2tlbi4gT25seSAxMDAsMDAwIGh5ZHJhIGNvaW5zIGNhbiBiZRAA3CBtaW5lZCBhbm51YWxseS4gVGVsZWdyYW06IGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFjb2luIGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFfQ29tbXVuaXR5IGh0dHA6Ly90Lm1lL1RPTkh5ZHJhQm90AAQANpMEFbk=";
 
 const UNREAD: &str = "Jelly could not read this token's details. Try again later.";
 const UNREADABLE: &str =
     "This token keeps its details where Jelly cannot read them, so it cannot be added.";
+
+const RESCALED: &str = "This token's contract answers with other decimals than when you added it. \
+     Remove the token and add it again, or try another endpoint.";
 
 fn off_chain_content(uri: &str) -> String {
     let mut builder = CellBuilder::new();
@@ -788,4 +790,27 @@ async fn bug_jettons_too_many_to_look_up_in_one_pass_are_all_found_over_several(
         missing.is_empty(),
         "each pass loses the lookups of the one before and starts over: {missing:?}"
     );
+}
+
+#[tokio::test]
+async fn an_added_jetton_is_sent_only_while_its_master_answers_the_same_decimals() {
+    let node = Node::new();
+    let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
+    jetton.status = String::from("active");
+    jetton.balance = 5_000_000_000;
+    node.state.lock().jettons.push(jetton);
+    let adapter = node.adapter_carrying(&[custom()], watched()).await;
+    let send = jetton_request(custom(), 1_000_000_000);
+
+    // Six decimals, where the jetton was added with nine.
+    node.state.lock().content = Some(HYDRA_CONTENT.to_owned());
+    let error = adapter.build_tx(&send).await.expect_err("the master answers six");
+    assert_refused(&error, RESCALED);
+
+    node.state.lock().content = Some(off_chain_content("https://issuer.example/jetton.json"));
+    adapter.quote_fee(&send).await.expect("a scale kept off chain is no mismatch");
+    assert!(node.state.lock().links.is_empty(), "the issuer does not hear of a payment");
+
+    node.state.lock().content = None;
+    adapter.quote_fee(&send).await.expect("the match is remembered");
 }

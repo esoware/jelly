@@ -49,6 +49,10 @@ pub(crate) const USDT_OWNER: &str = "UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TV
 pub(crate) const USDT_WALLET: &str = "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC";
 pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+/// The mainnet content cell of Notcoin, which keeps its nine decimals on chain and links to its
+/// labels.
+pub(crate) const NOT_CONTENT: &str = "te6cckEBBgEAiQABAwDAAQIBIAIDAUO/+HLr21FNnJfCg7fwrlF5Ap4rYRnDlGJxnk9G7Y90E+ZABAFDv/dAfpePAaQHEUEbGst3Opa92T+oO7XKhDUBPIxLOskfQAUAXgBodHRwczovL2Nkbi5qb2luY29tbXVuaXR5Lnh5ei9jbGlja2VyL25vdC5qc29uAAQAOYPYoig=";
+
 /// For a jetton the user added.
 pub(crate) const ADDED_SEED: u8 = 9;
 
@@ -150,7 +154,7 @@ impl Default for State {
             contracts: Vec::new(),
             calls: Vec::new(),
             submissions: Vec::new(),
-            content: None,
+            content: Some(NOT_CONTENT.to_owned()),
             document: None,
             links: Vec::new(),
         }

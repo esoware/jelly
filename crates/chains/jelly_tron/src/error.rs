@@ -69,6 +69,11 @@ pub enum TronError {
          paused or may block one of the addresses."
     )]
     WouldFail,
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token \
+         and add it again, or try another endpoint."
+    )]
+    Rescaled,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -122,7 +127,8 @@ impl TronError {
             | Self::Shape { .. }
             | Self::Fault { .. }
             | Self::CallFailed { .. }
-            | Self::WouldFail => true,
+            | Self::WouldFail
+            | Self::Rescaled => true,
             Self::Cursor(_)
             | Self::Sends(_)
             | Self::OutOfTime
@@ -181,6 +187,7 @@ impl From<TronError> for ChainError {
             | TronError::HeadTooOld
             | TronError::HeadTooNew
             | TronError::WouldFail
+            | TronError::Rescaled
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),

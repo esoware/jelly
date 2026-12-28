@@ -17,6 +17,10 @@ const VALIDITY_SECONDS: u32 = 300;
 
 const CHOOSE_SOURCE: &str = "Choose a TON source address.";
 /// A jetton wallet or a master has no way to send on the tokens it owns.
+const RESCALED: TonError = TonError::Invalid(
+    "This token's contract answers with other decimals than when you added it. Remove the token \
+     and add it again, or try another endpoint.",
+);
 const TOKEN_CONTRACT: TonError = TonError::Invalid(
     "This is the address of a token contract, and tokens sent to it are lost. Enter the \
      recipient's wallet address.",
@@ -264,7 +268,15 @@ async fn jetton_payment(
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
-    let client = inputs.client;
+    let Inputs { client, states, .. } = *inputs;
+    if let Token::Custom(custom) = token
+        && !states.is_checked(custom)
+    {
+        if !client.is_scaled_as_added(custom).await? {
+            return Err(RESCALED);
+        }
+        states.mark_checked(custom);
+    }
     let owner = &sender.source.address;
     let wallet = own_wallet(inputs, known, sender, token).await?;
     if destination.address == wallet {

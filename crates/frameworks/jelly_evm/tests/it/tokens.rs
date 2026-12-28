@@ -11,11 +11,15 @@ use jelly_evm::{Method, test_util::FakeHistory};
 
 use crate::common::{
     ARBITRUM, Answer, BASE, ENTRIES, ETH, ETHEREUM, GWEI, Harness, NETWORKS, OPTIMISM, OWNER, PEER,
-    POLYGON, Setup, TIP_HEX, USDT, aggregate_rows, detail, fixture, pinned, quantity, sheet,
-    sheets_on, word,
+    POLYGON, Setup, TIP_HEX, USDT, added_token, aggregate_rows, detail, fixture, pinned, quantity,
+    sheet, sheets_on, word,
 };
+use jelly_core::test_util::assert_refused;
 
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+
+const RESCALED: &str = "This token's contract answers with other decimals than when you added it. \
+     Remove the token and add it again, or try another endpoint.";
 
 fn ape() -> CustomToken {
     CustomToken::new(ChainId::Ethereum, APE, 18).expect("a spelled contract")
@@ -274,7 +278,7 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
     let harness = Harness::ethereum().rebuilt_with(&[ape()]).await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    harness.node.always(Method::Call, added_token(3 * ETH, 18));
     let asset = AssetId::Token(ape().into());
     let request = pinned(PEER, asset, ETH, 40 * GWEI, 2 * GWEI, 65_000);
     let preview = harness.adapter.build_tx(&request).await.unwrap().preview;
@@ -290,4 +294,26 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
     let refused = pinned(PEER, foreign, ETH, 40 * GWEI, 2 * GWEI, 65_000);
     let error = harness.adapter.build_tx(&refused).await.expect_err("another scale");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_added_token_is_sent_only_while_its_contract_answers_the_same_decimals() {
+    for (params, operator_fee) in [(ETHEREUM, &[][..]), (BASE, &[answered(0), answered(0)])] {
+        let ape = CustomToken::new(params.chain, APE, 18).unwrap();
+        let harness = Harness::new(Setup::on(params)).carrying(&[ape]);
+        harness.watch_owner().await.unwrap();
+        harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+        let request = pinned(PEER, AssetId::Token(ape.into()), ETH, 40 * GWEI, 2 * GWEI, 65_000);
+        let held = (true, U256::from(3 * ETH).to_be_bytes::<32>().to_vec());
+        for decimals in [answered(6), answered(256 + 18), (false, Vec::new())] {
+            let rows = [&[held.clone(), decimals], operator_fee].concat();
+            harness.node.on(Method::Call, Answer::ok(&aggregate_rows(&rows)));
+            let error = harness.adapter.build_tx(&request).await.expect_err("another scale");
+            assert_refused(&error, RESCALED);
+        }
+        let rows = [&[held, answered(18)], operator_fee].concat();
+        harness.node.on(Method::Call, Answer::ok(&aggregate_rows(&rows)));
+        harness.node.always(Method::Call, Answer::ok(&word(0)));
+        harness.adapter.build_tx(&request).await.expect("the scale it was added with");
+    }
 }

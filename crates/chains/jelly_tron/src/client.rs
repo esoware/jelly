@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, Deadline, EndpointLabel, Token, TokenFacts};
+use jelly_core::{Amount, Clock, CustomToken, Deadline, EndpointLabel, Token, TokenFacts};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -181,6 +181,13 @@ impl TronClient {
         let symbol = Request::token_view(contract, abi::SYMBOL_SIGNATURE);
         let symbol = self.token_view(&symbol, abi::decode_label).await?;
         Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
+    }
+
+    pub(crate) async fn is_scaled_as_added(&self, token: CustomToken) -> Result<bool, TronError> {
+        let contract = address::Body::parse("token contract", token.contract())?;
+        let request = Request::token_view(&contract, abi::DECIMALS_SIGNATURE);
+        let (_, call) = self.constant_call(&request).await?;
+        Ok(call.first_word().and_then(abi::decode_decimals) == Some(token.decimals()))
     }
 
     /// `None` when the chain answered that there is nothing to read, which is not a failed read.

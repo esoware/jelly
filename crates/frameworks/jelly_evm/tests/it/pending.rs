@@ -18,8 +18,8 @@ use tokio::time::timeout;
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, TIP_HEX, USDT, aggregate, key_material, payment, pinned, quantity, receipt,
-    receipt_for, sheet, sheet_index, sheets_on, usdt, watched, word,
+    TEST_KEY, TIP, TIP_HEX, USDT, added_token, aggregate, key_material, payment, pinned, quantity,
+    receipt, receipt_for, sheet, sheet_index, sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -1144,7 +1144,7 @@ async fn bug_a_token_transfer_that_logged_nothing_is_not_recorded_as_sent() {
     let bat = CustomToken::new(ChainId::Ethereum, BAT, 18).unwrap();
     let harness = Harness::signer(Setup::default(), 12).await.carrying(&[bat]);
     harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    harness.node.always(Method::Call, added_token(3 * ETH, 18));
     let asset = AssetId::Token(bat.into());
     let signed = harness.send(&pinned(PEER, asset, ETH, 30 * GWEI, GWEI, 65_000)).await;
 

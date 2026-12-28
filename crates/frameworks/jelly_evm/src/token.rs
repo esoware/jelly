@@ -39,6 +39,10 @@ impl TokenMeta {
     pub(crate) const fn address(self) -> Address {
         self.address
     }
+
+    pub(crate) const fn is_custom(self) -> bool {
+        matches!(self.token, Token::Custom(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -76,6 +76,11 @@ pub enum EvmError {
         "This contract call was sent by an older version of Jelly, which cannot be sped up. You can still cancel it."
     )]
     OldTokenCall,
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token \
+         and add it again, or try another endpoint."
+    )]
+    Rescaled,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
@@ -243,6 +248,7 @@ impl EvmError {
             | Self::OwnContract
             | Self::DataWithToken { .. }
             | Self::OldTokenCall
+            | Self::Rescaled
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
@@ -302,6 +308,7 @@ impl From<EvmError> for ChainError {
             | EvmError::OwnContract
             | EvmError::DataWithToken { .. }
             | EvmError::OldTokenCall
+            | EvmError::Rescaled
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }

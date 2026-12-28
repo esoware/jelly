@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jelly_core::{Amount, Clock, RawTx, Token, TokenFacts};
+use jelly_core::{Amount, Clock, CustomToken, RawTx, Token, TokenFacts};
 use jelly_net::{NetError, PublicLink};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -414,6 +414,18 @@ impl TonClient {
             Some(Value::Array(stack)) => Ok(stack),
             _ => Err(TonError::Protocol),
         }
+    }
+
+    /// A scale that the issuer's document keeps passes unread, since a visit would tell the issuer
+    /// of a payment.
+    pub(crate) async fn is_scaled_as_added(&self, token: CustomToken) -> Result<bool, TonError> {
+        let master = master(token.into())?;
+        let stack = self.run_get_method(&master, "get_jetton_data", json!([]), None).await?;
+        let content = Content::read(&*stack_cell(stack.get(3))?);
+        Ok(content.is_some_and(|content| {
+            let is_linked = content.uri.is_some() && !content.has_decimals();
+            is_linked || content.decimals() == Some(token.decimals())
+        }))
     }
 
     pub(crate) async fn token_facts(
