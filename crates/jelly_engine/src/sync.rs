@@ -44,6 +44,7 @@ impl ChainLoop {
         }
         loop {
             self.slot.passes_resumed().await;
+            self.slot.drain_kick();
             let Some(inner) = weak.upgrade() else {
                 return;
             };
@@ -247,13 +248,23 @@ async fn persist_progress(
     }
 }
 
+/// Never sooner than after a pass that went well.
 fn backoff(base: Duration, failures: u32) -> Duration {
-    full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX))
+    full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX)).max(base)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bug_a_failed_pass_never_runs_again_sooner_than_a_normal_one() {
+        for base in [Duration::from_secs(30), Duration::from_secs(600)] {
+            for failures in (1..=20).cycle().take(1_000) {
+                assert!(backoff(base, failures) >= base, "{base:?} after {failures} failures");
+            }
+        }
+    }
 
     #[test]
     fn backoff_never_exceeds_its_cap() {

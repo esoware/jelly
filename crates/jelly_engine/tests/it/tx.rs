@@ -11,7 +11,8 @@ use jelly_engine::{PreviewDigest, TxQuery, test_util};
 use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
+    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, detected_so_far, harness,
+    next_announced, run_pass, secret,
 };
 
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -24,19 +25,15 @@ async fn ready() -> (Harness, i64) {
     ready_on(CHAIN).await
 }
 
-/// Adds the address only after the unlock's first pass finishes. A pass still running
-/// could hand the fake a new watch set between two builds and change the sender its
-/// previews name.
-///
-/// The fake resolves sources from the last watch set, so the second pass hands it the new
-/// address.
+/// The fake resolves sources from the last watch set, so the new address has to have had its
+/// pass. One still running could hand over another set between two builds and change the sender
+/// its previews name.
 async fn ready_on(chain: ChainId) -> (Harness, i64) {
     let harness = harness().await;
     harness.builder.install(&[chain]);
     harness.seed_wallet("spender").await;
     test_util::wait_for_pass(&harness.engine, chain, 0).await;
-    let added = harness.engine.add_address(chain, None, None).await.expect("the address is added");
-    run_pass(&harness, chain).await;
+    let added = add_synced_address(&harness, chain).await;
     (harness, added.id)
 }
 
@@ -644,8 +641,7 @@ async fn ready_on_both(first: ChainId, second: ChainId) -> (Harness, i64, i64) {
     let mut from = [0; 2];
     for (chain, from) in [first, second].into_iter().zip(&mut from) {
         test_util::wait_for_pass(&harness.engine, chain, 0).await;
-        *from = harness.engine.add_address(chain, None, None).await.unwrap().id;
-        run_pass(&harness, chain).await;
+        *from = add_synced_address(&harness, chain).await.id;
     }
     (harness, from[0], from[1])
 }

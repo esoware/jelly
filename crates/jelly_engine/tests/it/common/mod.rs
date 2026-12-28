@@ -16,7 +16,7 @@ use jelly_core::{
     WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
-    CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
+    AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
     test_util::{self, BreakableClock},
 };
 use jelly_vault::{MasterKeyStore, test_util::MemoryKeyStore};
@@ -138,6 +138,7 @@ pub(crate) struct FakeState {
     discarded: Mutex<Vec<Vec<u8>>>,
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
+    pub(crate) hurries: AtomicU64,
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
@@ -397,6 +398,10 @@ impl ChainAdapter for FakeAdapter {
         if !self.state.has_unread_history.load(Ordering::SeqCst) {
             pending::<()>().await;
         }
+    }
+
+    fn hurry(&self) {
+        self.state.hurries.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -739,6 +744,14 @@ pub(crate) async fn run_pass(harness: &Harness, chain: ChainId) {
     let passes = test_util::sync_passes(&harness.engine, chain);
     harness.engine.sync_now(Some(chain)).await.expect("the chain syncs");
     test_util::wait_for_pass(&harness.engine, chain, passes).await;
+}
+
+/// Waits out the pass that a new address starts.
+pub(crate) async fn add_synced_address(harness: &Harness, chain: ChainId) -> AddressRecord {
+    let passes = test_util::sync_passes(&harness.engine, chain);
+    let added = harness.engine.add_address(chain, None, None).await.expect("the address is added");
+    test_util::wait_for_pass(&harness.engine, chain, passes).await;
+    added
 }
 
 pub(crate) fn record(address_id: i64, txid: &str) -> TxRecord {

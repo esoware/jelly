@@ -483,6 +483,7 @@ impl WalletEngine {
 
     async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
         let row = self.inner.store.insert_address(new).await?;
+        self.wake_chain(row.chain);
         Ok(AddressRecord::from(row))
     }
 

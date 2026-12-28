@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use futures_util::FutureExt as _;
 use jelly_core::{
-    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CustomToken,
+    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, Clock, CoreError, CustomToken,
+    Deadline,
 };
 use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::Mutex;
@@ -25,6 +27,9 @@ const TARGET: &str = "jelly::engine::chains";
 
 const REBUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// Reads that adapters space out cost quota, and the user can ask again at once.
+const HURRY_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 struct BuildPlan {
     request: BuildRequest,
@@ -35,6 +40,7 @@ struct BuildPlan {
 #[derive(Debug, Default)]
 pub(crate) struct ChainSlot {
     kick: Notify,
+    next_hurry: Mutex<Option<Deadline>>,
     /// The sends that pause the chain's passes.
     pauses: watch::Sender<usize>,
     /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
@@ -63,6 +69,20 @@ impl ChainSlot {
 
     pub(crate) async fn kicked(&self) {
         self.kick.notified().await;
+    }
+
+    /// The pass about to start answers every kick before it.
+    pub(crate) fn drain_kick(&self) {
+        let _ = self.kick.notified().now_or_never();
+    }
+
+    fn may_hurry(&self, clock: &dyn Clock) -> bool {
+        let mut next = self.next_hurry.lock();
+        let is_due = next.is_none_or(|due| due.is_expired(clock));
+        if is_due {
+            *next = Some(clock.deadline_in(HURRY_INTERVAL));
+        }
+        is_due
     }
 
     pub(crate) async fn passes_paused(&self) {
@@ -303,9 +323,22 @@ impl WalletEngine {
             None => self.inner.chains.adapters().built(),
         };
         for &chain in &chains {
-            self.inner.chains.slot(chain).kick();
+            let slot = self.inner.chains.slot(chain);
+            if let Ok(adapter) = self.adapter(chain)
+                && slot.may_hurry(self.inner.clock.as_ref())
+            {
+                adapter.hurry();
+            }
+            slot.kick();
         }
         Ok(chains)
+    }
+
+    /// Without it, a chain picks up what changed in the wallet at its next timer.
+    pub(crate) fn wake_chain(&self, chain: ChainId) {
+        if self.adapter(chain).is_ok() {
+            self.inner.chains.slot(chain).kick();
+        }
     }
 
     pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {

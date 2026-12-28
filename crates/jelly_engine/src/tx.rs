@@ -176,6 +176,7 @@ impl WalletEngine {
                 self.retry_record(record);
             }
         }
+        self.wake_chain(spent.chain());
         if let Some(error) = unresolved {
             tracing::warn!(
                 target: TARGET,

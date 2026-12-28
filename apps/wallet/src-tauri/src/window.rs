@@ -4,16 +4,18 @@ mod backdrop;
 #[cfg(windows)]
 use std::time::Duration;
 
-use jelly_core::wire_enum;
+use jelly_core::{Clock as _, SystemClock, wire_enum};
+use parking_lot::Mutex;
 use specta::Type;
 #[cfg(target_os = "macos")]
 use tauri::TitleBarStyle;
-#[cfg(windows)]
-use tauri::WebviewWindow;
 use tauri::webview::{Color, DownloadEvent, NewWindowResponse};
-use tauri::{App, Manager as _, Url, WebviewWindowBuilder};
+use tauri::{
+    App, Manager as _, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent, async_runtime,
+};
 
 use crate::error::AppError;
+use crate::state::AppState;
 #[cfg(windows)]
 pub(crate) use backdrop::apply as apply_backdrop;
 
@@ -23,6 +25,9 @@ pub(crate) const MAIN_WINDOW: &str = "main";
 
 // Matches `--color-canvas` in `styles/tokens.css`.
 const CANVAS: Color = Color(0x18, 0x18, 0x18, 0xff);
+
+/// A shorter look elsewhere leaves the balances fresh enough.
+const RETURN_AFTER_SECS: i64 = 60;
 
 #[cfg(windows)]
 const CRASH_RELOAD_COOLDOWN: Duration = Duration::from_secs(10);
@@ -103,13 +108,47 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
         window.set_background_color(Some(CANVAS))?;
     }
     app.manage(backdrop);
+    sync_on_return(&window);
     window.show()?;
     Ok(())
 }
 
+/// The wall clock, since the monotonic one stands still while macOS and Linux sleep.
+fn sync_on_return(window: &WebviewWindow) {
+    let handle = window.app_handle().clone();
+    let left_at_unix_secs = Mutex::new(None);
+    window.on_window_event(move |event| {
+        let WindowEvent::Focused(is_focused) = *event else {
+            return;
+        };
+        let now_unix_secs = SystemClock.now_secs().ok();
+        if !is_focused {
+            *left_at_unix_secs.lock() = now_unix_secs;
+            return;
+        }
+        let away_secs = left_at_unix_secs
+            .lock()
+            .take()
+            .zip(now_unix_secs)
+            .map_or(0, |(left, now)| now.saturating_sub(left));
+        if away_secs < RETURN_AFTER_SECS {
+            return;
+        }
+        if let Some(services) = handle.state::<AppState>().services_now() {
+            // Window events arrive outside the runtime, where the tracker can't spawn.
+            async_runtime::spawn(async move {
+                if let Ok(engine) = services.engine() {
+                    // Refused only while no wallet is open.
+                    services.spawn(async move { drop(engine.sync_now(None).await) });
+                }
+            });
+        }
+    });
+}
+
 #[cfg(windows)]
 fn reload_after_crash(window: &WebviewWindow) -> Result<(), AppError> {
-    use jelly_core::{Clock as _, Deadline, SystemClock};
+    use jelly_core::Deadline;
 
     let reloader = window.clone();
     window.with_webview(move |webview| {
