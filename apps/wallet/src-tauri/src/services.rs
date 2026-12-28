@@ -8,7 +8,8 @@ use jelly_core::{
     FiatCurrency, ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
-    DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
+    DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
+    WalletEngine,
 };
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
@@ -140,6 +141,7 @@ impl Services {
         );
         let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
+        let lock_state = engine.lock_state();
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
             network,
@@ -151,8 +153,15 @@ impl Services {
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
+        // The user can choose a proxy before the first wallet is open, so nothing goes out until
+        // then. The loops outlast a lock, since starting over asks for every price again.
         for price_loop in price_loops {
-            services.spawn(price_loop);
+            let mut lock_state = lock_state.clone();
+            services.spawn(async move {
+                if lock_state.wait_for(LockState::is_unlocked).await.is_ok() {
+                    price_loop.await;
+                }
+            });
         }
         Ok(services)
     }
