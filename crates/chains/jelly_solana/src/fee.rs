@@ -8,8 +8,7 @@ use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
 use crate::rpc::PrioritizationFee;
 
-/// Fixed by the fee rate governor. `getFeeForMessage` would cost a round trip and answers
-/// `null` once the blockhash ages out.
+/// Fixed by the fee rate governor, and `getFeeForMessage` would cost a round trip.
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;

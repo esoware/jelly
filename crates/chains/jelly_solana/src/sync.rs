@@ -22,7 +22,7 @@ use crate::{broadcast, record};
 
 const TARGET: &str = "jelly::solana::sync";
 
-/// About ten minutes of slots. A node missing an older transaction has pruned it.
+/// A node missing an older transaction has pruned it.
 const UNROOTED_SLOTS: u64 = 1_500;
 
 /// Two nodes behind one name don't share a tip.
@@ -31,6 +31,36 @@ const STATE_LAG_SLOTS: u64 = 32;
 /// The official endpoint, the only free one with the whole ledger, refuses about the tenth call of
 /// a method within ten seconds. A pass starts every eight.
 const ARCHIVE_READS_PER_PASS: usize = 5;
+
+const STALLED_AFTER_MILLIS: u64 = 60_000;
+
+/// What one pass leaves for the next.
+#[derive(Debug, Default)]
+pub(crate) struct PassMemory {
+    /// The last tip's slot, and when it was first read.
+    tip_slot: Option<(u64, u64)>,
+    /// Where to start listing.
+    first_listed: Option<String>,
+    read_through: BTreeSet<String>,
+}
+
+impl PassMemory {
+    /// A node behind the last pass's tip is behind the network, and so is one whose tip has stood
+    /// still since.
+    fn least_slot(&self, clock: &dyn Clock) -> u64 {
+        self.tip_slot.map_or(0, |(slot, since_millis)| {
+            let has_stalled =
+                clock.elapsed_millis().saturating_sub(since_millis) >= STALLED_AFTER_MILLIS;
+            slot.saturating_add(u64::from(has_stalled))
+        })
+    }
+
+    fn accept(&mut self, tip: Tip, clock: &dyn Clock) {
+        if self.tip_slot.is_none_or(|(slot, _)| slot != tip.slot) {
+            self.tip_slot = Some((tip.slot, clock.elapsed_millis()));
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
@@ -43,13 +73,14 @@ pub(crate) struct PassInputs<'a> {
 
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
+    memory: &mut PassMemory,
     watched: &[Watched],
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
-    let tip = inputs.client.tip(inputs.states.least_slot(inputs.clock)).await?;
-    inputs.states.accept_slot(tip.slot, inputs.clock);
+    let tip = inputs.client.tip(memory.least_slot(inputs.clock)).await?;
+    memory.accept(tip, inputs.clock);
     inputs.states.set_block_height(tip.block_height);
     inputs.states.cap_expiries(tip.block_height);
 
@@ -60,7 +91,7 @@ pub(crate) async fn run(
         follow_up(inputs, tip, events).await?;
     }
     if deadline.is_expired(inputs.clock)
-        || !walk(inputs, watched, &holdings, tip, deadline, events).await?
+        || !walk(inputs, memory, watched, &holdings, tip, deadline, events).await?
     {
         return Ok(ChainSyncProgress::at_tip(CHAIN, tip.slot, false));
     }
@@ -306,6 +337,7 @@ fn targets<'a>(
 /// Answers whether every account was read through, by this pass or by the last one that got to it.
 async fn walk(
     inputs: &PassInputs<'_>,
+    memory: &mut PassMemory,
     watched: &[Watched],
     holdings: &[Holdings],
     tip: Tip,
@@ -316,8 +348,8 @@ async fn walk(
         inputs.states.set_carried(entry.address_id, inputs.tokens);
     }
     let mut targets = targets(inputs, watched, holdings);
-    let first = inputs.states.first_listed();
-    let start = targets.iter().position(|target| Some(&target.account) == first.as_ref());
+    let first = memory.first_listed.as_ref();
+    let start = targets.iter().position(|target| Some(&target.account) == first);
     targets.rotate_left(start.unwrap_or_default());
     let mut walks: Vec<Walk> = targets
         .iter()
@@ -326,7 +358,7 @@ async fn walk(
             Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
-    let listed = list(inputs, &targets, &mut walks, tip, deadline).await;
+    let listed = list(inputs, memory, &targets, &mut walks, tip, deadline).await;
 
     let found = interleave(&walks);
     let Emitted { dealt_with, unserved, gone, named, failure } =
@@ -337,7 +369,6 @@ async fn walk(
         return Err(error);
     }
 
-    let read_before = inputs.states.read_through();
     let mut read_through = BTreeSet::new();
     for (target, walk) in targets.iter().zip(walks) {
         let rows = walk.rows();
@@ -354,7 +385,7 @@ async fn walk(
         let has_dealt_with_all = has_looked && count == rows.len();
         let cursor = walk.finish(count, is_next_unserved);
         let is_done = has_dealt_with_all && cursor.is_complete();
-        if is_done || (!has_looked && read_before.contains(&target.account)) {
+        if is_done || (!has_looked && memory.read_through.contains(&target.account)) {
             read_through.insert(target.account.clone());
         }
         let address_id = target.entry.address_id;
@@ -377,7 +408,7 @@ async fn walk(
         inputs.states.set_scan(address_id, target.walked(), cursor);
     }
     let mut is_read_through = read_through.len() == targets.len();
-    inputs.states.set_read_through(read_through);
+    memory.read_through = read_through;
     // An account the owner no longer holds shows only in what its transactions name.
     for Named { address_id, token, other } in named {
         let is_new = if let Some(account) = other {
@@ -407,6 +438,7 @@ async fn walk(
 /// first page would never get to a second one.
 async fn list(
     inputs: &PassInputs<'_>,
+    memory: &mut PassMemory,
     targets: &[Target<'_>],
     walks: &mut [Walk],
     tip: Tip,
@@ -431,12 +463,12 @@ async fn list(
                     // One page only shows what is new. A batch that got no further than that goes
                     // first in the next pass, unless this one had no time for another.
                     let is_cut_short = asked_here == 0 || (asked_here == 1 && asked_pages > 1);
-                    inputs.states.set_first_listed(Some(if is_cut_short { first } else { next }));
+                    memory.first_listed = Some(if is_cut_short { first } else { next }.to_owned());
                     return Ok(());
                 }
                 // Before it asks, so a batch that fails on every pass can't hold up the ones after
                 // it.
-                inputs.states.set_first_listed(Some(next));
+                memory.first_listed = Some(next.to_owned());
                 let pages =
                     inputs.client.signature_pages(&requests, least_slot, Source::Any).await?;
                 for (walk, page) in asking.into_iter().zip(pages) {
@@ -472,7 +504,7 @@ async fn list(
             }
         }
         if !has_asked {
-            inputs.states.set_first_listed(None);
+            memory.first_listed = None;
             return Ok(());
         }
     }

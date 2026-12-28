@@ -29,8 +29,7 @@ use crate::token::{Destination, SolanaToken};
 const TARGET: &str = "jelly::solana::client";
 const MAX_STATUS_SIGNATURES: usize = 256;
 
-/// `finalized` would add about 13 seconds to every number on screen, and mainnet has never
-/// rolled back a `confirmed` block.
+/// Mainnet has never rolled back a `confirmed` block.
 const READ_COMMITMENT: Commitment = Commitment::Confirmed;
 
 /// History is stored for good, so it waits for rooted blocks.

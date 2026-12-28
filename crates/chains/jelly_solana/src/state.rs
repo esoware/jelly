@@ -37,9 +37,6 @@ const NULL_RECHECK: Duration = Duration::from_secs(60);
 /// Anyone can open a token account in the owner's name, and each one costs a read per pass.
 const MAX_OTHER_ACCOUNTS: usize = 32;
 
-/// About 300 slots.
-const STALLED_AFTER_MILLIS: u64 = 60_000;
-
 /// Far more than an honest node trails by. A right expiry lowered under one would call a send dead
 /// that can still land.
 const TIP_LAG_BLOCKS: u64 = 1_500;
@@ -137,17 +134,10 @@ impl Scans {
 struct AddressState {
     scans: Scans,
     pending: Vec<Tracked>,
-    first_attempts: BTreeMap<String, FirstAttempts>,
+    /// Signatures whose first attempt is out.
+    first_attempts: BTreeSet<String>,
     is_scan_dirty: bool,
     is_sends_dirty: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct FirstAttempts {
-    outstanding: usize,
-    /// Set once one began while another was out. No single refusal then proves the bytes never
-    /// left.
-    is_overlapped: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -194,13 +184,6 @@ impl SendsWire {
     }
 }
 
-/// The last pass's tip, and when it was first read.
-#[derive(Debug, Clone, Copy)]
-struct AcceptedSlot {
-    slot: u64,
-    at_elapsed_millis: u64,
-}
-
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -212,14 +195,10 @@ pub(crate) struct States {
     archive_paused_until: Mutex<Option<Deadline>>,
     /// Transactions an archive listed and then answered `null` for, how often, and when to ask again.
     nulls: Mutex<BTreeMap<String, (u8, Deadline)>>,
-    /// Where the next pass starts to list.
-    first_listed: Mutex<Option<String>>,
-    read_through: Mutex<BTreeSet<String>>,
     /// Signatures an endpoint may have, kept once their sends are settled.
     handed_out: Mutex<BTreeSet<String>>,
     /// The last read, not the highest ever, so one wrong answer blocks sends only until the next.
     block_height: AtomicU64,
-    accepted_slot: Mutex<Option<AcceptedSlot>>,
     built: Mutex<BTreeMap<Vec<u8>, u64>>,
 }
 
@@ -233,11 +212,8 @@ impl States {
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
             nulls: Mutex::default(),
-            first_listed: Mutex::new(None),
-            read_through: Mutex::default(),
             handed_out: Mutex::default(),
             block_height: AtomicU64::new(0),
-            accepted_slot: Mutex::default(),
             built: Mutex::default(),
         }
     }
@@ -248,22 +224,6 @@ impl States {
 
     pub(crate) fn set_block_height(&self, block_height: u64) {
         self.block_height.store(block_height, Ordering::Relaxed);
-    }
-
-    /// A node behind the last pass's tip is behind the network, and so is one whose tip has stood
-    /// still since.
-    pub(crate) fn least_slot(&self, clock: &dyn Clock) -> u64 {
-        self.accepted_slot.lock().map_or(0, |accepted| {
-            let millis_since = clock.elapsed_millis().saturating_sub(accepted.at_elapsed_millis);
-            accepted.slot.saturating_add(u64::from(millis_since >= STALLED_AFTER_MILLIS))
-        })
-    }
-
-    pub(crate) fn accept_slot(&self, slot: u64, clock: &dyn Clock) {
-        let mut accepted = self.accepted_slot.lock();
-        if accepted.is_none_or(|accepted| accepted.slot != slot) {
-            *accepted = Some(AcceptedSlot { slot, at_elapsed_millis: clock.elapsed_millis() });
-        }
     }
 
     /// No blockhash outlives the tip by more, so a later expiry was made up by the node that gave it.
@@ -337,22 +297,6 @@ impl States {
         }
         nulls.insert(signature.to_owned(), (count, clock.deadline_in(NULL_RECHECK)));
         false
-    }
-
-    pub(crate) fn first_listed(&self) -> Option<String> {
-        self.first_listed.lock().clone()
-    }
-
-    pub(crate) fn set_first_listed(&self, account: Option<&str>) {
-        *self.first_listed.lock() = account.map(str::to_owned);
-    }
-
-    pub(crate) fn read_through(&self) -> BTreeSet<String> {
-        self.read_through.lock().clone()
-    }
-
-    pub(crate) fn set_read_through(&self, accounts: BTreeSet<String>) {
-        *self.read_through.lock() = accounts;
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), SolanaError> {
@@ -568,7 +512,7 @@ impl States {
                 state
                     .pending
                     .iter()
-                    .filter(|held| !state.first_attempts.contains_key(&held.signature))
+                    .filter(|held| !state.first_attempts.contains(&held.signature))
                     .cloned()
             })
             .collect()
@@ -623,28 +567,22 @@ impl States {
                 state.pending.iter().find(|held| held.signature == signature)?.is_sent;
             Some((*id, is_already_sent, state))
         });
-        let (address_id, is_alone) = match followed {
+        let (address_id, is_first) = match followed {
             None => (None, false),
             Some((address_id, is_already_sent, state)) => {
-                let attempts = state.first_attempts.entry(signature.to_owned()).or_default();
-                let is_alone = !is_already_sent && attempts.outstanding == 0;
-                attempts.is_overlapped |= attempts.outstanding > 0;
-                attempts.outstanding += 1;
-                (Some(address_id), is_alone)
+                state.first_attempts.insert(signature.to_owned());
+                (Some(address_id), !is_already_sent)
             }
         };
-        FirstAttempt { states: self, signature: signature.to_owned(), address_id, is_alone }
+        FirstAttempt { states: self, signature: signature.to_owned(), address_id, is_first }
     }
 
     /// A refusal speaks only for its own attempt, so a send that may have left another way
     /// stays followed.
     fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<Tracked> {
-        let address_id = attempt.address_id.filter(|_| attempt.is_alone)?;
+        let address_id = attempt.address_id.filter(|_| attempt.is_first)?;
         let mut addresses = self.addresses.lock();
         let state = addresses.get_mut(&address_id)?;
-        if state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped) {
-            return None;
-        }
         let index = state.pending.iter().position(|held| held.signature == attempt.signature)?;
         state.is_sends_dirty = true;
         Some(state.pending.remove(index))
@@ -669,10 +607,7 @@ impl States {
         if attempt.address_id.is_none() && self.is_blocked.load(Ordering::Acquire) {
             return true;
         }
-        let is_overlapped = self.addresses.lock().values().any(|state| {
-            state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped)
-        });
-        is_overlapped || self.handed_out.lock().contains(&attempt.signature)
+        self.handed_out.lock().contains(&attempt.signature)
     }
 
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {
@@ -770,22 +705,19 @@ const fn unreadable_sends() -> SolanaError {
     ))
 }
 
+/// The engine never starts one while another is out for the same signature.
 #[derive(Debug)]
 pub(crate) struct FirstAttempt<'a> {
     states: &'a States,
     signature: String,
     address_id: Option<i64>,
-    is_alone: bool,
+    is_first: bool,
 }
 
 impl Drop for FirstAttempt<'_> {
     fn drop(&mut self) {
         let Some(address_id) = self.address_id else { return };
-        let mut addresses = self.states.addresses.lock();
-        let Some(state) = addresses.get_mut(&address_id) else { return };
-        let Some(attempts) = state.first_attempts.get_mut(&self.signature) else { return };
-        attempts.outstanding -= 1;
-        if attempts.outstanding == 0 {
+        if let Some(state) = self.states.addresses.lock().get_mut(&address_id) {
             state.first_attempts.remove(&self.signature);
         }
     }
@@ -1193,14 +1125,7 @@ mod tests {
         assert_eq!(released(&retry), None, "the earlier attempt may have landed");
         drop(retry);
 
-        states.track(tracked("overlapped", 7));
-        let one = states.first_attempt("overlapped");
-        let other = states.first_attempt("overlapped");
-        drop(other);
-        assert!(states.pending().iter().all(|held| held.signature != "overlapped"));
-        assert_eq!(released(&one), None, "the other attempt may have forwarded it");
-        drop(one);
-        assert_eq!(states.pending().len(), 2, "both kept sends are a pass's to follow again");
+        assert_eq!(states.pending().len(), 1, "the kept send is a pass's to follow again");
     }
 
     #[tokio::test]

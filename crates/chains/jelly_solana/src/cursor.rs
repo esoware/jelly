@@ -169,7 +169,7 @@ struct PageEnd {
 /// Allows for a node behind the one that reported the tip.
 pub(crate) const TIP_LAG_SLOTS: u64 = 1_500;
 
-/// About five hours, far less than any public node's ledger.
+/// Far less than any public node's ledger.
 const THROUGH_STEP_SLOTS: u64 = 50_000;
 
 /// Taken as the ledger of a node that doesn't report its first slot. It still spans how far

@@ -14,7 +14,7 @@ pub(crate) const BLOCKHASH_BLOCKS: u64 = 150;
 /// Far past what mainnet needs, since it skips about one slot in twenty.
 const MAX_SLOTS_PER_BLOCK: u64 = 2;
 
-/// About ten minutes, for a stretch that skipped more.
+/// For a stretch that skipped more.
 const SKIPPED_SLOTS: u64 = 1_500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
