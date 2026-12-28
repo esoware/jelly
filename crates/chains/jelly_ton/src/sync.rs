@@ -353,7 +353,7 @@ impl Pass<'_> {
                 let _ = self.client.broadcast(&signed.raw).await;
             }
             SendStage::Built | SendStage::Signed(_) if is_expired => {
-                self.states.settle(address_id).await?;
+                self.states.release_unsent(&payment);
             }
             SendStage::Built | SendStage::Signed(_) => {}
         }

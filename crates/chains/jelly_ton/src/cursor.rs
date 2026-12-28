@@ -253,6 +253,24 @@ pub(crate) struct Cursor {
     pub(crate) returns: Returns,
 }
 
+/// What a payment needs of a cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct Known {
+    seen: Seen,
+    wallets: Vec<(Token, String)>,
+}
+
+impl Known {
+    pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
+        self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
+    }
+
+    pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
+        let wallet = wallet.to_hex();
+        self.wallets.iter().any(|(known, address)| *known == token && *address == wallet)
+    }
+}
+
 impl Default for Cursor {
     fn default() -> Self {
         Self {
@@ -277,6 +295,11 @@ impl Cursor {
 
     pub(crate) fn encode(&self) -> CursorBytes {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
+    }
+
+    pub(crate) fn known(&self) -> Known {
+        let wallets = self.jettons.iter().map(|known| (known.token, known.wallet.clone()));
+        Known { seen: self.seen, wallets: wallets.collect() }
     }
 
     /// Drops the tokens the user removed, and reads the whole history again without them. The

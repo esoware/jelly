@@ -6,7 +6,7 @@ use tonlib_core::types::TonAddress;
 use crate::address::{TonDestination, non_bounceable};
 use crate::client::{Account, AccountState, TonClient, UNREASONABLE_FEE};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
-use crate::cursor::Cursor;
+use crate::cursor::Known;
 use crate::error::TonError;
 use crate::jetton::{attached_nanogram, listed_wallet, master};
 use crate::payload::{Payment, Transfer};
@@ -117,9 +117,10 @@ pub(crate) async fn resolve(
             }
         }
     }
-    let cursor = states.cursor(source_id).await?;
+    let known = states.known(source_id).await?;
     // A state from before the last send would hand out its sequence number again.
-    let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
+    let is_usable =
+        |tip: u64, account: &Account| account.is_timely(clock) && !known.is_ahead_of(tip, account);
     let (tip, account) = client.head(&source.address, is_usable).await?;
     let now_unix_secs = clock.now_secs()?;
     if !account.is_timely(clock) {
@@ -148,7 +149,7 @@ pub(crate) async fn resolve(
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
         Some(token) => {
-            jetton_payment(inputs, &cursor, &sender, request.amount, destination, token).await?
+            jetton_payment(inputs, &known, &sender, request.amount, destination, token).await?
         }
     };
     payment.validate()?;
@@ -220,7 +221,7 @@ async fn native_payment(
 /// token would be spent instead.
 async fn own_wallet(
     inputs: &Inputs<'_>,
-    cursor: &Cursor,
+    known: &Known,
     sender: &Sender<'_>,
     token: Token,
 ) -> Result<TonAddress, TonError> {
@@ -237,12 +238,12 @@ async fn own_wallet(
     }
     let named = named?;
     for other in states.tokens().filter(|other| *other != token) {
-        if listed_wallet(other, owner)?.as_ref() == Some(&named) || cursor.has_wallet(other, &named)
+        if listed_wallet(other, owner)?.as_ref() == Some(&named) || known.has_wallet(other, &named)
         {
             return Err(UNEXPECTED);
         }
     }
-    if !cursor.has_wallet(token, &named) {
+    if !known.has_wallet(token, &named) {
         states.ask_again(address_id, token);
     }
     Ok(named)
@@ -250,7 +251,7 @@ async fn own_wallet(
 
 async fn jetton_payment(
     inputs: &Inputs<'_>,
-    cursor: &Cursor,
+    known: &Known,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
@@ -258,7 +259,7 @@ async fn jetton_payment(
 ) -> Result<Payment, TonError> {
     let client = inputs.client;
     let owner = &sender.source.address;
-    let wallet = own_wallet(inputs, cursor, sender, token).await?;
+    let wallet = own_wallet(inputs, known, sender, token).await?;
     if destination.address == wallet {
         return Err(TOKEN_CONTRACT);
     }

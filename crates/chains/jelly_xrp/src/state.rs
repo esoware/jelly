@@ -8,6 +8,7 @@ use jelly_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::Ledger;
 use crate::config::CHAIN;
@@ -67,6 +68,8 @@ impl Sends {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
+    /// Held from a send's stored row through its mark in memory, since a pass settles beside it.
+    write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
     passes: AtomicUsize,
@@ -80,6 +83,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             cursors,
+            write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
             passes: AtomicUsize::new(0),
@@ -106,6 +110,7 @@ impl States {
         self.ensure_readable()?;
         let scopes: Vec<CursorScope> =
             address_ids.iter().copied().map(CursorScope::Address).collect();
+        let _writing = self.write.lock().await;
         let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::XrpSends]).await?;
         let restored =
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
@@ -173,8 +178,13 @@ impl States {
         )
     }
 
-    pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
-        self.pending.write().insert(address_id, HeldSend { payment, stage: SendStage::Built });
+    pub(crate) fn hold(&self, address_id: i64, payment: Payment) -> Result<(), XrpError> {
+        let mut pending = self.pending.write();
+        if pending.get(&address_id).is_some_and(HeldSend::is_sent) {
+            return Err(XrpError::Busy);
+        }
+        pending.insert(address_id, HeldSend { payment, stage: SendStage::Built });
+        Ok(())
     }
 
     pub(crate) fn attach_signed(
@@ -200,6 +210,7 @@ impl States {
         if tx.chain() != CHAIN || sign::txid(tx.raw.as_bytes()) != tx.txid.value() {
             return Err(XrpError::Invalid("The signed XRP payment is not valid."));
         }
+        let _writing = self.write.lock().await;
         let (address_id, payment, signed) = self
             .pending
             .read()
@@ -226,10 +237,6 @@ impl States {
             || self.pending.read().values().any(
                 |entry| matches!(&entry.stage, SendStage::Sent(sent) if sent.txid.value() == hash),
             )
-    }
-
-    pub(crate) fn release(&self, address_id: i64) {
-        self.pending.write().remove(&address_id);
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {
@@ -263,6 +270,7 @@ impl States {
     }
 
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), XrpError> {
+        let _writing = self.write.lock().await;
         self.persist(address_id, None).await?;
         self.pending.write().remove(&address_id);
         Ok(())

@@ -9,10 +9,11 @@ use jelly_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 use tonlib_core::types::TonAddress;
 
 use crate::config::CHAIN;
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, Known};
 use crate::error::TonError;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
@@ -65,9 +66,14 @@ impl Sends {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
+    /// Held from a send's stored row through its mark in memory, since a pass settles beside it.
+    write: AsyncMutex<()>,
     custom: Vec<CustomToken>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
+    /// What the last pass stored of each address. The engine takes a read of the stored cursor as
+    /// the start of a pass, so a payment reads this instead.
+    known: Mutex<BTreeMap<i64, Known>>,
     passes: AtomicUsize,
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
@@ -81,9 +87,11 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>, custom: Vec<CustomToken>) -> Self {
         Self {
             cursors,
+            write: AsyncMutex::new(()),
             custom,
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
+            known: Mutex::default(),
             passes: AtomicUsize::new(0),
             read: Mutex::default(),
             asked: Mutex::default(),
@@ -154,6 +162,7 @@ impl States {
         self.ensure_readable()?;
         let scopes: Vec<CursorScope> =
             address_ids.iter().copied().map(CursorScope::Address).collect();
+        let _writing = self.write.lock().await;
         let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::TonSends]).await?;
         let restored =
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
@@ -180,10 +189,20 @@ impl States {
             None => Cursor::default(),
         };
         cursor.keep(&self.custom);
+        self.known.lock().insert(address_id, cursor.known());
         Ok(cursor)
     }
 
+    pub(crate) async fn known(&self, address_id: i64) -> Result<Known, TonError> {
+        let known = self.known.lock().get(&address_id).cloned();
+        match known {
+            Some(known) => Ok(known),
+            None => Ok(self.cursor(address_id).await?.known()),
+        }
+    }
+
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
+        self.known.lock().insert(address_id, cursor.known());
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())
@@ -216,8 +235,13 @@ impl States {
             .map(|pending| pending.payment.clone())
     }
 
-    pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
-        self.pending.write().insert(address_id, HeldSend { payment, stage: SendStage::Built });
+    pub(crate) fn hold(&self, address_id: i64, payment: Payment) -> Result<(), TonError> {
+        let mut pending = self.pending.write();
+        if pending.get(&address_id).is_some_and(HeldSend::is_sent) {
+            return Err(TonError::Busy);
+        }
+        pending.insert(address_id, HeldSend { payment, stage: SendStage::Built });
+        Ok(())
     }
 
     pub(crate) fn attach_signed(
@@ -244,6 +268,7 @@ impl States {
         if tx.chain() != CHAIN {
             return Err(INVALID);
         }
+        let _writing = self.write.lock().await;
         let (address_id, payment, signed) = self
             .pending
             .read()
@@ -314,6 +339,7 @@ impl States {
     }
 
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), TonError> {
+        let _writing = self.write.lock().await;
         self.persist(address_id, None).await?;
         self.pending.write().remove(&address_id);
         Ok(())

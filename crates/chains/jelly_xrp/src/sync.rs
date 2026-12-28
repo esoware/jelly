@@ -186,7 +186,7 @@ impl Pass<'_> {
         let has_expired = tip > payment.last_ledger;
         let SendStage::Sent(signed) = stage else {
             if has_expired {
-                states.release(entry.address_id);
+                states.release_unsent(&payment);
             }
             return Ok(());
         };

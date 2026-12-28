@@ -66,12 +66,15 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
         assert_eq!(adapter.quote_fee(&request()).await.is_ok(), is_watched);
         adapter.set_watch_set(&[watched()]).await.unwrap();
     }
+    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
     cursors.scan_failure().store(true, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-    adapter.build_tx(&request()).await.unwrap_err();
+    adapter.quote_fee(&request()).await.expect_err("the last block seen is not known");
     cursors.scan_failure().store(false, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    adapter.build_tx(&request()).await.unwrap();
+    cursors.scan_failure().store(true, Ordering::SeqCst);
+    adapter.build_tx(&request()).await.expect("a pass has read it");
 }
 
 #[tokio::test]

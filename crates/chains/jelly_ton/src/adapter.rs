@@ -33,7 +33,7 @@ pub struct TonAdapter {
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    gate: Mutex<()>,
+    pass: Mutex<()>,
 }
 
 impl TonAdapter {
@@ -48,7 +48,7 @@ impl TonAdapter {
             states: States::new(cursors, tokens),
             clock,
             watch: RwLock::new(Arc::from([])),
-            gate: Mutex::new(()),
+            pass: Mutex::new(()),
         }
     }
 
@@ -71,7 +71,7 @@ impl TonAdapter {
 #[async_trait]
 impl ChainAdapter for TonAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
+        let _pass = self.pass.lock().await;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -90,7 +90,7 @@ impl ChainAdapter for TonAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let _guard = self.gate.lock().await;
+        let _pass = self.pass.lock().await;
         let watched = self.watch_set();
         let running =
             sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
@@ -111,10 +111,9 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let _guard = self.gate.lock().await;
         let (source_id, payment) = self.resolve(request).await?;
         let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
-        self.states.hold(source_id, payment);
+        self.states.hold(source_id, payment)?;
         Ok(tx)
     }
 
@@ -129,7 +128,6 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        let _guard = self.gate.lock().await;
         self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;
@@ -150,7 +148,6 @@ impl ChainAdapter for TonAdapter {
     }
 }
 
-/// Takes no gate, since it reads no sync state.
 #[async_trait]
 impl TokenReader for TonAdapter {
     async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
@@ -162,15 +159,12 @@ impl TokenReader for TonAdapter {
 #[async_trait]
 impl PendingTracker for TonAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        let _guard = self.gate.lock().await;
         let payment = Payment::decode(&tx.payload)?;
         self.states.release_unsent(&payment);
         Ok(())
     }
 }
 
-/// Takes no gate, since it reads no sync state.
-///
 /// A wallet that only ever received jettons has no Gram history, so its deployed jetton wallet is
 /// the only sign of use. Calls are paced, so an address is asked about no further once it shows
 /// one, and the likeliest signs come first.
