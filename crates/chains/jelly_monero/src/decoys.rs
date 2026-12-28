@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::traits::IsIdentity as _;
@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::error::MoneroError;
 use crate::node::{MoneroNode, height_index};
-use crate::params::RING_LEN;
+use crate::params::{LOCK_WINDOW, RING_LEN};
 
 const TARGET: &str = "jelly::monero::decoys";
 
@@ -41,6 +41,13 @@ impl fmt::Debug for Distribution {
     }
 }
 
+/// Where the wallet found an output of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputPlace {
+    pub height: u64,
+    pub index: u64,
+}
+
 impl Distribution {
     pub fn new(cumulative_outputs: Vec<u64>, height: u64, endpoint: &str) -> Self {
         Self { cumulative_outputs, height, endpoint: endpoint.to_owned() }
@@ -57,10 +64,53 @@ impl Distribution {
     fn output_count(&self) -> u64 {
         self.cumulative_outputs.last().copied().unwrap_or_default()
     }
+
+    /// The outputs a ring can hold. The rest are still locked.
+    fn unlocked_count(&self) -> u64 {
+        let blocks = self.cumulative_outputs.len();
+        let newest =
+            usize::try_from(LOCK_WINDOW).ok().and_then(|window| blocks.checked_sub(window));
+        newest.map_or(0, |newest| self.cumulative_outputs[newest])
+    }
+
+    /// Whether the counts put an unlocked output of the wallet in the block it was found in. With
+    /// counts that end or slow down below it, it's the newest member of its ring for everyone to
+    /// see.
+    pub(crate) fn holds(&self, output: OutputPlace) -> bool {
+        let block = self
+            .height
+            .checked_sub(output.height)
+            .and_then(|blocks_above| usize::try_from(blocks_above).ok())
+            .and_then(|blocks_above| self.cumulative_outputs.len().checked_sub(1 + blocks_above));
+        let Some(block) = block else { return false };
+        let before = block.checked_sub(1).map_or(0, |previous| self.cumulative_outputs[previous]);
+        (before..self.cumulative_outputs[block]).contains(&output.index)
+            && output.index < self.unlocked_count()
+    }
+
+    /// monerod's `tx_sanity_check`, which it skips for this wallet's transactions. The median of a
+    /// ring lies in the last two fifths of the chain unless the counts are false.
+    fn is_too_old(&self, positions: &[u64]) -> bool {
+        const FEWEST_POSITIONS: usize = 11;
+        const FEWEST_OUTPUTS: u64 = 10_000;
+        let available = self.unlocked_count();
+        if positions.len() < FEWEST_POSITIONS || available < FEWEST_OUTPUTS {
+            return false;
+        }
+        let half = positions.len() / 2;
+        let upper = u128::from(positions[half]);
+        let median = if positions.len().is_multiple_of(2) {
+            u128::midpoint(u128::from(positions[half - 1]), upper)
+        } else {
+            upper
+        };
+        median < u128::from(available) * 6 / 10
+    }
 }
 
 /// No `Debug`, because the output carries its key offset.
 pub(crate) struct Candidate {
+    pub place: OutputPlace,
     pub output: WalletOutput,
     pub key_image: [u8; 32],
     pub ring: Option<Vec<u64>>,
@@ -93,18 +143,12 @@ impl ProvidesBlockchainMeta for RingSource<'_> {
 }
 
 impl ProvidesUnvalidatedDecoys for RingSource<'_> {
+    /// Always asked for through the height the distribution ends at.
     fn ringct_output_distribution(
         &self,
-        range: impl Send + RangeBounds<usize>,
+        _range: impl Send + RangeBounds<usize>,
     ) -> impl Send + Future<Output = Result<Vec<u64>, InterfaceError>> {
-        async move {
-            let block_count = match range.end_bound() {
-                Bound::Included(end) => end.saturating_add(1),
-                Bound::Excluded(end) => *end,
-                Bound::Unbounded => usize::MAX,
-            };
-            Ok(self.distribution.cumulative_outputs.iter().take(block_count).copied().collect())
-        }
+        async move { Ok(self.distribution.cumulative_outputs.clone()) }
     }
 
     fn unlocked_ringct_outputs(
@@ -113,6 +157,10 @@ impl ProvidesUnvalidatedDecoys for RingSource<'_> {
         _evaluate_unlocked: EvaluateUnlocked,
     ) -> impl Send + Future<Output = Result<Vec<Option<[Point; 2]>>, TransactionsError>> {
         async move {
+            // Before the node sees a ring that would never be used.
+            if self.distribution.is_too_old(indexes) {
+                return Err(TransactionsError::InterfaceError(self.stash(MoneroError::Decoys)));
+            }
             self.node
                 .ring_members(self.distribution.endpoint(), indexes)
                 .await
@@ -137,6 +185,10 @@ pub(crate) async fn select_rings(
     let source = RingSource { node, distribution, height, failure: Mutex::new(None) };
     let mut selected = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        // In turn, so the caller can tell which coin failed.
+        if !distribution.holds(candidate.place) {
+            return Err(MoneroError::Decoys);
+        }
         if let Some(positions) = &candidate.ring
             && let Some(reused) = reuse(node, distribution, &candidate.output, positions).await?
         {
@@ -220,6 +272,7 @@ async fn reuse(
 #[cfg(test)]
 mod tests {
     use std::ops::RangeInclusive;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use monero_interface::ScannableBlock;
@@ -236,6 +289,7 @@ mod tests {
     struct RingNode {
         place: u64,
         real: [Point; 2],
+        asked: AtomicUsize,
     }
 
     #[async_trait]
@@ -263,7 +317,11 @@ mod tests {
             unreachable!("a ring asks for members only")
         }
 
-        async fn distribution(&self, _height: u64) -> Result<Distribution, MoneroError> {
+        async fn distribution(
+            &self,
+            _height: u64,
+            _own: &[OutputPlace],
+        ) -> Result<Distribution, MoneroError> {
             unreachable!("a ring asks for members only")
         }
 
@@ -272,6 +330,7 @@ mod tests {
             _endpoint: &str,
             indexes: &[u64],
         ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
             let decoy = Point::biased_hash([1; 32]);
             let member = |&index| if index == self.place { self.real } else { [decoy; 2] };
             Ok(indexes.iter().map(member).map(Some).collect())
@@ -299,13 +358,21 @@ mod tests {
         let owned = recorded_outputs().swap_remove(0);
         let output = owned.output().clone();
         let place = output.index_on_blockchain();
-        let node = RingNode { place, real: [output.key(), output.commitment().commit()] };
+        let node = RingNode {
+            place,
+            real: [output.key(), output.commitment().commit()],
+            asked: AtomicUsize::new(0),
+        };
         let height = cumulative_outputs.len() as u64 - 1;
         let distribution = Distribution::new(cumulative_outputs, height, "https://node.invalid");
         let mut decoys = Vec::new();
         for _ in 0..count {
-            let candidate =
-                Candidate { output: output.clone(), key_image: owned.key_image(), ring: None };
+            let candidate = Candidate {
+                place: OutputPlace { height: 0, index: place },
+                output: output.clone(),
+                key_image: owned.key_image(),
+                ring: None,
+            };
             let mut chosen = BTreeMap::new();
             select_rings(&node, &distribution, &[candidate], &mut chosen)
                 .await
@@ -339,8 +406,8 @@ mod tests {
 
     #[tokio::test]
     async fn decoys_come_from_the_block_that_just_unlocked_and_from_none_after_it() {
-        const BLOCKS: u64 = 300_000;
-        const CROWD: u64 = 1_000_000;
+        const BLOCKS: u64 = 3_000;
+        const CROWD: u64 = 5_000;
         let height = BLOCKS - 1;
         let unlocked = height - 9;
         let cumulative = (0..BLOCKS)
@@ -355,6 +422,88 @@ mod tests {
         let decoys = decoys_drawn(cumulative, 100).await;
         assert!(decoys.iter().all(|&position| position < past), "a decoy is still locked");
         assert!(decoys.iter().any(|&position| position >= first), "none is as new as it may be");
+    }
+
+    #[tokio::test]
+    async fn a_ring_older_than_the_chain_should_give_is_not_asked_for() {
+        // Every block claims the whole count, so decoys come from anywhere on the chain.
+        const OUTPUTS: u64 = 100_000;
+        const RINGS: usize = 40;
+        let owned = recorded_outputs().swap_remove(0);
+        let output = owned.output().clone();
+        let place = output.index_on_blockchain();
+        let node = RingNode {
+            place,
+            real: [output.key(), output.commitment().commit()],
+            asked: AtomicUsize::new(0),
+        };
+        let distribution = Distribution::new(vec![OUTPUTS; 3_000], 2_999, "https://node.invalid");
+        let mut kept = 0;
+        for _ in 0..RINGS {
+            let candidate = Candidate {
+                place: OutputPlace { height: 0, index: place },
+                output: output.clone(),
+                key_image: owned.key_image(),
+                ring: None,
+            };
+            let mut chosen = BTreeMap::new();
+            match select_rings(&node, &distribution, &[candidate], &mut chosen).await {
+                Ok(_) => {
+                    let ring = &chosen[&owned.key_image()];
+                    assert!(ring[7] + ring[8] >= OUTPUTS * 2 * 6 / 10, "{ring:?} is too old");
+                    kept += 1;
+                }
+                Err(error) => {
+                    assert!(matches!(error, MoneroError::Decoys), "{error}");
+                    assert!(chosen.is_empty(), "a refused ring is not kept");
+                }
+            }
+        }
+        assert!(kept < RINGS, "four rings of five are too old");
+        assert_eq!(node.asked.load(Ordering::Relaxed), kept, "the node sees no refused ring");
+    }
+
+    #[test]
+    fn a_median_below_three_fifths_of_a_grown_chain_is_too_old() {
+        let distribution = |outputs| Distribution::new(vec![outputs; 10], 9, "");
+        let ring = |median: u64| {
+            let mut ring = [0; 16];
+            ring[7..].fill(median + 1);
+            ring[7] = median - 1;
+            ring
+        };
+        assert!(!distribution(10_000).is_too_old(&ring(6_000)));
+        assert!(distribution(10_000).is_too_old(&ring(5_999)));
+        assert!(!distribution(9_999).is_too_old(&ring(100)), "too few outputs to judge by");
+        assert!(!distribution(10_000).is_too_old(&[1; 10]), "too few positions to judge by");
+        assert!(distribution(10_000).is_too_old(&[1; 11]));
+        assert!(!Distribution::new(vec![10_000; 9], 8, "").is_too_old(&[1; 16]), "none unlocked");
+    }
+
+    #[test]
+    fn an_output_is_held_only_where_the_counts_put_its_block() {
+        // Blocks 100 to 119, with ten outputs each.
+        let counts = (1..=20).map(|blocks| blocks * 10).collect();
+        let distribution = Distribution::new(counts, 119, "");
+        let holds = |height, index| distribution.holds(OutputPlace { height, index });
+        for (height, index, is_held) in [
+            (105, 49, false),
+            (105, 50, true),
+            (105, 59, true),
+            (105, 60, false),
+            (100, 0, true),
+            (100, 9, true),
+            (99, 0, false),
+            (110, 109, true),
+            (111, 110, false),
+            (120, 200, false),
+            (u64::MAX, 0, false),
+        ] {
+            assert_eq!(holds(height, index), is_held, "output {index} in block {height}");
+        }
+        let short = Distribution::new(vec![5; 9], 119, "");
+        assert!(!short.holds(OutputPlace { height: 119, index: 1 }), "nothing is unlocked");
+        assert!(!Distribution::new(Vec::new(), 0, "").holds(OutputPlace { height: 0, index: 0 }));
     }
 
     #[test]

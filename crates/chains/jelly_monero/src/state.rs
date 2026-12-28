@@ -7,6 +7,7 @@ use monero_wallet::WalletOutput;
 use monero_wallet::transaction::Timelock;
 
 use crate::balance::MoneroBalance;
+use crate::decoys::OutputPlace;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS};
 use crate::pending::{InFlight, TerminalSend};
 use crate::subaddress::Subaddress;
@@ -116,6 +117,10 @@ impl OwnedOutput {
 
     pub(crate) fn amount(&self) -> u64 {
         self.output.commitment().amount
+    }
+
+    pub(crate) fn place(&self) -> OutputPlace {
+        OutputPlace { height: self.height, index: self.output.index_on_blockchain() }
     }
 
     fn id(&self) -> ([u8; 32], u64) {

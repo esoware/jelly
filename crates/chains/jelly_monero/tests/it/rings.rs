@@ -11,8 +11,8 @@ use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, Harness, base_chain, config, recorded_block, reopen, rings_in,
-    stored_sends,
+    CHAIN_BLOCKS, ChainBuilder, Harness, base_chain, config, owned_in, recorded_block, reopen,
+    rings_in, stored_sends,
 };
 
 async fn abandoned(harness: &Harness, amount: u64) -> SignedTx {
@@ -174,4 +174,45 @@ async fn a_rebuild_with_one_more_input_keeps_the_ring_of_the_first() {
     }
     assert!(offered[1].is_superset(&offered[0]), "the first coin keeps its ring: {offered:?}");
     assert_eq!(offered[2], offered[1], "both rings are kept from then on");
+}
+
+/// Puts the recorded coins where `first` says, on the chain and for the node that serves rings.
+async fn placed_at(first: u64) -> Harness {
+    let harness = Harness::unsynced(config()).await;
+    let mut paid = recorded_block(&harness.recorded);
+    paid.output_index_for_first_ringct_output = Some(first);
+    for output in owned_in(&harness.recorded, paid.clone(), &[]) {
+        harness.node.register_real(&output);
+    }
+    harness.node.serve(
+        ChainBuilder::default().recorded(paid).run(harness.height + 1, CHAIN_BLOCKS, 1).finish(),
+    );
+    harness.sync().await;
+    harness
+}
+
+#[tokio::test]
+async fn bug_a_distribution_that_does_not_reach_the_coin_is_refused() {
+    // The coins are newer than every output the node counts, so they would stand out in their
+    // rings as the newest members.
+    let short = placed_at(20_000).await;
+    let flat = placed_at(1_000).await;
+    flat.node.distribute(0, |block| (block * 100).min(900));
+    let misplaced = placed_at(1_000).await;
+    misplaced.node.distribute(0, |block| 2_000 + block);
+    for (case, harness) in [
+        ("counts that end below the coin", short),
+        ("counts that stop growing below the coin", flat),
+        ("counts that put the coin in an earlier block", misplaced),
+    ] {
+        let request = harness.request(Some(1_000));
+        let built = harness.adapter.build_tx(&request).await;
+        assert!(built.is_err(), "{case}: expected no transaction, but it was built");
+        assert!(harness.node.ring_endpoints().is_empty(), "{case}: a ring was asked for");
+        assert!(stored_sends(&*harness.cursors).await.unwrap().is_none(), "{case}: and stored");
+
+        let fetched = harness.node.distribution_calls();
+        let _outcome = harness.adapter.build_tx(&request).await;
+        assert_eq!(harness.node.distribution_calls(), fetched + 1, "{case}: another is fetched");
+    }
 }

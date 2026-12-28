@@ -16,14 +16,14 @@ use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
-use crate::decoys::{Candidate, Distribution};
+use crate::decoys::{Candidate, Distribution, OutputPlace};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
 use crate::params::{CHAIN, check_chain};
 use crate::pending::InFlight;
 use crate::sign::{Signed, parse_signed, sign};
-use crate::state::{ScanState, timelock_now_secs};
+use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::sync::{Carried, Pass};
 use crate::watched::Watched;
@@ -187,7 +187,16 @@ impl MoneroAdapter {
         }
         // A node that hasn't reached this height refuses it, and the pool asks the next one.
         let height = self.node.tip_height().await?.max(oldest_height);
-        let fetched = Arc::new(self.node.distribution(height).await?);
+        let own: Vec<OutputPlace> = {
+            let guard = self.state.lock();
+            let now_secs = timelock_now_secs(self.clock.as_ref());
+            guard
+                .spendable_outputs(major, height, now_secs)
+                .into_iter()
+                .map(OwnedOutput::place)
+                .collect()
+        };
+        let fetched = Arc::new(self.node.distribution(height, &own).await?);
         *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
         Ok(fetched)
     }
@@ -223,6 +232,7 @@ impl MoneroAdapter {
             .map(|owned| {
                 let key_image = owned.key_image();
                 Candidate {
+                    place: owned.place(),
                     output: owned.output().clone(),
                     key_image,
                     ring: guard.sends().rings().get(&key_image).cloned(),
@@ -493,7 +503,7 @@ mod tests {
 
     use super::*;
     use crate::daemon::MoneroConnector;
-    use crate::fixtures::account;
+    use crate::fixtures::{account, compressed, distributions_answer};
     use crate::node::PooledNode;
 
     const HEIGHT: u64 = 3_000_000;
@@ -599,6 +609,57 @@ mod tests {
         );
     }
 
+    /// Answers for the outputs of the last blocks before [`HEIGHT`].
+    async fn counting(counts: &[u64]) -> LoopbackHttp {
+        let start = HEIGHT - counts.len() as u64;
+        let counts = compressed(counts);
+        LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let result = match (request.path(), call["method"].as_str()) {
+                ("/get_output_distribution.bin", _) => {
+                    let data = ("compressed_data", counts.as_slice());
+                    return ("200 OK", distributions_answer(1, 0, 0, start, data));
+                }
+                (_, Some("get_info")) => json!({
+                    "status": "OK", "nettype": "mainnet", "height": HEIGHT, "synchronized": true,
+                }),
+                (_, Some("on_get_block_hash")) => json!(GENESIS),
+                _ => {
+                    let refused = json!({"id": 0, "error": {"code": -32_700, "message": ""}});
+                    return ("200 OK", refused.to_string().into_bytes());
+                }
+            };
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+            ("200 OK", answer.to_string().into_bytes())
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_whose_counts_leave_out_a_coin_is_passed_over() {
+        // Blocks with ten outputs each, and the coin in the fifth of the last twenty.
+        let honest = [10; 20];
+        let mut flat = honest;
+        flat[3..].fill(0);
+        let coin = OutputPlace { height: HEIGHT - 16, index: 45 };
+        let (short, whole) = (counting(&flat).await, counting(&honest).await);
+        let (_runtime, node) = pooled(&[&short, &whole]);
+        let fetched = node.distribution(HEIGHT - 1, &[coin]).await.unwrap();
+        assert_eq!(fetched.endpoint(), whole.url(), "the ring comes from the honest node");
+
+        // Two nodes that agree mean that the coin is the one placed wrongly, which a build finds.
+        let more = [counting(&honest).await, counting(&honest).await, counting(&honest).await];
+        let (_runtime, node) = pooled(&more.each_ref());
+        let misplaced = OutputPlace { index: 1_000, ..coin };
+        let fetched = node.distribution(HEIGHT - 1, &[misplaced]).await.unwrap();
+        assert_eq!(fetched.endpoint(), more[1].url());
+        let asked = |server: &LoopbackHttp| {
+            server.requests().iter().any(|request| request.path().ends_with("distribution.bin"))
+        };
+        assert_eq!(more.each_ref().map(asked), [true, true, false]);
+    }
+
     #[tokio::test]
     async fn the_only_node_is_followed_even_while_it_is_still_syncing() {
         let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
@@ -628,7 +689,7 @@ mod tests {
         let (runtime, node) = pooled(&[&syncing, &synced]);
         let tip = node.tip_height().await.unwrap();
         node.blocks(tip - 1..=tip).await.expect_err("the fake serves no blocks");
-        node.distribution(tip).await.expect_err("nor a distribution");
+        node.distribution(tip, &[]).await.expect_err("nor a distribution");
         let failures =
             |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).health.failures;
         assert_eq!(failures(&syncing), 0, "it lacks only what it has yet to download");

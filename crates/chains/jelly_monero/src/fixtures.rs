@@ -1,4 +1,6 @@
+use monero_epee::{Array, HEADER, Type, VERSION};
 use monero_wallet::Scanner;
+use monero_wallet::io::VarInt;
 
 use crate::account::MoneroAccount;
 use crate::keys::MoneroKeys;
@@ -47,4 +49,48 @@ pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {
             OwnedOutput::new(output, 5, 0, key_image, None)
         })
         .collect()
+}
+
+/// monerod's answer, with the fields in the order it writes them.
+pub(crate) fn distributions_answer(
+    distributions: usize,
+    amount: u64,
+    base: u64,
+    start_height: u64,
+    data: (&str, &[u8]),
+) -> Vec<u8> {
+    fn field(encoded: &mut Vec<u8>, name: &str, kind: u8, value: &[u8]) {
+        encoded.push(u8::try_from(name.len()).expect("a short name"));
+        encoded.extend_from_slice(name.as_bytes());
+        encoded.push(kind);
+        encoded.extend_from_slice(value);
+    }
+    fn length(value: usize) -> [u8; 4] {
+        ((u32::try_from(value).expect("a short answer") << 2) | 2).to_le_bytes()
+    }
+    let (name, counts) = data;
+    let mut encoded = HEADER.to_vec();
+    encoded.extend_from_slice(&[VERSION, 2 << 2]);
+    let kind = Type::Object as u8 | Array::Array as u8;
+    field(&mut encoded, "distributions", kind, &length(distributions));
+    for _ in 0..distributions {
+        encoded.push(6 << 2);
+        field(&mut encoded, "amount", Type::Uint64 as u8, &amount.to_le_bytes());
+        field(&mut encoded, "base", Type::Uint64 as u8, &base.to_le_bytes());
+        field(&mut encoded, "binary", Type::Bool as u8, &[1]);
+        field(&mut encoded, "compress", Type::Bool as u8, &[1]);
+        let text = [&length(counts.len())[..], counts].concat();
+        field(&mut encoded, name, Type::String as u8, &text);
+        field(&mut encoded, "start_height", Type::Uint64 as u8, &start_height.to_le_bytes());
+    }
+    field(&mut encoded, "status", Type::String as u8, b"\x08OK");
+    encoded
+}
+
+pub(crate) fn compressed(counts: &[u64]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    for count in counts {
+        VarInt::write(count, &mut encoded).expect("writing to a Vec cannot fail");
+    }
+    encoded
 }

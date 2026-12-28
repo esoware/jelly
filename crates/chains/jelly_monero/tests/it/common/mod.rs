@@ -22,7 +22,7 @@ use jelly_keypair::{PathTemplate, test_util::test_seed};
 pub(crate) use jelly_monero::test_util::{Recorded, recorded, recorded_block};
 use jelly_monero::{
     BlockSource, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter,
-    MoneroConfig, MoneroError, MoneroKeys, MoneroNode, SPEC,
+    MoneroConfig, MoneroError, MoneroKeys, MoneroNode, OutputPlace, SPEC,
 };
 use jelly_net::NetError;
 use monero_address::SubaddressIndex;
@@ -248,7 +248,8 @@ const fn first_output_of(height: u64) -> u64 {
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
     blocks: Mutex<BTreeMap<u64, ScannableBlock>>,
-    outputs_through: Mutex<OutputsThrough>,
+    /// The first block with a `RingCT` output, and what the chain holds through each block.
+    outputs_through: Mutex<(u64, OutputsThrough)>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
@@ -271,7 +272,6 @@ pub(crate) struct FakeNode {
 
 type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// The outputs on the chain up to and including a block.
 type OutputsThrough = Box<dyn Fn(u64) -> u64 + Send + Sync>;
 
 type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
@@ -298,7 +298,10 @@ impl FakeNode {
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
-            outputs_through: Mutex::new(Box::new(|block| first_output_of(block + 1))),
+            outputs_through: Mutex::new((
+                FIRST_RINGCT_BLOCK,
+                Box::new(|block| first_output_of(block + 1)),
+            )),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
@@ -400,8 +403,12 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
-        *self.outputs_through.lock() = Box::new(outputs_through);
+    pub(crate) fn distribute(
+        &self,
+        first_block: u64,
+        outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static,
+    ) {
+        *self.outputs_through.lock() = (first_block, Box::new(outputs_through));
     }
 
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
@@ -479,10 +486,15 @@ impl MoneroNode for FakeNode {
         Ok(FeeLadder::new(RATES, 1).expect("the fake's rates are not zero"))
     }
 
-    async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
+    async fn distribution(
+        &self,
+        height: u64,
+        _own: &[OutputPlace],
+    ) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
-        let outputs_through = self.outputs_through.lock();
-        let cumulative = (FIRST_RINGCT_BLOCK..=height).map(&*outputs_through).collect();
+        let guard = self.outputs_through.lock();
+        let (first_block, ref outputs_through) = *guard;
+        let cumulative = (first_block..=height).map(outputs_through).collect();
         Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
 

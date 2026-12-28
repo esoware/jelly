@@ -41,7 +41,7 @@ pub use crate::adapter::MoneroAdapter;
 pub use crate::balance::MoneroBalance;
 pub use crate::broadcast::BroadcastReply;
 pub use crate::config::MoneroConfig;
-pub use crate::decoys::Distribution;
+pub use crate::decoys::{Distribution, OutputPlace};
 pub use crate::entry::{ENTRY, SPEC};
 pub use crate::error::MoneroError;
 pub use crate::fee::FeeLadder;

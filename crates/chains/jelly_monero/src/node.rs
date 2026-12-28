@@ -1,6 +1,7 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use jelly_net::{BestAnswer, Endpoint, NetError, Outcome, Pool, Standing};
@@ -10,7 +11,7 @@ use monero_wallet::transaction::Transaction;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
-use crate::decoys::Distribution;
+use crate::decoys::{Distribution, OutputPlace};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 
@@ -43,8 +44,13 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
-    /// Includes `height`.
-    async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError>;
+    /// Includes `height`. Passes over one node whose counts leave no room for the wallet's `own`
+    /// outputs. A second one means that the wallet has an output placed wrongly.
+    async fn distribution(
+        &self,
+        height: u64,
+        own: &[OutputPlace],
+    ) -> Result<Distribution, MoneroError>;
 
     async fn ring_members(
         &self,
@@ -139,14 +145,27 @@ impl MoneroNode for PooledNode {
             .await?)
     }
 
-    async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
-        Ok(self
+    async fn distribution(
+        &self,
+        height: u64,
+        own: &[OutputPlace],
+    ) -> Result<Distribution, MoneroError> {
+        let best = BestAnswer::default();
+        let has_passed_over = AtomicBool::new(false);
+        let answered = self
             .pool
             .call("monero.distribution", classify, async |node: Arc<DaemonEndpoint>| {
                 let cumulative_outputs = node.output_distribution(height).await?;
-                Ok(Distribution::new(cumulative_outputs, height, node.url()))
+                let distribution = Distribution::new(cumulative_outputs, height, node.url());
+                if own.iter().all(|&output| distribution.holds(output))
+                    || has_passed_over.swap(true, Ordering::Relaxed)
+                {
+                    return Ok(distribution);
+                }
+                Err(best.set_aside(node.label(), 0, distribution))
             })
-            .await?)
+            .await;
+        Ok(best.settle(answered)?)
     }
 
     async fn ring_members(

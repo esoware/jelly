@@ -111,53 +111,10 @@ fn unusable(what: &str) -> InterfaceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// monerod's answer, with the fields in the order it writes them.
-    fn answer(
-        distributions: usize,
-        amount: u64,
-        base: u64,
-        start_height: u64,
-        data: (&str, &[u8]),
-    ) -> Vec<u8> {
-        fn field(encoded: &mut Vec<u8>, name: &str, kind: u8, value: &[u8]) {
-            encoded.push(u8::try_from(name.len()).unwrap());
-            encoded.extend_from_slice(name.as_bytes());
-            encoded.push(kind);
-            encoded.extend_from_slice(value);
-        }
-        fn length(value: usize) -> [u8; 4] {
-            ((u32::try_from(value).unwrap() << 2) | 2).to_le_bytes()
-        }
-        let (name, counts) = data;
-        let mut encoded = HEADER.to_vec();
-        encoded.extend_from_slice(&[VERSION, 2 << 2]);
-        let kind = Type::Object as u8 | Array::Array as u8;
-        field(&mut encoded, "distributions", kind, &length(distributions));
-        for _ in 0..distributions {
-            encoded.push(6 << 2);
-            field(&mut encoded, "amount", Type::Uint64 as u8, &amount.to_le_bytes());
-            field(&mut encoded, "base", Type::Uint64 as u8, &base.to_le_bytes());
-            field(&mut encoded, "binary", Type::Bool as u8, &[1]);
-            field(&mut encoded, "compress", Type::Bool as u8, &[1]);
-            let text = [&length(counts.len())[..], counts].concat();
-            field(&mut encoded, name, Type::String as u8, &text);
-            field(&mut encoded, "start_height", Type::Uint64 as u8, &start_height.to_le_bytes());
-        }
-        field(&mut encoded, "status", Type::String as u8, b"\x08OK");
-        encoded
-    }
+    use crate::fixtures::{compressed, distributions_answer};
 
     fn data(counts: &[u8]) -> (&str, &[u8]) {
         ("compressed_data", counts)
-    }
-
-    fn compressed(counts: &[u64]) -> Vec<u8> {
-        let mut encoded = Vec::new();
-        for count in counts {
-            VarInt::write(count, &mut encoded).unwrap();
-        }
-        encoded
     }
 
     #[test]
@@ -171,7 +128,7 @@ mod tests {
         ] {
             let start = 100;
             let height = start + counts.len() as u64 - 1;
-            let answer = answer(1, 0, base, start, data(&compressed(&counts)));
+            let answer = distributions_answer(1, 0, base, start, data(&compressed(&counts)));
             assert_eq!(read(&answer, height).unwrap(), cumulative, "{counts:?} from {base}");
         }
     }
@@ -182,23 +139,26 @@ mod tests {
         let too_much = compressed(&[u64::MAX, 1, 0, 0, 0]);
         let plain = [0; 40];
         for (case, answer) in [
-            ("one block short", answer(1, 0, 0, 99, data(&five))),
-            ("one block over", answer(1, 0, 0, 101, data(&five))),
-            ("cut inside a count", answer(1, 0, 0, 100, data(&[0, 1, 5, 1, 0x84]))),
-            ("a count padded with a zero byte", answer(1, 0, 0, 100, data(&[0, 1, 5, 1, 0x84, 0]))),
-            ("a sum past the end of a u64", answer(1, 0, 0, 100, data(&too_much))),
-            ("a start past the height", answer(1, 0, 0, 105, data(&[]))),
-            ("another amount", answer(1, 1, 0, 100, data(&five))),
-            ("no distribution", answer(0, 0, 0, 100, data(&five))),
-            ("two distributions", answer(2, 0, 0, 100, data(&five))),
-            ("not compressed", answer(1, 0, 0, 100, ("distribution", &plain))),
+            ("one block short", distributions_answer(1, 0, 0, 99, data(&five))),
+            ("one block over", distributions_answer(1, 0, 0, 101, data(&five))),
+            ("cut inside a count", distributions_answer(1, 0, 0, 100, data(&[0, 1, 5, 1, 0x84]))),
+            (
+                "a count padded with a zero byte",
+                distributions_answer(1, 0, 0, 100, data(&[0, 1, 5, 1, 0x84, 0])),
+            ),
+            ("a sum past the end of a u64", distributions_answer(1, 0, 0, 100, data(&too_much))),
+            ("a start past the height", distributions_answer(1, 0, 0, 105, data(&[]))),
+            ("another amount", distributions_answer(1, 1, 0, 100, data(&five))),
+            ("no distribution", distributions_answer(0, 0, 0, 100, data(&five))),
+            ("two distributions", distributions_answer(2, 0, 0, 100, data(&five))),
+            ("not compressed", distributions_answer(1, 0, 0, 100, ("distribution", &plain))),
         ] {
             assert!(
                 matches!(read(&answer, 104), Err(InterfaceError::InvalidInterface(_))),
                 "{case}"
             );
         }
-        let whole = answer(1, 0, 0, 100, data(&five));
+        let whole = distributions_answer(1, 0, 0, 100, data(&five));
         assert_eq!(read(&whole, 104).unwrap(), [0, 1, 6, 7, 11]);
         let counts_at = whole.windows(5).position(|bytes| bytes == five).unwrap();
         for end in [12, counts_at, counts_at + 3] {

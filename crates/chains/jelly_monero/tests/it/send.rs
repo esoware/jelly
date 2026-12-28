@@ -203,6 +203,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
         fake.register_real(&output);
     }
     fake.distribute(
+        0,
         move |block| {
             if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 }
         },
