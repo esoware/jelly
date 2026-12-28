@@ -89,6 +89,14 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
             },
         ));
     }
+    if plan.has_open_send {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "An earlier send from this address is not confirmed yet, and the balance can still \
+             include what it takes. Both can go through, or this one can fail and still cost a \
+             fee.",
+        ));
+    }
     if cost.is_activation {
         warnings.push(TxWarning::new(
             TxWarningKind::AccountActivation,

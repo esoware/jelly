@@ -4,12 +4,13 @@ use jelly_core::{
 };
 use jelly_tron::{
     Route,
-    test_util::{OWNER, RECIPIENT, USDT},
+    test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT},
 };
 
 use crate::common::{
     Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, head_after, raw_data_hex, ready, request, send_max, warned,
+    funded, head_after, key_material, quiet_history, raw_data_hex, ready, request, send_max,
+    set_clock_after, warned,
 };
 
 #[tokio::test]
@@ -84,6 +85,29 @@ async fn bug_a_send_to_a_contract_warns_that_the_funds_can_be_lost() {
             .collect();
         assert_eq!(shown, Vec::from_iter(warning), "{asset:?} to {recipient}{kind}");
     }
+}
+
+#[tokio::test]
+async fn bug_a_send_built_while_an_earlier_one_can_still_land_warns_about_it() {
+    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Transport);
+    let harness = ready(&fake).await;
+    let everything = send_max(USDT_ASSET, RECIPIENT);
+    let is_warned = async || {
+        let unsigned = harness.adapter.build_tx(&everything).await.unwrap();
+        let warnings = unsigned.preview.warnings;
+        let count = warnings.iter().filter(|warning| warning.message.contains("earlier")).count();
+        count == 1
+    };
+    let first = harness.adapter.build_tx(&everything).await.unwrap();
+    let signed = harness.adapter.sign_tx(&first, &[key_material(OWNER_KEY)]).unwrap();
+    assert!(!is_warned().await, "one that was never sent takes nothing");
+
+    harness.adapter.broadcast(&signed).await.expect_err("nobody knows whether it arrived");
+    assert!(is_warned().await, "the balance reads the same, and the first can still land");
+
+    fake.always(Route::NowBlock, head_after(601));
+    set_clock_after(&harness.clock, 601);
+    assert!(!is_warned().await, "it can no longer land");
 }
 
 #[tokio::test]

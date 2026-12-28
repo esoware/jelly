@@ -348,6 +348,15 @@ impl States {
         pending.any(|held| held.is_sent && held.txid == txid)
     }
 
+    /// Whether an earlier send can still take from the balance the head reports.
+    pub(crate) fn has_open_send(&self, address_id: i64, head_millis: i64) -> bool {
+        self.addresses.lock().get(&address_id).is_some_and(|state| {
+            state.pending.iter().any(|held| {
+                held.is_sent && held.height.is_none() && held.expiration_millis > head_millis
+            })
+        })
+    }
+
     pub(crate) fn has_sent(&self, txid: &str) -> bool {
         self.sent_txids.lock().contains(txid)
             || self.pending().iter().any(|held| held.is_sent && held.txid == txid)

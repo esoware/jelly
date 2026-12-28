@@ -29,6 +29,7 @@ pub(crate) struct Plan {
     pub(crate) window: Duration,
     /// Read only for a TRX transfer, since many a contract holds tokens for its users.
     pub(crate) is_to_contract: bool,
+    pub(crate) has_open_send: bool,
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
     pub(crate) payload: TronPayload,
@@ -128,6 +129,7 @@ pub(crate) async fn resolve(
         params: inputs.params,
         resources,
         trx_balance_sun: account.balance_sun(),
+        has_open_send: inputs.states.has_open_send(sender.address_id, head.block.timestamp_millis),
         head,
         window,
     };
@@ -146,6 +148,7 @@ struct Common {
     params: ChainParams,
     resources: Resources,
     trx_balance_sun: u64,
+    has_open_send: bool,
     head: Head,
     window: Duration,
 }
@@ -153,7 +156,14 @@ struct Common {
 impl Common {
     const fn plan(&self, cost: TxCost, raw_data: Vec<u8>) -> Plan {
         let payload = TronPayload::new(raw_data);
-        Plan { window: self.window, is_to_contract: false, params: self.params, cost, payload }
+        Plan {
+            window: self.window,
+            is_to_contract: false,
+            has_open_send: self.has_open_send,
+            params: self.params,
+            cost,
+            payload,
+        }
     }
 }
 
@@ -318,6 +328,7 @@ mod tests {
             params: ChainParams::FALLBACK,
             resources,
             trx_balance_sun: balance,
+            has_open_send: false,
             head: head(),
             window: Duration::from_secs(600),
         }
