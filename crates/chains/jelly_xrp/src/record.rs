@@ -139,27 +139,21 @@ pub(crate) fn of_transaction(
     Ok(Some(record.confirmed_at(u64::from(height), unix_secs, u64::from(tip)).build()))
 }
 
-/// `account_tx` v1 nests the fields under `tx`, v2 of either method under `tx_json`, and
-/// `tx` v1 returns them flat. Requests leave `api_version` to the server's default.
-///
-/// `hash` and `ledger_index` sit on the row, except in a v1 `account_tx` row.
+/// `account_tx` nests the fields under `tx`, and `tx` returns them flat.
 fn tx_fields(row: &Value) -> &Value {
-    row.get("tx").or_else(|| row.get("tx_json")).unwrap_or(row)
+    row.get("tx").unwrap_or(row)
 }
 
 pub(crate) fn transaction_hash(row: &Value) -> Result<&str, XrpError> {
-    row.get("hash")
-        .or_else(|| tx_fields(row).get("hash"))
-        .and_then(Value::as_str)
+    tx_fields(row)["hash"]
+        .as_str()
         .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or(XrpError::Protocol)
 }
 
 pub(crate) fn ledger_index(row: &Value) -> Result<u32, XrpError> {
-    let tx = tx_fields(row);
-    row.get("ledger_index")
-        .or_else(|| tx.get("ledger_index"))
-        .and_then(Value::as_u64)
+    tx_fields(row)["ledger_index"]
+        .as_u64()
         .and_then(|index| u32::try_from(index).ok())
         .ok_or(XrpError::Protocol)
 }
