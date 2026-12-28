@@ -1,25 +1,27 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use jelly_net::{Endpoint, HttpEndpoint, IDENTITY_TIMEOUT, Identity, IdentityCheck, NetError};
 use serde_json::json;
-use tokio::time::sleep;
 
 use crate::config::is_mainnet;
 use crate::method::Method;
-use crate::node::{REQUEST_SPACING, request};
+use crate::node::request;
+use crate::spacing::Spacing;
 
 #[derive(Debug)]
-pub(crate) struct TonIdentity;
+pub(crate) struct TonIdentity(pub(crate) Arc<Spacing>);
 
 #[async_trait]
 impl IdentityCheck<HttpEndpoint> for TonIdentity {
     async fn identify(
         &self,
-        _endpoint: &Endpoint,
+        endpoint: &Endpoint,
         connection: &HttpEndpoint,
     ) -> Result<Identity, NetError> {
-        sleep(REQUEST_SPACING).await;
-        let result =
-            request(connection, Method::GetMasterchainInfo, &json!({}), IDENTITY_TIMEOUT).await?;
+        let params = json!({});
+        let asked = request(connection, Method::GetMasterchainInfo, &params, IDENTITY_TIMEOUT);
+        let result = self.0.run(endpoint, asked).await?;
         let Some(is_mainnet) = is_mainnet(&result) else {
             return Err(NetError::protocol(connection.label(), "missing TON network identity"));
         };

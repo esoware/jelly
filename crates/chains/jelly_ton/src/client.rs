@@ -497,8 +497,6 @@ impl TonClient {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use jelly_core::{SystemClock, Transport};
     use jelly_net::{
         HttpClient,
@@ -509,6 +507,7 @@ mod tests {
     use super::*;
     use crate::config::CHAIN;
     use crate::node::PooledNode;
+    use crate::spacing::Spacing;
 
     fn fixture(text: &str) -> Vec<Value> {
         let result: Value = serde_json::from_str(text).unwrap();
@@ -597,9 +596,10 @@ mod tests {
         .await
         .expect("a loopback server");
         let http = HttpClient::new(None).expect("an http client");
-        let clock = Arc::new(SystemClock);
-        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
-        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO)));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::clone(&clock), &[server.url()]);
+        let spacing = Arc::new(Spacing::new(clock));
+        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, spacing)));
 
         let page = client.transactions(&TonAddress::NULL, &position).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

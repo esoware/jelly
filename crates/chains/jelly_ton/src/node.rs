@@ -7,36 +7,31 @@ use jelly_net::{
     BestAnswer, HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
-use tokio::time::sleep;
 
 use crate::config::is_mainnet;
 use crate::error::TonError;
 use crate::method::Method;
+use crate::spacing::Spacing;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
-// TON Center allows one request per second without a key, and every endpoint is paced
-// like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
-pub(crate) const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
 
 type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
 
 #[async_trait]
 pub trait TonNode: Send + Sync + fmt::Debug {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
-    /// Both from one endpoint, the furthest along if `is_usable` takes none. The default has no
-    /// other endpoint to ask.
+    /// The account at the newest block of an endpoint `is_usable` takes, or else at the newest of
+    /// all. The default has no other endpoint to ask.
     async fn head(
         &self,
         address: &str,
         _is_usable: IsUsable<'_>,
     ) -> Result<(u64, Value), TonError> {
-        let tip = newest_block(&self.call(Method::GetMasterchainInfo, json!({})).await?)
-            .ok_or(TonError::Protocol)?;
-        let params = json!({"address": address, "seqno": tip});
-        Ok((tip, self.call(Method::GetAddressInformation, params).await?))
+        let params = json!({"address": address});
+        let account = self.call(Method::GetAddressInformation, params).await?;
+        Ok((block_of(&account).ok_or(TonError::Protocol)?, account))
     }
     /// May reach several endpoints. The wallet's sequence number lets the bytes land only once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
@@ -48,13 +43,16 @@ pub trait TonNode: Send + Sync + fmt::Debug {
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     http: HttpClient,
-    spacing: Duration,
-    gate: Mutex<()>,
+    spacing: Arc<Spacing>,
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient, spacing: Duration) -> Self {
-        Self { pool, http, spacing, gate: Mutex::new(()) }
+    pub(crate) const fn new(
+        pool: Arc<Pool<HttpEndpoint>>,
+        http: HttpClient,
+        spacing: Arc<Spacing>,
+    ) -> Self {
+        Self { pool, http, spacing }
     }
 
     async fn request(
@@ -63,8 +61,8 @@ impl PooledNode {
         method: Method,
         params: &Value,
     ) -> Result<Value, NetError> {
-        sleep(self.spacing).await;
-        request(endpoint, method, params, REQUEST_TIMEOUT).await
+        let asked = request(endpoint, method, params, REQUEST_TIMEOUT);
+        self.spacing.run(endpoint.endpoint(), asked).await
     }
 
     async fn ask(
@@ -73,7 +71,6 @@ impl PooledNode {
         params: Value,
         classify: fn(&NetError) -> Outcome,
     ) -> Result<Value, TonError> {
-        let _guard = self.gate.lock().await;
         Ok(self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
@@ -101,6 +98,10 @@ pub(crate) fn newest_block(info: &Value) -> Option<u64> {
         return None;
     }
     info.pointer("/last/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
+}
+
+fn block_of(account: &Value) -> Option<u64> {
+    account.pointer("/block_id/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
 pub(crate) async fn request(
@@ -134,18 +135,16 @@ impl TonNode for PooledNode {
     }
 
     async fn head(&self, address: &str, is_usable: IsUsable<'_>) -> Result<(u64, Value), TonError> {
-        let _guard = self.gate.lock().await;
         let best = BestAnswer::default();
         let read = self
             .pool
             .call("TON account", classify, async |endpoint: Arc<HttpEndpoint>| {
                 let label = endpoint.label();
-                let info = self.request(&endpoint, Method::GetMasterchainInfo, &json!({})).await?;
-                let tip = newest_block(&info)
-                    .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
-                let params = json!({"address": address, "seqno": tip});
+                let params = json!({"address": address});
                 let account =
                     self.request(&endpoint, Method::GetAddressInformation, &params).await?;
+                let tip = block_of(&account)
+                    .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
                 if is_usable(tip, &account) {
                     return Ok((tip, account));
                 }
@@ -186,7 +185,7 @@ mod tests {
         let http = HttpClient::new(None).expect("an http client");
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, http, Duration::ZERO))
+        Arc::new(PooledNode::new(pool, http, Arc::new(Spacing::new(Arc::new(SystemClock)))))
     }
 
     #[tokio::test]
@@ -201,7 +200,7 @@ mod tests {
         let node = node(&[&refusing, &working]);
         for _ in 0..3 {
             // Past its cooldown, the first endpoint answers a pass's reads between two resends.
-            sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
             for _ in 0..4 {
                 node.pool.call("read", classify, async |_| Ok(())).await.unwrap();
             }
@@ -222,7 +221,7 @@ mod tests {
                     "root_hash": "F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=",
                     "file_hash": "XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24="}}),
                 Some("getAddressInformation") => {
-                    let block = call["params"]["seqno"].as_u64().expect("the call names a block");
+                    let block = call["params"]["seqno"].as_u64().unwrap_or(tip);
                     if block > tip {
                         return ("500 Internal Server Error", String::from(r#"{"ok":false}"#));
                     }
