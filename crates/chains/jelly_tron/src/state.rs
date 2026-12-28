@@ -21,7 +21,9 @@ const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 
 const SENDS_SLOT: ReservationSlot = ReservationSlot::TronSends;
 
-const SCAN_VERSION: u8 = 1;
+const SCAN_VERSION: u8 = 2;
+/// Its native stream passed over a call that only burned TRX.
+const TRANSFERS_ONLY_SCAN_VERSION: u8 = 1;
 const SENDS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,8 +74,13 @@ impl ScanWire {
 
     fn decode(bytes: &[u8]) -> Option<StreamCursors> {
         let wire: Self = serde_json::from_slice(bytes).ok()?;
-        (wire.version == SCAN_VERSION).then_some(StreamCursors {
-            native: wire.native,
+        let native = match wire.version {
+            SCAN_VERSION => wire.native,
+            TRANSFERS_ONLY_SCAN_VERSION => StreamCursor::default(),
+            _ => return None,
+        };
+        Some(StreamCursors {
+            native,
             token: wire.token,
             internal: wire.internal,
             custom_tokens: wire.custom_tokens,
@@ -471,6 +478,38 @@ mod tests {
         assert_eq!(fresh.cursor(7, Stream::Token), token);
         assert_eq!(fresh.pending().len(), 1);
         assert_eq!(fresh.pending_count(), 1);
+    }
+
+    /// Written by version 0.5.0.
+    #[tokio::test]
+    async fn a_scan_that_passed_over_burned_trx_reads_only_the_native_stream_again() {
+        const STREAM: &str = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
+            "complete":true}"#;
+        let custom = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
+        let store = Arc::new(MemoryCursorStore::new());
+        let tokens = TokenTable::new(&[custom]);
+        let [key] = tokens.custom_keys().try_into().unwrap();
+        let stored = |version: u8| {
+            format!(
+                r#"{{"version":{version},"native":{STREAM},"token":{STREAM},"internal":{STREAM},
+                    "customTokens":["{key}"]}}"#
+            )
+        };
+        let known: StreamCursor = serde_json::from_str(STREAM).unwrap();
+        for (version, native, other) in [
+            (1, StreamCursor::default(), known.clone()),
+            (2, known.clone(), known.clone()),
+            (3, StreamCursor::default(), StreamCursor::default()),
+        ] {
+            let bytes = CursorBytes::copied(stored(version).as_bytes());
+            store.advance(CursorScope::Address(7), SCAN_STREAM, bytes).await.unwrap();
+            let states = States::new(Arc::<MemoryCursorStore>::clone(&store), &tokens);
+            states.load(&[7]).await.unwrap();
+            assert_eq!(states.cursor(7, Stream::Native), native, "version {version}");
+            assert_eq!(states.cursor(7, Stream::Token), other, "version {version}");
+            assert_eq!(states.cursor(7, Stream::Internal), other, "version {version}");
+            assert_eq!(states.is_complete(7), version == 2);
+        }
     }
 
     #[tokio::test]
