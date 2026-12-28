@@ -3,8 +3,10 @@ import { useEffect, useReducer, useRef } from "react"
 import type {
     AddressRecord,
     Amount,
+    AmountEntry,
     AssetId,
     FeeSelection,
+    FiatCurrency,
     PendingTxId,
     PreparedTx,
     SendAmount,
@@ -13,9 +15,16 @@ import type {
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
 import { attempt, hasCode, ipc } from "@/ipc/client.ts"
-import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, canAssetCarryData, chainMeta, isSameAsset } from "@/lib/chain.ts"
+import { formatAmount, isZeroAmount, toBaseUnits } from "@/lib/amount.ts"
+import {
+    assetChain,
+    assetDecimals,
+    canAssetCarryData,
+    chainMeta,
+    isSameAsset,
+} from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
+import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
@@ -23,14 +32,66 @@ import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
 import { notify } from "@/ui/toast.tsx"
 
+export type AmountInput = { kind: "max" } | { kind: "typed"; entry: AmountEntry; text: string }
+
+export function emptyAmount(entry: AmountEntry): AmountInput {
+    return { kind: "typed", entry, text: "" }
+}
+
+export function displayableInput(
+    input: AmountInput,
+    entry: AmountEntry,
+    price: bigint | null,
+): AmountInput {
+    if (input.kind === "max" || input.entry === entry) {
+        return input
+    }
+    return entry === "fiat" && price !== null ? input : emptyAmount(entry)
+}
+
+export function parseAmountInput(
+    input: AmountInput,
+    asset: AssetId,
+    currency: FiatCurrency,
+    price: bigint | null,
+): Parsed<SendAmount> {
+    if (input.kind === "max") {
+        return { isOk: true, value: input }
+    }
+    const decimals = assetDecimals(asset)
+    const parsed: Parsed<Amount> =
+        input.entry === "fiat"
+            ? fiatToBaseUnits(input.text, currency, decimals, price)
+            : toBaseUnits(input.text, decimals)
+    return parsed.isOk ? { isOk: true, value: { kind: "exact", value: parsed.value } } : parsed
+}
+
+export function withEntry(
+    input: AmountInput,
+    parsed: Parsed<SendAmount>,
+    asset: AssetId,
+    entry: AmountEntry,
+): AmountInput {
+    if (input.kind === "max" || input.entry === entry) {
+        return input
+    }
+    if (!parsed.isOk || parsed.value.kind === "max") {
+        return emptyAmount(entry)
+    }
+    if (entry === "fiat") {
+        return input
+    }
+    const text = formatAmount(parsed.value.value, assetDecimals(asset), { shouldGroup: false })
+    return { kind: "typed", entry, text }
+}
+
 const HEX_BODY = /^[0-9a-fA-F]*$/u
 
 interface SendFormValues {
     sources: readonly AddressRecord[]
     asset: AssetId
     to: string
-    amount: Parsed<Amount>
-    shouldSendMax: boolean
+    amount: Parsed<SendAmount>
     shouldDeleteAccount: boolean
     destinationTag: string
     comment: string
@@ -75,14 +136,18 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
     const canBeZero = !data.isOk || data.value !== null
 
     let amount: SendAmount = { kind: "max" }
-    if (!values.shouldSendMax && !values.shouldDeleteAccount) {
+    if (!values.shouldDeleteAccount) {
         const parsed = values.amount
         if (!parsed.isOk) {
             errors.amount = parsed.error
-        } else if (isZeroAmount(parsed.value) && !canBeZero) {
+        } else if (
+            parsed.value.kind === "exact" &&
+            isZeroAmount(parsed.value.value) &&
+            !canBeZero
+        ) {
             errors.amount = "Enter an amount above zero."
         } else {
-            amount = { kind: "exact", value: parsed.value }
+            amount = parsed.value
         }
     }
 

@@ -1,7 +1,16 @@
 import { useRef } from "react"
+import type { ReactNode } from "react"
 
 import { ContactPicker } from "@/features/wallet/contacts.tsx"
-import type { AddressRecord, Amount, AmountEntry, AssetId, ChainId } from "@/ipc/bindings.gen.ts"
+import type { AmountInput } from "@/features/wallet/send-state.ts"
+import type {
+    AddressRecord,
+    Amount,
+    AmountEntry,
+    AssetId,
+    ChainId,
+    SendAmount,
+} from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, formatAmount } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -15,7 +24,7 @@ import { CURRENCIES, fiatInputText } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { useVisibleAssets } from "@/query/token.ts"
-import { useFiatCurrency, useFiatValue } from "@/store.ts"
+import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/ui/collapsible.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -297,10 +306,9 @@ interface AmountFieldProps {
     entry: AmountEntry
     canChooseEntry: boolean
     onEntryChange: (entry: AmountEntry) => void
-    amount: string
-    parsedAmount: Parsed<Amount>
-    onAmountChange: (amount: string) => void
-    shouldSendMax: boolean
+    input: AmountInput
+    parsedAmount: Parsed<SendAmount>
+    onAmountChange: (text: string) => void
     maxAmount: Amount | null
     onSendMax: () => void
     isLocked: boolean
@@ -313,10 +321,9 @@ export function AmountField({
     entry,
     canChooseEntry,
     onEntryChange,
-    amount,
+    input,
     parsedAmount,
     onAmountChange,
-    shouldSendMax,
     maxAmount,
     onSendMax,
     isLocked,
@@ -324,21 +331,33 @@ export function AmountField({
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
-    const maxFiat = useFiatValue(maxAmount, asset)
+    const isMax = input.kind === "max"
+    const typedAmount =
+        parsedAmount.isOk && parsedAmount.value.kind === "exact" ? parsedAmount.value.value : null
+    const amount = isMax ? maxAmount : typedAmount
+    const amountFiat = useFiatValue(amount, asset)
     const balanceFiat = useFiatValue(balance, asset)
-    const typedAmount = parsedAmount.isOk ? parsedAmount.value : null
-    const typedError =
-        !shouldSendMax && !parsedAmount.isOk && amount !== "" ? parsedAmount.error : null
-    const previewAmount = (shouldSendMax ? maxAmount : typedAmount) ?? ZERO_AMOUNT
+    const isPriceStale = useIsFiatStale(asset)
+    const typedError = !isMax && !parsedAmount.isOk && input.text !== "" ? parsedAmount.error : null
 
-    let shown = amount
-    if (shouldSendMax && entry === "fiat") {
-        shown = maxFiat === null ? "" : fiatInputText(maxFiat, currency)
-    } else if (shouldSendMax) {
-        shown =
-            maxAmount === null
-                ? ""
-                : formatAmount(maxAmount, assetDecimals(asset), { shouldGroup: false })
+    let shown = ""
+    if (!isMax && input.entry === entry) {
+        shown = input.text
+    } else if (entry === "fiat") {
+        shown = amountFiat === null ? "" : fiatInputText(amountFiat, currency)
+    } else if (amount !== null) {
+        shown = formatAmount(amount, assetDecimals(asset), { shouldGroup: false })
+    }
+    const isMaxUnknown = isMax && shown === ""
+
+    let converted: ReactNode = NONE
+    if (!isMax || amount !== null) {
+        converted =
+            entry === "fiat" ? (
+                <CryptoAmount amount={amount ?? ZERO_AMOUNT} asset={asset} />
+            ) : (
+                <FiatAmount amount={amount ?? ZERO_AMOUNT} asset={asset} />
+            )
     }
 
     return (
@@ -346,39 +365,40 @@ export function AmountField({
             label="Amount"
             error={error ?? typedError}
             hint={
-                <span className="flex items-baseline justify-between gap-2">
-                    <span>
-                        {entry === "fiat" ? (
-                            <CryptoAmount amount={previewAmount} asset={asset} />
-                        ) : (
-                            <FiatAmount amount={previewAmount} asset={asset} />
-                        )}
+                <>
+                    <span className="flex items-baseline justify-between gap-2">
+                        <span>{converted}</span>
+                        <span className="inline-flex items-baseline gap-1">
+                            Balance
+                            {balance === null ? (
+                                NONE
+                            ) : (
+                                <>
+                                    <CryptoAmount amount={balance} asset={asset} />
+                                    {balanceFiat === null ? null : (
+                                        <>
+                                            <span>·</span>
+                                            <FiatAmount amount={balance} asset={asset} />
+                                        </>
+                                    )}
+                                </>
+                            )}
+                        </span>
                     </span>
-                    <span className="inline-flex items-baseline gap-1">
-                        Balance
-                        {balance === null ? (
-                            NONE
-                        ) : (
-                            <>
-                                <CryptoAmount amount={balance} asset={asset} />
-                                {balanceFiat === null ? null : (
-                                    <>
-                                        <span>·</span>
-                                        <FiatAmount amount={balance} asset={asset} />
-                                    </>
-                                )}
-                            </>
-                        )}
-                    </span>
-                </span>
+                    {entry === "fiat" && isPriceStale ? (
+                        <span className="text-warn">
+                            {`The price is out of date. Check the amount in ${assetSymbol(asset)}.`}
+                        </span>
+                    ) : null}
+                </>
             }
         >
             <Input
                 isMono
                 inputMode="decimal"
                 autoComplete="off"
-                placeholder="0"
-                prefix={entry === "fiat" ? CURRENCIES[currency].prefix : undefined}
+                placeholder={isMax ? "Max" : "0"}
+                prefix={entry === "fiat" && !isMaxUnknown ? CURRENCIES[currency].prefix : undefined}
                 suffix={entry === "fiat" ? undefined : ` ${assetSymbol(asset)}`}
                 readOnly={isLocked}
                 value={shown}
