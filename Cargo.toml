@@ -90,7 +90,7 @@ bip39     = { version = "3.0.0", default-features = false, features = ["zeroize"
 bitcoin   = { version = "0.32.102", default-features = false, features = ["std", "serde"] }
 secp256k1 = { version = "0.29.1", default-features = false, features = ["std", "recovery"] }
 
-reqwest       = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "socks", "gzip", "system-proxy"] }
+reqwest       = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "socks", "gzip", "system-proxy"] }
 hyper-util    = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 rustls        = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls  = { version = "0.26.6", default-features = false }
@@ -167,7 +167,7 @@ raw-window-handle             = { version = "0.6.2", features = ["std"] }
 webview2-com                  = "0.39.1"
 windows                       = { version = "0.62.2", features = [
     "Foundation", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
-    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_WinRT",
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
 ] }
 windows-numerics              = "0.3.1"

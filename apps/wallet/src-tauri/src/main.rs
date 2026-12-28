@@ -6,6 +6,8 @@ use std::process::ExitCode;
 /// Returning a failure prints it. A log line would be lost, since the log opens in `setup`.
 fn main() -> Result<ExitCode, Box<dyn Error>> {
     #[cfg(windows)]
+    jelly_win32::search_system_dlls_only()?;
+    #[cfg(windows)]
     if let Some(code) = relaunch_without_webview2_overrides()? {
         return Ok(code);
     }
