@@ -149,6 +149,8 @@ export const commands = {
 	setRestoreHeight: (chain: ChainId, height: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_height", { chain, height })),
 	/**  Stores a height some months before the date, since a block's time is only estimated. */
 	setRestoreDate: (chain: ChainId, firstUsedUnixSecs: number) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_date", { chain, firstUsedUnixSecs })),
+	/**  Adds what earlier reads missed and deletes nothing. */
+	readHistoryAgain: (chain: ChainId) => typedError<null, IpcError>(__TAURI_INVOKE("read_history_again", { chain })),
 	/**  Includes disabled endpoints, pinned first, then custom, then shipped. */
 	listEndpoints: (chain: ChainId) => typedError<EndpointRecord[], IpcError>(__TAURI_INVOKE("list_endpoints", { chain })),
 	/**
@@ -348,6 +350,11 @@ export type ChainSpec = {
 	explorerAddressUrl: string | null,
 	canBumpFee: boolean,
 	canCancel: boolean,
+	/**
+	 *  The user can have the history read again, which adds what was missed and deletes nothing.
+	 *  False when passes check the whole history anyway or the scan has a restore height.
+	 */
+	canRereadHistory: boolean,
 	canDeleteAccount: boolean,
 	hasDestinationTags: boolean,
 	hasComments: boolean,

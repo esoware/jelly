@@ -35,6 +35,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_bump_fee: true,
     can_cancel: false,
     can_track_sends: false,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,

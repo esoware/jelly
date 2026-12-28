@@ -3,7 +3,7 @@ import { useState } from "react"
 
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { allChains, assetSymbol, chainName, nativeAsset } from "@/lib/chain.ts"
+import { allChains, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
 import { MAX_U32, parseOptionalWhole, parsePastDate } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
@@ -13,9 +13,11 @@ import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
+import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Row } from "@/ui/row.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { ChainLogo } from "@/widgets/logos.tsx"
@@ -271,6 +273,63 @@ function RestoreDateForm({ height }: RestoreDateFormProps) {
     )
 }
 
+interface ReadHistoryAgainProps {
+    chains: readonly ChainId[]
+}
+
+function ReadHistoryAgain({ chains }: ReadHistoryAgainProps) {
+    const [chosen, setChosen] = useState<ChainId | null>(null)
+    const chain = chains.find((entry) => entry === chosen) ?? chains.at(0)
+
+    const read = useIpcMutation<null, ChainId>({
+        mutationFn: (variables) => ipc.readHistoryAgain(variables),
+        invalidates: [chainKeys.root],
+        successToast: (_data, variables) => `Reading the ${chainName(variables)} history again`,
+        errorTitle: "Could not read the history again",
+    })
+
+    if (chain === undefined) {
+        return null
+    }
+
+    return (
+        <div className="space-y-3 pt-3">
+            <SectionHeader
+                level="subsection"
+                title="Read history again"
+                description="Go through a chain's past transactions once more to fill gaps. This adds what was missed and deletes nothing, so a wrong entry stays in the list."
+            />
+            <div className="flex items-center gap-2">
+                <Select<ChainId> value={chain} onValueChange={setChosen}>
+                    <SelectTrigger size="sm" className="w-48">
+                        <ChainLogo chain={chain} />
+                        {chainName(chain)}
+                    </SelectTrigger>
+                    <SelectPopup>
+                        {chains.map((option) => (
+                            <SelectItem key={option} value={option}>
+                                <ChainLogo chain={option} />
+                                {chainName(option)}
+                            </SelectItem>
+                        ))}
+                    </SelectPopup>
+                </Select>
+                <Button
+                    variant="secondary"
+                    size="sm"
+                    isLoading={read.isPending}
+                    onClick={() => {
+                        read.mutate(chain)
+                    }}
+                >
+                    <Icon name="sync" />
+                    Read again
+                </Button>
+            </div>
+        </div>
+    )
+}
+
 interface ChainToggle {
     chain: ChainId
     isEnabled: boolean
@@ -316,6 +375,11 @@ function WalletChains({ wallet }: WalletChainsProps) {
 
             <RestoreHeightForm wallet={wallet} />
             <RestoreDateForm height={wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null} />
+            <ReadHistoryAgain
+                chains={allChains().filter(
+                    (chain) => enabledChains.has(chain) && chainMeta(chain).canRereadHistory,
+                )}
+            />
         </div>
     )
 }

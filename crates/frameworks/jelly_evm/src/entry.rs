@@ -2,14 +2,15 @@ use std::fmt;
 
 use alloy::primitives::Address as EvmAddress;
 use jelly_core::{
-    Address, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
-    PaymentUri, ScriptKind, SecretText, payment_uri,
+    Address, AddressError, ChainEntry, ChainSpec, CursorBytes, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, PaymentUri, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
 use crate::abi;
 use crate::address;
+use crate::cursor::ScanCursor;
 use crate::params::EvmParams;
 
 pub struct EvmEntry {
@@ -53,6 +54,13 @@ impl ChainEntry for EvmEntry {
             return Err(AddressError::Invalid { chain });
         }
         Ok(Address::assume_canonical(chain, address.to_checksum(None)))
+    }
+
+    /// One this build can't read stops every pass, so it's replaced too.
+    fn rewind_scan(&self, cursor: &CursorBytes) -> Option<CursorBytes> {
+        let mut cursor = cursor.with_bytes(ScanCursor::decode).unwrap_or_default();
+        cursor.rewind();
+        Some(CursorBytes::new(cursor.encode()))
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

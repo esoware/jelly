@@ -48,6 +48,7 @@ impl ChainLoop {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
+            let turn = self.slot.turn.lock().await;
             let began_elapsed_millis = inner.clock.elapsed_millis();
             let pass = AssertUnwindSafe(self.bounded_pass(&inner, &mut accepted)).catch_unwind();
             let pass = tokio::select! {
@@ -93,7 +94,7 @@ impl ChainLoop {
                 WalletEngine { inner }.replace_adapter(self.chain, &self.adapter);
                 return;
             }
-            drop(inner);
+            drop((turn, inner));
             self.rest(has_synced).await;
         }
     }

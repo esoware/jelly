@@ -156,6 +156,7 @@ export const ipc = {
     setPollInterval: unwrapped(commands.setPollInterval),
     setRestoreHeight: unwrapped(commands.setRestoreHeight),
     setRestoreDate: unwrapped(commands.setRestoreDate),
+    readHistoryAgain: unwrapped(commands.readHistoryAgain),
     listEndpoints: unwrapped(commands.listEndpoints),
     addEndpoint: unwrapped(commands.addEndpoint),
     deleteEndpointOverride: unwrapped(commands.deleteEndpointOverride),

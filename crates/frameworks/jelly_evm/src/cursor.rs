@@ -275,15 +275,21 @@ impl ScanCursor {
         self.counts_coin_once = true;
     }
 
+    /// Reads the whole history again. The judged balance stays, and so do the placeholders, which
+    /// the transactions found again have to replace.
+    pub(crate) fn rewind(&mut self) {
+        self.frontiers = Frontiers::default();
+        self.is_indexed = false;
+    }
+
     /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
-    /// over. The judged balance stays, since only native coin is judged.
+    /// over.
     ///
     /// A removed token took the owner's calls to it out of the native rows, and only the history
     /// service lists those, so a log walk doesn't start over.
     pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
-            self.frontiers = Frontiers::default();
-            self.is_indexed = false;
+            self.rewind();
         } else if custom_tokens.len() < self.custom_tokens.len() {
             self.is_indexed = false;
         }
@@ -457,6 +463,26 @@ mod tests {
         let mut shallow = ScanCursor::default();
         indexed(&mut shallow, HISTORY_FLOOR, HISTORY_FLOOR + 3);
         assert_eq!(shallow.history_from(12), HISTORY_FLOOR, "the overlap stops at the floor");
+    }
+
+    #[test]
+    fn a_rewound_cursor_forgets_only_how_far_it_read() {
+        let mut cursor = ScanCursor {
+            native_balance: Some(5),
+            native_nonce: Some(2),
+            settled_through: 18_000_000,
+            native_since: Some(17_000_000),
+            custom_tokens: vec!["first".to_owned()],
+            counts_coin_once: true,
+            ..ScanCursor::default()
+        };
+        let placeholder =
+            Placeholder { from: 17_000_000, at: 18_000_000, is_incoming: true, wei: 5 };
+        cursor.remember(placeholder);
+        let unread = cursor.clone();
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
+        cursor.rewind();
+        assert_eq!(cursor, unread);
     }
 
     #[test]

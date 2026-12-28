@@ -48,6 +48,7 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         can_bump_fee: true,
         can_cancel: true,
         can_track_sends: true,
+        can_reread_history: true,
         can_delete_account: false,
         has_destination_tags: false,
         has_comments: false,
