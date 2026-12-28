@@ -9,7 +9,7 @@ import {
     chainMeta,
     formatAssetAmount,
 } from "@/lib/chain.ts"
-import { fiatValue, formatFiat, priceForAsset } from "@/lib/fiat.ts"
+import { fiatValue, formatFiat, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
 
@@ -155,7 +155,8 @@ export function describeIncomingTx(row: TxEntry, prices: Prices): string {
     if (isAmountUnknown(row)) {
         return `Amount pending - ${assetLabel(row.asset)}`
     }
-    const value = fiatValue(row.amount, assetDecimals(row.asset), priceForAsset(row.asset, prices))
+    const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
+    const value = fiatValue(row.amount, assetDecimals(row.asset), price)
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
     const txid = truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)
     return `${formatAssetAmount(row.amount, row.asset)}${fiat} - ${txid}`

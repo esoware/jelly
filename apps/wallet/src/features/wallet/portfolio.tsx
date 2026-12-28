@@ -294,9 +294,15 @@ function AllocationStage({
                             {chainName(assetChain(focused.asset))}
                         </span>
                         <span className="text-caption text-fg-faint tabular-nums">
-                            {focused.isPriced
-                                ? formatFiat(focused.value, allocation.currency)
-                                : "No price"}
+                            {focused.isPriced ? (
+                                <FiatValue
+                                    value={focused.value}
+                                    currency={allocation.currency}
+                                    isStale={focused.isStale}
+                                />
+                            ) : (
+                                "No price"
+                            )}
                         </span>
                     </>
                 )}
