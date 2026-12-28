@@ -7,5 +7,6 @@
 *.icns binary
 *.woff2 binary
 *.vault binary
+*.vault.state binary
 *.gen.ts linguist-generated
 *.gen.tsx linguist-generated
