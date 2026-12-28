@@ -63,7 +63,7 @@ export function useBalanceCoverage(chains: readonly ChainId[]): BalanceCoverage 
     return balanceCoverage(
         addresses.flatMap((list) => list.data ?? []),
         balances.data,
-        loadingChains.data ?? [],
+        loadingChains.data ?? {},
     )
 }
 

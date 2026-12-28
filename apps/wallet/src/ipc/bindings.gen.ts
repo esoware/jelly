@@ -112,8 +112,11 @@ export const commands = {
 	 */
 	syncNow: (chain: "bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null) => typedError<ChainId[], IpcError>(__TAURI_INVOKE("sync_now", { chain })),
 	listEnabledChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_enabled_chains")),
-	/**  The chains whose history isn't all read yet. */
-	listLoadingChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_loading_chains")),
+	/**
+	 *  The chains whose history isn't all read yet, with the blocks a scan has left where they are
+	 *  known.
+	 */
+	listLoadingChains: () => typedError<Partial<{ [key in ChainId]: number | null }>, IpcError>(__TAURI_INVOKE("list_loading_chains")),
 	setChainEnabled: (chain: ChainId, isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_chain_enabled", { chain, isEnabled })),
 	/**  `None` restores the shipped interval for the chain. */
 	setPollInterval: (chain: ChainId, pollSecs: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_poll_interval", { chain, pollSecs })),

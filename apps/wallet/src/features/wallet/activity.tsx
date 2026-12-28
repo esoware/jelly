@@ -17,6 +17,7 @@ import type {
     TxEntry,
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
+import { formatAmount } from "@/lib/amount.ts"
 import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
@@ -420,6 +421,14 @@ function TxDayList({ rows, scrollElement, shouldShowChain, onOpen }: TxDayListPr
 
 const SKELETON_ROWS = 4
 
+function blocksLeftText(count: number | null): string {
+    if (count === null || count === 0) {
+        return ""
+    }
+    const blocks = count === 1 ? "block" : "blocks"
+    return ` ${formatAmount(BigInt(count), 0)} ${blocks} left to scan.`
+}
+
 interface ActivityListProps {
     chain: ChainId | null
     filter?: TxFilter | undefined
@@ -450,18 +459,20 @@ export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: Acti
     }, [canLoadMore, loadMore])
 
     const isFiltered = isTxFiltered(filter)
-    const loadingChains = useQuery(chainQueries.loading()).data ?? []
-    const isLoading = chain === null ? loadingChains.length > 0 : loadingChains.includes(chain)
+    const loadingChains = useQuery(chainQueries.loading()).data ?? {}
+    const isLoading =
+        chain === null ? Object.keys(loadingChains).length > 0 : loadingChains[chain] !== undefined
+    const scanText = blocksLeftText(chain === null ? null : (loadingChains[chain] ?? null))
     let emptyTitle = "No transactions yet"
     let emptyDescription = "Receive something and it will show up here."
     if (isFiltered) {
         emptyTitle = "Nothing matches these filters"
         emptyDescription = isLoading
-            ? "Some activity is still loading."
+            ? `Some activity is still loading.${scanText}`
             : "Remove a filter to see everything."
     } else if (isLoading) {
         emptyTitle = "Loading activity"
-        emptyDescription = "Transactions will show up here as they load."
+        emptyDescription = `Transactions will show up here as they load.${scanText}`
     }
 
     return (
@@ -489,7 +500,9 @@ export function ActivityList({ chain, filter = NO_TX_FILTER, emptyAction }: Acti
                         className="flex h-10 items-center justify-center text-caption text-fg-faint"
                     >
                         {feed.isLoadingMore ? <Spinner /> : null}
-                        {isLoading && !canLoadMore ? "Some activity is still loading." : null}
+                        {isLoading && !canLoadMore
+                            ? `Some activity is still loading.${scanText}`
+                            : null}
                     </div>
                 </ListStatus>
             </PanelBody>

@@ -56,17 +56,19 @@ export function addressBalance(
     return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
 }
 
+type LoadingChains = Partial<Record<ChainId, number | null>>
+
 export type BalanceCoverage = "pending" | "none" | "some" | "all"
 
 export function balanceCoverage(
     rows: readonly AddressRecord[],
     balances: readonly BalanceRecord[],
-    loadingChains: readonly ChainId[],
+    loadingChains: LoadingChains,
 ): BalanceCoverage {
     const readRows = rows.filter(
         (row) =>
             addressBalance(balances, row.id, nativeAsset(row.chain)) !== undefined &&
-            (row.chain !== "monero" || !loadingChains.includes(row.chain)),
+            (row.chain !== "monero" || loadingChains.monero === undefined),
     )
     if (readRows.length === rows.length) {
         return "all"
