@@ -22,7 +22,7 @@ use crate::params::{BumpMethod, FeeMarket, UtxoParams};
 use crate::pass::Decoded;
 use crate::preview::conflict_warning;
 use crate::unsettled::Unsettled;
-use crate::utxo::{Utxo, sum};
+use crate::utxo::Utxo;
 use crate::verify::{Commitment, is_signed};
 
 /// About a quarter of a DOGE for an ordinary payment, where the ceiling is 100.
@@ -144,7 +144,18 @@ impl UtxoAdapter {
         if self.state.read().confirmations(&parsed) > 0 {
             return Err(UtxoError::AlreadyConfirmed { txid: parsed });
         }
-        self.client.original(parsed).await
+        self.original(parsed).await
+    }
+
+    /// The wallet's own copy, if it sent it.
+    async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
+        match self.sends.find(&self.params.txid(txid)) {
+            Some(held) if held.is_sent() => {
+                let Decoded { ref tx, ref prevouts } = *held.payment.decoded;
+                Original::new(tx.clone(), prevouts.clone())
+            }
+            Some(_) | None => self.client.original(txid).await,
+        }
     }
 
     async fn resolve_bump(&self, txid: &TxId) -> Result<ResolvedBump, UtxoError> {
@@ -155,13 +166,11 @@ impl UtxoAdapter {
         let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
                 let unsettled = self.unsettled();
-                let decoded = self.state.read().decoded().clone();
-                let mut eviction = unsettled.eviction(original.txid(), |tx, taken| {
+                let decoded = self.decoded();
+                let eviction = unsettled.eviction(original.txid(), |tx, taken| {
                     is_descendant_signed(tx, decoded.get(&tx.txid).map(Arc::as_ref), taken)
                 });
-                let (unseen, unseen_fee) = self.claims.built_on(&eviction.signed);
-                eviction.descendant_fee = sum([eviction.descendant_fee, unseen_fee]);
-                let evicted = eviction.signed.len() - 1 + unseen;
+                let evicted = eviction.signed.len() - 1;
                 let stepped =
                     original.rate().sat_per_kwu().saturating_add(level_step.sat_per_kwu());
                 let ancestors = self.ancestors(&unsettled, &original.spends());
@@ -238,31 +247,24 @@ impl UtxoAdapter {
         match resolved.bumping {
             Bumping::Replace(ref replacing) => {
                 let owner = payload.unsigned_txid();
-                let pending = replacing.pending();
+                let original = replacing.original();
+                let spends = original.spends();
                 let evicted = &replacing.eviction().txids;
-                let rivals = &resolved.unsettled.conflicts(owner, &pending.spends) - evicted;
+                let rivals = &resolved.unsettled.conflicts(owner, &spends) - evicted;
                 unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
-                // A pass that never sees the original can't settle it as replaced, so
-                // the cursor remembers it. The pass lock keeps a pass from overwriting it.
-                let pass = self.pass.lock().await;
-                let mut stored = self.load_cursors(replacing.sources()).await?;
-                for source in replacing.sources() {
-                    if let Some(cursor) = stored.get_mut(&source.address_id)
-                        && cursor.remember(&pending)
-                    {
-                        self.store_cursor(source.address_id, cursor).await?;
-                    }
+                // Without this, no pass could settle an original that none has seen.
+                if resolved.unsettled.get(&original.txid()).is_none_or(|known| !known.is_checked) {
+                    let sources = replacing.sources().iter().map(|source| source.address_id);
+                    let sent = replacing.sent(&self.params);
+                    let signed = sent.signed();
+                    self.sends.adopt(sources.collect(), sent, signed).await?;
                 }
-                self.state.write().remember([&pending]);
-                drop(pass);
-                let outpoints = payload.outpoints();
-                self.claims.take_over(owner, &outpoints, &pending.spends, payload.fee());
-                let spenders = resolved.unsettled.spenders(&pending.spends);
+                self.claims.take_over(owner, &payload.outpoints(), &spends);
+                let spenders = resolved.unsettled.spenders(&spends);
                 self.claims.evict(owner, evicted | &spenders);
             }
             Bumping::Child(_) => {
-                let outpoints = payload.outpoints();
-                self.claims.claim(payload.unsigned_txid(), &outpoints, payload.fee())?;
+                self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
             }
         }
         Ok(unsigned)
@@ -276,8 +278,7 @@ impl UtxoAdapter {
         unsettled: &Unsettled,
         spends: &[OutPoint],
     ) -> Option<Vec<Unconfirmed>> {
-        let state = self.state.read();
-        let decoded = state.decoded();
+        let decoded = self.decoded();
         unsettled
             .ancestors(spends)
             .into_iter()
@@ -315,7 +316,7 @@ impl UtxoAdapter {
             if found.len() >= MAX_PACKAGE - 1 {
                 return Err(UtxoError::AncestorLimit { txid: original.txid() });
             }
-            let ancestor = self.client.original(txid).await?;
+            let ancestor = self.original(txid).await?;
             check_signed(watched, &ancestor, Commitment::Any)?;
             waiting.extend(ancestor.spends().iter().map(|spent| spent.txid));
             found.push(Unconfirmed::from(&ancestor));

@@ -54,6 +54,7 @@ wire_enum! {
         XrpSends => "xrp.sends",
         TonSends => "ton.sends",
         MoneroSends => "monero.sends",
+        UtxoSends => "utxo.sends",
     }
 }
 

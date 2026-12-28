@@ -524,7 +524,7 @@ mod tests {
 
         let signed =
             sign_tx(&story.scene.params, &built.payload, &[story.scene.ours.material()]).unwrap();
-        assert_eq!(signed.txid, built.payload.unsigned_txid());
+        assert_eq!(signed.compute_txid(), built.payload.unsigned_txid());
     }
 
     #[test]

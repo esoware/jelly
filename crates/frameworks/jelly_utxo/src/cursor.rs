@@ -81,6 +81,11 @@ pub(crate) struct CursorPending {
 }
 
 impl CursorPending {
+    /// Whether no server lists it yet, and none has failed to for long.
+    pub(crate) fn is_new(&self) -> bool {
+        self.unlisted.is_some_and(|unlisted| unlisted.blocks < CONFIRMATION_WATCH_DEPTH)
+    }
+
     /// Only for one from the wallet's `Unsettled`. An address that gets the change of a send sees a
     /// payment come in.
     pub(crate) fn is_from_strangers(&self) -> bool {
@@ -333,14 +338,13 @@ impl SyncCursor {
         &self.pending
     }
 
-    pub(crate) fn remember(&mut self, tx: &CursorPending) -> bool {
-        let Some(known) = self.pending.iter_mut().find(|known| known.txid == tx.txid) else {
-            self.pending.push(tx.clone());
-            return true;
-        };
-        let is_news = tx.is_checked && !known.is_checked;
-        known.is_checked |= tx.is_checked;
-        is_news
+    /// Leaves out one that is mined so deep that a pass has dropped it.
+    pub(crate) fn remember(&mut self, tx: CursorPending) {
+        if let Some(known) = self.pending.iter_mut().find(|known| known.txid == tx.txid) {
+            known.is_checked |= tx.is_checked;
+        } else if self.seen.get(&tx.txid).copied().flatten().is_none() {
+            self.pending.push(tx);
+        }
     }
 
     pub(crate) fn trust(&mut self, checked: &BTreeSet<Txid>) {

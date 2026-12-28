@@ -324,11 +324,15 @@ async fn a_send_that_reached_no_server_is_not_unresolved() {
     let timed_out = |endpoint: &Endpoint| NetError::timed_out(endpoint.label(), CONNECT_WAIT);
     for params in CHAINS {
         for failure in [refused as fn(&Endpoint) -> NetError, timed_out] {
-            let (_harness, _wallet, tx) = signed(&params).await;
+            let (harness, wallet) =
+                synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
+            let (unsigned, _) = pay(&harness, &wallet).await;
             let unreachable = Harness::new(Setup {
                 connector: Some(Arc::new(DeadConnector { failure })),
                 ..Setup::on(&params)
             });
+            unreachable.watch(&[wallet.address()]).await.unwrap();
+            let tx = unreachable.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
             let error =
                 unreachable.adapter.broadcast(&tx).await.expect_err("no server was reached");
             assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
@@ -347,13 +351,13 @@ async fn a_signed_transaction_from_another_chain_never_reaches_the_network() {
 }
 
 #[tokio::test]
-async fn bytes_that_are_not_a_transaction_are_refused_as_a_signing_failure() {
+async fn bytes_the_wallet_did_not_sign_never_reach_the_network() {
     for params in CHAINS {
         let (harness, _wallet, tx) = signed(&params).await;
         let broken =
             SignedTx { txid: tx.txid, raw: RawTx::from_bytes(b"not a transaction".to_vec()) };
         let error = harness.adapter.broadcast(&broken).await.expect_err("undecodable bytes");
-        assert!(matches!(error, ChainError::Signing(_)), "{error}");
+        assert!(matches!(error, ChainError::Expired), "{error}");
         assert_eq!(harness.calls(Method::Broadcast), 0);
     }
 }

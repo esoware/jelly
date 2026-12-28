@@ -177,15 +177,29 @@ impl<P: BookedPayment> SendBook<P> {
         true
     }
 
-    /// For a chain that knows a payment only once it is signed. One that is sent stays so.
-    pub fn track(&self, address_ids: Vec<i64>, payment: P, signed: SignedTx) {
+    /// For a chain that knows a payment only once it is signed. Returns what to send, since a payment
+    /// signed again can differ from the one that is sent and still have its txid.
+    pub fn track(&self, address_ids: Vec<i64>, payment: P, signed: SignedTx) -> SignedTx {
         let mut entries = self.entries.lock();
-        if entries.iter().any(|entry| entry.held.is_sent() && entry.is(&signed.txid)) {
-            return;
+        let sent = entries.iter().find(|entry| entry.held.is_sent() && entry.is(&signed.txid));
+        if let Some(kept) = sent.and_then(|entry| entry.held.signed()) {
+            return kept.clone();
         }
         entries.retain(|entry| !entry.is(&signed.txid));
-        let held = HeldSend { payment, stage: SendStage::Signed(signed) };
+        let held = HeldSend { payment, stage: SendStage::Signed(signed.clone()) };
         entries.push(Entry { address_ids, held });
+        signed
+    }
+
+    /// Follows a payment that an endpoint had, though this book never sent it.
+    pub async fn adopt(
+        &self,
+        address_ids: Vec<i64>,
+        payment: P,
+        signed: SignedTx,
+    ) -> Result<(), SendBookError> {
+        let signed = self.track(address_ids, payment, signed);
+        self.mark_sent(&signed).await.map(|_| ())
     }
 
     /// False if `payment` is sent already.
@@ -219,6 +233,16 @@ impl<P: BookedPayment> SendBook<P> {
         self.first_attempts.lock().contains(txid)
     }
 
+    /// What a broadcast reports that ended before its attempt. A payment that never left is given up
+    /// with it.
+    pub fn give_up(&self, txid: &TxId, error: impl Into<ChainError>) -> ChainError {
+        if self.has_left(txid) {
+            return ChainError::unresolved(error.into());
+        }
+        self.release_unsent(|held| held.signed().is_some_and(|signed| signed.txid == *txid));
+        error.into()
+    }
+
     /// Stores `tx` as sent before `attempt` starts, and lets go of it only if this was the first
     /// attempt and no endpoint can have it.
     pub async fn submit<F>(
@@ -234,13 +258,7 @@ impl<P: BookedPayment> SendBook<P> {
             (!self.has_left(txid)).then(|| FirstAttempt::begin(&self.first_attempts, txid));
         let payment = match self.mark_sent(tx).await {
             Ok(payment) => payment,
-            Err(error) if self.has_left(txid) => return Err(ChainError::unresolved(error)),
-            Err(error) => {
-                self.release_unsent(|held| {
-                    held.signed().is_some_and(|signed| signed.txid == *txid)
-                });
-                return Err(error.into());
-            }
+            Err(error) => return Err(self.give_up(txid, error)),
         };
         let Err(Undelivered { error, is_absent }) = attempt(payment).await else { return Ok(()) };
         if first_attempt.is_none() || !is_absent {

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, Witness};
 use jelly_core::{
-    ChainAdapter as _, ChainId, FeeSelection, ScriptKind, TxId, TxOutcome, TxSource, UnsignedTx,
-    WalletEvent,
+    ChainAdapter as _, ChainError, ChainId, FeeSelection, ScriptKind, TxId, TxOutcome, TxSource,
+    UnsignedTx, WalletEvent,
 };
 use jelly_electrum::{
     Method,
@@ -19,8 +19,8 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    BITCOIN, DOGECOIN, Harness, LITECOIN, REFUSED_HISTORY, ScriptLedger, Setup, decode, kind_of,
-    payload, quoted, watched,
+    BITCOIN, DOGECOIN, Harness, LITECOIN, REFUSED_HISTORY, ScriptLedger, Setup, decode, is_kept,
+    kind_of, payload, quoted, watched,
 };
 
 /// Per chain, in some four seconds. A change to a pass deserves a run with a few thousand.
@@ -128,6 +128,8 @@ struct World {
     sent: BTreeSet<Txid>,
     /// Those of them that a pass has read with their signatures.
     read: BTreeSet<Txid>,
+    /// Sent to a server that never said what became of it, and that never took it.
+    lost: BTreeSet<Txid>,
     rows: BTreeMap<(i64, Txid), (TxOutcome, Option<u64>)>,
     payments: u64,
     /// A third read of the same damaged copy would be the last.
@@ -151,6 +153,7 @@ impl World {
             earlier: start,
             sent: BTreeSet::new(),
             read: BTreeSet::new(),
+            lost: BTreeSet::new(),
             rows: BTreeMap::new(),
             payments: 0,
             damaged_passes: 0,
@@ -238,12 +241,12 @@ impl World {
         let request = self.harness.request(to.address(), amount, rate);
         let Ok(unsigned) = self.harness.adapter.build_tx(&request).await else { return };
         let rivals = self.rivals(&payload(&unsigned).tx);
-        for rival in rivals.intersection(&self.read) {
+        for rival in rivals.intersection(&self.sent) {
             let warnings = &unsigned.preview.warnings;
             let is_named = warnings.iter().any(|note| note.message.contains(&rival.to_string()));
             assert!(is_named, "{}: it spends a coin of {rival} unsaid: {warnings:?}", self.name);
         }
-        self.finish(&unsigned, rivals.is_empty() && dice.is_lucky(80)).await;
+        self.finish(dice, &unsigned, rivals.is_empty()).await;
     }
 
     async fn bump(&mut self, dice: &mut Dice) {
@@ -263,7 +266,7 @@ impl World {
         let rivals = self.rivals(&tx);
         let evicted: BTreeSet<Txid> =
             rivals.iter().flat_map(|rival| self.now.descendants(*rival, &self.known)).collect();
-        if evicted.is_subset(&self.read) {
+        if evicted.is_subset(&self.sent) {
             let needed: u64 = evicted.iter().map(|txid| self.fee_of(&self.known[txid])).sum();
             let paid = self.fee_of(&tx);
             assert!(
@@ -273,7 +276,7 @@ impl World {
             );
         }
         let can_replace = rivals.iter().all(|rival| self.now.mempool.contains(rival));
-        self.finish(&unsigned, can_replace && dice.is_lucky(80)).await;
+        self.finish(dice, &unsigned, can_replace).await;
     }
 
     fn fee_of(&self, tx: &Transaction) -> u64 {
@@ -283,11 +286,11 @@ impl World {
     }
 
     /// A node would refuse one that spends what is no longer there.
-    async fn finish(&mut self, unsigned: &UnsignedTx, is_wanted: bool) {
+    async fn finish(&mut self, dice: &mut Dice, unsigned: &UnsignedTx, is_valid: bool) {
         let adapter = &self.harness.adapter;
+        let tracker = adapter.pending_tracker().expect("the adapter tracks sends");
         let is_possible = spends(&payload(unsigned).tx).all(|coin| self.now.has(&coin.txid));
-        if !is_possible || !is_wanted {
-            let tracker = adapter.pending_tracker().expect("the adapter tracks sends");
+        if !is_possible || !is_valid || dice.is_lucky(20) {
             return tracker.discard(unsigned).await.expect("nothing was sent");
         }
         let key_of = |address: &String| {
@@ -296,10 +299,31 @@ impl World {
         };
         let keys: Vec<_> = unsigned.preview.from.iter().map(key_of).collect();
         let signed = adapter.sign_tx(unsigned, &keys).expect("the wallet's keys sign");
-        self.harness.serve(Method::Broadcast, &quoted(signed.txid.value()));
-        adapter.broadcast(&signed).await.expect("the server takes it");
         let tx = decode(signed.raw.as_bytes());
-        self.sent.insert(tx.compute_txid());
+        let txid = tx.compute_txid();
+        let refusal = |message: &str| Answer::Error { code: 1, message: message.to_owned() };
+        let (answer, is_taken) = match dice.below(12) {
+            0 => (refusal("min relay fee not met, 100 < 141"), false),
+            1 => (refusal("the server is having a bad day"), false),
+            2 => (refusal("the server is having a bad day"), true),
+            _ => (Answer::Result(quoted(signed.txid.value())), true),
+        };
+        self.harness.chain.server.always(Method::Broadcast, answer);
+        match adapter.broadcast(&signed).await {
+            Ok(()) => {}
+            Err(ChainError::Unresolved(_)) if is_taken => {}
+            Err(ChainError::Unresolved(_)) => {
+                self.known.insert(txid, tx);
+                self.lost.insert(txid);
+                return;
+            }
+            Err(_) => {
+                assert!(!is_taken, "{}: {txid} was taken", self.name);
+                return tracker.discard(unsigned).await.expect("nothing was sent");
+            }
+        }
+        self.sent.insert(txid);
+        self.lost.remove(&txid);
         self.accept(tx);
     }
 
@@ -472,6 +496,9 @@ impl World {
             match event {
                 WalletEvent::TxDetected(record) => {
                     let key = (record.address_id, parsed(&record.txid));
+                    if record.source == TxSource::Broadcast && self.rows.contains_key(&key) {
+                        continue;
+                    }
                     let row = self.rows.entry(key).or_insert((record.outcome, None));
                     row.0 = record.outcome;
                     if record.source == TxSource::Whole || record.height.value().is_some() {
@@ -540,10 +567,15 @@ impl World {
                 None => (TxOutcome::Replaced, None),
             };
             assert!(
-                *row == expected || !self.can_end(*txid),
+                *row == expected || self.lost.contains(txid) || !self.can_end(*txid),
                 "{}: {txid} at {id} ended as {row:?}",
                 self.name
             );
+        }
+        if self.lost.is_empty() && self.sent.iter().all(|txid| self.can_end(*txid)) {
+            for id in ADDRESS_IDS {
+                assert!(!is_kept(&self.harness, id).await, "{}: at {id}", self.name);
+            }
         }
     }
 }

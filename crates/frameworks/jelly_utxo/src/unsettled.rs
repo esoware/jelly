@@ -37,8 +37,19 @@ impl Unsettled {
         }
     }
 
+    /// What the wallet sent. A pass that has seen one knows more of it.
+    pub(crate) fn extend_unseen(&mut self, sent: impl IntoIterator<Item = CursorPending>) {
+        for tx in sent {
+            self.txs.entry(tx.txid).or_insert(tx);
+        }
+    }
+
     pub(crate) fn contains(&self, txid: &Txid) -> bool {
         self.txs.contains_key(txid)
+    }
+
+    pub(crate) fn get(&self, txid: &Txid) -> Option<&CursorPending> {
+        self.txs.get(txid)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CursorPending> {

@@ -57,6 +57,13 @@ pub(crate) struct Decoded {
     pub(crate) prevouts: PrevoutMap,
 }
 
+impl Decoded {
+    pub(crate) fn new(tx: Transaction, known: &PrevoutMap) -> Self {
+        let prevouts = known.spent_by(&tx);
+        Self { tx, prevouts }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AddressPass {
     pub(crate) index: usize,
@@ -308,12 +315,12 @@ impl Snapshot {
         self.refused.insert(index);
     }
 
-    pub(crate) fn is_unsigned(&self, txid: &Txid) -> bool {
-        self.unsigned.contains_key(txid)
+    pub(crate) fn lists(&self, txid: &Txid) -> bool {
+        self.histories.iter().flatten().any(|item| item.txid == *txid)
     }
 
-    fn has_failed(&self, txid: &Txid) -> bool {
-        self.is_unsigned(txid) || self.damaged.contains(txid)
+    pub(crate) fn has_failed(&self, txid: &Txid) -> bool {
+        self.unsigned.contains_key(txid) || self.damaged.contains(txid)
     }
 
     pub(crate) fn takes_back_settled(&self) -> bool {
@@ -840,7 +847,7 @@ pub(crate) fn reconcile(
         let known = fetched.decoded.get(txid).cloned();
         let read = known.or_else(|| {
             let tx = txs.get(txid).filter(|_| round.txids.contains(txid))?;
-            Some(Arc::new(Decoded { tx: (*tx).clone(), prevouts: prevouts.spent_by(tx) }))
+            Some(Arc::new(Decoded::new((*tx).clone(), &prevouts)))
         });
         Some((*txid, read?))
     });

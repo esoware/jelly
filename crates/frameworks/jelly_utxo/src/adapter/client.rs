@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
-use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, RejectionKind, is_too_young_to_lag};
+use jelly_core::{
+    Clock, Deadline, EndpointLabel, FailureKind, FeeRate, RejectionKind, is_too_young_to_lag,
+};
 use jelly_electrum::{
     ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo,
     OldBlocks, Tip, classify_broadcast,
@@ -17,6 +19,7 @@ use tokio::join;
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
 use crate::pass::{Fetched, Snapshot, WatchedScript};
+use crate::prevout::PrevoutMap;
 
 const MAX_REFUSALS: usize = 3;
 
@@ -124,18 +127,33 @@ impl UtxoClient {
     /// Fetches the funding too, so a bump prices the original from its inputs rather
     /// than a fee the server reports.
     pub(super) async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
+        let lacking = |error: ElectrumError| {
+            if let ElectrumError::Rpc { ref endpoint, .. } = error {
+                let detail = "it does not have the transaction";
+                return UtxoError::Net(NetError::passed_over(endpoint, detail));
+            }
+            UtxoError::Electrum(error)
+        };
         self.call("original transaction", async |client| {
             let mut fetched = client.txs(&[txid]).await?;
-            let tx = fetched.pop().expect("the client refuses a short batch")?;
+            let tx = fetched.pop().expect("the client refuses a short batch").map_err(lacking)?;
             let parents: BTreeSet<Txid> =
                 tx.input.iter().map(|txin| txin.previous_output.txid).collect();
             let parents: Vec<Txid> = parents.into_iter().collect();
-            let funding =
-                client.txs(&parents).await?.into_iter().collect::<Result<Vec<Transaction>, _>>()?;
-            Original::new(tx, &funding)
+            let funding = client.txs(&parents).await?.into_iter();
+            let funding = funding.collect::<Result<Vec<Transaction>, _>>().map_err(lacking)?;
+            Original::new(tx, PrevoutMap::index(&funding))
                 .map_err(|error| UtxoError::from_server(client.label(), error))
         })
         .await
+        .map_err(|error| {
+            if let UtxoError::Net(NetError::AllFailed { ref attempts, .. }) = error
+                && attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData)
+            {
+                return UtxoError::LostOriginal { txid };
+            }
+            error
+        })
     }
 
     /// Whether each script has a history. A server refuses only one that is too long for it.

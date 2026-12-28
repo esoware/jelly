@@ -18,16 +18,12 @@ pub(super) struct Holdings {
 }
 
 impl UtxoAdapter {
-    pub(super) fn unsettled(&self) -> Unsettled {
-        self.state.read().unsettled().clone()
-    }
-
     /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
     ///
     /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
     pub(super) fn holdings(&self, sources: &[Watched]) -> Holdings {
         let state = self.state.read();
-        let unsettled = state.unsettled().clone();
+        let unsettled = self.with_sent(state.unsettled());
         let tip = state.tip();
         let mut coins: Vec<Utxo> = sources
             .iter()

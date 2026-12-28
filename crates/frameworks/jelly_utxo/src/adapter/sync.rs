@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use bitcoin::Txid;
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    WalletEvent,
+    HeldSend, SendStage, WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -14,7 +14,11 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Blame, Failed, Fetched, Round, Snapshot, WatchedScript};
+use crate::pass::{
+    self, AddressPass, Blame, CONFIRMATION_WATCH_DEPTH, Failed, Fetched, Round, Snapshot,
+    WatchedScript,
+};
+use crate::sent::SentTx;
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -55,6 +59,7 @@ impl UtxoAdapter {
                 })
                 .collect()
         };
+        let mut followed = self.follow(&mut scripts);
         // Two servers a block apart are both current.
         let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
         let mined = scripts
@@ -70,6 +75,10 @@ impl UtxoAdapter {
         };
         let mut snapshot = self.client.snapshot(&scripts, horizon, fetched).await?;
         snapshot.forget_reshared(&mut scripts);
+        for sent in followed.iter().filter(|sent| !snapshot.lists(&sent.txid())) {
+            // The app may have closed before the engine recorded it.
+            events.emit(WalletEvent::TxDetected(sent.record())).await;
+        }
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let mut round = snapshot.next_round(params, &scripts, fetched, ROUND_TXS);
@@ -127,17 +136,57 @@ impl UtxoAdapter {
                 entry.cursor = Some(pass.cursor);
                 entry.has_listed_coins = pass.has_listed_coins;
             }
+            let ended: Vec<SentTx> = followed
+                .extract_if(.., |sent| {
+                    let txid = sent.txid();
+                    !state.unsettled().contains(&txid)
+                        || state.confirmations(&txid) >= CONFIRMATION_WATCH_DEPTH
+                })
+                .collect();
             {
                 // Both at once, or a build could read a spent coin whose claim is already gone.
                 let mut published = self.state.write();
                 *published = state;
-                self.claims.retain_live(&live, |txid| snapshot.is_unsigned(txid));
+                self.claims.retain_live(&live, |txid| {
+                    snapshot.has_failed(txid)
+                        || match published.unsettled().get(txid) {
+                            Some(known) => known.is_new(),
+                            // It was sent after this pass began.
+                            None => {
+                                ended.iter().all(|sent| sent.txid() != *txid)
+                                    && self.sent().any(|sent| sent.txid() == *txid)
+                            }
+                        }
+                });
+            }
+            for sent in ended {
+                self.sends.settle(&params.txid(sent.txid())).await?;
             }
             if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up, Ordering::Release);
                 return Ok(Some(progress));
             }
         }
+    }
+
+    /// Has the cursors remember what the wallet sent, so a pass follows it before any server lists
+    /// it. Leaves out a first attempt that is still out, since its refusal ends the payment.
+    fn follow(&self, scripts: &mut [WatchedScript<'_>]) -> Vec<SentTx> {
+        let mut followed: Vec<SentTx> = Vec::new();
+        for entry in scripts {
+            let Some(cursor) = &mut entry.cursor else { continue };
+            for HeldSend { payment, stage } in self.sends.at(entry.address_id) {
+                if matches!(stage, SendStage::Sent(signed)
+                    if !self.sends.is_in_first_attempt(&signed.txid))
+                {
+                    cursor.remember(payment.pending());
+                    if !followed.contains(&payment) {
+                        followed.push(payment);
+                    }
+                }
+            }
+        }
+        followed
     }
 
     /// False when time ran out first. What it did fetch stays in `fetched`.
@@ -246,7 +295,7 @@ async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass
     }
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
-        if record.confirmations > 0 && record.confirmations <= pass::CONFIRMATION_WATCH_DEPTH {
+        if record.confirmations > 0 && record.confirmations <= CONFIRMATION_WATCH_DEPTH {
             events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
         }
     }

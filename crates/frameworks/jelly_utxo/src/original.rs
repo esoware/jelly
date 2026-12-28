@@ -26,14 +26,13 @@ impl Original {
     ///
     /// Inputs get no height and `Origin::Ordinary`, since a replacement keeps them all and
     /// BIP-125 rule 2 only constrains the ones it adds.
-    pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
+    pub(crate) fn new(tx: Transaction, prevouts: PrevoutMap) -> Result<Self, UtxoError> {
         let txid = tx.compute_txid();
         // No node takes one that names a coin twice, and its value would count twice here.
         let spent: BTreeSet<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
         if spent.len() < tx.input.len() {
             return Err(UtxoError::OriginalOverspends { txid });
         }
-        let prevouts = PrevoutMap::index(funding);
         let mut inputs = Vec::with_capacity(tx.input.len());
         for (index, txin) in tx.input.iter().enumerate() {
             let txout =
@@ -116,7 +115,7 @@ mod tests {
         let scene = bitcoin_scene();
         let original = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         assert!(matches!(
-            Original::new(original.tx().clone(), &[]),
+            Original::new(original.tx().clone(), PrevoutMap::default()),
             Err(UtxoError::MissingPrevout { index: 0 })
         ));
     }
@@ -127,7 +126,8 @@ mod tests {
         let funding = tx_paying(&[(scene.ours.script_pubkey(), FUNDED_SAT)]);
         let coin = OutPoint { txid: funding.compute_txid(), vout: 0 };
         let outputs = [(scene.theirs.script_pubkey(), PAID_SAT)];
-        let original = Original::new(tx_spending_each(&[coin, coin], &outputs), &[funding]);
+        let spent = PrevoutMap::index([&funding]);
+        let original = Original::new(tx_spending_each(&[coin, coin], &outputs), spent);
         assert!(
             matches!(original, Err(UtxoError::OriginalOverspends { .. })),
             "no node takes it, and it claims to pay {:?}",

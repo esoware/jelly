@@ -1078,9 +1078,11 @@ async fn bug_a_replacement_pays_for_a_payment_no_pass_has_seen() {
     let later = adapter.build_tx(&request).await.unwrap();
     assert_eq!(payload(&later).tx.input[0].previous_output.txid, sent.original.compute_txid());
     let prepared = sent.quote(&FeeSelection::NORMAL).await.unwrap().fee;
-    assert_eq!(prepared, alone, "a payment nobody signed is in no mempool");
+    assert_eq!(prepared, alone, "a payment nobody sent is in no mempool");
 
-    sent.sign(&later);
+    let signed = sent.sign(&later);
+    sent.harness.serve(Method::Broadcast, &quoted(signed.txid.value()));
+    adapter.broadcast(&signed).await.unwrap();
     let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
     sent.serve_original();
     let bump = adapter.fee_bump().expect("the adapter can replace a transaction");

@@ -225,6 +225,10 @@ pub enum Answer {
     /// Held back until the next request comes in.
     Deferred(String),
     DeferredEach(Vec<String>),
+    DeferredError {
+        code: i64,
+        message: String,
+    },
     Silence,
     HangUp,
 }
@@ -410,7 +414,10 @@ impl FakeElectrum {
         if let Answer::Unnamed { code, ref message } = answer {
             return Reply::Now(failure(None, code, message));
         }
-        let is_deferred = matches!(answer, Answer::Deferred(_) | Answer::DeferredEach(_));
+        let is_deferred = matches!(
+            answer,
+            Answer::Deferred(_) | Answer::DeferredEach(_) | Answer::DeferredError { .. }
+        );
         let Some(elements) = elements(&ids, &keys, &answer) else {
             return Reply::Nothing;
         };
@@ -496,7 +503,7 @@ fn elements(
                 })
                 .collect(),
         ),
-        Answer::Error { code, ref message } => {
+        Answer::Error { code, ref message } | Answer::DeferredError { code, ref message } => {
             Some(ids.iter().map(|id| (*id, failure(Some(*id), code, message))).collect())
         }
     }

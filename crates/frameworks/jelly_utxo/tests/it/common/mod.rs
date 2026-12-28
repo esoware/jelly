@@ -14,8 +14,9 @@ use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSpec, ChainSyncProgress, Clock,
-    CursorStore, Deadline, EndpointLabel, FeeQuote, FeeRate, FeeSelection, ScriptKind, Transport,
-    TxRecord, TxRequest, UnsignedTx, WalletEvent, WatchedAddress,
+    CursorScope, CursorStore, Deadline, EndpointLabel, FeeQuote, FeeRate, FeeSelection,
+    ReservationSlot, ScriptKind, Transport, TxRecord, TxRequest, UnsignedTx, WalletEvent,
+    WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
     },
@@ -637,4 +638,12 @@ pub(crate) fn decode(raw: &[u8]) -> Transaction {
 
 fn history_height(height: u32) -> i32 {
     i32::try_from(height).expect("a block height fits in an i32")
+}
+
+/// Whether the store holds a payment that was sent from the address.
+pub(crate) async fn is_kept(harness: &Harness, address_id: i64) -> bool {
+    let scope = CursorScope::Address(address_id);
+    let stored = harness.cursors.load_reservation(scope, ReservationSlot::UtxoSends).await;
+    // No payments are still a version and a count.
+    stored.expect("the store reads").is_some_and(|payload| payload.with_bytes(|it| it.len() > 8))
 }

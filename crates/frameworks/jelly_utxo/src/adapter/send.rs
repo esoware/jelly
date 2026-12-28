@@ -1,11 +1,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use bitcoin::consensus::deserialize;
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, SignedTx, TxPayload, TxRequest,
-    TxWarning, UnsignedTx,
+    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, TxPayload, TxRequest, TxWarning,
+    UnsignedTx,
 };
 use tokio::time::timeout;
 
@@ -20,7 +19,7 @@ use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
 use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
 use crate::script::SpendableScript;
-use crate::sign::{Signed, sign_tx};
+use crate::sign::sign_tx;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -168,7 +167,7 @@ pub(super) fn sign(
     tx: &UnsignedTx,
     payload: &UtxoPayload,
     keys: &[KeyMaterial],
-) -> Result<Signed, UtxoError> {
+) -> Result<Transaction, UtxoError> {
     if payload.intent().sources != tx.preview.from {
         return Err(UtxoError::payload("the sources differ from the preview's"));
     }
@@ -177,15 +176,8 @@ pub(super) fn sign(
 
 /// Litecoin Core, Bitcoin Cash Node, and Dogecoin Core use Bitcoin Core's reject
 /// strings, so one classifier in `jelly_electrum` covers every chain.
-pub(super) async fn deliver(
-    params: &UtxoParams,
-    client: &UtxoClient,
-    tx: &SignedTx,
-) -> Result<(), UtxoError> {
-    params.check_chain(tx.chain())?;
-    let decoded: Transaction =
-        deserialize(tx.raw.as_bytes()).map_err(|_| UtxoError::NotATransaction)?;
-    match client.broadcast(&decoded).await {
+pub(super) async fn deliver(client: &UtxoClient, tx: &Transaction) -> Result<(), UtxoError> {
+    match client.broadcast(tx).await {
         Ok(()) => Ok(()),
         Err(error)
             if error

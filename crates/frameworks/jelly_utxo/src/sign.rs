@@ -1,8 +1,7 @@
-use bitcoin::consensus::serialize;
 use bitcoin::hashes::{Hash as _, sha256d};
 use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
-use bitcoin::{CompressedPublicKey, Script, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{CompressedPublicKey, Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
 use jelly_core::KeyMaterial;
 use jelly_keypair::Secp256k1Key;
 
@@ -15,20 +14,12 @@ const SIGHASH_ALL: u32 = 0x01;
 const SIGHASH_FORKID: u32 = 0x40;
 const SIGHASH_ALL_FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
 
-/// Bytes and txid come out together, so nothing can serialize a different transaction
-/// than the one signed.
-#[derive(Debug, Clone)]
-pub(crate) struct Signed {
-    pub(crate) raw: Vec<u8>,
-    pub(crate) txid: Txid,
-}
-
 /// `keys` holds one key per payload source, in the same order.
 pub(crate) fn sign_tx(
     params: &UtxoParams,
     payload: &UtxoPayload,
     keys: &[KeyMaterial],
-) -> Result<Signed, UtxoError> {
+) -> Result<Transaction, UtxoError> {
     let sources = &payload.intent().sources;
     if keys.len() != sources.len() {
         return Err(UtxoError::WrongKey);
@@ -50,7 +41,7 @@ pub(crate) fn sign_tx(
         let txin = &mut signed.input[index];
         signer.sign(params.has_fork_id, &mut cache, index, &prevouts, txin)?;
     }
-    Ok(Signed { raw: serialize(&signed), txid: signed.compute_txid() })
+    Ok(signed)
 }
 
 struct Signer {
@@ -180,7 +171,7 @@ fn fork_id_digest(
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::consensus::deserialize;
+    use bitcoin::consensus::{deserialize, serialize};
     use bitcoin::secp256k1::{Message, Parity, XOnlyPublicKey, ecdsa as ecdsa_sig, schnorr};
     use bitcoin::{Amount as BtcAmount, PublicKey, ecdsa};
     use jelly_core::{FeeRate, KeyKind, ScriptKind, test_util::key_material};
@@ -198,10 +189,6 @@ mod tests {
     use crate::utxo::Utxo;
     use crate::verify::{Commitment, is_signed};
 
-    fn transaction(signed: &Signed) -> Transaction {
-        deserialize(&signed.raw).expect("a signed transaction decodes")
-    }
-
     #[test]
     fn only_a_spend_with_an_empty_script_signature_keeps_its_identity() {
         for kind in UtxoScript::ALL.map(ScriptKind::from) {
@@ -210,7 +197,7 @@ mod tests {
             let unsigned = built.payload.unsigned_txid();
             let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
             let is_stable = matches!(kind, ScriptKind::P2tr | ScriptKind::P2wpkh);
-            assert_eq!(signed.txid == unsigned, is_stable, "{kind:?}");
+            assert_eq!(signed.compute_txid() == unsigned, is_stable, "{kind:?}");
         }
     }
 
@@ -219,17 +206,15 @@ mod tests {
         let scene = scene(&BITCOIN, ScriptKind::P2tr);
         let built =
             scene.build(Some(600_000), ONE_PER_VB, &scene.coins(&[500_000, 300_000])).unwrap();
-        let first = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-        let second = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-        assert_ne!(first.raw, second.raw);
-        assert_eq!(first.txid, second.txid);
-        assert_eq!(first.txid, built.payload.unsigned_txid());
+        let first_tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
+        let second_tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
+        assert_ne!(first_tx, second_tx);
+        assert_eq!(first_tx.compute_txid(), second_tx.compute_txid());
+        assert_eq!(first_tx.compute_txid(), built.payload.unsigned_txid());
 
         let prevouts = built.payload.prevouts();
         let program = &scene.ours.script().script_pubkey().as_bytes()[2..34];
         let output_key = XOnlyPublicKey::from_slice(program).unwrap();
-        let first_tx = transaction(&first);
-        let second_tx = transaction(&second);
         assert_eq!(first_tx.input.len(), 2);
         let mut cache = SighashCache::new(built.payload.unsigned_tx());
         for (index, (first_input, second_input)) in
@@ -318,9 +303,7 @@ mod tests {
         assert_eq!(predicted, expected);
 
         let materials: Vec<KeyMaterial> = keys.iter().map(TestKey::material).collect();
-        let signed = sign_tx(&scene.params, &built.payload, &materials).unwrap();
-        let tx = transaction(&signed);
-        assert_eq!(signed.txid, tx.compute_txid());
+        let tx = sign_tx(&scene.params, &built.payload, &materials).unwrap();
         let prevouts = built.payload.prevouts();
         let unsigned = built.payload.unsigned_tx();
         for (index, input) in built.payload.inputs().iter().enumerate() {
@@ -533,8 +516,7 @@ mod tests {
             let scene = bitcoin_cash_scene();
             let coins = scene.coins(&[500_000, 300_000]);
             let built = scene.build(Some(600_000), ONE_PER_VB, &coins).unwrap();
-            let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-            let tx = transaction(&signed);
+            let tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
             assert_eq!(tx.input.len(), 2);
             let prevouts = built.payload.prevouts();
             let script = scene.ours.script().script_pubkey();
@@ -563,8 +545,11 @@ mod tests {
                         .is_err()
                 );
             }
-            assert_eq!(signed.txid, tx.compute_txid());
-            assert_ne!(signed.txid, built.payload.unsigned_txid(), "a legacy spend's id moves");
+            assert_ne!(
+                tx.compute_txid(),
+                built.payload.unsigned_txid(),
+                "a legacy spend's id moves"
+            );
         }
     }
 
@@ -577,8 +562,7 @@ mod tests {
             let built = scene
                 .build(Some(5_000_000), DOGECOIN.min_tx_fee, &scene.coins(&[90_000_000]))
                 .unwrap();
-            let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-            let tx = transaction(&signed);
+            let tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
             let (signature, sighash_byte, key) = p2pkh_parts(&tx);
             assert_eq!(u32::from(sighash_byte), SIGHASH_ALL);
             let script = scene.ours.script().script_pubkey();
@@ -900,8 +884,8 @@ mod tests {
     }
 
     /// A shorter signature than the longest one is the only reason to weigh less.
-    fn assert_priced_on_enough_weight(payload: &UtxoPayload, signed: &Signed, rate: FeeRate) {
-        let weight = transaction(signed).weight();
+    fn assert_priced_on_enough_weight(payload: &UtxoPayload, signed: &Transaction, rate: FeeRate) {
+        let weight = signed.weight();
         let predicted = payload.predicted_weight();
         let slack = |kind| match kind {
             UtxoScript::P2tr => 0,

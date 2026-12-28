@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bitcoin::{OutPoint, Txid};
-use jelly_core::Amount;
 use parking_lot::Mutex;
 
 use crate::error::UtxoError;
-use crate::utxo::{Utxo, sum};
+use crate::utxo::Utxo;
 
 /// Keyed by unsigned txid, so a rebuild at another fee needs the old build discarded first.
 #[derive(Debug, Default)]
@@ -24,7 +23,6 @@ struct Ledger {
 struct Claim {
     owner: Txid,
     spends: Vec<Spend>,
-    fee: Amount,
     /// Its txid once it is signed. The one of a nested segwit payment changes with that.
     signed: Option<Txid>,
     /// The displaced send stands until the replacement broadcasts, so releasing that restores it.
@@ -78,12 +76,7 @@ impl Ledger {
 }
 
 impl OutpointClaims {
-    pub(crate) fn claim(
-        &self,
-        owner: Txid,
-        outpoints: &[OutPoint],
-        fee: Amount,
-    ) -> Result<(), UtxoError> {
+    pub(crate) fn claim(&self, owner: Txid, outpoints: &[OutPoint]) -> Result<(), UtxoError> {
         let mut ledger = self.ledger.lock();
         for outpoint in outpoints {
             if ledger.holder(*outpoint).is_some_and(|holder| holder != owner) {
@@ -95,7 +88,7 @@ impl OutpointClaims {
             .map(|outpoint| Spend { outpoint: *outpoint, is_spent_at_claim: false })
             .collect();
         ledger.remove(owner);
-        ledger.claims.push(Claim { owner, spends, fee, signed: None, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, signed: None, displaced_by: None });
         Ok(())
     }
 
@@ -104,7 +97,6 @@ impl OutpointClaims {
         owner: Txid,
         outpoints: &[OutPoint],
         already_spent: &[OutPoint],
-        fee: Amount,
     ) {
         let mut ledger = self.ledger.lock();
         ledger.remove(owner);
@@ -122,7 +114,7 @@ impl OutpointClaims {
                 is_spent_at_claim: already_spent.contains(outpoint),
             })
             .collect();
-        ledger.claims.push(Claim { owner, spends, fee, signed: None, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, signed: None, displaced_by: None });
     }
 
     /// Nothing may build on what `txids` pay until `owner` is released, or one of them confirms.
@@ -145,18 +137,6 @@ impl OutpointClaims {
 
     pub(crate) fn evicted(&self) -> BTreeSet<Txid> {
         self.ledger.lock().evictions.values().flatten().copied().collect()
-    }
-
-    /// How many builds that no pass has seen spend from `txids`, since a pass that sees one drops
-    /// its claim, and the fees of those that can be in a mempool.
-    pub(crate) fn built_on(&self, txids: &BTreeSet<Txid>) -> (usize, Amount) {
-        let ledger = self.ledger.lock();
-        let builds: Vec<&Claim> = ledger
-            .active()
-            .filter(|claim| claim.spends.iter().any(|spend| txids.contains(&spend.outpoint.txid)))
-            .collect();
-        let fee = sum(builds.iter().filter(|claim| claim.signed.is_some()).map(|claim| claim.fee));
-        (builds.len(), fee)
     }
 
     pub(crate) fn release(&self, owner: Txid) {
@@ -189,16 +169,16 @@ impl OutpointClaims {
         coins.iter().filter(|coin| !held.contains(&coin.outpoint())).cloned().collect()
     }
 
-    /// Keeps the claim of a send that the pass only saw a damaged copy of, since nothing else
-    /// remembers that one.
-    pub(crate) fn retain_live(&self, live: &[OutPoint], is_damaged: impl Fn(&Txid) -> bool) {
+    /// Keeps the claim of a send that `is_new` says no server lists yet. One that also lacks what the
+    /// send builds on leaves out its coins too.
+    pub(crate) fn retain_live(&self, live: &[OutPoint], is_new: impl Fn(&Txid) -> bool) {
         let live: HashSet<OutPoint> = live.iter().copied().collect();
         let mut ledger = self.ledger.lock();
         let gone: Vec<Txid> = ledger
             .claims
             .iter()
             .filter(|claim| !claim.is_current(&live))
-            .filter(|claim| !claim.signed.as_ref().is_some_and(&is_damaged))
+            .filter(|claim| !claim.signed.as_ref().is_some_and(&is_new))
             .map(|claim| claim.owner)
             .collect();
         for owner in gone {
@@ -217,7 +197,6 @@ mod tests {
     use crate::fixtures::bitcoin_scene;
     use crate::test_util::fixture_txid;
 
-    const FEE: Amount = Amount::from_base_units(100);
     const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
@@ -228,7 +207,7 @@ mod tests {
         let claims = OutpointClaims::default();
 
         let first = coins[0].outpoint();
-        claims.claim(owner, &[first], FEE).unwrap();
+        claims.claim(owner, &[first]).unwrap();
         assert_eq!(claims.owner(first), Some(owner));
         assert_eq!(claims.len(), 1);
 
@@ -236,12 +215,9 @@ mod tests {
         assert_eq!(spendable.len(), 1);
         assert!(spendable.iter().all(|coin| coin.outpoint() != first));
 
-        claims.claim(owner, &[first], FEE).unwrap();
+        claims.claim(owner, &[first]).unwrap();
         let other = fixture_txid(8);
-        assert!(matches!(
-            claims.claim(other, &[first], FEE),
-            Err(UtxoError::OutpointClaimed { .. })
-        ));
+        assert!(matches!(claims.claim(other, &[first]), Err(UtxoError::OutpointClaimed { .. })));
 
         claims.release(owner);
         assert!(claims.is_empty());
@@ -257,8 +233,8 @@ mod tests {
         let wanted = fixture_txid(2);
         let claims = OutpointClaims::default();
 
-        claims.claim(held, &outpoints[..1], FEE).unwrap();
-        assert!(claims.claim(wanted, &outpoints, FEE).is_err());
+        claims.claim(held, &outpoints[..1]).unwrap();
+        assert!(claims.claim(wanted, &outpoints).is_err());
         assert_eq!(claims.claimed(), outpoints[..1].to_vec(), "a refused claim takes nothing");
     }
 
@@ -269,7 +245,7 @@ mod tests {
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let owner = fixture_txid(3);
         let claims = OutpointClaims::default();
-        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.claim(owner, &outpoints).unwrap();
 
         claims.retain_live(&outpoints, |_| false);
         assert_eq!(claims.len(), 2, "nothing moved, so nothing is released");
@@ -277,15 +253,15 @@ mod tests {
         claims.retain_live(&outpoints[..1], |_| false);
         assert!(claims.is_empty(), "one input gone releases the whole claim");
 
-        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.claim(owner, &outpoints).unwrap();
         claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "a pass that sees none of them releases it too");
 
         let signed = fixture_txid(4);
-        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.claim(owner, &outpoints).unwrap();
         claims.retain_live(&[], |txid| *txid == signed);
         assert!(claims.is_empty(), "nothing was sent yet that a copy could be of");
-        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.claim(owner, &outpoints).unwrap();
         claims.sign(owner, signed);
         claims.retain_live(&[], |txid| *txid == signed);
         assert_eq!(claims.len(), 2, "the pass saw it only without its signature");
@@ -299,10 +275,10 @@ mod tests {
         let original = fixture_txid(4);
         let replacement = fixture_txid(5);
         let claims = OutpointClaims::default();
-        claims.claim(original, &outpoints, FEE).unwrap();
+        claims.claim(original, &outpoints).unwrap();
 
-        assert!(claims.claim(replacement, &outpoints, FEE).is_err(), "not without taking it over");
-        claims.take_over(replacement, &outpoints[..1], &outpoints[..1], FEE);
+        assert!(claims.claim(replacement, &outpoints).is_err(), "not without taking it over");
+        claims.take_over(replacement, &outpoints[..1], &outpoints[..1]);
         assert_eq!(
             claims.claimed(),
             outpoints[..1].to_vec(),
@@ -318,14 +294,14 @@ mod tests {
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let (replaced, added) = outpoints.split_at(1);
         let claims = OutpointClaims::default();
-        claims.take_over(fixture_txid(6), &outpoints, replaced, FEE);
+        claims.take_over(fixture_txid(6), &outpoints, replaced);
 
         claims.retain_live(added, |_| false);
         assert_eq!(claims.len(), 2, "the coin it added is still unspent");
         claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "the coin it added is gone");
 
-        claims.take_over(fixture_txid(6), replaced, replaced, FEE);
+        claims.take_over(fixture_txid(6), replaced, replaced);
         claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "a claim on nothing unspent protects nothing");
     }
@@ -338,10 +314,10 @@ mod tests {
         let (replaced, added) = outpoints.split_at(1);
         let (original, first, second) = (fixture_txid(9), fixture_txid(10), fixture_txid(11));
         let claims = OutpointClaims::default();
-        claims.claim(original, replaced, FEE).unwrap();
+        claims.claim(original, replaced).unwrap();
 
-        claims.take_over(first, &outpoints, replaced, FEE);
-        claims.take_over(second, &outpoints, replaced, FEE);
+        claims.take_over(first, &outpoints, replaced);
+        claims.take_over(second, &outpoints, replaced);
         assert_eq!(claims.owner(outpoints[0]), Some(second));
         claims.release(second);
         assert_eq!(claims.owner(outpoints[0]), Some(first), "the replacement it replaced");
@@ -359,8 +335,8 @@ mod tests {
         let added = OutPoint { txid: fixture_txid(1), vout: 0 };
         let (first, second) = (fixture_txid(10), fixture_txid(11));
         let claims = OutpointClaims::default();
-        claims.take_over(first, &[added], &[], FEE);
-        claims.take_over(second, &[added], &[], FEE);
+        claims.take_over(first, &[added], &[]);
+        claims.take_over(second, &[added], &[]);
 
         claims.release(first);
         claims.release(second);
@@ -485,7 +461,7 @@ mod tests {
                             continue;
                         }
                         let is_free = coins.iter().all(|vout| model.is_free(*vout));
-                        prop_assert_eq!(claims.claim(owner, &outpoints, FEE).is_ok(), is_free);
+                        prop_assert_eq!(claims.claim(owner, &outpoints).is_ok(), is_free);
                         if is_free {
                             let spent_before = BTreeSet::new();
                             model.payments.push(vec![Build { owner, coins, spent_before }]);
@@ -513,7 +489,7 @@ mod tests {
                         let outpoints: Vec<OutPoint> = coins.iter().copied().map(coin).collect();
                         let before: Vec<OutPoint> =
                             spent_before.iter().copied().map(coin).collect();
-                        claims.take_over(owner, &outpoints, &before, FEE);
+                        claims.take_over(owner, &outpoints, &before);
                         let build = Build { owner, coins, spent_before };
                         match model.payments.get_mut(at) {
                             Some(builds) => builds.push(build),

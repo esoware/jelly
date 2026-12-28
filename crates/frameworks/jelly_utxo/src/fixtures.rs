@@ -1,6 +1,5 @@
 use std::sync::LazyLock;
 
-use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use jelly_core::{Address, AddressError, Amount, FeeRate, ScriptKind, SendAmount};
@@ -14,6 +13,7 @@ use crate::params::{
     AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
+use crate::prevout::PrevoutMap;
 use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
@@ -333,7 +333,7 @@ pub(crate) fn sent_original_from(
     coins: &[Utxo],
 ) -> Original {
     let built = scene.build(amount, rate, coins).expect("the scene builds the send");
-    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
+    let mut tx = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
         .expect("the scene's own key signs");
     let spent: Vec<(ScriptBuf, u64)> = built
         .payload
@@ -344,9 +344,9 @@ pub(crate) fn sent_original_from(
     let funding = [tx_paying(&spent)];
     // The inputs have to name the funding fixture's outpoints for the original to
     // resolve.
-    let mut tx: Transaction = deserialize(&signed.raw).expect("a signed transaction decodes");
     for (vout, txin) in (0..).zip(&mut tx.input) {
         txin.previous_output = OutPoint { txid: funding[0].compute_txid(), vout };
     }
-    Original::new(tx, &funding).expect("the original resolves against its funding")
+    Original::new(tx, PrevoutMap::index(&funding))
+        .expect("the original resolves against its funding")
 }

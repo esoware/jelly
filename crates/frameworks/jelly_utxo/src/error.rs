@@ -1,7 +1,7 @@
 use bitcoin::{OutPoint, Txid};
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, DecimalError, EndpointLabel,
-    FailureKind, FeeRate, KeyError, Rejection,
+    FailureKind, FeeRate, KeyError, Rejection, SendBookError,
 };
 use jelly_electrum::ElectrumError;
 use jelly_net::{NetError, Outcome};
@@ -102,6 +102,8 @@ pub enum UtxoError {
     Cursor(#[source] CoreError),
     #[error("stored UTXO state is unreadable")]
     UnreadableState,
+    #[error(transparent)]
+    Sends(#[from] SendBookError),
     #[error("{endpoint}: the answer cannot be used: {source}")]
     Server {
         endpoint: EndpointLabel,
@@ -130,14 +132,14 @@ pub enum UtxoError {
     },
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
-    #[error("those bytes do not decode as a transaction")]
-    NotATransaction,
     #[error("Transaction {txid} does not spend from this wallet.")]
     NotOurs { txid: Txid },
     #[error(
         "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
     )]
     SharedFunding { txid: Txid },
+    #[error("No server has transaction {txid} any more, so Jelly cannot speed it up.")]
+    LostOriginal { txid: Txid },
     /// Can also be a real one whose witness a server damaged.
     #[error(
         "The server's copy of transaction {txid} has no valid signature from this wallet, so Jelly cannot speed it up."
@@ -220,6 +222,7 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
+            | Self::Sends(_)
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -227,9 +230,9 @@ impl UtxoError {
             | Self::ForeignFeeSelection { .. }
             | Self::FeeRate { .. }
             | Self::NotATxid
-            | Self::NotATransaction
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
@@ -268,6 +271,7 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
+            | Self::Sends(_)
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -275,9 +279,9 @@ impl UtxoError {
             | Self::ForeignFeeSelection { .. }
             | Self::FeeRate { .. }
             | Self::NotATxid
-            | Self::NotATransaction
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
@@ -298,13 +302,13 @@ impl UtxoError {
             Self::Net(inner) => inner.into(),
             Self::Cursor(source) => ChainError::internal("utxo cursor storage", source),
             error @ Self::UnreadableState => ChainError::internal("utxo stored state", error),
+            Self::Sends(inner) => inner.into(),
             Self::Address(inner) => ChainError::invalid_address(inner),
             Self::Key(inner) => ChainError::signing(inner),
             error @ (Self::WrongKey
             | Self::Signing { .. }
             | Self::Payload { .. }
-            | Self::MissingPrevout { .. }
-            | Self::NotATransaction) => ChainError::signing(error),
+            | Self::MissingPrevout { .. }) => ChainError::signing(error),
             error @ Self::Overflow { .. } => ChainError::internal("utxo arithmetic", error),
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
@@ -335,6 +339,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::SharedFunding { .. }
+            | Self::LostOriginal { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),

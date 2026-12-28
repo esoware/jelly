@@ -268,3 +268,23 @@ async fn a_send_whose_write_landed_but_was_reported_as_failed_is_taken_back() {
     book.submit(&signed("failed"), never).await.unwrap_err();
     assert_eq!(stored(&store, 7).await.as_deref(), Some("sent"), "a restart would send it");
 }
+
+#[tokio::test]
+async fn a_sent_payment_that_is_signed_again_goes_out_as_it_was() {
+    let (_store, book) = book();
+    sign(&book, &[7], "one");
+    book.submit(&signed("one"), lost).await.unwrap_err();
+    let again = SignedTx { raw: RawTx::from_bytes(b"new nonce".to_vec()), ..signed("one") };
+    assert_eq!(book.track(vec![7], payment("one"), again), signed("one"));
+    assert_eq!(names(&book), ["one"]);
+}
+
+#[tokio::test]
+async fn an_adopted_payment_is_stored_and_followed_like_one_that_was_sent() {
+    let (store, book) = book();
+    book.adopt(vec![7, 9], payment("one"), signed("one")).await.unwrap();
+    assert_eq!(stored(&store, 9).await.as_deref(), Some("one"));
+    assert!(book.has_left(&txid("one")) && book.find(&txid("one")).unwrap().is_sent());
+    let error = book.submit(&signed("one"), refused).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "an endpoint had it: {error:?}");
+}

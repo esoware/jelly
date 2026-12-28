@@ -10,17 +10,18 @@ mod state;
 mod sync;
 mod watched;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitcoin::Txid;
+use bitcoin::{Transaction, Txid};
 use jelly_core::{
     Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
-    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, ScriptProbe,
-    SignedTx, TxRequest, UnsignedTx, WatchedAddress,
+    Deadline, EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker, ScriptProbe,
+    SendBook, SignedTx, TxDirection, TxPreview, TxRequest, Undelivered, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -38,8 +39,10 @@ use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
-use crate::pass::Fetched;
-use crate::sign::Signed;
+use crate::pass::{Decoded, Fetched};
+use crate::prevout::PrevoutMap;
+use crate::sent::SentTx;
+use crate::unsettled::Unsettled;
 
 const TARGET: &str = "jelly::utxo::adapter";
 
@@ -48,6 +51,7 @@ const WATCH_RETRY: Duration = Duration::from_secs(5);
 pub struct UtxoAdapter {
     params: UtxoParams,
     client: UtxoClient,
+    sends: SendBook<SentTx>,
     cursors: Arc<dyn CursorStore>,
     clock: Arc<dyn Clock>,
     watched: RwLock<Arc<[Watched]>>,
@@ -86,6 +90,7 @@ impl UtxoAdapter {
         Ok(Self {
             params: *params,
             client: UtxoClient::new(pool, Arc::clone(&clock)),
+            sends: SendBook::new(Arc::clone(&cursors)),
             cursors,
             clock,
             watched: RwLock::new(Arc::from([])),
@@ -111,7 +116,7 @@ impl UtxoAdapter {
         if self.is_blocked.load(Ordering::Acquire) {
             return Err(UtxoError::UnreadableState);
         }
-        Ok(())
+        Ok(self.sends.ensure_readable()?)
     }
 
     fn block_if_unreadable(&self, error: &UtxoError) {
@@ -129,6 +134,8 @@ impl UtxoAdapter {
             .load_cursors(admitted.clone())
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
+        let admitted_ids: Vec<i64> = admitted.clone().map(|entry| entry.address_id).collect();
+        self.sends.load(&admitted_ids).await?;
         let mut state = self.state.write();
         state.retain(&resolved);
         for entry in admitted {
@@ -137,6 +144,8 @@ impl UtxoAdapter {
             }
         }
         drop(state);
+        let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
+        self.sends.retain(&address_ids);
         *self.watched.write() = Arc::from(resolved);
         Ok(())
     }
@@ -200,7 +209,7 @@ impl UtxoAdapter {
         let waiting = Waiting::of(&built.payload, ancestors.as_deref(), rate, Amount::ZERO);
         let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0, waiting)?;
         unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
-        self.claims.claim(owner, &outpoints, built.payload.fee())?;
+        self.claims.claim(owner, &outpoints)?;
         self.claims.evict(owner, plan.unsettled().spenders(&outpoints));
         Ok(unsigned)
     }
@@ -208,19 +217,68 @@ impl UtxoAdapter {
     fn sign(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, UtxoError> {
         self.ensure_readable()?;
         let payload = send::payload_of(&self.params, tx)?;
-        let Signed { raw, txid } = send::sign(&self.params, tx, payload, keys)?;
-        self.claims.sign(payload.unsigned_txid(), txid);
-        Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
+        let signed = send::sign(&self.params, tx, payload, keys)?;
+        let watched = self.watch_set();
+        let address_ids: Vec<i64> = payload
+            .intent()
+            .sources
+            .iter()
+            .filter_map(|source| watched.iter().find(|entry| entry.address == *source))
+            .map(|entry| entry.address_id)
+            .collect();
+        let Some(&address_id) = address_ids.first() else {
+            return Err(UtxoError::payload("it spends from no watched address"));
+        };
+        self.claims.sign(payload.unsigned_txid(), signed.compute_txid());
+        let TxPreview { ref from, ref to, amount, .. } = tx.preview;
+        let spent = PrevoutMap::of(payload.outpoints().into_iter().zip(payload.prevouts()));
+        let sent = SentTx {
+            chain: self.params.chain,
+            address_id,
+            decoded: Arc::new(Decoded::new(signed, &spent)),
+            direction: if from.contains(to) {
+                TxDirection::SelfTransfer
+            } else {
+                TxDirection::Outgoing
+            },
+            to: to.clone(),
+            amount,
+        };
+        let signed = sent.signed();
+        Ok(self.sends.track(address_ids, sent, signed))
     }
 
-    async fn deliver(&self, tx: &SignedTx) -> Result<(), UtxoError> {
-        self.ensure_readable()?;
-        send::deliver(&self.params, &self.client, tx).await
+    fn sent(&self) -> impl Iterator<Item = SentTx> {
+        self.sends.all().into_iter().filter(HeldSend::is_sent).map(|held| held.payment)
     }
 
-    /// A rebuilt payment can have the same txid, so a refused one may already be on another server.
-    fn can_be_pending(&self, tx: &SignedTx) -> bool {
-        tx.txid.value().parse::<Txid>().is_ok_and(|txid| self.unsettled().contains(&txid))
+    fn with_sent(&self, known: &Unsettled) -> Unsettled {
+        let mut unsettled = known.clone();
+        unsettled.extend_unseen(self.sent().map(|sent| sent.pending()));
+        unsettled
+    }
+
+    fn unsettled(&self) -> Unsettled {
+        self.with_sent(self.state.read().unsettled())
+    }
+
+    fn decoded(&self) -> BTreeMap<Txid, Arc<Decoded>> {
+        let mut decoded = self.state.read().decoded().clone();
+        decoded.extend(self.sent().map(|sent| (sent.txid(), sent.decoded)));
+        decoded
+    }
+
+    async fn deliver(&self, tx: &Transaction) -> Result<(), Undelivered> {
+        send::deliver(&self.client, tx).await.map_err(|error| {
+            let can_be_kept = matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
+                || error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent());
+            // A rebuilt payment can have the same txid as one that a pass has seen.
+            let is_seen = self.state.read().unsettled().contains(&tx.compute_txid());
+            Undelivered {
+                is_absent: !can_be_kept && !is_seen,
+                error: error.into_chain_error(self.params.chain),
+            }
+        })
     }
 }
 
@@ -295,20 +353,14 @@ impl ChainAdapter for UtxoAdapter {
         self.sign(tx, keys).map_err(|error| error.into_chain_error(self.params.chain))
     }
 
-    /// Records nothing. The build claimed the coins, and they stay claimed until a pass
-    /// sees them spent.
+    /// The coins stay claimed until a pass lists the payment.
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
-        let error = match self.deliver(tx).await {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-        // No pass resends a transaction, so one that no server read is simply not sent.
-        let is_unresolved =
-            error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
-                || matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
-                || self.can_be_pending(tx);
-        let error = error.into_chain_error(self.params.chain);
-        Err(if is_unresolved { ChainError::unresolved(error) } else { error })
+        if let Err(error) = self.ensure_readable() {
+            let error = error.into_chain_error(self.params.chain);
+            return Err(self.sends.give_up(&tx.txid, error));
+        }
+        let attempt = async |sent: SentTx| self.deliver(&sent.decoded.tx).await;
+        self.sends.submit(tx, attempt).await
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
@@ -355,6 +407,7 @@ impl PendingTracker for UtxoAdapter {
         let payload = send::payload_of(&self.params, tx)
             .map_err(|error| error.into_chain_error(self.params.chain))?;
         self.claims.release(payload.unsigned_txid());
+        self.sends.release_unsent(|held| held.payment.is_of(payload.unsigned_tx()));
         Ok(())
     }
 }
@@ -411,7 +464,7 @@ mod tests {
         let script = ours.script().clone();
         let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
         adapter.state.write().record(7, vec![coin], &[], true);
-        adapter.claims.claim(txid, &[spent], units(1_000)).unwrap();
+        adapter.claims.claim(txid, &[spent]).unwrap();
 
         let adapter = Arc::new(adapter);
         let passing = Arc::clone(&adapter);

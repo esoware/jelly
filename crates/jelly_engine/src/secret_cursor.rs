@@ -43,7 +43,8 @@ pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
         | ReservationSlot::SolanaSends
         | ReservationSlot::TronSends
         | ReservationSlot::XrpSends
-        | ReservationSlot::TonSends => false,
+        | ReservationSlot::TonSends
+        | ReservationSlot::UtxoSends => false,
     }
 }
 

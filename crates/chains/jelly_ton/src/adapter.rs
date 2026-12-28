@@ -147,11 +147,7 @@ impl ChainAdapter for TonAdapter {
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let sends = &self.states.sends;
         if let Err(error) = self.check(tx) {
-            if sends.has_left(&tx.txid) {
-                return Err(ChainError::unresolved(error));
-            }
-            sends.release_unsent(|held| held.signed().is_some_and(|held| held.txid == tx.txid));
-            return Err(error.into());
+            return Err(sends.give_up(&tx.txid, error));
         }
         let attempt = async |_payment| {
             let sent = self.client.broadcast(&tx.raw).await;

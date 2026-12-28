@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bitcoin::Script;
 use jelly_core::{Amount, FeeRate, TxDirection};
 
@@ -6,14 +8,15 @@ use crate::adapter::watched::{
     Watched, check_signed, first_unwatched, sources_led_by, sources_of, spenders,
 };
 use crate::build::BuiltTx;
-use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::fee::check_relay_floor;
 use crate::original::Original;
 use crate::params::UtxoParams;
+use crate::pass::Decoded;
 use crate::replacement::{Layout, ReplacementRequest, build_replacement, min_replacement_rate};
+use crate::sent::SentTx;
 use crate::unsettled::Eviction;
-use crate::utxo::Utxo;
+use crate::utxo::{Utxo, value_of};
 use crate::verify::Commitment;
 
 /// Never redirects funds, because `resolve` refuses an original the wallet didn't sign.
@@ -88,23 +91,26 @@ impl Replacing {
     }
 
     /// The direction has to match what a pass records for the same send.
-    pub(super) fn pending(&self) -> CursorPending {
+    pub(super) fn sent(&self, params: &UtxoParams) -> SentTx {
         let direction =
             if self.sources.iter().any(|source| source.address == self.recipient_address) {
                 TxDirection::SelfTransfer
             } else {
                 TxDirection::Outgoing
             };
-        CursorPending {
-            txid: self.original.txid(),
+        let tx = self.original.tx();
+        SentTx {
+            chain: params.chain,
+            address_id: self.sources[0].address_id,
+            decoded: Arc::new(Decoded::new(tx.clone(), self.original.prevouts())),
             direction,
-            spends: self.original.spends(),
-            fee: Some(self.original.fee()),
-            height: None,
-            block: None,
-            unlisted: None,
-            is_checked: true,
+            to: self.recipient_address.clone(),
+            amount: value_of(&tx.output[self.layout.recipient]),
         }
+    }
+
+    pub(super) const fn original(&self) -> &Original {
+        &self.original
     }
 
     pub(super) const fn eviction(&self) -> &Eviction {

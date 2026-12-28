@@ -23,6 +23,7 @@ mod record;
 mod replacement;
 mod script;
 mod select;
+mod sent;
 mod sign;
 mod slp;
 #[cfg(feature = "test-util")]

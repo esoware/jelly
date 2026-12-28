@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bitcoin::absolute::LockTime;
-use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::consensus::serialize;
 use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -282,8 +282,7 @@ pub fn signed_by(
     let payload = UtxoPayload::assemble(&unlimited, tx, &spent, intent)
         .expect("the inputs cover the outputs");
     let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
-    let signed = sign_tx(params, &payload, &materials).expect("the keys own every input");
-    deserialize(&signed.raw).expect("a signed transaction decodes")
+    sign_tx(params, &payload, &materials).expect("the keys own every input")
 }
 
 /// `CashTokens` puts a prefix, here a category and an amount, before the locking script.
