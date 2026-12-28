@@ -131,7 +131,7 @@ impl HttpClient {
         send_with(&self.inner, label, url, request).await
     }
 
-    pub(crate) fn connect_timeout(&self) -> Duration {
+    pub fn connect_timeout(&self) -> Duration {
         self.route.connect_timeout()
     }
 
