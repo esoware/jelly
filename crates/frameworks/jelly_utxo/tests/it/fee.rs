@@ -1,13 +1,16 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeQuote, FeeRate, FeeSelection,
-    ScriptKind, TxRequest, test_util::TxRequestBuilder,
+    ScriptKind, TxRequest,
+    test_util::{FakeClock, TxRequestBuilder},
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
-    BumpMethod, RecommendedFees, UtxoParams,
+    BumpMethod, FeeApi, RecommendedFees, UtxoError, UtxoParams,
     test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, kwu, units},
 };
 
@@ -138,9 +141,9 @@ async fn a_node_with_no_estimate_falls_through_to_the_mempool_histogram_at_each_
         harness.serve(Method::FeeHistogram, "[[30,2500000],[15,3000000],[1,20000000]]");
 
         let quote = quote_over(&harness, &wallet).await.unwrap();
-        // Bitcoin's three blocks of backlog clear at fifteen. Litecoin's six only
-        // clear at one, which its wallet floor raises.
-        let expected = if params.chain == BITCOIN.chain { kwu(3_750) } else { kwu(2_500) };
+        // Bitcoin's three blocks fill up inside the bucket at fifteen. Litecoin's six fill up
+        // inside the one at one, and its wallet floor is higher.
+        let expected = if params.chain == BITCOIN.chain { kwu(4_000) } else { kwu(2_500) };
         assert_eq!(quoted_rate(&quote), expected, "{}", params.chain);
     }
 }
@@ -419,6 +422,40 @@ async fn one_reading_serves_a_burst_of_quotes_and_expires_with_its_window() {
         harness.clock.advance(ttl + Duration::from_secs(1));
         quote_over(&harness, &wallet).await.unwrap();
         assert_eq!(api.calls(), 2);
+    }
+}
+
+/// Moves the clock while it answers, as a host that only fails after its timeout does.
+#[derive(Debug, Default)]
+struct SlowFeeApi {
+    clock: OnceLock<Arc<FakeClock>>,
+    calls: AtomicU64,
+}
+
+#[async_trait]
+impl FeeApi for SlowFeeApi {
+    async fn recommended(&self) -> Result<RecommendedFees, UtxoError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.clock.get().expect("a clock to move").advance(Duration::from_secs(60));
+        Ok(recommended())
+    }
+}
+
+#[tokio::test]
+async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
+    for params in AUCTIONED {
+        let api = Arc::new(SlowFeeApi::default());
+        let setup = Setup { fees: Some(Arc::<SlowFeeApi>::clone(&api)), ..Setup::on(&params) };
+        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        api.clock.set(Arc::clone(&harness.clock)).expect("set once");
+
+        quote_over(&harness, &wallet).await.unwrap();
+        harness.clock.advance(Duration::from_secs(29));
+        quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(api.calls.load(Ordering::SeqCst), 1, "{}", params.chain);
+        harness.clock.advance(Duration::from_secs(1));
+        quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(api.calls.load(Ordering::SeqCst), 2, "{}", params.chain);
     }
 }
 

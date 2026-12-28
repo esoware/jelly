@@ -1,6 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use jelly_core::{Clock, FeeLevel, FeeRate, FeeSelection};
+use jelly_core::{Clock, Deadline, FeeLevel, FeeRate, FeeSelection};
 use jelly_electrum::{EstimationMode, MempoolInfo};
 use tokio::sync::Mutex;
 
@@ -12,7 +13,7 @@ use crate::params::{Auction, BumpMethod, FeeMarket, UtxoParams};
 
 const TARGET: &str = "jelly::utxo::fee";
 
-const FEE_CACHE_TTL_MILLIS: u64 = 30_000;
+const FEE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
 const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
@@ -111,17 +112,16 @@ async fn bid(
     fee_api: Option<&dyn FeeApi>,
 ) -> FeeContext {
     let chain = params.chain.as_str();
-    let observed = stated_floors(params, client).await;
-    let recommended = match fee_api {
-        None => None,
-        Some(api) => match api.recommended().await {
-            Ok(fees) => Some(fees),
-            Err(error) => {
+    let recommendation = async {
+        fee_api?
+            .recommended()
+            .await
+            .inspect_err(|error| {
                 tracing::debug!(target: TARGET, chain, %error, "the fee service didn't answer");
-                None
-            }
-        },
+            })
+            .ok()
     };
+    let (observed, recommended) = tokio::join!(stated_floors(params, client), recommendation);
 
     // No real floor is above what the market pays.
     let limit = recommended.map_or(params.max_stated_floor, |fees| {
@@ -197,7 +197,7 @@ pub(super) struct FeeCache {
 
 #[derive(Debug, Clone, Copy)]
 struct Reading {
-    at_elapsed_millis: u64,
+    expires: Deadline,
     context: FeeContext,
 }
 
@@ -213,10 +213,9 @@ impl FeeCache {
         client: &UtxoClient,
         clock: &dyn Clock,
     ) -> FeeContext {
-        let now_millis = clock.elapsed_millis();
         let mut held = self.held.lock().await;
         if let Some(reading) = *held
-            && now_millis.saturating_sub(reading.at_elapsed_millis) < FEE_CACHE_TTL_MILLIS
+            && !reading.expires.is_expired(clock)
         {
             return reading.context;
         }
@@ -226,7 +225,7 @@ impl FeeCache {
             }
             FeeMarket::Flat => flat(params, client).await,
         };
-        *held = Some(Reading { at_elapsed_millis: now_millis, context: fresh });
+        *held = Some(Reading { expires: clock.deadline_in(FEE_CACHE_TTL), context: fresh });
         fresh
     }
 }

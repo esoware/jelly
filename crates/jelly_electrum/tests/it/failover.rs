@@ -6,7 +6,7 @@ use jelly_core::{
     ChainId, FeeRate, Rejection, RejectionKind, RetryPolicy, Transport, test_util::FakeClock,
 };
 use jelly_electrum::{
-    ElectrumClient, ElectrumError, Method, classify, classify_broadcast,
+    ElectrumClient, ElectrumError, EstimationMode, Method, classify, classify_broadcast,
     test_util::{
         Answer, ENDPOINT_URL, FakeElectrum, bitcoin_chain, endpoint_label, foreign_genesis_header,
     },
@@ -154,6 +154,35 @@ mod walking {
         let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
         assert_eq!(health.health.failures, 0, "{health:?}");
         assert_eq!(health.class, HealthClass::Healthy, "{health:?}");
+    }
+
+    /// Blockstream's electrs answers with an error where the protocol says -1.
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_server_with_no_estimate_keeps_its_health() {
+        for message in
+            ["cannot estimate fee for 25 blocks", "internal error: bitcoind request timed out"]
+        {
+            let fake = FakeElectrum::new();
+            fake.serves_bitcoin();
+            fake.always(
+                Method::EstimateFee,
+                Answer::Error { code: -32603, message: message.to_owned() },
+            );
+            let (runtime, _) = runtime();
+            let pool = pool_on(&fake, &runtime);
+            let estimate = pool
+                .call("estimate_fee", classify, async |client: Arc<ElectrumClient>| {
+                    client
+                        .estimate_fee(25, EstimationMode::Economical)
+                        .await
+                        .map_err(NetError::from)
+                })
+                .await;
+            assert!(matches!(estimate, Ok(None)), "{message}: {estimate:?}");
+
+            let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
+            assert_eq!(health.health.failures, 0, "{health:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
