@@ -33,6 +33,7 @@ import {
 } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
+import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Mono } from "@/ui/mono.tsx"
@@ -47,6 +48,31 @@ import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 export const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 
 const ADD_FAILURE_TITLE = "Could not add the address"
+
+interface CreateAddressButtonProps {
+    chain: ChainId
+}
+
+export function CreateAddressButton({ chain }: CreateAddressButtonProps) {
+    const add = useIpcMutation<number>({
+        mutationFn: () => ipc.addAddress(chain, null, null),
+        errorTitle: ADD_FAILURE_TITLE,
+        invalidates: ADDRESS_CHANGE_KEYS,
+    })
+    return (
+        <Button
+            size="sm"
+            variant="secondary"
+            isLoading={add.isPending || add.isSuccess}
+            onClick={() => {
+                add.mutate()
+            }}
+        >
+            <Icon name="add" />
+            {chainMeta(chain).hasSubaddresses ? "Create subaddress" : "Create address"}
+        </Button>
+    )
+}
 
 type ScriptChoice = ScriptKind | "default"
 

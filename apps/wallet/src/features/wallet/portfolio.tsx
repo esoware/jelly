@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
 import { ActivityList } from "@/features/wallet/activity.tsx"
+import { AddressSearchDialog, AddressSearchNotice } from "@/features/wallet/address-search.tsx"
 import { AllocationMark, Donut, allocationSlices } from "@/features/wallet/donut.tsx"
 import {
     HeroFigure,
@@ -24,6 +25,7 @@ import { chainQueries } from "@/query/chain.ts"
 import { useBalanceCoverage, useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
+import { useDialogPayload } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
@@ -222,7 +224,7 @@ function emptyHoldings(coverage: BalanceCoverage): EmptyHoldings {
             return {
                 title: "No addresses yet",
                 description:
-                    "Jelly sees only what your addresses hold. Open each chain you use and add an address.",
+                    "Jelly sees only what your addresses hold. Create an address on each chain you use, or find those your seed phrase already used.",
             }
         }
         case "some":
@@ -252,11 +254,20 @@ function HoldingsPanel({
     onActiveChange,
     onSelect,
 }: HoldingsPanelProps) {
+    const enabledChains = useSuspenseQuery(chainQueries.enabled()).data
+    const searchDialog = useDialogPayload<"search">()
+
     return (
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
             <PanelBody>
                 <RecoveryNotice />
+                <AddressSearchNotice
+                    chains={enabledChains}
+                    onOpen={() => {
+                        searchDialog.show("search")
+                    }}
+                />
                 {allocation.assets.length === 0 ? (
                     <EmptyState isCompact {...emptyHoldings(coverage)} />
                 ) : (
@@ -276,6 +287,14 @@ function HoldingsPanel({
                     ))
                 )}
             </PanelBody>
+
+            {searchDialog.payload === null ? null : (
+                <AddressSearchDialog
+                    key={searchDialog.key}
+                    {...searchDialog.props}
+                    chains={enabledChains}
+                />
+            )}
         </Panel>
     )
 }

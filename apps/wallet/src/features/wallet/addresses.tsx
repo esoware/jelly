@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import {
+    CreateAddressButton,
     CustomPathDialog,
     DeleteKeyDialog,
     GenerateKeyDialog,
@@ -9,8 +10,11 @@ import {
     NewAddressDialog,
     RemoveAddressDialog,
 } from "@/features/wallet/address-dialogs.tsx"
+import { AddressRows } from "@/features/wallet/address-list.tsx"
+import type { AddressDialog } from "@/features/wallet/address-list.tsx"
+import { AddressSearchDialog } from "@/features/wallet/address-search.tsx"
 import { SignMessageDialog } from "@/features/wallet/sign-message.tsx"
-import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindings.gen.ts"
+import type { AddressRecord, AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
@@ -20,17 +24,13 @@ import {
     examplePath,
     explorerAddressUrl,
     hasScriptChoice,
-    isStandaloneKey,
-    keyHolders,
-    unlabeledName,
 } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
-import { addressBalance } from "@/lib/portfolio.ts"
+import { balancesByAddress } from "@/lib/portfolio.ts"
 import { addressKeys, addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { Badge } from "@/ui/badge.tsx"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Card } from "@/ui/card.tsx"
@@ -50,199 +50,13 @@ import type { DialogPayload, DialogStateProps } from "@/ui/dialog.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Menu, MenuGroup, MenuItem, MenuPopup, MenuTrigger } from "@/ui/menu.tsx"
-import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
-import { Row, RowActions } from "@/ui/row.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { ExplorerActions } from "@/widgets/address.tsx"
-import { CryptoAmount } from "@/widgets/amounts.tsx"
-import { CopyButton, DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
+import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { SecretRevealDialog } from "@/widgets/secret-reveal.tsx"
-
-type AddressDialog =
-    | { kind: "new" }
-    | { kind: "path" }
-    | { kind: "generate" }
-    | { kind: "import" }
-    | { kind: "details"; addressId: number }
-    | { kind: "sign"; addressId: number }
-    | { kind: "export"; addressId: number }
-    | { kind: "remove"; addressId: number }
-    | { kind: "delete-key"; addressId: number }
-
-interface LabelFieldProps {
-    label: string | null
-    fallback: string
-    onCommit: (draft: string) => void
-}
-
-function LabelField({ label, fallback, onCommit }: LabelFieldProps) {
-    const [draft, setDraft] = useState<string | null>(null)
-
-    if (draft !== null) {
-        return (
-            <Input
-                autoFocus
-                size="sm"
-                autoComplete="off"
-                placeholder="Label"
-                value={draft}
-                onChange={(e) => {
-                    setDraft(e.target.value)
-                }}
-                onClick={(e) => {
-                    e.stopPropagation()
-                }}
-                onBlur={() => {
-                    setDraft(null)
-                    onCommit(draft)
-                }}
-                onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                        e.currentTarget.blur()
-                    }
-                    if (e.key === "Escape") {
-                        setDraft(null)
-                    }
-                }}
-            />
-        )
-    }
-
-    return (
-        <button
-            type="button"
-            className="max-w-full truncate rounded-sm text-left transition-colors hover:text-fg"
-            onClick={(e) => {
-                e.stopPropagation()
-                setDraft(label ?? "")
-            }}
-        >
-            {label ?? <span className="text-fg-faint">{fallback}</span>}
-        </button>
-    )
-}
-
-interface AddressMenuProps {
-    row: AddressRecord
-    isKeyShared: boolean
-    onOpen: (dialog: AddressDialog) => void
-}
-
-function AddressMenu({ row, isKeyShared, onOpen }: AddressMenuProps) {
-    const isStandalone = isStandaloneKey(row.source)
-    const { hasSubaddresses, canSignMessages } = chainMeta(row.chain)
-    return (
-        <Menu>
-            <MenuTrigger render={<Button variant="ghost" size="icon-xs" />}>
-                <Icon name="more" />
-            </MenuTrigger>
-            <MenuPopup align="end">
-                <MenuGroup>
-                    <MenuItem
-                        onClick={() => {
-                            onOpen({ kind: "details", addressId: row.id })
-                        }}
-                    >
-                        <Icon name="info" />
-                        Details
-                    </MenuItem>
-                    {canSignMessages && row.scriptKind !== "p2tr" ? (
-                        <MenuItem
-                            onClick={() => {
-                                onOpen({ kind: "sign", addressId: row.id })
-                            }}
-                        >
-                            <Icon name="rename" />
-                            Sign message...
-                        </MenuItem>
-                    ) : null}
-                    {hasSubaddresses ? null : (
-                        <MenuItem
-                            onClick={() => {
-                                onOpen({ kind: "export", addressId: row.id })
-                            }}
-                        >
-                            <Icon name="key" />
-                            Export private key...
-                        </MenuItem>
-                    )}
-                </MenuGroup>
-
-                <MenuGroup>
-                    {!isStandalone || isKeyShared ? (
-                        <MenuItem
-                            tone="danger"
-                            onClick={() => {
-                                onOpen({ kind: "remove", addressId: row.id })
-                            }}
-                        >
-                            <Icon name="remove" />
-                            Remove...
-                        </MenuItem>
-                    ) : null}
-                    {isStandalone ? (
-                        <MenuItem
-                            tone="danger"
-                            onClick={() => {
-                                onOpen({ kind: "delete-key", addressId: row.id })
-                            }}
-                        >
-                            <Icon name="destroy" />
-                            Delete key...
-                        </MenuItem>
-                    ) : null}
-                </MenuGroup>
-            </MenuPopup>
-        </Menu>
-    )
-}
-
-interface AddressRowProps {
-    row: AddressRecord
-    balance: BalanceRecord | undefined
-    isKeyShared: boolean
-    onRename: (draft: string) => void
-    onOpen: (dialog: AddressDialog) => void
-}
-
-function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowProps) {
-    return (
-        <Row
-            onActivate={() => {
-                onOpen({ kind: "details", addressId: row.id })
-            }}
-        >
-            <div className="flex min-w-0 flex-1 flex-col">
-                <span className="flex min-w-0 items-center gap-2 text-body">
-                    <LabelField
-                        label={row.label}
-                        fallback={unlabeledName(row)}
-                        onCommit={onRename}
-                    />
-                    {isStandaloneKey(row.source) && row.label !== null ? (
-                        <Badge>Standalone</Badge>
-                    ) : null}
-                    <RowActions>
-                        <CopyButton value={row.address} />
-                        <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />
-                    </RowActions>
-                </span>
-                <MiddleTruncate
-                    value={row.address}
-                    className="font-mono text-caption text-fg-muted"
-                />
-            </div>
-            <div className="shrink-0 text-caption text-fg-muted">
-                {balance === undefined ? null : (
-                    <CryptoAmount amount={balance.amount} asset={balance.asset} isCompact />
-                )}
-            </div>
-        </Row>
-    )
-}
 
 interface AddAddressMenuProps {
     chain: ChainId
@@ -274,6 +88,16 @@ function AddAddressMenu({ chain, onOpen }: AddAddressMenuProps) {
                         >
                             <Icon name="phrase" />
                             Address at a custom path...
+                        </MenuItem>
+                    )}
+                    {hasSubaddresses ? null : (
+                        <MenuItem
+                            onClick={() => {
+                                onOpen({ kind: "search" })
+                            }}
+                        >
+                            <Icon name="search" />
+                            Find used addresses...
                         </MenuItem>
                     )}
                 </MenuGroup>
@@ -554,6 +378,9 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
         case "import": {
             return <ImportKeyDialog {...dialog.props} chain={chain} />
         }
+        case "search": {
+            return <AddressSearchDialog {...dialog.props} chains={[chain]} />
+        }
         case "details": {
             const { addressId } = dialog.payload
             const address = rows.find((entry) => entry.id === addressId)
@@ -627,6 +454,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
         },
     })
     const dialog = useDialogPayload<AddressDialog>()
+    const [scrollArea, setScrollArea] = useState<HTMLDivElement | null>(null)
     const rows = addresses.data ?? []
 
     function handleRename(row: AddressRecord, draft: string): void {
@@ -652,7 +480,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                 }
             />
 
-            <PanelBody>
+            <PanelBody ref={setScrollArea}>
                 <ListStatus
                     state={addresses}
                     isEmpty={rows.length === 0}
@@ -663,23 +491,35 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                             ? "Derive one from your seed phrase, or add a standalone key."
                             : "Derive one from your seed phrase."
                     }
+                    emptyAction={
+                        <div className="flex flex-col items-center gap-2">
+                            <CreateAddressButton chain={chain} />
+                            {chainMeta(chain).hasSubaddresses ? null : (
+                                <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => {
+                                        dialog.show({ kind: "search" })
+                                    }}
+                                >
+                                    <Icon name="search" />
+                                    Find used addresses...
+                                </Button>
+                            )}
+                        </div>
+                    }
                     skeletonRowCount={SKELETON_ROWS}
                     isCompact
                 >
-                    {rows.map((row) => (
-                        <AddressRow
-                            key={row.id}
-                            row={row}
-                            balance={addressBalance(balances.data ?? [], row.id, asset)}
-                            isKeyShared={keyHolders(rows, row).length > 1}
-                            onRename={(draft) => {
-                                handleRename(row, draft)
-                            }}
-                            onOpen={(next) => {
-                                dialog.show(next)
-                            }}
-                        />
-                    ))}
+                    <AddressRows
+                        rows={rows}
+                        balances={balancesByAddress(balances.data ?? [], asset)}
+                        scrollElement={scrollArea}
+                        onRename={handleRename}
+                        onOpen={(next) => {
+                            dialog.show(next)
+                        }}
+                    />
                 </ListStatus>
             </PanelBody>
 

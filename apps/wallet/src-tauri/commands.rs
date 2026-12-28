@@ -31,6 +31,8 @@ jelly_commands! {
         get_xpub,
         get_xpub_for_address,
         sign_message,
+        find_used_addresses,
+        stop_address_search,
     ],
     contact: [
         list_contacts,
