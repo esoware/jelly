@@ -3,16 +3,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SignedTx, SystemClock,
-    TokenId, Transport, TxDirection, TxOutcome, TxRequest, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
+    AddressControl, AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SignedTx,
+    SystemClock, TokenId, Transport, TxDirection, TxOutcome, TxRequest, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, controls, records},
 };
 use jelly_evm::{EvmAdapter, EvmError, EvmParams, PooledNode};
 use jelly_net::{
     Endpoint, HttpClient, HttpConnector, NetRuntime, PacerPolicy, test_util,
     test_util::LoopbackHttp,
 };
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio::time::timeout;
 
 use crate::common::{
     BASE, BLOCK_TIME, BSC, ETH, ETHEREUM, Harness, OWNER, PEER, POLYGON, SIGNER, Setup, TEST_KEY,
@@ -364,6 +366,157 @@ fn synced(
         "eth_syncing" => Ok(String::from("false")),
         "eth_blockNumber" => Ok(quantity(u128::from(head))),
         _ => healthy(method, params),
+    }
+}
+
+/// What one endpoint says of the owner.
+#[derive(Debug)]
+struct Said {
+    nonce: AtomicU64,
+    code: Mutex<&'static str>,
+    /// Its newest state is from before the code came. A gateway can give each call to another node.
+    is_behind: AtomicBool,
+}
+
+impl Said {
+    fn new(nonce: u64, code: &'static str) -> Arc<Self> {
+        let is_behind = AtomicBool::new(false);
+        Arc::new(Self { nonce: AtomicU64::new(nonce), code: Mutex::new(code), is_behind })
+    }
+
+    async fn serve(self: &Arc<Self>, clock: &Arc<FakeClock>) -> LoopbackHttp {
+        let (said, clock) = (Arc::clone(self), Arc::<FakeClock>::clone(clock));
+        rpc_service(move |method, params| match method {
+            "eth_call" if params.contains(BLOCK_TIME) => {
+                let now_secs = clock.now_secs().expect("the time");
+                Ok(word(u128::try_from(now_secs).expect("a time after 1970")))
+            }
+            "eth_getTransactionCount" => {
+                Ok(quantity(u128::from(said.nonce.load(Ordering::SeqCst))))
+            }
+            "eth_getCode" if params.contains("latest") && said.is_behind.load(Ordering::SeqCst) => {
+                Ok(format!("\"{NO_CODE}\""))
+            }
+            "eth_getCode" => Ok(format!("\"{}\"", said.code.lock())),
+            _ => healthy(method, params),
+        })
+        .await
+    }
+}
+
+const NO_CODE: &str = "0x";
+const DELEGATED: &str = "0xef010063c0c19a282a1b52b07dd5a65b58948a07dae32b";
+
+async fn watching(services: &[&LoopbackHttp], clock: &Arc<FakeClock>) -> EvmAdapter {
+    let urls: Vec<&str> = services.iter().map(|service| service.url()).collect();
+    let as_clock = || Arc::<FakeClock>::clone(clock);
+    let pool = test_util::http_pool(ChainId::Ethereum, Transport::HttpJsonrpc, as_clock(), &urls);
+    let node = PooledNode::new(ETHEREUM, pool, as_clock()).expect("a node over the services");
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = EvmAdapter::builder(ETHEREUM, Arc::new(node), cursors, as_clock())
+        .config(Setup::default().one_window().config)
+        .build();
+    let owner = watched(7, ChainId::Ethereum, OWNER);
+    adapter.set_watch_set(&[owner]).await.expect("the owner is watched");
+    adapter
+}
+
+async fn told(adapter: &EvmAdapter, clock: &FakeClock) -> Vec<(i64, AddressControl)> {
+    clock.advance(Duration::from_mins(10));
+    let events = FakeEventSink::new();
+    let deadline = clock.deadline_in(Duration::from_secs(20));
+    adapter.sync(deadline, &events).await.expect("the pass completes");
+    controls(&events.drain())
+}
+
+/// One of the two endpoints can lie.
+#[tokio::test]
+async fn a_delegated_address_is_told_once_two_endpoints_say_so_and_so_is_its_end() {
+    use AddressControl::{Shared, Sole};
+    let clock = Arc::new(FakeClock::default());
+    let said = [Said::new(0, NO_CODE), Said::new(0, NO_CODE)];
+    let services = [said[0].serve(&clock).await, said[1].serve(&clock).await];
+    let adapter = watching(&[&services[0], &services[1]], &clock).await;
+    for (codes, expected) in [
+        ([NO_CODE, NO_CODE], &[(7, Sole)][..]),
+        ([DELEGATED, NO_CODE], &[]),
+        ([NO_CODE, DELEGATED], &[]),
+        ([DELEGATED, DELEGATED], &[(7, Shared)]),
+        ([NO_CODE, DELEGATED], &[]),
+        ([DELEGATED, NO_CODE], &[]),
+        ([NO_CODE, NO_CODE], &[(7, Sole)]),
+    ] {
+        for (said, code) in said.iter().zip(codes) {
+            said.nonce.fetch_add(1, Ordering::SeqCst);
+            *said.code.lock() = code;
+        }
+        assert_eq!(told(&adapter, &clock).await, expected, "{codes:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_that_one_endpoint_alone_calls_delegated_raises_nothing() {
+    let clock = Arc::new(FakeClock::default());
+    let only = Said::new(3, DELEGATED).serve(&clock).await;
+    let adapter = watching(&[&only], &clock).await;
+    for _ in 0..3u8 {
+        assert_eq!(told(&adapter, &clock).await, []);
+    }
+}
+
+/// A delegation is set and cleared at a nonce of its account.
+#[tokio::test]
+async fn the_code_of_an_address_is_read_again_only_after_its_nonce_moved() {
+    let clock = Arc::new(FakeClock::default());
+    let said = Said::new(0, NO_CODE);
+    let services = [said.serve(&clock).await, said.serve(&clock).await];
+    let adapter = watching(&[&services[0], &services[1]], &clock).await;
+    let mut code_reads = Vec::new();
+    for (nonce, code) in [(0, NO_CODE), (1, NO_CODE), (2, DELEGATED), (3, DELEGATED)] {
+        said.nonce.store(nonce, Ordering::SeqCst);
+        *said.code.lock() = code;
+        for _ in 0..3u8 {
+            told(&adapter, &clock).await;
+        }
+        let methods = services.iter().flat_map(asked);
+        code_reads.push(methods.filter(|method| method == "eth_getCode").count());
+    }
+    assert_eq!(code_reads, [0, 1, 3, 4], "a change is asked of a second endpoint");
+}
+
+#[tokio::test]
+async fn a_delegation_that_the_newest_state_of_a_node_lacks_is_not_missed() {
+    let clock = Arc::new(FakeClock::default());
+    let said = Said::new(1, NO_CODE);
+    let services = [said.serve(&clock).await, said.serve(&clock).await];
+    let adapter = watching(&[&services[0], &services[1]], &clock).await;
+    assert_eq!(told(&adapter, &clock).await, [(7, AddressControl::Sole)]);
+    said.nonce.store(2, Ordering::SeqCst);
+    *said.code.lock() = DELEGATED;
+    said.is_behind.store(true, Ordering::SeqCst);
+    assert_eq!(told(&adapter, &clock).await, [], "no second endpoint has it yet");
+    said.is_behind.store(false, Ordering::SeqCst);
+    assert_eq!(told(&adapter, &clock).await, [(7, AddressControl::Shared)]);
+}
+
+#[tokio::test]
+async fn a_host_that_refuses_the_code_stays_up_for_the_balances() {
+    let clock = Arc::new(FakeClock::default());
+    let now = u128::try_from(clock.now_secs().expect("the time")).expect("a time after 1970");
+    let refusing = rpc_service(move |method, params| match method {
+        "eth_call" if params.contains(BLOCK_TIME) => Ok(word(now)),
+        "eth_getTransactionCount" => Ok(quantity(1)),
+        "eth_getCode" => Err("not on this plan"),
+        _ => healthy(method, params),
+    })
+    .await;
+    let adapter = watching(&[&refusing], &clock).await;
+    let events = FakeEventSink::new();
+    let deadline = clock.deadline_in(Duration::from_secs(20));
+    for _ in 0..2u8 {
+        let pass = timeout(Duration::from_secs(5), adapter.sync(deadline, &events));
+        pass.await.expect("no wait for the host to recover").expect("the pass completes");
+        assert_eq!(native_of(&events), Some(5 * ETH));
     }
 }
 

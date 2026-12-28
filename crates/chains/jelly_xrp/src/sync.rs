@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, HeldSend,
-    SendStage, TxDirection, TxOutcome, TxRecord, TxSource, WalletEvent,
+    AddressControl, Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink,
+    HeldReason, HeldSend, SendStage, TxDirection, TxOutcome, TxRecord, TxSource, WalletEvent,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -16,11 +16,14 @@ use crate::record::{self, ledger_index};
 use crate::state::States;
 use crate::watched::Watched;
 
+const TARGET: &str = "jelly::xrp::sync";
+
 const PAGES_PER_PASS: usize = 3;
 
 struct Pass<'a> {
     client: &'a XrpClient,
     states: &'a States,
+    watched: &'a [Watched],
     ledger: Ledger,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -43,7 +46,7 @@ pub(crate) async fn run(
     let half = clock.deadline_in(budget / 2);
     let three_quarters = clock.deadline_in(budget / 4 * 3);
     let mut cursors = states.cursors(watched).await?;
-    let mut pass = Pass { client, states, ledger, clock, deadline: half, events };
+    let mut pass = Pass { client, states, watched, ledger, clock, deadline: half, events };
     let mut failure = None;
     let mut read_count = 0;
     let mut done = BTreeSet::new();
@@ -186,8 +189,35 @@ impl Pass<'_> {
                 BalanceUpdate::new(entry.address_id, XRP, balance)
                     .holding(HeldReason::Reserve, Amount::from(reserve_drops)),
             ));
+            self.observe_control(entry, account.as_ref()).await;
         }
         Ok(account)
+    }
+
+    async fn observe_control(&self, entry: &Watched, account: Option<&AccountRoot>) {
+        let Self { client, states, watched, ref ledger, clock, events, .. } = *self;
+        let is_own = |key: &str| watched.iter().any(|own| own.address == key);
+        // An account is made with its own key alone.
+        let control = |account: Option<&AccountRoot>| {
+            account.map_or(AddressControl::Sole, |account| account.control(is_own))
+        };
+        let agreed = async {
+            let [first, second] = client
+                .account_on_two(&entry.address, ledger)
+                .await
+                .inspect_err(|error| {
+                    tracing::debug!(
+                        target: TARGET,
+                        address_id = entry.address_id,
+                        %error,
+                        "no two servers said whose keys an account has"
+                    );
+                })
+                .ok()??;
+            let first = control(first.as_ref());
+            (first == control(second.as_ref())).then_some(first)
+        };
+        states.control.observe(entry.address_id, control(account), agreed, clock, events).await;
     }
 
     async fn sync_address(

@@ -24,6 +24,10 @@ export function truncateMiddle(value: string, head: number, tail: number): strin
     return `${value.slice(0, head)}${ELLIPSIS}${value.slice(-tail)}`
 }
 
+export function withoutPrefix(address: string): string {
+    return address.slice(address.indexOf(":") + 1)
+}
+
 export const WHOLE_NUMBER = /^\d+$/u
 
 export const MAX_U32 = 4_294_967_295

@@ -9,8 +9,8 @@ import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { allChains, installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
-import { describeIncomingTx } from "@/lib/tx.ts"
-import { addressQueries } from "@/query/address.ts"
+import { describeIncomingTx, isWorthAnnouncing } from "@/lib/tx.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
@@ -92,8 +92,9 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         }
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
-        if (entry?.direction === "incoming") {
-            notify.success("Incoming transaction", describeIncomingTx(entry, currentPrices()))
+        const prices = currentPrices()
+        if (entry !== undefined && isWorthAnnouncing(entry, prices)) {
+            notify.success("Incoming transaction", describeIncomingTx(entry, prices))
         }
     } catch {}
 }
@@ -223,6 +224,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.txConfirmed, () => {
         scheduleInvalidation(txKeys.root)
+    })
+
+    subscribe(events.addressControlsChanged, () => {
+        scheduleInvalidation(addressKeys.root)
     })
 
     subscribe(events.loadingChainsChanged, () => {

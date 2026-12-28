@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{Clock, EndpointLabel};
-use jelly_net::{BestAnswer, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_net::{BestAnswer, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -29,6 +29,15 @@ pub trait XrpNode: Send + Sync + fmt::Debug {
     /// `Ok`. An `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
     /// server keeps the start.
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
+    /// What two endpoints answer to the same read. `None` where only one may be asked or answers, as
+    /// on a node that has no other.
+    async fn call_two(
+        &self,
+        _method: Method,
+        _params: Value,
+    ) -> Result<Option<[Value; 2]>, XrpError> {
+        Ok(None)
+    }
     /// Submits once. With `should_fail_hard`, a server drops a transaction it can't apply instead of
     /// passing it on.
     async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError>;
@@ -279,6 +288,40 @@ impl XrpNode for PooledNode {
         Ok(result)
     }
 
+    async fn call_two(
+        &self,
+        method: Method,
+        params: Value,
+    ) -> Result<Option<[Value; 2]>, XrpError> {
+        let mut endpoints = self.pool.endpoints().iter();
+        // A pin is there to keep the others from learning of an address.
+        if endpoints.any(|endpoint| endpoint.origin() == EndpointOrigin::Pinned) {
+            return Ok(None);
+        }
+        let first = Mutex::new(None);
+        let aside = BestAnswer::default();
+        let answered = self
+            .pool
+            .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
+                let result = request(&endpoint, method, &params, None).await?;
+                if !is_readable(method, &params, &result) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable XRP answer"));
+                }
+                let mut first = first.lock();
+                if first.is_none() {
+                    *first = Some(result);
+                    return Err(aside.set_aside(endpoint.label(), 0, ()));
+                }
+                Ok(result)
+            })
+            .await;
+        match (first.into_inner(), answered) {
+            (Some(first), Ok(second)) => Ok(Some([first, second])),
+            (Some(_), Err(_)) => Ok(None),
+            (None, answered) => answered.map(|_| None).map_err(XrpError::from),
+        }
+    }
+
     async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError> {
         let params = json!({"tx_blob": blob, "fail_hard": should_fail_hard});
         let can_be_held = AtomicBool::new(false);
@@ -312,11 +355,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SendAmount, SystemClock,
-        Transport, TxId, TxOutcome, TxRecord, TxRequest,
+        AddressControl, Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SendAmount,
+        SystemClock, Transport, TxId, TxOutcome, TxRecord, TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-            assert_refused, balances, key_material_of,
+            assert_refused, balances, controls, key_material_of,
         },
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool};
@@ -537,6 +580,80 @@ mod tests {
             (3, 2),
             "a server that only lacks old ledgers has not failed, so the next read asks it first"
         );
+    }
+
+    /// Whose account has the flags and the regular key that `rights` holds.
+    async fn granting(rights: &Arc<Mutex<(u32, Option<&'static str>)>>) -> LoopbackHttp {
+        let rights = Arc::clone(rights);
+        answering(move |method, params| match method {
+            Method::ServerState => {
+                json!({"state":synced_to(FakeClock::default().now_secs().unwrap())})
+            }
+            Method::AccountInfo => {
+                let mut info = account_info(params, TIP);
+                let (flags, regular_key) = *rights.lock();
+                info["account_data"]["Flags"] = flags.into();
+                info["account_data"]["RegularKey"] = regular_key.into();
+                info
+            }
+            Method::AccountTx => json!({"account":params["account"],"validated":true,
+                "ledger_index_min":params["ledger_index_min"],
+                "ledger_index_max":params["ledger_index_max"],"transactions":[]}),
+            Method::ServerInfo
+            | Method::AccountObjects
+            | Method::DepositAuthorized
+            | Method::LedgerEntry
+            | Method::Fee
+            | Method::Tx
+            | Method::Submit => panic!("the test needs no {method} call"),
+        })
+        .await
+    }
+
+    /// One of the two servers can lie.
+    #[tokio::test]
+    async fn an_account_others_control_is_told_once_two_servers_say_so_and_so_is_its_end() {
+        use AddressControl::{Lost, Shared, Sole};
+        const DISABLED_MASTER: u32 = 0x0010_0000;
+        const OWN: (u32, Option<&str>) = (0, None);
+        const REGULAR: (u32, Option<&str>) = (0, Some(RECIPIENT));
+        const DISABLED: (u32, Option<&str>) = (DISABLED_MASTER, Some(RECIPIENT));
+        let clock = Arc::new(FakeClock::default());
+        let rights = [OWN, OWN].map(|own| Arc::new(Mutex::new(own)));
+        let servers = [granting(&rights[0]).await, granting(&rights[1]).await];
+        let adapter = adapter(&[&servers[0], &servers[1]], Arc::<FakeClock>::clone(&clock)).await;
+        for (held, expected) in [
+            ([OWN, OWN], &[(1, Sole)][..]),
+            ([REGULAR, OWN], &[]),
+            ([OWN, REGULAR], &[]),
+            ([REGULAR, REGULAR], &[(1, Shared)]),
+            ([DISABLED, REGULAR], &[]),
+            ([DISABLED, DISABLED], &[(1, Lost)]),
+            ([OWN, DISABLED], &[]),
+            ([DISABLED, OWN], &[]),
+            ([OWN, OWN], &[(1, Sole)]),
+        ] {
+            for (slot, held) in rights.iter().zip(held) {
+                *slot.lock() = held;
+            }
+            clock.advance(Duration::from_mins(10));
+            let sink = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+            assert_eq!(controls(&sink.drain()), expected, "{held:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_one_server_alone_calls_taken_over_raises_nothing() {
+        let clock = Arc::new(FakeClock::default());
+        let only = granting(&Arc::new(Mutex::new((0, Some(RECIPIENT))))).await;
+        let adapter = adapter(&[&only], Arc::<FakeClock>::clone(&clock)).await;
+        for _ in 0..3u8 {
+            let sink = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+            assert_eq!(controls(&sink.drain()), []);
+            clock.advance(Duration::from_mins(10));
+        }
     }
 
     /// Its database gets the ledger its `server_state` names only after `misses` account reads.

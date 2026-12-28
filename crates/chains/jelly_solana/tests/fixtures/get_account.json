@@ -1,0 +1,14 @@
+{
+    "context": {
+        "apiVersion": "4.5.2",
+        "slot": 487122394
+    },
+    "value": {
+        "data": ["", "base64"],
+        "executable": false,
+        "lamports": 8690003444321948,
+        "owner": "11111111111111111111111111111111",
+        "rentEpoch": 18446744073709551615,
+        "space": 0
+    }
+}

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, EndpointHealth,
-    EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _, Transport, TxHeight,
-    TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
+    AddressControl, Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _,
+    EndpointHealth, EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _,
+    Transport, TxHeight, TxOutcome, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, controls, records},
 };
 use jelly_net::{
     Connect, Endpoint, EndpointRegistry, HttpClient, HttpEndpoint, Identity, IdentityCheck as _,
@@ -848,6 +848,76 @@ async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
         PAYMENTS,
         "three payments with the longest memo the network takes do not block the history for good"
     );
+}
+
+const OWN_KEY: &str = "";
+const TAKEN_OVER: &str = r#","owner_permission":{"threshold":1,"keys":[
+    {"address":"TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t","weight":1}]}"#;
+
+/// A full node whose accounts have what `permissions` holds.
+async fn node_with(permissions: &Arc<Mutex<&'static str>>) -> LoopbackHttp {
+    let permissions = Arc::clone(permissions);
+    LoopbackHttp::start(move |request| {
+        let body = match request.path() {
+            "/wallet/getblock" => head_json(0),
+            "/wallet/getaccount" => format!(
+                r#"{{"address":"{}","balance":7,"create_time":1{}}}"#,
+                asked(request),
+                *permissions.lock()
+            ),
+            "/wallet/triggerconstantcontract" => {
+                format!(r#"{{"result":{{"result":true}},"constant_result":["{}"]}}"#, word(7))
+            }
+            _ => String::from("{}"),
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("a loopback server")
+}
+
+/// An endpoint that lies, or is behind, is one of two here.
+#[tokio::test]
+async fn an_account_that_was_taken_over_is_told_once_two_endpoints_say_so_and_so_is_its_end() {
+    use AddressControl::{Lost, Sole};
+    let clock = Arc::new(clock_at_head());
+    let permissions = [OWN_KEY, OWN_KEY].map(|own| Arc::new(Mutex::new(own)));
+    let first = node_with(&permissions[0]).await;
+    let second = node_with(&permissions[1]).await;
+    let adapter = over(&[&first, &second], &clock).await;
+    for (held, expected) in [
+        ([OWN_KEY, OWN_KEY], &[(1, Sole)][..]),
+        ([TAKEN_OVER, OWN_KEY], &[]),
+        ([OWN_KEY, TAKEN_OVER], &[]),
+        ([TAKEN_OVER, TAKEN_OVER], &[(1, Lost)]),
+        ([TAKEN_OVER, TAKEN_OVER], &[]),
+        ([TAKEN_OVER, OWN_KEY], &[]),
+        ([OWN_KEY, TAKEN_OVER], &[]),
+        ([OWN_KEY, OWN_KEY], &[(1, Sole)]),
+    ] {
+        for (slot, held) in permissions.iter().zip(held) {
+            *slot.lock() = held;
+        }
+        clock.advance(Duration::from_mins(10));
+        let sink = FakeEventSink::new();
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        adapter.sync(deadline, &sink).await.expect("the pass completes");
+        assert_eq!(controls(&sink.drain()), expected, "{held:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_one_endpoint_alone_calls_taken_over_raises_nothing() {
+    let clock = Arc::new(clock_at_head());
+    let only = node_with(&Arc::new(Mutex::new(TAKEN_OVER))).await;
+    let adapter = over(&[&only], &clock).await;
+    for _ in 0..3u8 {
+        let sink = FakeEventSink::new();
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        adapter.sync(deadline, &sink).await.expect("the pass completes");
+        assert_eq!(controls(&sink.drain()), []);
+        clock.advance(Duration::from_mins(10));
+    }
 }
 
 /// `TronGrid` gives a caller without a key 300 credits a second, and a page of token transfers costs

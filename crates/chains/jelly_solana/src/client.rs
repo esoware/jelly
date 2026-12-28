@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{AssetId, EndpointLabel, FailureKind};
+use jelly_core::{AddressControl, AssetId, EndpointLabel, FailureKind};
 use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -20,9 +20,9 @@ use crate::node::{Answered, RpcCall, SolanaNode};
 use crate::pending::{Listing, Tracked};
 use crate::route::{Leg, Route};
 use crate::rpc::{
-    AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, EpochInfo,
-    PageQuery, PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus,
-    SimulateQuery, Simulation, StatusQuery, TransactionRow, TxQuery,
+    AccountQuery, BlockhashInfo, Commitment, Contextual, DataSlice, Encoding, EpochInfo, PageQuery,
+    PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus, SimulateQuery,
+    Simulation, StatusQuery, TransactionRow, TxQuery,
 };
 use crate::token::{Destination, SolanaToken, has_permanent_delegate};
 
@@ -39,6 +39,7 @@ const ACCOUNT_QUERY: AccountQuery = AccountQuery {
     encoding: Encoding::Base64,
     commitment: READ_COMMITMENT,
     min_context_slot: None,
+    data_slice: None,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,9 @@ pub(crate) struct TokenHolding {
 #[derive(Debug, Clone)]
 pub(crate) struct Holdings {
     pub(crate) lamports: u64,
+    pub(crate) control: AddressControl,
+    /// That said both.
+    pub(crate) endpoint: EndpointLabel,
     pub(crate) tokens: Vec<TokenHolding>,
     /// In accounts that aren't the associated one.
     pub(crate) others: Vec<OtherHolding>,
@@ -189,8 +193,6 @@ impl SolanaClient {
         tokens: &[SolanaToken],
         least_slot: u64,
     ) -> Result<Vec<Holdings>, SolanaError> {
-        let min_context_slot = Some(least_slot);
-        let query = CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot };
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -204,7 +206,7 @@ impl SolanaClient {
             let calls: Vec<RpcCall> = reads
                 .iter()
                 .map(|(owner, token)| match token {
-                    None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
+                    None => wallet_call(owner, least_slot),
                     Some(token) => {
                         account_call_at(&token.account_of(owner).to_string(), least_slot)
                     }
@@ -213,10 +215,12 @@ impl SolanaClient {
             let answered = self.node.batch(&calls).await?;
             for (at, &(owner, token)) in reads.iter().enumerate() {
                 let Some(token) = token else {
-                    let lamports: Contextual<u64> = answered.decode_at(at)?;
+                    let wallet = account_at(&answered, at)?;
                     let tokens = Vec::with_capacity(tokens.len());
                     holdings.push(Holdings {
-                        lamports: lamports.value,
+                        lamports: wallet.as_ref().map_or(0, |wallet| wallet.lamports),
+                        control: control_of(wallet.as_ref()),
+                        endpoint: answered.endpoint_at(at).clone(),
                         tokens,
                         others: Vec::new(),
                     });
@@ -229,6 +233,18 @@ impl SolanaClient {
             }
         }
         Ok(holdings)
+    }
+
+    /// `None` where nobody but `first` may be asked.
+    pub(crate) async fn control_from_another(
+        &self,
+        owner: &Pubkey,
+        least_slot: u64,
+        first: &EndpointLabel,
+    ) -> Result<Option<AddressControl>, SolanaError> {
+        let answered = self.node.call(&wallet_call(owner, least_slot).but(Some(first))).await?;
+        let wallet = account_at(&answered, 0)?;
+        Ok((answered.endpoint() != first).then(|| control_of(wallet.as_ref())))
     }
 
     pub(crate) async fn other_holdings(
@@ -574,6 +590,27 @@ fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
 }
 
+/// One byte tells whether there is any data.
+fn wallet_call(owner: &Pubkey, least_slot: u64) -> RpcCall {
+    let query = AccountQuery {
+        min_context_slot: Some(least_slot),
+        data_slice: Some(DataSlice { offset: 0, length: 1 }),
+        ..ACCOUNT_QUERY
+    };
+    RpcCall::new(Method::GetAccountInfo, &(owner.to_string(), query))
+}
+
+/// The network takes a fee only from an account the system program owns, and moves SOL only out of
+/// one without data. A phishing site can have the owner sign either away.
+fn is_wallet(account: &RawAccount) -> bool {
+    let has_data = account.data.as_ref().is_some_and(|data| !data.is_empty());
+    account.owner == SYSTEM_PROGRAM && !has_data
+}
+
+fn control_of(account: Option<&RawAccount>) -> AddressControl {
+    if account.is_none_or(is_wallet) { AddressControl::Sole } else { AddressControl::Lost }
+}
+
 fn signatures_call(address: &str, limit: u32, before: Option<&str>, least_slot: u64) -> RpcCall {
     let min_context_slot = Some(least_slot);
     let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before, min_context_slot };
@@ -589,17 +626,14 @@ fn first_block_call() -> RpcCall {
     RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0])
 }
 
-/// The network takes a fee only from an account the system program owns, and moves SOL only out of
-/// one without data. A phishing site can have the owner sign either away.
 fn payer_lamports(account: Option<&RawAccount>) -> Result<u64, SolanaError> {
-    let Some(account) = account else { return Ok(0) };
-    let has_data = account.data.as_ref().is_some_and(|data| !data.is_empty());
-    if account.owner != SYSTEM_PROGRAM || has_data {
-        return Err(SolanaError::Invalid(
+    match account {
+        None => Ok(0),
+        Some(account) if is_wallet(account) => Ok(account.lamports),
+        Some(_) => Err(SolanaError::Invalid(
             "This address now belongs to a program, so it cannot send or pay a network fee.",
-        ));
+        )),
     }
-    Ok(account.lamports)
 }
 
 fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, SolanaError> {

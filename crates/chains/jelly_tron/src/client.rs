@@ -133,7 +133,29 @@ impl TronClient {
     }
 
     pub(crate) async fn account(&self, address: &str, head: &Head) -> Result<Account, TronError> {
-        self.node.call(&Request::account(address).at(head)).await?.decode()
+        self.account_and_endpoint(address, head).await.map(|(account, _)| account)
+    }
+
+    pub(crate) async fn account_and_endpoint(
+        &self,
+        address: &str,
+        head: &Head,
+    ) -> Result<(Account, EndpointLabel), TronError> {
+        let answer = self.node.call(&Request::account(address).at(head)).await?;
+        Ok((answer.decode()?, answer.endpoint().clone()))
+    }
+
+    /// `None` where nobody but `first` may be asked.
+    pub(crate) async fn account_from_another(
+        &self,
+        address: &str,
+        first: &EndpointLabel,
+    ) -> Result<Option<Account>, TronError> {
+        let answer = self.node.call(&Request::account(address).but(first)).await?;
+        if answer.endpoint() == first {
+            return Ok(None);
+        }
+        answer.decode().map(Some)
     }
 
     pub(crate) async fn resources(

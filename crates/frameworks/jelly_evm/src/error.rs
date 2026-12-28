@@ -378,6 +378,15 @@ pub(crate) fn classify_receipts(error: &NetError) -> Outcome {
     classify(error)
 }
 
+/// A pass goes on without the code, so a host that refuses it stays up for the balance reads that
+/// follow.
+pub(crate) fn classify_codes(error: &NetError) -> Outcome {
+    if matches!(*error, NetError::Rpc { .. }) {
+        return Outcome::Skip;
+    }
+    classify_receipts(error)
+}
+
 /// A host that won't serve logs, or only fewer blocks of them, is skipped without a penalty, so it
 /// stays up for the balance reads that follow.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {

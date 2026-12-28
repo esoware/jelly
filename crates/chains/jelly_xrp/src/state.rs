@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 
 use jelly_core::{
-    BookedPayment, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot, ScanAdvance,
-    ScanStream, SendBook, SignedTx, TxId,
+    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot,
+    ScanAdvance, ScanStream, SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,7 @@ impl BookedPayment for Payment {
 #[derive(Debug)]
 pub(crate) struct States {
     pub(crate) sends: SendBook<Payment>,
+    pub(crate) control: ControlWatch,
     cursors: Arc<dyn CursorStore>,
     /// Where the next pass goes on with the balances, and with the histories.
     pub(crate) next_balance: AtomicI64,
@@ -88,6 +89,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             sends: SendBook::new(Arc::clone(&cursors)),
+            control: ControlWatch::new(CHAIN),
             cursors,
             next_balance: AtomicI64::new(0),
             next_history: AtomicI64::new(0),

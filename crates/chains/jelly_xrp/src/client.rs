@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use jelly_core::{Clock, RawTx};
+use jelly_core::{AddressControl, Clock, RawTx};
 use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -69,6 +69,7 @@ pub(crate) struct AccountRoot {
     minted_nftokens: Option<u32>,
     #[serde(rename = "BurnedNFTokens")]
     burned_nftokens: Option<u32>,
+    regular_key: Option<String>,
     /// Pays this account's own reserve.
     sponsor: Option<String>,
     #[serde(default)]
@@ -83,6 +84,18 @@ pub(crate) struct AccountRoot {
 impl AccountRoot {
     pub(crate) const fn has_disabled_master_key(&self) -> bool {
         self.flags & LSF_DISABLE_MASTER != 0
+    }
+
+    /// A signer list takes a request of its own, and isn't looked for. `is_own` names the accounts
+    /// whose keys the wallet holds.
+    pub(crate) fn control(&self, is_own: impl Fn(&str) -> bool) -> AddressControl {
+        if self.has_disabled_master_key() {
+            AddressControl::Lost
+        } else if self.regular_key.as_deref().is_some_and(|key| !is_own(key)) {
+            AddressControl::Shared
+        } else {
+            AddressControl::Sole
+        }
     }
 
     pub(crate) const fn is_destination_tag_required(&self) -> bool {
@@ -231,6 +244,31 @@ pub(crate) fn is_readable(method: Method, params: &Value, result: &Value) -> boo
     }
 }
 
+fn account_params(address: &str, ledger: &Ledger) -> Value {
+    json!({"account": address, "ledger_hash": ledger.hash, "strict": true})
+}
+
+fn read_account(
+    result: &Value,
+    address: &str,
+    ledger: &Ledger,
+) -> Result<Option<AccountRoot>, XrpError> {
+    if result["error"] == "actNotFound" {
+        return Ok(None);
+    }
+    if result["validated"] != true {
+        return Err(XrpError::Protocol);
+    }
+    let account: AccountRoot = decode(&result["account_data"])?;
+    if account.account != address
+        || account.sequence == 0
+        || result["ledger_index"] != u64::from(ledger.seq)
+    {
+        return Err(XrpError::Protocol);
+    }
+    Ok(Some(account))
+}
+
 fn read_ledger(result: &Value) -> Result<Ledger, XrpError> {
     let ledger: Ledger =
         decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
@@ -288,27 +326,22 @@ impl XrpClient {
         address: &str,
         ledger: &Ledger,
     ) -> Result<Option<AccountRoot>, XrpError> {
-        let result = self
-            .node
-            .call(
-                Method::AccountInfo,
-                json!({"account": address, "ledger_hash": ledger.hash, "strict": true}),
-            )
-            .await?;
-        if result["error"] == "actNotFound" {
+        let result = self.node.call(Method::AccountInfo, account_params(address, ledger)).await?;
+        read_account(&result, address, ledger)
+    }
+
+    /// As two servers have it at the same ledger, and `None` where there is only one to ask.
+    pub(crate) async fn account_on_two(
+        &self,
+        address: &str,
+        ledger: &Ledger,
+    ) -> Result<Option<[Option<AccountRoot>; 2]>, XrpError> {
+        let params = account_params(address, ledger);
+        let Some([first, second]) = self.node.call_two(Method::AccountInfo, params).await? else {
             return Ok(None);
-        }
-        if result["validated"] != true {
-            return Err(XrpError::Protocol);
-        }
-        let account: AccountRoot = decode(&result["account_data"])?;
-        if account.account != address
-            || account.sequence == 0
-            || result["ledger_index"] != u64::from(ledger.seq)
-        {
-            return Err(XrpError::Protocol);
-        }
-        Ok(Some(account))
+        };
+        let read = |result: &Value| read_account(result, address, ledger);
+        Ok(Some([read(&first)?, read(&second)?]))
     }
 
     pub(crate) async fn is_deposit_authorized(
@@ -480,6 +513,20 @@ mod tests {
             "Sequence":7,"OwnerCount":0,"Flags":0});
         root.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         decode(&root).unwrap()
+    }
+
+    #[test]
+    fn an_account_is_shared_by_a_regular_key_the_wallet_does_not_hold() {
+        const OTHER: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
+        for (fields, is_own, expected) in [
+            (json!({}), false, AddressControl::Sole),
+            (json!({"RegularKey":OTHER}), false, AddressControl::Shared),
+            (json!({"RegularKey":OTHER}), true, AddressControl::Sole),
+            (json!({"Flags":LSF_DISABLE_MASTER}), false, AddressControl::Lost),
+            (json!({"RegularKey":OTHER,"Flags":LSF_DISABLE_MASTER}), true, AddressControl::Lost),
+        ] {
+            assert_eq!(account(&fields).control(|_| is_own), expected, "{fields} {is_own}");
+        }
     }
 
     #[test]

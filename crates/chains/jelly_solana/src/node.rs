@@ -133,6 +133,11 @@ impl Answered {
         serde_json::from_str(raw.get()).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))
     }
 
+    /// Not the same for every result after a batch fell back to single calls.
+    pub(crate) fn endpoint_at(&self, index: usize) -> &EndpointLabel {
+        self.results.get(index).map_or(&self.endpoint, |(endpoint, _)| endpoint)
+    }
+
     /// False only after a batch fell back to single calls, since each fails over on its own.
     pub(crate) fn is_same_endpoint(&self, first: usize, second: usize) -> bool {
         self.results
@@ -522,7 +527,6 @@ fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
         Method::GetFirstAvailableBlock => reads::<Option<u64>>(result),
         Method::GetEpochInfo => reads::<EpochInfo>(result),
         Method::GetBlockHeight | Method::GetMinimumBalanceForRentExemption => reads::<u64>(result),
-        Method::GetBalance => reads::<Contextual<u64>>(result),
         Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(result),
         Method::GetLatestBlockhash => reads::<Contextual<BlockhashInfo>>(result),
         Method::GetRecentPrioritizationFees => reads::<Vec<PrioritizationFee>>(result),
@@ -588,11 +592,12 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
-        EndpointAttempt, KeyKind, RejectionKind, ScanStream, SystemClock, Transport, TxOutcome,
+        AddressControl, Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope,
+        CursorStore as _, EndpointAttempt, KeyKind, RejectionKind, ScanStream, SystemClock,
+        Transport, TxOutcome,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-            balances, endpoint, key_material,
+            balances, controls, endpoint, key_material,
         },
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool, http_pool_over};
@@ -1088,15 +1093,24 @@ mod tests {
     }
 
     /// What one node knows, shared with the test that moves it on.
+    const SYSTEM: &str = "11111111111111111111111111111111";
+    const ASSIGNED: (&str, &str) = ("Stake11111111111111111111111111111111111111", "");
+
     #[derive(Debug)]
     struct View {
         slot: AtomicU64,
         lamports: AtomicU64,
+        /// Its program and the first byte of its data.
+        wallet: Mutex<(&'static str, &'static str)>,
     }
 
     impl View {
         const fn new(slot: u64, lamports: u64) -> Self {
-            Self { slot: AtomicU64::new(slot), lamports: AtomicU64::new(lamports) }
+            Self {
+                slot: AtomicU64::new(slot),
+                lamports: AtomicU64::new(lamports),
+                wallet: Mutex::new((SYSTEM, "")),
+            }
         }
 
         /// Serves a wallet without history, and refuses a read for a slot past its own.
@@ -1113,7 +1127,11 @@ mod tests {
                 Ok(match method {
                     "getEpochInfo" => json!({ "absoluteSlot": slot, "blockHeight": slot / 2 }),
                     "getFirstAvailableBlock" => json!(0),
-                    "getBalance" => value(json!(view.lamports.load(Ordering::SeqCst))),
+                    "getAccountInfo" if params[0] == OWNER.to_string() => value(json!({
+                        "lamports": view.lamports.load(Ordering::SeqCst),
+                        "owner": view.wallet.lock().0,
+                        "data": [view.wallet.lock().1, "base64"],
+                    })),
                     "getAccountInfo" => value(Value::Null),
                     "getSignatureStatuses" => value(json!([null])),
                     "getTransaction" => Value::Null,
@@ -1171,6 +1189,54 @@ mod tests {
         let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
         adapter.set_watch_set(&[owner]).await.expect("the owner is watched");
         adapter
+    }
+
+    /// One of the two nodes can lie.
+    #[tokio::test]
+    async fn an_account_a_program_took_over_is_told_once_two_nodes_say_so_and_so_is_its_end() {
+        use AddressControl::{Lost, Sole};
+        const OWN: (&str, &str) = (SYSTEM, "");
+        /// A nonce account, whose coins its authority moves.
+        const TAKEN: (&str, &str) = (SYSTEM, "AQ==");
+        let views = [Arc::new(View::new(10_000, 1)), Arc::new(View::new(10_000, 1))];
+        let servers = [views[0].serve().await, views[1].serve().await];
+        let clock = Arc::new(FakeClock::default());
+        let adapter = adapter_over(&[&servers[0], &servers[1]], &clock).await;
+        for (wallets, expected) in [
+            ([OWN, OWN], &[(7, Sole)][..]),
+            ([TAKEN, OWN], &[]),
+            ([OWN, TAKEN], &[]),
+            ([TAKEN, TAKEN], &[(7, Lost)]),
+            ([OWN, TAKEN], &[]),
+            ([TAKEN, OWN], &[]),
+            ([OWN, OWN], &[(7, Sole)]),
+            ([ASSIGNED, TAKEN], &[(7, Lost)]),
+        ] {
+            for (view, wallet) in views.iter().zip(wallets) {
+                *view.wallet.lock() = wallet;
+                view.slot.fetch_add(1_500, Ordering::SeqCst);
+            }
+            clock.advance(Duration::from_mins(10));
+            let events = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &events).await.unwrap();
+            assert_eq!(controls(&events.drain()), expected, "{wallets:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_that_one_node_alone_calls_taken_over_raises_nothing() {
+        let view = Arc::new(View::new(10_000, 1));
+        *view.wallet.lock() = ASSIGNED;
+        let server = view.serve().await;
+        let clock = Arc::new(FakeClock::default());
+        let adapter = adapter_over(&[&server], &clock).await;
+        for _ in 0..3u8 {
+            let events = FakeEventSink::new();
+            adapter.sync(Deadline::NEVER, &events).await.unwrap();
+            assert_eq!(controls(&events.drain()), []);
+            view.slot.fetch_add(1_500, Ordering::SeqCst);
+            clock.advance(Duration::from_mins(10));
+        }
     }
 
     #[tokio::test]
@@ -1625,13 +1691,13 @@ mod tests {
     #[test]
     fn a_call_serializes_its_parameter_list_and_keeps_its_method() {
         let call = RpcCall::new(
-            Method::GetBalance,
+            Method::GetTransaction,
             &(
                 "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
                 CommitmentQuery::at(Commitment::Confirmed),
             ),
         );
-        assert_eq!(call.method(), Method::GetBalance);
+        assert_eq!(call.method(), Method::GetTransaction);
         assert_eq!(
             call.params().get(),
             r#"["9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",{"commitment":"confirmed"}]"#

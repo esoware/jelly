@@ -6,6 +6,7 @@ wire_enum! {
         BlockNumber => "eth_blockNumber",
         GetBlockByNumber => "eth_getBlockByNumber",
         GetBalance => "eth_getBalance",
+        GetCode => "eth_getCode",
         GetTransactionCount => "eth_getTransactionCount",
         Call => "eth_call",
         EstimateGas => "eth_estimateGas",

@@ -2,6 +2,7 @@
 //! before their cursors advance.
 
 mod balances;
+mod control;
 mod indexed;
 mod logs;
 mod news;
@@ -12,14 +13,15 @@ use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::B256;
 use jelly_core::{
-    ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
-    ScanStream, TxRecord, WalletEvent,
+    ChainSyncProgress, Clock, ControlWatch, CursorBytes, CursorScope, CursorStore, Deadline,
+    EventSink, ScanStream, TxRecord, WalletEvent,
 };
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
+use self::control::observe_control;
 use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::{LogWatch, Walked, log_history};
 use self::sends::{Polled, poll_sends};
@@ -90,6 +92,9 @@ pub(crate) struct Carried {
     reported_since: HashMap<i64, u64>,
     /// When this session has waited long enough for each send whose nonce counts as taken.
     replaced_at: HashMap<B256, Deadline>,
+    control: ControlWatch,
+    /// The nonce each address had when its code was last read.
+    coded_nonces: HashMap<i64, u64>,
     pub(crate) has_old_tip: bool,
     /// The log walk left blocks it can read at once.
     pub(crate) is_behind: bool,
@@ -108,6 +113,8 @@ impl Carried {
             missing_balances_until: None,
             reported_since: HashMap::new(),
             replaced_at: HashMap::new(),
+            control: ControlWatch::new(params.chain),
+            coded_nonces: HashMap::new(),
             has_old_tip: false,
             is_behind: false,
         }
@@ -159,6 +166,7 @@ pub(crate) async fn run(
         poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
     let sheets = read_sheets(inputs, watched, tip, &mut carried.missing_balances_until).await?;
+    observe_control(inputs, watched, &sheets, carried).await;
     // Wide, because a node can trail the one an earlier pass asked.
     let highest = tip.max(sheets.height).saturating_add(inputs.params.indexer_lag_blocks());
     for cursor in cursors.values_mut() {
