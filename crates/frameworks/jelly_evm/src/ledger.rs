@@ -292,8 +292,7 @@ impl Ledger {
         }
     }
 
-    /// A refusal speaks for one attempt. Geth refuses a transaction already mined as "nonce
-    /// too low", so it proves nothing about the others.
+    /// A refusal speaks for one attempt and proves nothing about the others.
     pub(crate) fn release_refused(&mut self, txid: B256, retry: RetryPolicy) -> bool {
         let is_only_attempt = self
             .entry(txid)

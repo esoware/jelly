@@ -226,6 +226,11 @@ impl EvmClient {
         Ok(Recheck { at_block, nonces, places })
     }
 
+    pub(crate) async fn is_mined(&self, txid: B256) -> Result<bool, EvmError> {
+        let found = self.recheck(&[], 0, &[txid]).await?;
+        Ok(matches!(found.place_of(txid), None | Some(Place::Block(_))))
+    }
+
     /// Also the height the answering node reports after the reads, which no balance is newer
     /// than. Multicall3's `getBlockNumber` would be exact, but Arbitrum answers it with an L1
     /// height.

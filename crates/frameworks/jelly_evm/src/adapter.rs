@@ -318,7 +318,7 @@ impl ChainAdapter for EvmAdapter {
             });
         }
 
-        match send::deliver(&self.client, tx).await {
+        match send::deliver(&self.client, tx, txid).await {
             Ok(id) => Ok(id),
             Err(EvmError::Rejected(rejection)) => {
                 let released = {

@@ -37,15 +37,16 @@ impl BroadcastRefusal {
     pub(crate) const fn retry(self) -> RetryPolicy {
         match self {
             Self::AlreadyKnown => RetryPolicy::AlreadyLanded,
-            Self::NonceTooLow
-            | Self::ReplacementUnderpriced
+            Self::ReplacementUnderpriced
             | Self::InsufficientFunds
             | Self::IntrinsicGasTooLow
             | Self::FeeTooLow
             | Self::Oversized
             | Self::Reverted => RetryPolicy::FinalEverywhere,
             Self::NonceGap => RetryPolicy::DidNotLand,
-            Self::Unclassified => RetryPolicy::TryAnotherEndpoint,
+            // The transaction itself may have used the nonce, because a gateway can deliver it
+            // twice and pass on the refusal of the second copy.
+            Self::NonceTooLow | Self::Unclassified => RetryPolicy::TryAnotherEndpoint,
         }
     }
 
@@ -122,7 +123,7 @@ mod tests {
             "nonce too low: address 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045, tx: 3 state: 5",
             BroadcastRefusal::NonceTooLow,
             RejectionKind::NonceTooLow,
-            RetryPolicy::FinalEverywhere,
+            RetryPolicy::TryAnotherEndpoint,
         ),
         (
             "geth",
@@ -213,7 +214,7 @@ mod tests {
             "OldNonce, Current nonce: 5, nonce of rejected tx: 3",
             BroadcastRefusal::NonceTooLow,
             RejectionKind::NonceTooLow,
-            RetryPolicy::FinalEverywhere,
+            RetryPolicy::TryAnotherEndpoint,
         ),
         (
             "nethermind",

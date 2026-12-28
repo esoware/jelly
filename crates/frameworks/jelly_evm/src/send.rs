@@ -1,5 +1,7 @@
-use alloy::primitives::{Address, Bytes};
-use jelly_core::{Amount, AssetId, FeeQuote, LevelFee, RetryPolicy, SignedTx, TxId, UnsignedTx};
+use alloy::primitives::{Address, B256, Bytes};
+use jelly_core::{
+    Amount, AssetId, FeeQuote, LevelFee, RejectionKind, RetryPolicy, SignedTx, TxId, UnsignedTx,
+};
 
 use crate::client::EvmClient;
 use crate::error::EvmError;
@@ -184,10 +186,14 @@ pub(crate) fn payload_of(tx: &UnsignedTx, params: &EvmParams) -> Result<EvmPaylo
 
 /// An endpoint's echoed hash isn't trusted, because a different one would break
 /// receipt lookup and replacement.
-pub(crate) async fn deliver(client: &EvmClient, tx: &SignedTx) -> Result<TxId, EvmError> {
+pub(crate) async fn deliver(
+    client: &EvmClient,
+    tx: &SignedTx,
+    txid: B256,
+) -> Result<TxId, EvmError> {
     match client.send_raw(tx.raw.as_bytes()).await {
         Ok(hash) => {
-            if hash.to_string() != tx.txid.value() {
+            if hash != txid {
                 tracing::warn!(
                     target: TARGET,
                     "the endpoint echoed a transaction hash other than the one it was sent"
@@ -197,6 +203,14 @@ pub(crate) async fn deliver(client: &EvmClient, tx: &SignedTx) -> Result<TxId, E
         }
         Err(EvmError::Rejected(rejection)) if rejection.retry == RetryPolicy::AlreadyLanded => {
             Ok(tx.txid.clone())
+        }
+        Err(EvmError::Rejected(rejection)) if rejection.kind == RejectionKind::NonceTooLow => {
+            // A miss says nothing, because the node asked can trail the one that has it.
+            if client.is_mined(txid).await.unwrap_or(false) {
+                Ok(tx.txid.clone())
+            } else {
+                Err(EvmError::Rejected(rejection))
+            }
         }
         Err(other) => Err(other),
     }
