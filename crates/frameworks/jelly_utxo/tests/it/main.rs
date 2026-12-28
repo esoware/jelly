@@ -14,6 +14,7 @@ mod fee_api;
 mod pending;
 mod probe;
 mod replacement;
+mod search;
 mod send;
 mod sign;
 mod sources;

@@ -639,14 +639,24 @@ impl Fetched {
 
     /// What no server could show the block of.
     pub(crate) fn unproven(&self, params: &UtxoParams, round: &Round) -> BTreeSet<(Txid, u32)> {
-        let has_short_txs = params.block_proof.is_some_and(|proof| proof.has_short_txs);
-        let is_unproven = |mined: &&(Txid, u32)| {
-            let tx = self.tx(&mined.0);
-            let is_ambiguous =
-                has_short_txs && tx.is_some_and(|tx| tx.base_size() == INNER_NODE_BYTES);
-            is_ambiguous || !self.included.contains_key(*mined)
-        };
+        let is_unproven = |mined: &&(Txid, u32)| !self.is_proven(params, mined);
         round.mined_at.iter().filter(is_unproven).copied().collect()
+    }
+
+    /// Whether a server showed the block that holds it.
+    pub(crate) fn is_proven(&self, params: &UtxoParams, mined: &(Txid, u32)) -> bool {
+        let has_short_txs = params.block_proof.is_some_and(|proof| proof.has_short_txs);
+        let is_ambiguous =
+            has_short_txs && self.tx(&mined.0).is_some_and(|tx| tx.base_size() == INNER_NODE_BYTES);
+        !is_ambiguous && self.included.contains_key(mined)
+    }
+
+    pub(crate) fn pays(&self, params: &UtxoParams, txid: &Txid, script: &Script) -> bool {
+        self.tx(txid).is_some_and(|tx| {
+            tx.output
+                .iter()
+                .any(|txout| params.locking(txout.script_pubkey.as_script()).script == script)
+        })
     }
 
     /// Call once the round itself has been asked for, and again for each answer, since a sender
