@@ -4,7 +4,7 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, ErrorCode, KeyKind, SendAmount, TxPayload, UnsignedTx,
     test_util::{key_material, key_material_of},
 };
-use jelly_monero::{MoneroConfig, MoneroKeys, MoneroNode as _, test_util::key_images};
+use jelly_monero::{MoneroConfig, MoneroNode as _, test_util::key_images};
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_wallet::ed25519::{Commitment, CompressedPoint, Point, Scalar};
 use monero_wallet::extra::PaymentId;
@@ -141,7 +141,7 @@ async fn a_ring_chosen_too_long_ago_is_refused_rather_than_signed() {
 }
 
 #[tokio::test]
-async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it() {
+async fn a_send_from_a_subaddress_is_signed_with_the_key_of_the_account() {
     const SUBADDRESS_ID: i64 = 8;
     let harness = Harness::new().await;
     let subaddress = harness.account.address(0, 1);
@@ -156,15 +156,7 @@ async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it
     let mut request = harness.request(Some(1_000));
     request.from_address_ids = vec![SUBADDRESS_ID];
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-
-    let keys = MoneroKeys::from_spend_bytes(&bytes32(&harness.recorded.spend_key));
-    let row_key = keys.key_material_at(0, 1);
-    let signed = harness.adapter.sign_tx(&unsigned, from_ref(&row_key));
-    assert!(
-        signed.is_ok(),
-        "expected the key behind subaddress (0, 1) to sign a send from (0, 1), got {:?}",
-        signed.err()
-    );
+    harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
 }
 
 #[tokio::test]

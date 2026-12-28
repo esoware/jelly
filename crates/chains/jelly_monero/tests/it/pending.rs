@@ -11,7 +11,7 @@ use jelly_core::{
     },
 };
 use jelly_monero::{
-    MoneroAdapter, MoneroConfig, MoneroKeys,
+    MoneroAdapter, MoneroConfig,
     test_util::{account_balance, in_flight, key_images, refusal},
 };
 use monero_address::SubaddressIndex;
@@ -618,8 +618,7 @@ async fn bug_a_transfer_from_a_subaddress_to_itself_is_not_reported_as_a_payment
     let mut request = payment(&subaddress, 1_000);
     request.from_address_ids = vec![SUBADDRESS_ID];
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let keys = MoneroKeys::from_spend_bytes(&bytes32(&harness.recorded.spend_key));
-    let signed = harness.adapter.sign_tx(&unsigned, &[keys.key_material_at(0, 1)]).unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
     harness.adapter.broadcast(&signed).await.unwrap();
 
     let landed = harness.tip + 1;

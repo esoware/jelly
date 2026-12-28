@@ -3,7 +3,6 @@ use monero_wallet::Scanner;
 use monero_wallet::io::VarInt;
 
 use crate::account::MoneroAccount;
-use crate::keys::MoneroKeys;
 use crate::pending::InFlight;
 use crate::state::OwnedOutput;
 use crate::subaddress::Subaddress;
@@ -15,7 +14,7 @@ pub(crate) const SPEND_KEY: [u8; 32] = [7u8; 32];
 pub(crate) const PUBLIC_SPEND: [u8; 32] = [0x11; 32];
 
 pub(crate) fn account() -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&SPEND_KEY))
+    MoneroAccount::from_spend_bytes(&SPEND_KEY).expect("a reduced key")
 }
 
 pub(crate) fn in_flight(txid: [u8; 32], key_images: Vec<[u8; 32]>) -> InFlight {
@@ -35,7 +34,7 @@ pub(crate) fn in_flight(txid: [u8; 32], key_images: Vec<[u8; 32]>) -> InFlight {
 pub(crate) fn recorded_account() -> MoneroAccount {
     let spend: [u8; 32] =
         hex::decode(recorded().spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend))
+    MoneroAccount::from_spend_bytes(&spend).expect("a reduced key")
 }
 
 pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {

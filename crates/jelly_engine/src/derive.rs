@@ -4,6 +4,7 @@ use jelly_core::{CoreError, KeyMaterial, KeySource};
 use jelly_keypair::{parse_path, purpose_of};
 use jelly_store::AddressRow;
 use jelly_vault::EntryId;
+use zeroize::Zeroizing;
 
 use crate::session::Session;
 
@@ -61,9 +62,11 @@ pub(crate) fn resolve_key(session: &Session, row: &AddressRow) -> Result<KeyMate
             Ok(session.seed().key_material_at(kind, &bip32_path)?)
         }
         KeySource::Imported { ref vault_entry } => imported_key(session, vault_entry),
-        KeySource::Subaddress { major, minor } => {
+        // The account's key spends from every subaddress.
+        KeySource::Subaddress { .. } => {
             let account = session.account_key(row.chain)?;
-            Ok(session.entry(row.chain).subaddress_key(account, major, minor)?)
+            let secret = account.with_bytes(|bytes| Zeroizing::new(bytes.to_vec()));
+            Ok(KeyMaterial::new(account.kind(), secret))
         }
     }
 }

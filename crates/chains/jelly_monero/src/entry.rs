@@ -6,8 +6,8 @@ use jelly_core::{
 };
 use zeroize::Zeroizing;
 
+use crate::account::MoneroAccount;
 use crate::address::{CODEC, request_target};
-use crate::keys::MoneroKeys;
 use crate::params::{self, CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -64,11 +64,12 @@ impl ChainEntry for MoneroEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.address(0, 0))
+        Ok(MoneroAccount::try_from(key)?.address(0, 0))
     }
 
-    fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.spend_secret_hex())
+    /// The account's seed words are its one export.
+    fn export_key(&self, _key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
+        Err(KeyError::Internal { context: "a monero address has no key of its own" })
     }
 
     fn subaddress(
@@ -77,20 +78,11 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.address(major, minor))
-    }
-
-    fn subaddress_key(
-        &self,
-        account: &KeyMaterial,
-        major: u32,
-        minor: u32,
-    ) -> Result<KeyMaterial, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.key_material_at(major, minor))
+        Ok(MoneroAccount::try_from(account)?.address(major, minor))
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.to_seed_words())
+        Ok(MoneroAccount::try_from(account)?.to_seed_words())
     }
 
     fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {

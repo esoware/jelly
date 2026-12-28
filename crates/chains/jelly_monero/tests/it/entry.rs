@@ -3,7 +3,7 @@ use jelly_core::{
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{PathTemplate, Seed, wif_encode};
-use jelly_monero::{ENTRY, MoneroKeys, SPEC};
+use jelly_monero::{ENTRY, MoneroAccount, SPEC};
 use zeroize::Zeroizing;
 
 use crate::common::hd_account;
@@ -51,7 +51,7 @@ fn the_seed_phrase_opens_the_accounts_a_trezor_opens() {
 #[test]
 fn monero_reads_and_recognizes_no_key() {
     let account = hd_account(0);
-    let hex_key = ENTRY.export_key(&account).unwrap();
+    let hex_key = account.with_bytes(|bytes| hex::encode(bytes));
     let words = ENTRY.account_seed_words(&account).unwrap();
     let wif = wif_encode(&[7; 32], 0x80);
     for input in [hex_key.as_str(), words.as_str(), wif.as_str(), MARKER, ""] {
@@ -61,25 +61,19 @@ fn monero_reads_and_recognizes_no_key() {
 }
 
 #[test]
-fn hd_subaddresses_and_their_keys_agree() {
+fn an_entry_renders_the_subaddresses_the_account_scans_for() {
     let account = hd_account(0);
-    let keys = account
-        .with_bytes(|bytes| MoneroKeys::from_spend_bytes(&<[u8; 32]>::try_from(bytes).unwrap()));
+    let scanned = MoneroAccount::try_from(&account).unwrap();
     assert_ne!(
         ENTRY.address(&account, None).unwrap(),
         ENTRY.address(&hd_account(1), None).unwrap()
     );
     for (major, minor) in [(0u32, 0u32), (0, 1), (1, 0), (2, 5)] {
         let address = ENTRY.subaddress(&account, major, minor).unwrap();
-        assert_eq!(address, keys.address(major, minor));
+        assert_eq!(address, scanned.address(major, minor));
         assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
-        let key = ENTRY.subaddress_key(&account, major, minor).unwrap();
-        let exported = ENTRY.export_key(&key).unwrap();
-        key.with_bytes(|bytes| assert_eq!(exported.as_str(), hex::encode(bytes)));
-        keys.key_material_at(major, minor).with_bytes(|bytes| {
-            assert_eq!(exported.as_str(), hex::encode(bytes));
-        });
     }
+    assert!(ENTRY.export_key(&account).is_err(), "no address has a key that restores it");
 }
 
 #[test]
@@ -165,9 +159,7 @@ fn key_material_of_another_kind_is_refused() {
         matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Monero }))
     };
     assert!(wrong_kind(ENTRY.address(&other, None).map(drop)));
-    assert!(wrong_kind(ENTRY.export_key(&other).map(drop)));
     assert!(wrong_kind(ENTRY.subaddress(&other, 0, 1).map(drop)));
-    assert!(wrong_kind(ENTRY.subaddress_key(&other, 0, 1).map(drop)));
     assert!(wrong_kind(ENTRY.account_seed_words(&other).map(drop)));
 }
 

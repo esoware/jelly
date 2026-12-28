@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use crate::common::{direct_network, serve};
 
-const SPEND_KEY_FILL: u8 = 0x11;
+const SPEND_KEY_FILL: u8 = 0x07;
 const RESTORE_HEIGHT: u64 = 3_000_000;
 
 struct Harness {

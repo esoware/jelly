@@ -22,7 +22,7 @@ use jelly_keypair::{PathTemplate, test_util::test_seed};
 pub(crate) use jelly_monero::test_util::{Recorded, recorded, recorded_block};
 use jelly_monero::{
     Answered, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter, MoneroConfig,
-    MoneroError, MoneroKeys, MoneroNode, NodeChoice, OutputPlace, SPEC,
+    MoneroError, MoneroNode, NodeChoice, OutputPlace, SPEC,
 };
 use jelly_net::NetError;
 use monero_address::SubaddressIndex;
@@ -65,7 +65,7 @@ pub(crate) fn bytes32(value: &str) -> [u8; 32] {
 }
 
 pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
+    MoneroAccount::from_spend_bytes(&bytes32(&recorded.spend_key)).expect("a reduced key")
 }
 
 /// Account `a` of `vectors/monero_seed.json`.
@@ -73,7 +73,7 @@ const STRANGER_SPEND: &str = "8d8c8eeca38ac3b46aa293fd519b3860e96b5f873c12a95e3e
 const STRANGER_VIEW: &str = "99c57d1f0f997bc8ca98559a0ccc3fada3899756e63d1516dba58b7e468cfc05";
 
 pub(crate) fn stranger() -> MoneroAccount {
-    MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(STRANGER_SPEND)))
+    MoneroAccount::from_spend_bytes(&bytes32(STRANGER_SPEND)).expect("a reduced key")
 }
 
 pub(crate) fn paid_to_stranger(
