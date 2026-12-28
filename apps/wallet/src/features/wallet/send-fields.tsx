@@ -12,6 +12,7 @@ import type {
     ChainId,
     SendAmount,
 } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, amountToBigInt, formatAmount, isZeroAmount } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -24,6 +25,7 @@ import {
 import { CURRENCIES, fiatInputText } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
+import { useIpcMutation } from "@/query/mutation.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -34,6 +36,7 @@ import { Input } from "@/ui/input.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { MultiSelect, Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
+import { notify } from "@/ui/toast.tsx"
 import { AddressList, AddressOption } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
@@ -204,6 +207,10 @@ export function SourceFields({
     )
 }
 
+const MAX_QR_IMAGE_BYTES = 32 * 1024 * 1024
+const QR_IMAGE_TYPES = "image/png,image/jpeg"
+const QR_FAILURE_TITLE = "Could not read the QR code"
+
 interface RecipientFieldProps {
     chain: ChainId
     value: string
@@ -224,18 +231,71 @@ export function RecipientField({
     error,
 }: RecipientFieldProps) {
     const anchorRef = useRef<HTMLDivElement>(null)
+    const fileRef = useRef<HTMLInputElement>(null)
+    const readCode = useIpcMutation<string, string>({
+        mutationFn: ipc.readQrCode,
+        errorTitle: QR_FAILURE_TITLE,
+        onDone: (text) => {
+            onValueChange(text)
+        },
+    })
+
+    function readImage(file: File): void {
+        if (file.size > MAX_QR_IMAGE_BYTES) {
+            notify.failure(QR_FAILURE_TITLE, "This image is too large. Crop it to the QR code.")
+            return
+        }
+        const reader = new FileReader()
+        reader.addEventListener("load", () => {
+            if (typeof reader.result === "string") {
+                readCode.mutate(reader.result)
+            }
+        })
+        reader.addEventListener("error", () => {
+            notify.failure(QR_FAILURE_TITLE, "That file could not be read.")
+        })
+        reader.readAsDataURL(file)
+    }
 
     return (
-        <Field label="Recipient" error={error}>
+        <Field
+            label="Recipient"
+            error={error}
+            hint="You can also paste a payment link or an image of a QR code."
+        >
             <div ref={anchorRef}>
+                <input
+                    ref={fileRef}
+                    type="file"
+                    accept={QR_IMAGE_TYPES}
+                    className="hidden"
+                    onChange={(e) => {
+                        const file = e.target.files?.[0]
+                        e.target.value = ""
+                        if (file !== undefined) {
+                            readImage(file)
+                        }
+                    }}
+                />
                 <Input
                     isMono
                     autoComplete="off"
                     spellCheck={false}
+                    readOnly={readCode.isPending}
                     value={value}
                     attachment={
                         <>
                             {payee === null ? null : <Icon name="check" className="text-ok" />}
+                            <Button
+                                variant="subtle"
+                                size="xs"
+                                isLoading={readCode.isPending}
+                                onClick={() => {
+                                    fileRef.current?.click()
+                                }}
+                            >
+                                QR image
+                            </Button>
                             <ContactPicker
                                 chain={chain}
                                 payee={payee}
@@ -247,6 +307,17 @@ export function RecipientField({
                     }
                     onChange={(e) => {
                         onValueChange(e.target.value)
+                    }}
+                    onPaste={(e) => {
+                        const [file] = e.clipboardData.files
+                        if (
+                            file !== undefined &&
+                            e.clipboardData.getData("text/plain") === "" &&
+                            !readCode.isPending
+                        ) {
+                            e.preventDefault()
+                            readImage(file)
+                        }
                     }}
                 />
             </div>
