@@ -138,6 +138,10 @@ impl Gate {
             || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 
+    pub(crate) fn hurry(&mut self) {
+        self.rereads.values_mut().for_each(|reread| reread.backoff.hurry());
+    }
+
     /// Call after every read, clean or not, so a transaction no endpoint can place isn't
     /// asked about every pass.
     pub(crate) fn schedule_reread(&mut self, stream: Stream, is_read: bool, clock: &dyn Clock) {

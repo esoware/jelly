@@ -111,6 +111,11 @@ impl Carried {
             is_behind: false,
         }
     }
+
+    pub(crate) fn hurry(&mut self) {
+        self.indexing_by_address.values_mut().for_each(Indexing::hurry);
+        self.log_watches.values_mut().for_each(LogWatch::hurry);
+    }
 }
 
 /// Receipts and history come before the balance judgment so it can tell an explained native change

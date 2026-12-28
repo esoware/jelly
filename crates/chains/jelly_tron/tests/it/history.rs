@@ -59,6 +59,22 @@ async fn a_pass_that_sees_no_news_reads_no_history() {
 }
 
 #[tokio::test]
+async fn bug_a_sync_the_user_asked_for_reads_every_history() {
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    pass(&harness, &sink).await;
+    harness.fake.forget_calls();
+
+    harness.adapter.hurry();
+    pass(&harness, &sink).await;
+    assert_eq!(reads(&harness), [1, 1, 1]);
+    pass(&harness, &sink).await;
+    assert_eq!(reads(&harness), [0, 0, 0], "one click is one read");
+}
+
+#[tokio::test]
 async fn a_trx_balance_change_is_read_in_the_pass_that_sees_it() {
     let fake = quiet_history(&balances_only(TRX_OWNER));
     let harness = watching_owner(&fake, TronConfig::default()).await;

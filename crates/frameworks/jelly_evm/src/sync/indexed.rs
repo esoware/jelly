@@ -73,6 +73,10 @@ impl Indexing {
         self.has_read_all
     }
 
+    pub(super) const fn hurry(&mut self) {
+        self.reread.hurry();
+    }
+
     fn is_due(&self, clock: &dyn Clock) -> bool {
         self.news.is_fresh(clock) || self.reread.is_due(clock)
     }

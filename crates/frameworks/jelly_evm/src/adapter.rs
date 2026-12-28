@@ -57,6 +57,7 @@ pub struct EvmAdapter {
     has_old_tip: AtomicBool,
     /// The last pass left history it can read at once.
     is_behind: AtomicBool,
+    is_hurried: AtomicBool,
 }
 
 impl fmt::Debug for EvmAdapter {
@@ -231,6 +232,7 @@ impl EvmAdapterBuilder {
             is_blocked: AtomicBool::new(false),
             has_old_tip: AtomicBool::new(false),
             is_behind: AtomicBool::new(false),
+            is_hurried: AtomicBool::new(false),
         }
     }
 }
@@ -257,6 +259,9 @@ impl ChainAdapter for EvmAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut carried = self.pass.lock().await;
         self.ensure_readable()?;
+        if self.is_hurried.swap(false, Ordering::AcqRel) {
+            carried.hurry();
+        }
         let watched = self.watch_set();
         let cutoff = deadline.cutoff(self.clock.as_ref());
         let inputs = PassInputs {
@@ -283,6 +288,10 @@ impl ChainAdapter for EvmAdapter {
         self.has_old_tip.store(carried.has_old_tip, Ordering::Release);
         self.is_behind.store(carried.is_behind, Ordering::Release);
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
+    }
+
+    fn hurry(&self) {
+        self.is_hurried.store(true, Ordering::Release);
     }
 
     async fn wait_activity(&self) {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -39,6 +40,7 @@ pub struct TronAdapter {
     tokens: TokenTable,
     watch: RwLock<Arc<[Watched]>>,
     pass: AsyncMutex<HashMap<i64, Gate>>,
+    is_hurried: AtomicBool,
 }
 
 impl fmt::Debug for TronAdapter {
@@ -67,6 +69,7 @@ impl TronAdapter {
             tokens,
             watch: RwLock::new(Arc::from([])),
             pass: AsyncMutex::new(HashMap::new()),
+            is_hurried: AtomicBool::new(false),
         }
     }
 
@@ -137,6 +140,9 @@ impl ChainAdapter for TronAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut gates = self.pass.lock().await;
+        if self.is_hurried.swap(false, Ordering::AcqRel) {
+            gates.values_mut().for_each(Gate::hurry);
+        }
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let cutoff = deadline.cutoff(self.clock.as_ref());
@@ -149,6 +155,10 @@ impl ChainAdapter for TronAdapter {
         };
         let running = sync::run(&inputs, &watched, &mut gates, deadline, events);
         Ok(timeout(cutoff, running).await.map_err(|_| TronError::OutOfTime)??)
+    }
+
+    fn hurry(&self) {
+        self.is_hurried.store(true, Ordering::Release);
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

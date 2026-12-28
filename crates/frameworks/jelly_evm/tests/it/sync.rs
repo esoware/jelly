@@ -918,6 +918,11 @@ async fn bug_a_quiet_address_asks_for_no_logs() {
     harness.clock.advance(Duration::from_mins(10));
     pass().await;
     assert_eq!(windows(&harness).len(), 1, "transfers that cancel out change no balance");
+
+    harness.node.forget_calls();
+    harness.adapter.hurry();
+    pass().await;
+    assert_eq!(windows(&harness).len(), 1, "the user asked for a sync");
 }
 
 #[tokio::test]

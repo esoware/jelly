@@ -31,6 +31,10 @@ pub(super) struct LogWatch {
 }
 
 impl LogWatch {
+    pub(super) const fn hurry(&mut self) {
+        self.sweep_at = None;
+    }
+
     /// An address found empty with nothing sent in two passes in a row has no older history, short
     /// of tokens that a relayer moved out.
     fn note(

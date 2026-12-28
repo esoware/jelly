@@ -547,6 +547,20 @@ async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
 }
 
 #[tokio::test]
+async fn bug_a_sync_the_user_asked_for_reads_a_quiet_address_at_once() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    let before = history.reads().len();
+
+    harness.adapter.hurry();
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 2);
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 2, "one click is one read");
+}
+
+#[tokio::test]
 async fn a_cold_address_is_read_on_its_first_pass() {
     let both =
         [watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, common::SECOND)];
