@@ -25,6 +25,7 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     let jelly_evm::EvmParams {
         chain,
         chain_id,
+        custom_fee,
         tokens,
         token_standard,
         weth9,
@@ -46,6 +47,7 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     EvmParams {
         chain,
         chain_id,
+        custom_fee,
         tokens,
         token_standard,
         weth9,

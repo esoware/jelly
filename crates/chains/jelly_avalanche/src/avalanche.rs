@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 43_114,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not bridged copies such as USDC.e. PYUSD0 is out because
     // LayerZero issues it, not Paxos. LINK and WETH have no issuer deployment here, so
     // they're the Avalanche Bridge's LINK.e and WETH.e.
@@ -42,7 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 60,
     min_priority_fee_wei: 0,
     // The most the node's fee oracle suggests.
-    max_priority_fee_wei: Some(150),
+    max_priority_fee_wei: 150,
     new_slot_gas: 20_000,
     // Only the block's own limit applies.
     max_tx_gas: None,

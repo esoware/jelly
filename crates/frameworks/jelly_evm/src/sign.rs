@@ -1,4 +1,4 @@
-use alloy::consensus::{SignableTransaction as _, Signed, TxEnvelope};
+use alloy::consensus::{SignableTransaction as _, Signed, TxEip1559, TxEnvelope};
 use alloy::eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
 use alloy::primitives::{Address, B256, Bytes, Signature};
 use jelly_core::{KeyKind, KeyMaterial};
@@ -15,12 +15,20 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
+    fn tx(&self) -> Result<TxEip1559, EvmError> {
+        match TxEnvelope::decode_2718_exact(&self.raw) {
+            Ok(TxEnvelope::Eip1559(signed)) => Ok(signed.strip_signature()),
+            _ => Err(EvmError::UnreadableState),
+        }
+    }
+
+    pub(crate) fn gas_limit(&self) -> Result<u64, EvmError> {
+        Ok(self.tx()?.gas_limit)
+    }
+
     /// What the network sets aside until it is mined.
     pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
-        let Ok(TxEnvelope::Eip1559(signed)) = TxEnvelope::decode_2718_exact(&self.raw) else {
-            return Err(EvmError::UnreadableState);
-        };
-        let tx = signed.tx();
+        let tx = self.tx()?;
         units::cost("max fee", tx.max_fee_per_gas, tx.gas_limit)?
             .checked_add(units::to_u128("value", tx.value)?)
             .ok_or(EvmError::FeeOverflow { field: "total cost" })
@@ -61,7 +69,6 @@ fn signature_from_compact(compact: &[u8; 65]) -> Result<Signature, EvmError> {
 
 #[cfg(test)]
 mod tests {
-    use alloy::consensus::TxEip1559;
     use alloy::eips::eip2930::AccessList;
     use alloy::hex;
     use alloy::primitives::{TxKind, U256};

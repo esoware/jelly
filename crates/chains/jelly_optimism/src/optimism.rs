@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 10,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not the bridged USDC.e or the standard bridge's USDT. WETH is
     // the OP Stack predeploy.
     tokens: &[
@@ -41,7 +42,7 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 30,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 10_000_000_000,
     new_slot_gas: 20_000,
     max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip.

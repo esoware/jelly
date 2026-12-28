@@ -109,7 +109,7 @@ impl FeeMarket {
         let mut levels = [FeePair::ZERO; 3];
         for (column, slot) in levels.iter_mut().enumerate() {
             let sampled = median(&history.column(column)?).max(params.min_priority_fee_wei);
-            let tip = params.max_priority_fee_wei.map_or(sampled, |ceiling| sampled.min(ceiling));
+            let tip = sampled.min(params.max_priority_fee_wei);
             let cap = headroom
                 .checked_add(tip)
                 .ok_or(EvmError::FeeOverflow { field: "max fee per gas" })?;
@@ -151,6 +151,14 @@ fn median(values: &[u128]) -> u128 {
 pub(crate) enum GasSource {
     Estimated,
     UserOverride,
+    Original,
+}
+
+/// What the node's estimate says against a limit from elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GasDoubt {
+    Reverts,
+    Short { estimate: u64 },
 }
 
 const TRANSFER_GAS: u64 = 21_000;
@@ -307,8 +315,7 @@ mod tests {
         let refused = FeePair::new(GWEI, 30 * GWEI).expect_err("the tip is above the cap");
         assert_eq!(
             refused.to_string(),
-            "The priority fee of 30000000000 wei per gas exceeds the maximum fee of 1000000000 \
-             wei per gas."
+            "The priority fee of 30 gwei per gas exceeds the maximum fee of 1 gwei per gas."
         );
     }
 
@@ -415,6 +422,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tip_no_market_asks_for_is_not_taken_from_a_node() {
+        let body = r#"{"baseFeePerGas":["0x0","0x0"],
+            "reward":[["0x48c27395000","0x48c27395000","0x48c27395000"]]}"#;
+        for params in NETWORKS {
+            let market = FeeMarket::from_history(&history(body), &params).expect("a market");
+            for (level, pair) in market.levels() {
+                let fee_wei = pair.max_cost_wei(TRANSFER_GAS).expect("a fee");
+                let chain = params.chain;
+                assert!(fee_wei < 25_000_000_000_000_000, "{chain:?} {level}: {fee_wei}");
+                assert!(pair.max_priority_fee_per_gas() < 5_000 * GWEI, "{chain:?} {level}");
+            }
+        }
+    }
+
+    #[test]
     fn a_faster_level_never_pays_less_than_a_slower_one() {
         let lopsided = r#"{
             "baseFeePerGas":["0x1","0x5"],
@@ -439,7 +461,7 @@ mod tests {
             for body in [
                 r#"{"baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"reward":[["0x0","0x0","0x0"]]}"#,
                 r#"{"baseFeePerGas":["0x3b9aca00","0x3b9aca00"]}"#,
-                "{}",
+                r#"{"baseFeePerGas":["0x0"]}"#,
             ] {
                 let market = FeeMarket::from_history(&history(body), &params).expect("a market");
                 for (level, pair) in market.levels() {

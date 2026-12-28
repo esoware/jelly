@@ -487,6 +487,21 @@ mod tests {
         }
     }
 
+    /// Geth leaves out the base fees when it has no blocks to report.
+    #[test]
+    fn bug_a_fee_history_without_a_base_fee_is_no_price() {
+        let call = RpcCall::new(Method::FeeHistory, &[(); 0]);
+        for body in [
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":null,"baseFeePerGas":null}"#,
+            r#"{"oldestBlock":"0x0","gasUsedRatio":[],"baseFeePerGas":[]}"#,
+        ] {
+            let answer = RawValue::from_string(body.to_owned()).expect("valid json");
+            let checked = call.checked(&endpoint(), answer);
+            assert!(matches!(checked, Err(NetError::Protocol { .. })), "{body}: {checked:?}");
+        }
+    }
+
     fn answered(results: &[&str]) -> Answered {
         Answered::new(
             endpoint(),

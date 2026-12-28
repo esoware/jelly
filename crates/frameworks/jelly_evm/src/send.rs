@@ -5,7 +5,7 @@ use jelly_core::{
 
 use crate::client::EvmClient;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasLimit};
+use crate::fee::{FeeMarket, FeePair, GasDoubt, GasLimit};
 use crate::ledger::Position;
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
@@ -38,6 +38,7 @@ pub(crate) struct Plan {
     pub(crate) market: Option<FeeMarket>,
     pub(crate) fee: FeePair,
     pub(crate) gas: GasLimit,
+    pub(crate) gas_doubt: Option<GasDoubt>,
     pub(crate) calldata: Option<Bytes>,
     pub(crate) native_balance_wei: u128,
     pub(crate) has_old_tip: bool,
@@ -254,6 +255,7 @@ mod tests {
             market,
             fee,
             gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
+            gas_doubt: None,
             calldata: None,
             native_balance_wei: 5 * GWEI,
             has_old_tip: false,

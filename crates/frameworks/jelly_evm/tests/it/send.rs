@@ -737,8 +737,10 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     let ChainError::InvalidInput { detail: ref text, .. } = error else {
         panic!("unexpected {error:?}");
     };
-    assert!(text.contains("nonce 5"), "{text}");
-    assert!(text.contains("33000000000"), "a tenth above thirty gwei: {text}");
+    assert_eq!(
+        text,
+        "To replace nonce 5, set a max fee of at least 33 gwei and a priority fee of at least 1.1 gwei."
+    );
 
     let mut higher = pinned(PEER, ETHEREUM.native(), ETH, 33 * GWEI, GWEI * 11 / 10, 21_000);
     higher.nonce = Some(5);

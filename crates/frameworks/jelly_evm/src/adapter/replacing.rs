@@ -17,6 +17,7 @@ use crate::watched;
 struct Replacing {
     from_address_id: i64,
     original: Tracked,
+    gas_limit: u64,
 }
 
 impl EvmAdapter {
@@ -35,7 +36,8 @@ impl EvmAdapter {
         }
         let from_address_id =
             watched::address_of(&self.watch_set(), original.from).ok_or_else(not_ours)?;
-        Ok(Replacing { from_address_id, original })
+        let gas_limit = original.sent().ok_or_else(not_ours)?.gas_limit()?;
+        Ok(Replacing { from_address_id, original, gas_limit })
     }
 }
 
@@ -61,6 +63,7 @@ impl Replacing {
             at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
             purpose: Purpose::SpeedUp,
+            original_gas_limit: Some(self.gas_limit),
         })
     }
 
@@ -76,6 +79,7 @@ impl Replacing {
             at_most: None,
             overrides: self.price(fee)?,
             purpose: Purpose::Cancel,
+            original_gas_limit: Some(self.gas_limit),
         })
     }
 }

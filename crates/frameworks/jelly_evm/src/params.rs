@@ -1,11 +1,13 @@
 use std::time::Duration;
 
-use jelly_core::{AssetId, ChainId, TokenId};
+use jelly_core::{AssetId, ChainId, CustomFee, TokenId};
 
 #[derive(Debug, Clone, Copy)]
 pub struct EvmParams {
     pub chain: ChainId,
     pub chain_id: u64,
+    /// The fee form, which decides the fields an error can name.
+    pub custom_fee: Option<CustomFee>,
     pub tokens: &'static [TokenId],
     pub token_standard: &'static str,
     /// The wrapped coin, where its contract is WETH9 or a copy. It logs a wrap as `Deposit` and an
@@ -16,9 +18,8 @@ pub struct EvmParams {
     pub watch_floor: Duration,
     pub fee_history_blocks: u64,
     pub min_priority_fee_wei: u128,
-    /// For a network where a few large tips lift the sampled median far above the
-    /// node's fee oracle.
-    pub max_priority_fee_wei: Option<u128>,
+    /// The most an automatic fee tips, because a tip is the one part of it a node can inflate.
+    pub max_priority_fee_wei: u128,
     /// What a token transfer costs more when it fills an empty balance.
     pub new_slot_gas: u64,
     /// EIP-7825's cap, above which the network refuses a transaction.

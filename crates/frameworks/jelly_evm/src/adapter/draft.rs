@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use alloy::consensus::SignableTransaction as _;
 use alloy::primitives::{Address, U256};
 use jelly_core::{
-    AddressError, Amount, AssetId, ChainId, SendAmount, TxRequest, UnsignedTx, duration_millis,
+    AddressError, Amount, AssetId, ChainId, CustomFee, SendAmount, TxRequest, UnsignedTx,
+    duration_millis,
 };
 use tokio::join;
 
@@ -11,7 +12,7 @@ use super::EvmAdapter;
 use crate::address;
 use crate::client::Preflight;
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides};
+use crate::fee::{FeeMarket, FeePair, GasDoubt, GasLimit, GasSource, Overrides};
 use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
@@ -33,6 +34,9 @@ pub(super) struct Draft {
     pub(super) at_most: Option<Amount>,
     pub(super) overrides: Overrides,
     pub(super) purpose: Purpose,
+    /// For a replacement whose own estimate reverts. A cancel fits in it too, since no transaction
+    /// carries less gas than a plain transfer costs.
+    pub(super) original_gas_limit: Option<u64>,
 }
 
 impl Draft {
@@ -55,6 +59,7 @@ impl Draft {
             at_most: None,
             overrides,
             purpose: Purpose::Send,
+            original_gas_limit: None,
         })
     }
 }
@@ -112,10 +117,16 @@ impl EvmAdapter {
         if let Some(floor) = replaces
             && !pair.clears(floor)
         {
-            return Err(EvmError::ReplacementUnderpriced {
-                nonce,
-                min_max_fee_per_gas: floor.max_fee_per_gas(),
-                min_priority_fee_per_gas: floor.max_priority_fee_per_gas(),
+            let min_max_fee_per_gas = floor.max_fee_per_gas();
+            return Err(if self.params.custom_fee == Some(CustomFee::GasPrice) {
+                EvmError::GasPriceUnderpriced { nonce, min_gas_price_wei: min_max_fee_per_gas }
+            } else {
+                let min_priority_fee_per_gas = floor.max_priority_fee_per_gas();
+                EvmError::ReplacementUnderpriced {
+                    nonce,
+                    min_max_fee_per_gas,
+                    min_priority_fee_per_gas,
+                }
             });
         }
 
@@ -133,7 +144,7 @@ impl EvmAdapter {
             send::check_token_funding(draft.asset, provisional, holding)?;
         }
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
-        let gas = self.gas_limit(overrides, from, &shape, token.is_some(), native_wei).await?;
+        let (gas, gas_doubt) = self.gas_limit(draft, from, &shape, native_wei).await?;
         // The provisional amount is never below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
         let data_fee_wei = if self.params.has_l1_data_fee {
@@ -174,6 +185,7 @@ impl EvmAdapter {
             market,
             fee: pair,
             gas,
+            gas_doubt,
             calldata,
             native_balance_wei: native_wei,
             has_old_tip: self.has_old_tip.load(Ordering::Acquire),
@@ -226,25 +238,40 @@ impl EvmAdapter {
     /// transfer larger than the sender holds.
     async fn gas_limit(
         &self,
-        overrides: &Overrides,
+        draft: &Draft,
         from: Address,
         shape: &Shape,
-        is_token_transfer: bool,
         native_balance_wei: u128,
-    ) -> Result<GasLimit, EvmError> {
-        if let Some(limit) = overrides.gas_limit {
-            return GasLimit::new(limit, GasSource::UserOverride, self.params);
-        }
+    ) -> Result<(GasLimit, Option<GasDoubt>), EvmError> {
+        let by_hand = draft
+            .overrides
+            .gas_limit
+            .map(|limit| GasLimit::new(limit, GasSource::UserOverride, self.params))
+            .transpose()?;
         let call = CallObject {
             from: Some(from),
             to: shape.to,
             value: (shape.value > 0).then(|| U256::from(shape.value.min(native_balance_wei))),
             input: shape.input.clone(),
         };
-        let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
-            if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
-        })?;
-        GasLimit::estimated(estimate, is_token_transfer, self.params)
+        let estimate = self.client.estimate_gas(&call).await;
+        Ok(match (by_hand, estimate) {
+            (None, Ok(estimate)) => {
+                (GasLimit::estimated(estimate, draft.token.is_some(), self.params)?, None)
+            }
+            (Some(gas), Ok(estimate)) => {
+                (gas, (gas.limit() < estimate).then_some(GasDoubt::Short { estimate }))
+            }
+            (Some(gas), Err(EvmError::Reverted { .. })) => (gas, Some(GasDoubt::Reverts)),
+            // The user's limit doesn't hang on a node that can't say more.
+            (Some(gas), Err(_)) => (gas, None),
+            (None, Err(EvmError::Reverted { .. })) => {
+                let limit = draft.original_gas_limit.ok_or(EvmError::WouldFail)?;
+                let gas = GasLimit::new(limit, GasSource::Original, self.params)?;
+                (gas, Some(GasDoubt::Reverts))
+            }
+            (None, Err(error)) => return Err(error),
+        })
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {

@@ -7,9 +7,9 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SECOND, SIGNER, Setup,
-    TEST_KEY, TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
-    receipt_for, sheet, watched, word,
+    ARBITRUM, AVALANCHE, Answer, BSC, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SECOND, SIGNER,
+    Setup, TEST_KEY, TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned,
+    quantity, receipt_for, sheet, watched, word,
 };
 
 const NONCE: u64 = 7;
@@ -123,17 +123,18 @@ async fn a_quote_resolves_the_replacement_once() {
 #[tokio::test]
 async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
     let sent = sent().await;
+    let least = "To replace nonce 7, set a max fee of at least 33 gwei and a priority fee of at least 1.1 gwei.";
     let underpriced = evm_fee(Some(21_000), Some(20 * GWEI), Some(TIP_WEI));
     let error = sent.quote(&underpriced).await.expect_err("a replacement has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("set at least")),
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text == least),
         "the quote refuses it before review: {error:?}"
     );
     let error = sent
         .bump(&evm_fee(Some(21_000), Some(CAP_WEI), Some(TIP_WEI)))
         .await
         .expect_err("a replacement has to pay more");
-    assert!(error.to_string().contains("set at least"), "{error}");
+    assert!(error.to_string().contains(least), "{error}");
 }
 
 #[tokio::test]
@@ -274,6 +275,33 @@ async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
     assert_eq!(custom_fee(&quote).0, 144_000, "the estimate and a fifth again");
 }
 
+/// The call can wait for an approval at the nonce before it, and an account that delegates to a
+/// contract without a `receive` reverts on its own cancel.
+#[tokio::test]
+async fn bug_a_replacement_whose_estimate_reverts_keeps_the_gas_limit_of_the_original() {
+    let harness = Harness::signer(Setup::default(), NONCE).await;
+    let mut call = payment(PEER, NONCE);
+    call.data = Some("0xd0e30db0".to_owned());
+    call.fee = evm_fee(Some(90_000), Some(CAP_WEI), Some(TIP_WEI));
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(60_000)));
+    let signed = harness.send(&call).await;
+    let sent = Sent { harness, signed };
+    let revert = Answer::Error { code: 3, message: "execution reverted".to_owned() };
+    sent.harness.node.always(Method::EstimateGas, revert);
+
+    let expected = "The network expects this transaction to fail. It would still cost its fee.";
+    let bump = sent.bump(&FeeSelection::NORMAL).await.unwrap();
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
+    for (replacement, is_warned) in [(bump, true), (cancel, false)] {
+        let details = &replacement.preview.details;
+        assert_eq!(detail(details, "Gas limit"), "90000");
+        assert_eq!(detail(details, "Gas limit source"), "Same as the original transaction");
+        let warnings = &replacement.preview.warnings;
+        let has_said = warnings.iter().any(|warning| warning.message == expected);
+        assert_eq!(has_said, is_warned, "{warnings:?}");
+    }
+}
+
 /// EIP-2780 prices a transfer to oneself at 12,000 gas.
 #[tokio::test]
 async fn a_cancel_estimated_under_a_plain_transfer_gets_the_gas_it_needs() {
@@ -281,6 +309,20 @@ async fn a_cancel_estimated_under_a_plain_transfer_gets_the_gas_it_needs() {
     sent.harness.node.always(Method::EstimateGas, Answer::ok(&quantity(12_000)));
     let quote = sent.quote_cancel(&FeeSelection::NORMAL).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 14_400, "the estimate and a fifth again");
+}
+
+/// The fee form there has one field for the price.
+#[tokio::test]
+async fn a_replacement_on_bnb_smart_chain_is_told_the_gas_price_to_beat() {
+    let harness = Harness::signer(Setup::on(BSC), NONCE).await;
+    let signed = harness.send(&pinned(PEER, BSC.native(), ETH, GWEI, GWEI, 21_000)).await;
+    let bump = harness.adapter.fee_bump().expect("bnb smart chain can replace a transaction");
+    let fee = evm_fee(None, Some(GWEI), Some(GWEI));
+    let error = bump.quote_bump(&signed.txid, &fee).await.expect_err("it has to pay more");
+    let ChainError::InvalidInput { detail: text, .. } = error else {
+        panic!("unexpected {error:?}");
+    };
+    assert_eq!(text, "To replace nonce 7, set a gas price of at least 1.1 gwei.");
 }
 
 #[tokio::test]
@@ -291,7 +333,7 @@ async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
         .await
         .expect_err("a cancel has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("set at least"))
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("of at least 33 gwei"))
     );
 }
 

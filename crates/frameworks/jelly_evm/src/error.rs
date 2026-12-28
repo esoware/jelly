@@ -11,6 +11,7 @@ use jelly_net::{NetError, Outcome};
 use crate::broadcast::BroadcastRefusal;
 use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
+use crate::units;
 
 const HISTORY_OUTAGE: Duration = Duration::from_hours(1);
 
@@ -99,15 +100,24 @@ pub enum EvmError {
     #[error("The gas limit of {gas_limit} exceeds the network maximum of {cap_gas}.")]
     GasAboveCap { gas_limit: u64, cap_gas: u64 },
     #[error(
-        "The priority fee of {tip_wei_per_gas} wei per gas exceeds the maximum fee of {cap_wei_per_gas} wei per gas."
+        "The priority fee of {} per gas exceeds the maximum fee of {} per gas.",
+        units::gwei(*tip_wei_per_gas),
+        units::gwei(*cap_wei_per_gas)
     )]
     TipAboveCap { tip_wei_per_gas: u128, cap_wei_per_gas: u128 },
     #[error("The value for {field} is too large to calculate the fee.")]
     FeeOverflow { field: &'static str },
     #[error(
-        "To replace nonce {nonce}, set at least {min_max_fee_per_gas} wei per gas for the maximum fee and {min_priority_fee_per_gas} wei per gas for the priority fee."
+        "To replace nonce {nonce}, set a max fee of at least {} and a priority fee of at least {}.",
+        units::gwei(*min_max_fee_per_gas),
+        units::gwei(*min_priority_fee_per_gas)
     )]
     ReplacementUnderpriced { nonce: u64, min_max_fee_per_gas: u128, min_priority_fee_per_gas: u128 },
+    #[error(
+        "To replace nonce {nonce}, set a gas price of at least {}.",
+        units::gwei(*min_gas_price_wei)
+    )]
+    GasPriceUnderpriced { nonce: u64, min_gas_price_wei: u128 },
     #[error(
         "The network expects this transaction to fail, so Jelly will not send it. Check the recipient, the amount, and any custom data."
     )]
@@ -190,7 +200,7 @@ impl EvmError {
         if method == Method::GetLogs && is_range_complaint(&message) {
             return Self::LogWindowTooWide { endpoint };
         }
-        if is_revert(&message) {
+        if is_revert(code, &message) {
             return Self::Reverted { endpoint, method, message };
         }
         Self::Rpc { endpoint, method, code, message }
@@ -247,6 +257,7 @@ impl EvmError {
             | Self::TipAboveCap { .. }
             | Self::FeeOverflow { .. }
             | Self::ReplacementUnderpriced { .. }
+            | Self::GasPriceUnderpriced { .. }
             | Self::WouldFail
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
@@ -304,6 +315,7 @@ impl From<EvmError> for ChainError {
             | EvmError::TipAboveCap { .. }
             | EvmError::FeeOverflow { .. }
             | EvmError::ReplacementUnderpriced { .. }
+            | EvmError::GasPriceUnderpriced { .. }
             | EvmError::WouldFail) => Self::invalid_input(error),
 
             error @ (EvmError::WrongKeyKind { .. }
@@ -325,7 +337,7 @@ impl From<EvmError> for ChainError {
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { code, ref message, .. } => {
-            if code == GETH_REVERT_CODE || is_revert(message) {
+            if is_revert(code, message) {
                 Outcome::Fail
             } else if matches!(
                 code,
@@ -481,7 +493,7 @@ fn is_behind_head(lowercase: &str) -> bool {
 }
 
 /// Contracts older than `REVERT` fail on `INVALID` or a bad jump, in geth's or reth's wording.
-fn is_revert(message: &str) -> bool {
+fn is_revert(code: i64, message: &str) -> bool {
     const NEEDLES: [&str; 6] = [
         "execution reverted",
         "gas required exceeds allowance",
@@ -491,7 +503,7 @@ fn is_revert(message: &str) -> bool {
         "evm error: invalidjump",
     ];
     let text = message.to_ascii_lowercase();
-    NEEDLES.iter().any(|needle| text.contains(needle))
+    code == GETH_REVERT_CODE || NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
@@ -548,6 +560,14 @@ mod tests {
             }
             assert!(matches!(error, EvmError::Reverted { .. }), "{method}");
         }
+    }
+
+    #[test]
+    fn bug_a_revert_is_known_by_its_code_whatever_its_text() {
+        let own_words = rpc(3, "VM Exception while processing transaction");
+        assert_eq!(classify(&own_words), Outcome::Fail);
+        let error = EvmError::from_net(Method::EstimateGas, own_words);
+        assert!(matches!(error, EvmError::Reverted { .. }), "{error:?}");
     }
 
     #[test]
@@ -641,9 +661,9 @@ mod tests {
 
     #[test]
     fn a_revert_is_read_from_its_wording() {
-        assert!(is_revert("execution reverted: ERC20: insufficient allowance"));
-        assert!(is_revert("gas required exceeds allowance (30000000)"));
-        assert!(!is_revert("nonce too low"));
+        assert!(is_revert(-32_000, "execution reverted: ERC20: insufficient allowance"));
+        assert!(is_revert(-32_000, "gas required exceeds allowance (30000000)"));
+        assert!(!is_revert(-32_000, "nonce too low"));
     }
 
     #[test]

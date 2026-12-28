@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 137,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK and WETH
     // are the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
     tokens: &[
@@ -41,7 +42,7 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 40,
     // Bor refuses a tip under 25 gwei on mainnet.
     min_priority_fee_wei: 25_000_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 1_000_000_000_000,
     new_slot_gas: 20_000,
     // Bor doubles the cap of EIP-7825.
     max_tx_gas: Some(33_554_432),

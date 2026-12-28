@@ -275,12 +275,61 @@ async fn a_gas_limit_set_by_hand_is_used_and_named() {
     request.fee = evm_fee(Some(30_000), None, None);
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 30_000);
-    assert!(
-        harness.node.calls_to(Method::EstimateGas).is_empty(),
-        "a limit set by hand needs no estimate"
-    );
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(detail(&unsigned.preview.details, "Gas limit source"), "Set by hand");
+}
+
+/// A payment to an address nobody has used needs 204,600 gas from Glamsterdam on.
+#[tokio::test]
+async fn a_gas_limit_set_by_hand_below_the_estimate_is_called_out() {
+    let short = "The network expects this to need 204600 gas. With a limit of 21000, it is likely to fail and still cost its fee.";
+    let fails = "The network expects this transaction to fail. It would still cost its fee.";
+    let revert = Answer::Error { code: 3, message: "execution reverted".to_owned() };
+    for network in [ETHEREUM, BASE] {
+        for (estimate, warned) in [
+            (Answer::ok(&quantity(204_600)), Some(short)),
+            (Answer::ok(&quantity(21_000)), None),
+            (revert.clone(), Some(fails)),
+            (Answer::Unreachable, None),
+            (Answer::refused("the method does not exist"), None),
+        ] {
+            let harness = Harness::new(Setup::on(network));
+            harness.watch(&[common::watched(7, network.chain, OWNER)]).await.unwrap();
+            preflight(&harness, 0, 5 * ETH, "result");
+            harness.node.always(Method::EstimateGas, estimate.clone());
+            let mut ask = request(PEER, network.native(), ETH);
+            ask.fee = evm_fee(Some(21_000), None, None);
+            let unsigned = harness.adapter.build_tx(&ask).await.expect("the limit is the user's");
+            assert_eq!(detail(&unsigned.preview.details, "Gas limit"), "21000");
+            let said: Vec<&str> =
+                unsigned.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
+            let expected: Vec<&str> = warned.into_iter().collect();
+            assert_eq!(said, expected, "{:?}: {estimate:?}", network.chain);
+        }
+    }
+}
+
+/// Ethereum's builders skip less than 0.1 gwei.
+#[tokio::test]
+async fn a_price_that_leaves_block_producers_next_to_nothing_is_called_out() {
+    for (cap, tip, is_warned) in [
+        (13 * GWEI, 0, true),
+        (12 * GWEI, 2 * GWEI, true),
+        (12 * GWEI + GWEI / 10, 2 * GWEI, false),
+        (13 * GWEI, GWEI / 10, false),
+    ] {
+        let harness = Harness::ethereum();
+        harness.watch_owner().await.unwrap();
+        preflight(&harness, 0, 5 * ETH, "result");
+        let mut ask = request(PEER, ETHEREUM.native(), ETH);
+        ask.fee = evm_fee(None, Some(cap), Some(tip));
+        let unsigned = harness.adapter.build_tx(&ask).await.unwrap();
+        let has_said = unsigned.preview.warnings.iter().any(|warning| {
+            warning.message.contains("per gas from this")
+                && warning.message.ends_with("The transaction may wait a long time.")
+        });
+        assert_eq!(has_said, is_warned, "{cap} {tip}: {:?}", unsigned.preview.warnings);
+    }
 }
 
 #[tokio::test]

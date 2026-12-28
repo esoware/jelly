@@ -2,7 +2,8 @@
 //! the process allocate fields nothing uses.
 
 use alloy::primitives::{Address, B256, Bytes, U256};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::EvmError;
 use crate::{abi, units};
@@ -183,22 +184,24 @@ pub(crate) enum Execution {
 }
 
 /// `gasUsedRatio` is a float, so it isn't read.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct FeeHistory {
-    /// Some providers omit the trailing prediction for the next block.
-    #[serde(default)]
-    pub(crate) base_fee_per_gas: Vec<U256>,
+    /// Some providers omit the trailing prediction for the next block. One that names no base fee at
+    /// all has no block to report.
+    #[serde(rename = "baseFeePerGas", deserialize_with = "last_of")]
+    next_base_fee: U256,
     /// Some providers omit this, and empty blocks give all-zero rows.
     pub(crate) reward: Option<Vec<Vec<U256>>>,
 }
 
+fn last_of<'de, D: Deserializer<'de>>(source: D) -> Result<U256, D::Error> {
+    let fees: Vec<U256> = Vec::deserialize(source)?;
+    fees.last().copied().ok_or_else(|| D::Error::invalid_length(0, &"a base fee"))
+}
+
 impl FeeHistory {
     pub(crate) fn predicted_base_fee(&self) -> Result<u128, EvmError> {
-        match self.base_fee_per_gas.last() {
-            Some(value) => units::to_u128("base fee", *value),
-            None => Ok(0),
-        }
+        units::to_u128("base fee", self.next_base_fee)
     }
 
     /// Drops all-zero rows, because empty blocks don't make the chain free. A zero in a
@@ -323,7 +326,8 @@ mod tests {
         assert_eq!(history.column(1).expect("a column"), vec![2_000_000_000, 2_000_000_000]);
         assert!(history.column(7).expect("a missing column").is_empty());
 
-        let bare: FeeHistory = serde_json::from_str("{}").expect("it decodes");
+        let bare: FeeHistory =
+            serde_json::from_str(r#"{"baseFeePerGas":["0x0"]}"#).expect("it decodes");
         assert_eq!(bare.predicted_base_fee().expect("zero"), 0);
         assert!(bare.column(0).expect("no rewards").is_empty());
     }

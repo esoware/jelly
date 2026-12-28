@@ -6,14 +6,12 @@ use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::abi::{self, TokenCall};
 use crate::error::EvmError;
-use crate::fee::{FeeMarket, GasSource};
+use crate::fee::{FeeMarket, GasDoubt, GasSource};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::{Plan, Purpose};
 use crate::token::{TokenHolding, TokenTable};
-use crate::units;
-
-const GWEI_DECIMALS: u8 = 9;
+use crate::units::{self, gwei};
 
 pub(crate) fn of(
     plan: &Plan,
@@ -36,6 +34,7 @@ pub(crate) fn of(
     let gas_source = match plan.gas.source() {
         GasSource::Estimated => "Estimated by the node",
         GasSource::UserOverride => "Set by hand",
+        GasSource::Original => "Same as the original transaction",
     };
 
     let mut details = vec![
@@ -164,17 +163,23 @@ fn warnings(
             ),
         ));
     }
-    if let Some(base_fee_per_gas) = plan.market.map(FeeMarket::base_fee_per_gas)
-        && plan.fee.max_fee_per_gas() < base_fee_per_gas
-    {
-        warnings.push(TxWarning::new(
+    if let Some(message) = price_warning(plan) {
+        warnings.push(TxWarning::new(TxWarningKind::Other, message));
+    }
+    match plan.gas_doubt {
+        Some(GasDoubt::Reverts) if !is_cancel => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "The network expects this transaction to fail. It would still cost its fee.",
+        )),
+        Some(GasDoubt::Short { estimate }) => warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
-                "The maximum fee of {} per gas is below the current base fee of {}. The transaction waits until the base fee drops.",
-                gwei(plan.fee.max_fee_per_gas()),
-                gwei(base_fee_per_gas)
+                "The network expects this to need {estimate} gas. With a limit of {}, it is likely to fail and still cost its fee.",
+                plan.gas.limit()
             ),
-        ));
+        )),
+        // One that fails still takes the nonce, which is all a cancel is for.
+        None | Some(GasDoubt::Reverts) => {}
     }
     if plan.has_old_tip {
         warnings.push(TxWarning::new(
@@ -234,6 +239,27 @@ fn warnings(
         ));
     }
     warnings
+}
+
+fn price_warning(plan: &Plan) -> Option<String> {
+    let base_fee_per_gas = plan.market.map(FeeMarket::base_fee_per_gas)?;
+    let cap = plan.fee.max_fee_per_gas();
+    let Some(headroom) = cap.checked_sub(base_fee_per_gas) else {
+        return Some(format!(
+            "The maximum fee of {} per gas is below the current base fee of {}. The transaction waits until the base fee drops.",
+            gwei(cap),
+            gwei(base_fee_per_gas)
+        ));
+    };
+    let earned = headroom.min(plan.fee.max_priority_fee_per_gas());
+    let least = plan.params.min_priority_fee_wei;
+    (earned < least).then(|| {
+        format!(
+            "Block producers would earn {} per gas from this, and few accept less than {}. The transaction may wait a long time.",
+            gwei(earned),
+            gwei(least)
+        )
+    })
 }
 
 /// Names whom the pasted data pays, or lets spend, which nobody reads out of its hex.
@@ -296,10 +322,6 @@ fn nonce_warning(plan: &Plan) -> Option<String> {
     ))
 }
 
-fn gwei(wei: u128) -> String {
-    format!("{} gwei", Amount::from_base_units(wei).format(GWEI_DECIMALS))
-}
-
 fn coins(wei: u128, params: &EvmParams) -> String {
     params.chain.format_amount(Amount::from_base_units(wei))
 }
@@ -310,10 +332,7 @@ mod tests {
     use crate::fixtures::{BSC, ETHEREUM, POLYGON};
 
     #[test]
-    fn rendering_uses_the_scale_of_the_unit_being_shown() {
-        assert_eq!(gwei(30_000_000_000), "30 gwei");
-        assert_eq!(gwei(1_250_000_000), "1.25 gwei");
-        assert_eq!(gwei(0), "0 gwei");
+    fn rendering_uses_the_scale_of_the_coin_being_shown() {
         assert_eq!(coins(1_000_000_000_000_000_000, &ETHEREUM), "1 ETH");
         assert_eq!(coins(630_000_000_000_000, &BSC), "0.00063 BNB");
         assert_eq!(coins(11_718_000_000_000_000, &POLYGON), "0.011718 POL");

@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 42_161,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not the bridged USDC.e. LINK and WETH are the canonical bridge's.
     tokens: &[
         TokenId::LinkArbitrum,
@@ -44,7 +45,7 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 20,
     // The sequencer ignores tips.
     min_priority_fee_wei: 0,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 10_000_000_000,
     new_slot_gas: 20_000,
     // ArbOS caps the gas a transaction can use and refunds a limit above that.
     max_tx_gas: None,

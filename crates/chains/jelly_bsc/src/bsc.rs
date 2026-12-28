@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 56,
+    custom_fee: SPEC.custom_fee,
     // LINK and WETH are Binance's own copies, which exchanges trade, not the ERC-677 LINK
     // from Chainlink's PegSwap.
     tokens: &[
@@ -41,7 +42,7 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 100,
     // The base fee is near zero, so the tip decides inclusion.
     min_priority_fee_wei: 50_000_000,
-    max_priority_fee_wei: None,
+    max_priority_fee_wei: 50_000_000_000,
     new_slot_gas: 20_000,
     max_tx_gas: Some(16_777_216),
     // Past finality, plus room for a public node lagging the one that reported the tip.
