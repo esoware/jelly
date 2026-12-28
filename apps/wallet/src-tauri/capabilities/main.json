@@ -47,6 +47,7 @@
         "allow-add-contact",
         "allow-update-contact",
         "allow-delete-contact",
+        "allow-save-contacts-file",
         "allow-list-tokens",
         "allow-search-tokens",
         "allow-get-token-logo",

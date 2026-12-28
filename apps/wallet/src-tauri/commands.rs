@@ -36,6 +36,7 @@ jelly_commands! {
         add_contact,
         update_contact,
         delete_contact,
+        save_contacts_file,
     ],
     token: [
         list_tokens,
