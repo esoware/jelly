@@ -266,6 +266,7 @@ fn closeness(term: &str, found: &FoundToken) -> u8 {
 mod tests {
     use async_trait::async_trait;
     use jelly_core::test_util::endpoint;
+    use jelly_net::test_util::direct_network;
 
     use super::*;
     use crate::fetch::Question;
@@ -626,5 +627,25 @@ mod tests {
         index.logo_at("https://issuer.example/logo.png").await.unwrap();
         assert_eq!(fetch.links.lock()[0].host(), "issuer.example");
         assert_eq!(index.logo_at("logo.png").await, Err(LogoError::NotALink));
+    }
+
+    #[tokio::test]
+    #[ignore = "Searches each of the three token indexes for a well-known token."]
+    async fn live_every_index_finds_a_token_by_ticker_and_by_contract() {
+        let index = TokenIndex::new(direct_network(&[]), jelly_chains::chains());
+        for (chain, ticker, contract) in [
+            (ChainId::Ethereum, "PEPE", PEPE),
+            (
+                ChainId::Ton,
+                "USDT",
+                "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+            ),
+            (ChainId::Tron, "USDT", "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
+        ] {
+            for term in [ticker, contract] {
+                let found = index.search(term, chain).await.expect("the index answers");
+                assert!(!found.is_empty(), "{chain:?} knows no {term}");
+            }
+        }
     }
 }

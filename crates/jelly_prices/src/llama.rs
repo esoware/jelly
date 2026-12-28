@@ -160,7 +160,11 @@ const fn network(chain: ChainId) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{Coin as Dollar, TokenId};
+    use jelly_net::test_util::direct_network;
+
     use super::*;
+    use crate::fetch::Fetch as _;
 
     /// Recorded from the endpoint on 2026-12-21.
     const RECORDED: &str = include_str!("../tests/fixtures/llama_current.json");
@@ -266,5 +270,27 @@ mod tests {
         let bitcoin = token(ChainId::Bitcoin, "abc", 8);
         assert!(TokenQuoteRequest::for_tokens(&[bitcoin].into()).is_empty());
         assert!(TokenQuoteRequest::for_tokens(&BTreeSet::new()).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "Asks DefiLlama for the price of one stablecoin on every network."]
+    async fn live_defillama_prices_a_dollar_on_every_network() {
+        let dollars: BTreeSet<CustomToken> = ChainId::ALL
+            .into_iter()
+            .filter(|&chain| network(chain).is_some())
+            .map(|chain| {
+                let listed = TokenId::ALL.into_iter().find(|listed| {
+                    listed.chain() == chain && matches!(listed.coin(), Dollar::Usdt | Dollar::Usdc)
+                });
+                let listed = listed.expect("every network has a dollar");
+                token(chain, listed.contract(), listed.decimals())
+            })
+            .collect();
+        for request in TokenQuoteRequest::for_tokens(&dollars) {
+            let body = direct_network(&[]).fetch(request.request()).await.expect("it answers");
+            let quotes = request.decode(&body).expect("the documented shape");
+            let priced: BTreeSet<CustomToken> = quotes.iter().map(|quote| quote.token).collect();
+            assert_eq!(priced, dollars);
+        }
     }
 }

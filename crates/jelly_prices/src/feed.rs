@@ -246,7 +246,7 @@ mod tests {
         AssetId, ChainId, Coin, FailureKind, duration_millis,
         test_util::{FailingClock, FakeClock, endpoint},
     };
-    use jelly_net::NetError;
+    use jelly_net::{NetError, test_util::direct_network};
     use parking_lot::Mutex;
     use tokio::task::yield_now;
     use tokio::time::{advance, timeout};
@@ -861,5 +861,19 @@ mod tests {
             Arc::<FakeClock>::clone(&clock),
         );
         Harness { feed, poller, fetch, clock, started_unix_secs }
+    }
+
+    #[tokio::test]
+    #[ignore = "Asks Kraken for the price of every pair in the tables."]
+    async fn live_kraken_lists_every_pair() {
+        let network = direct_network(&[]);
+        let request = QuoteRequest::for_tickers(&Ticker::all().collect());
+        let body = network.fetch(request.request()).await.expect("Kraken answers");
+        let quotes = request.decode(&body).expect("every pair is listed");
+        assert!(quotes.rejected.is_empty(), "{:?}", quotes.rejected);
+        assert!(quotes.unrated.is_empty(), "{:?}", quotes.unrated);
+
+        let body = network.fetch(&QuoteRequest::every_pair()).await.expect("under its limit");
+        assert!(request.listed_in(&body).expect("a result").is_none(), "the same pairs");
     }
 }
