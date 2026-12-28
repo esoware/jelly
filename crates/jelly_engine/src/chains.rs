@@ -43,7 +43,7 @@ pub(crate) struct ChainSlot {
 }
 
 impl ChainSlot {
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         self.kick.notify_one();
     }
 
