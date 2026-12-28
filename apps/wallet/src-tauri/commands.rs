@@ -108,6 +108,7 @@ jelly_commands! {
         get_startup_status,
         repair_proxy,
         get_system_route,
+        open_download_page,
         get_window_backdrop,
         get_window_controls,
         list_chain_metadata,

@@ -3,7 +3,7 @@ use jelly_engine::{PreparedTx, PreviewDigest, TxPage, TxQuery};
 use secrecy::SecretString;
 use tauri::State;
 
-use crate::command::{open_explorer, with_engine};
+use crate::command::{open_in_browser, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -123,7 +123,7 @@ pub(crate) async fn open_tx_explorer(txid: TxId) -> Result<(), IpcError> {
         jelly_chains::chains().spec(txid.chain()).explorer_tx_url.filter(|_| is_plain).ok_or_else(
             || IpcError::invalid_input("This transaction does not have a valid explorer link."),
         )?;
-    open_explorer(template.replace(TXID_PLACEHOLDER, value)).await
+    open_in_browser(template.replace(TXID_PLACEHOLDER, value)).await
 }
 
 #[cfg(test)]

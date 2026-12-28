@@ -4,9 +4,12 @@ use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 
+use crate::command::open_in_browser;
 use crate::error::IpcError;
 use crate::state::{AppState, StartupStatus};
 use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
+
+const DOWNLOAD_PAGE: &str = "https://jelly.cash/download/";
 
 /// Templates take `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Serialize, Type)]
@@ -88,6 +91,13 @@ pub(crate) async fn repair_proxy(
     proxy: Option<ProxySetting>,
 ) -> Result<(), IpcError> {
     state.repair_proxy(proxy).await
+}
+
+/// Opens the page that names the newest version. Jelly itself never asks for it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn open_download_page() -> Result<(), IpcError> {
+    open_in_browser(DOWNLOAD_PAGE.to_owned()).await
 }
 
 /// Answers during a proxy repair too.

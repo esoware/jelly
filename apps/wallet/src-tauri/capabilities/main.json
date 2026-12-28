@@ -97,6 +97,7 @@
         "allow-get-startup-status",
         "allow-repair-proxy",
         "allow-get-system-route",
+        "allow-open-download-page",
         "allow-get-window-backdrop",
         "allow-get-window-controls",
         "allow-list-chain-metadata",
