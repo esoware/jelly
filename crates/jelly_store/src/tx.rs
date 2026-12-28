@@ -1,81 +1,50 @@
 use jelly_core::{
-    Amount, AssetId, ChainId, TxDetection, TxHeight, TxId, TxOutcome, TxRecord, TxRetraction,
-    TxSource,
+    Amount, AssetId, ChainId, TxDetection, TxDirection, TxHeight, TxId, TxOutcome, TxRecord,
+    TxRetraction,
 };
-use rusqlite::params;
+use rusqlite::types::Value;
+use rusqlite::{Row, params, params_from_iter};
 
 use crate::address::AddressOwner;
 use crate::codec::{self, Column};
 use crate::error::{Classify as _, StoreError};
+use crate::merge::Facts;
 use crate::sql::{self, statements};
 use crate::store::{Reader, Writer};
 use crate::wallet::WALLET;
 
 pub(crate) const TX: &str = "transaction";
 
-macro_rules! merged_columns {
+macro_rules! facts {
     () => {
-        "(direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
-          timestamp, has_stand_in_height, replaced_txid, reference)"
-    };
-}
-
-/// In the order of `merged_columns`.
-macro_rules! merged {
-    () => {
-        "(CASE WHEN detection = 'full' AND ?19 THEN direction ELSE excluded.direction END, \
-          CASE excluded.outcome WHEN 'unknown' THEN outcome ELSE excluded.outcome END, \
-          CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
-          CASE WHEN detection = 'full' AND ?19 THEN amount ELSE excluded.amount END, \
-          CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
-          COALESCE(excluded.rent, rent), \
-          CASE WHEN detection = 'full' AND ?19 THEN counterparty \
-            ELSE COALESCE(excluded.counterparty, counterparty) END, \
-          CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
-          CASE WHEN ?18 THEN excluded.height \
-            WHEN ?21 THEN COALESCE(height, excluded.height) \
-            ELSE COALESCE(excluded.height, height) END, \
-          CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
-            ELSE COALESCE(excluded.timestamp, timestamp) END, \
-          CASE WHEN ?18 OR (excluded.height IS NOT NULL AND (height IS NULL OR NOT ?21)) \
-            THEN excluded.has_stand_in_height ELSE has_stand_in_height END, \
-          COALESCE(excluded.replaced_txid, replaced_txid), \
-          COALESCE(excluded.reference, reference))"
+        "direction, outcome, detection, amount, fee, rent, counterparty, pays_for, height, \
+         has_stand_in_height, timestamp, replaced_txid, reference"
     };
 }
 
 statements! {
-    /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
-    /// one away.
-    ///
-    /// `?18` marks a UTXO mempool sighting, which clears a stale mined position and block time but
-    /// keeps an unmined row's first-seen time.
-    ///
-    /// `?19` marks a record that yields to a stored full row, `?20` one that can be a speed-up, and
-    /// `?21` one whose height only stands in for a block the provider didn't name.
-    ///
-    /// `?22` marks a send known only from being broadcast. It names the whole amount and an
-    /// estimated fee under one address, so it changes nothing a pass has already read.
-    ///
-    /// A record that would change nothing writes nothing.
-    UPSERT =
+    FIND =
         concat!(
-            "INSERT INTO txs \
-               (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
-                fee, rent, counterparty, pays_for, height, timestamp, created_at, \
-                has_stand_in_height, replaced_txid, reference) \
+            "SELECT ",
+            facts!(),
+            " FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
+        );
+
+    INSERT =
+        concat!(
+            "INSERT INTO txs (address_id, asset, txid, ",
+            facts!(),
+            ", wallet_id, chain, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-               ?21, ?23, ?24) \
-             ON CONFLICT (address_id, asset, txid) DO UPDATE SET ",
-            merged_columns!(),
-            " = ",
-            merged!(),
-            " WHERE NOT (?22 AND detection = 'full' \
-                 AND (outcome <> 'unknown' OR height IS NOT NULL)) \
-               AND ",
-            merged_columns!(),
-            " IS NOT ",
-            merged!(),
+               ?17, ?18, ?19)",
+        );
+
+    UPDATE =
+        concat!(
+            "UPDATE txs SET (",
+            facts!(),
+            ") = (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+             WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
         );
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
@@ -131,6 +100,12 @@ pub enum TxWrite {
     Unchanged,
 }
 
+pub(crate) const DIRECTION: Column = Column::new(TX, "direction");
+pub(crate) const OUTCOME: Column = Column::new(TX, "outcome");
+pub(crate) const DETECTION: Column = Column::new(TX, "detection");
+pub(crate) const AMOUNT: Column = Column::new(TX, "amount");
+pub(crate) const FEE: Column = Column::new(TX, "fee");
+pub(crate) const RENT: Column = Column::new(TX, "rent");
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
 const NOTE_CHAIN: Column = Column::new("transaction note", "chain");
 
@@ -140,6 +115,29 @@ const NOTE_CHAIN: Column = Column::new("transaction note", "chain");
 pub struct TxNoteRow {
     pub txid: TxId,
     pub note: String,
+}
+
+fn facts(row: &Row<'_>) -> Result<Facts, StoreError> {
+    let height = codec::optional_int(row, HEIGHT)?;
+    let is_stand_in = row.get("has_stand_in_height")?;
+    Ok(Facts {
+        direction: codec::wire(row, DIRECTION, TxDirection::parse)?,
+        outcome: codec::wire(row, OUTCOME, TxOutcome::parse)?,
+        detection: codec::wire(row, DETECTION, TxDetection::parse)?,
+        amount: codec::amount(row, AMOUNT)?,
+        fee: codec::optional_amount(row, FEE)?,
+        rent: codec::optional_amount(row, RENT)?,
+        counterparty: row.get("counterparty")?,
+        pays_for: row.get("pays_for")?,
+        height: match height {
+            None => TxHeight::Unknown,
+            Some(height) if is_stand_in => TxHeight::StandIn(height),
+            Some(height) => TxHeight::Block(height),
+        },
+        timestamp_unix_secs: row.get("timestamp")?,
+        replaced_txid: row.get("replaced_txid")?,
+        reference: row.get("reference")?,
+    })
 }
 
 impl Reader<'_> {
@@ -164,53 +162,32 @@ impl Writer<'_> {
                 constraint: String::from("the asset and the address belong to different chains"),
             });
         }
-        let height = codec::optional_u64_to_db(record.height.value(), HEIGHT)?;
-        // On other chains, a record without a height is one whose block isn't known yet. It can't
-        // undo a mined position.
-        let is_mempool_sighting = record.source == TxSource::Whole
-            && record.height == TxHeight::Unknown
-            && owner.chain.is_utxo();
-        // A reverted call logged no transfer to yield to.
-        let should_yield = record.detection == TxDetection::BalanceDelta
-            || (record.source == TxSource::Call && record.outcome != TxOutcome::Failed);
         let asset = record.asset.key();
-        let is_known: bool = sql::required(
-            self.connection,
-            EXISTS,
-            params![owner.chain.as_str(), record.txid.value(), owner.wallet_id, asset],
-            |row| row.get(0).map_err(StoreError::from),
-            "an existence check returned no row",
-        )?;
-        let written = sql::run(
-            self.connection,
-            UPSERT,
-            params![
-                owner.wallet_id,
-                record.address_id,
-                owner.chain.as_str(),
-                asset,
-                record.txid.value(),
-                record.direction.as_str(),
-                record.outcome.as_str(),
-                record.detection.as_str(),
-                codec::amount_to_blob(record.amount),
-                record.fee.map(codec::amount_to_blob),
-                record.rent.map(codec::amount_to_blob),
-                record.counterparty,
-                record.pays_for.as_ref().map(TxId::value),
-                height,
-                record.timestamp,
-                self.now_unix_secs,
-                record.source == TxSource::Whole,
-                is_mempool_sighting,
-                should_yield,
-                record.can_be_speed_up,
-                matches!(record.height, TxHeight::StandIn(_)),
-                record.source == TxSource::Broadcast,
-                record.replaced.as_ref().map(TxId::value),
-                record.reference,
-            ],
-        )?;
+        let key = params![record.address_id, asset, record.txid.value()];
+        let (is_known, is_written) =
+            if let Some(stored) = sql::optional(self.connection, FIND, key, facts)? {
+                let merged = stored.merged(record);
+                let has_changed = merged != stored;
+                if has_changed {
+                    self.write_facts(UPDATE, record, &merged, [])?;
+                }
+                (true, has_changed)
+            } else {
+                let is_known: bool = sql::required(
+                    self.connection,
+                    EXISTS,
+                    params![owner.chain.as_str(), record.txid.value(), owner.wallet_id, asset],
+                    |row| row.get(0).map_err(StoreError::from),
+                    "an existence check returned no row",
+                )?;
+                let place = [
+                    Value::from(owner.wallet_id),
+                    Value::from(owner.chain.as_str().to_owned()),
+                    Value::from(self.now_unix_secs),
+                ];
+                self.write_facts(INSERT, record, &Facts::of(record), place)?;
+                (is_known, true)
+            };
         let replaced = match &record.replaces {
             Some(placeholder) => sql::run(
                 self.connection,
@@ -246,11 +223,44 @@ impl Writer<'_> {
         let is_redundant = matches!(record.asset, AssetId::Native(_)) && dropped > 0;
         Ok(if !is_known && !is_redundant {
             TxWrite::Inserted
-        } else if written + replaced + dropped > 0 {
+        } else if is_written || replaced + dropped > 0 {
             TxWrite::Updated
         } else {
             TxWrite::Unchanged
         })
+    }
+
+    fn write_facts<const N: usize>(
+        &self,
+        sql: &str,
+        record: &TxRecord,
+        facts: &Facts,
+        rest: [Value; N],
+    ) -> Result<(), StoreError> {
+        let amount = |amount: Amount| Value::from(codec::amount_to_blob(amount).to_vec());
+        let key = [
+            Value::from(record.address_id),
+            Value::from(record.asset.key()),
+            Value::from(record.txid.value().to_owned()),
+        ];
+        let facts = [
+            Value::from(facts.direction.as_str().to_owned()),
+            Value::from(facts.outcome.as_str().to_owned()),
+            Value::from(facts.detection.as_str().to_owned()),
+            amount(facts.amount),
+            Value::from(facts.fee.map(|fee| codec::amount_to_blob(fee).to_vec())),
+            Value::from(facts.rent.map(|rent| codec::amount_to_blob(rent).to_vec())),
+            Value::from(facts.counterparty.clone()),
+            Value::from(facts.pays_for.clone()),
+            Value::from(codec::optional_u64_to_db(facts.height.value(), HEIGHT)?),
+            Value::from(matches!(facts.height, TxHeight::StandIn(_))),
+            Value::from(facts.timestamp_unix_secs),
+            Value::from(facts.replaced_txid.clone()),
+            Value::from(facts.reference.clone()),
+        ];
+        let values = key.into_iter().chain(facts).chain(rest);
+        sql::run(self.connection, sql, params_from_iter(values))?;
+        Ok(())
     }
 
     /// `None` takes the note away.

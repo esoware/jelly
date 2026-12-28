@@ -8,6 +8,7 @@ mod db;
 mod endpoint;
 mod error;
 mod history;
+mod merge;
 mod pin;
 mod salvage;
 mod schema;

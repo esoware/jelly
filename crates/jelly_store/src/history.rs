@@ -6,7 +6,7 @@ use crate::codec::{self, Column};
 use crate::error::StoreError;
 use crate::sql::{self, statements};
 use crate::store::Reader;
-use crate::tx::{HEIGHT, TX};
+use crate::tx::{AMOUNT, DETECTION, DIRECTION, FEE, HEIGHT, OUTCOME, RENT, TX};
 
 /// An unmined row reports `sort_time` as its timestamp, so it shows a first-seen time even
 /// when no sighting had one or a reorg cleared its block time.
@@ -258,12 +258,6 @@ struct Lead {
 
 const CHAIN: Column = Column::new(TX, "chain");
 const ASSET: Column = Column::new(TX, "asset");
-const DIRECTION: Column = Column::new(TX, "direction");
-const OUTCOME: Column = Column::new(TX, "outcome");
-const DETECTION: Column = Column::new(TX, "detection");
-const AMOUNT: Column = Column::new(TX, "amount");
-const FEE: Column = Column::new(TX, "fee");
-const RENT: Column = Column::new(TX, "rent");
 
 fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
     Ok(TxRow {
