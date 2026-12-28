@@ -160,15 +160,9 @@ impl WalletEngine {
         let unresolved = match adapter.broadcast(&signed).await {
             Ok(()) => None,
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
-            Err(error @ ChainError::Unresolved(_))
-                if self.inner.table.spec(spent.chain()).can_track_sends =>
-            {
-                Some(error)
-            }
+            Err(error @ ChainError::Unresolved(_)) => Some(error),
             Err(error) => {
-                if !matches!(error, ChainError::Unresolved(_)) {
-                    self.release(&spent).await;
-                }
+                self.release(&spent).await;
                 return Err(if matches!(error, ChainError::Expired) {
                     CoreError::RebuildRequired
                 } else {

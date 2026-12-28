@@ -53,9 +53,6 @@ pub struct ChainSpec {
     pub transports: &'static [Transport],
     pub can_bump_fee: bool,
     pub can_cancel: bool,
-    /// Sync passes follow each send until they report how it ends, even one no node kept.
-    #[serde(skip)]
-    pub can_track_sends: bool,
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,

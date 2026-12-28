@@ -326,10 +326,8 @@ async fn a_payment_refused_as_stale_ends_as_refused_and_is_not_built_again() {
 }
 
 #[tokio::test]
-async fn an_unresolved_broadcast_is_reported_and_listed_as_pending_if_its_chain_tracks_sends() {
-    for (chain, recipient, is_listed) in
-        [(CHAIN, RECIPIENT, false), (ChainId::Ethereum, EVM_RECIPIENT, true)]
-    {
+async fn an_unresolved_broadcast_is_reported_and_listed_as_pending() {
+    for (chain, recipient) in [(CHAIN, RECIPIENT), (ChainId::Ethereum, EVM_RECIPIENT)] {
         let (harness, from) = ready_on(chain).await;
         let state = harness.builder.state(chain);
         state.leave_unresolved();
@@ -351,9 +349,8 @@ async fn an_unresolved_broadcast_is_reported_and_listed_as_pending_if_its_chain_
         assert_eq!(state.discards(), 0, "{chain}: the transaction may have landed");
 
         let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
-        let expected = usize::from(is_listed);
-        assert_eq!(rows.len(), expected, "{chain}: no pass would ever settle an untracked row");
-        assert_eq!(detected_so_far(&mut events).len(), expected, "{chain}");
+        assert_eq!(rows.len(), 1, "{chain}");
+        assert_eq!(detected_so_far(&mut events).len(), 1, "{chain}");
         for row in rows {
             assert_eq!(row.outcome, TxOutcome::Unknown);
             assert_eq!(row.confirmations, 0);

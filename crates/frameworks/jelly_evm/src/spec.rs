@@ -47,7 +47,6 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],
         can_bump_fee: true,
         can_cancel: true,
-        can_track_sends: true,
         can_delete_account: false,
         has_destination_tags: false,
         has_comments: false,
