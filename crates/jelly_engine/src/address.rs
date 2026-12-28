@@ -428,7 +428,10 @@ impl WalletEngine {
         let Some(account) = account_prefix(&bip32_path) else {
             return Ok(None);
         };
-        Ok(Some(session.derive(move |session| session.seed().xpub_at(&account)).await?))
+        let format = session.entry(row.chain).account_key_format(row.script_kind);
+        let account_key =
+            session.derive(move |session| session.seed().account_key_at(&account, format)).await?;
+        Ok(Some(account_key))
     }
 
     async fn key_holders(

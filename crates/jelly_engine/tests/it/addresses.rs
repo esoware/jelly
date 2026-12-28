@@ -2,12 +2,14 @@ use std::fs;
 
 use jelly_core::{
     Amount, AssetId, ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText,
-    test_util::TxRequestBuilder,
+    WalletColor, test_util::TxRequestBuilder,
 };
 use jelly_engine::{AddressRecord, PassphraseInput, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 
 use crate::common::{
-    OTHER_PASSWORD, PASSWORD, add_synced_address, harness, prompt, run_pass, secret, stored,
+    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, harness, prompt, run_pass, secret,
+    stored,
 };
 
 fn path_of(record: &AddressRecord) -> String {
@@ -15,6 +17,15 @@ fn path_of(record: &AddressRecord) -> String {
         panic!("the address is not a derived one");
     };
     path.as_str().to_owned()
+}
+
+async fn import(harness: &Harness, phrase: &str, passphrase: PassphraseInput) {
+    let (password, phrase) = (secret(PASSWORD), secret(phrase));
+    harness
+        .engine
+        .import_seed_wallet("imported", WalletColor::default(), password, phrase, passphrase)
+        .await
+        .expect("the wallet imports");
 }
 
 #[tokio::test]
@@ -451,16 +462,83 @@ async fn an_address_of_another_wallet_is_not_found() {
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
 }
 
+/// BIP-84's account, wallet-core's `HDWallet.ExtendedKeys` for BIP-44 and BIP-49, and BIP-86's
+/// account in a descriptor, all of the all-abandon phrase.
 #[tokio::test]
-async fn a_derived_address_reports_the_xpub_of_its_account() {
+async fn bug_an_account_key_says_which_addresses_other_wallets_should_watch() {
     let harness = harness().await;
-    harness.seed_wallet("keys").await;
-    let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    import(&harness, TEST_PHRASE, PassphraseInput::None).await;
+    let engine = &harness.engine;
+    for (script, account_key) in [
+        (
+            ScriptKind::P2wpkh,
+            "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs",
+        ),
+        (
+            ScriptKind::P2shP2wpkh,
+            "ypub6Ww3ibxVfGzLrAH1PNcjyAWenMTbbAosGNB6VvmSEgytSER9azLDWCxoJwW7Ke7icmizBMXrzBx9979FfaHxHcrArf3zbeJJJUZPf663zsP",
+        ),
+        (
+            ScriptKind::P2pkh,
+            "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj",
+        ),
+        (
+            ScriptKind::P2tr,
+            "tr([73c5da0a/86'/0'/0']xpub6BgBgsespWvERF3LHQu6CnqdvfEvtMcQjYrcRzx53QJjSxarj2afYWcLteoGVky7D3UKDP9QyrLprQ3VCECoY49yfdDEHGCtMMj92pReUsQ/<0;1>/*)#kjk9q86c",
+        ),
+    ] {
+        let added = engine.add_address(ChainId::Bitcoin, Some(script), None).await.unwrap();
+        let shown = engine.get_xpub_for_address(added.id).await.unwrap();
+        assert_eq!(shown.as_deref(), Some(account_key), "{script:?}");
+    }
 
-    let xpub = harness.engine.get_xpub(&DerivationPath::new("m/84'/0'/0'")).await.unwrap();
-    assert!(xpub.starts_with("xpub"), "{xpub}");
-    let for_address = harness.engine.get_xpub_for_address(added.id).await.unwrap();
-    assert_eq!(for_address.as_deref(), Some(xpub.as_str()));
+    let at_path = engine.get_xpub(&DerivationPath::new("m/84'/0'/0'")).await.unwrap();
+    assert!(at_path.starts_with("xpub"), "a path names no address type: {at_path}");
+}
+
+/// wallet-core's Litecoin, Bitcoin Cash, Zcash, and Bitcoin `DeriveAddress` tests.
+#[tokio::test]
+async fn a_fifteen_word_phrase_gives_the_published_addresses_of_four_chains() {
+    const PHRASE: &str = "ripple scissors kick mammal hire column oak again sun offer wealth \
+                          tomorrow wagon turn fatal";
+    for (passphrase, published) in [
+        (
+            PassphraseInput::Stored { value: SecretText::new("TREZOR".to_owned()) },
+            &[
+                (
+                    ChainId::Litecoin,
+                    "m/84'/2'/0'/0/4",
+                    "ltc1qcgnevr9rp7aazy62m4gen0tfzlssa52axwytt6",
+                ),
+                (
+                    ChainId::Litecoin,
+                    "m/84'/2'/0'/0/11",
+                    "ltc1qy072y8968nzp6mz3j292h8lp72d678fcmms6vl",
+                ),
+                (
+                    ChainId::BitcoinCash,
+                    "m/44'/145'/0'/0/2",
+                    "bitcoincash:qq4cm0hcc4trsj98v425f4ackdq7h92rsy6zzstrgy",
+                ),
+                (ChainId::Zcash, "m/44'/133'/0'/0/5", "t1TWk2mmvESDnE4dmCfT7MQ97ij6ZqLpNVU"),
+            ][..],
+        ),
+        (
+            PassphraseInput::None,
+            &[
+                (ChainId::Bitcoin, "m/84'/0'/0'/0/0", "bc1qpsp72plnsqe6e2dvtsetxtww2cz36ztmfxghpd"),
+                (ChainId::Bitcoin, "m/44'/0'/0'/0/0", "1GVb4mfQrvymPLz7zeZ3LnQ8sFv3NedZXe"),
+            ],
+        ),
+    ] {
+        let harness = harness().await;
+        import(&harness, PHRASE, passphrase).await;
+        for &(chain, path, address) in published {
+            let path = DerivationPath::new(path);
+            let added = harness.engine.add_address_at(chain, &path, None, None).await.unwrap();
+            assert_eq!(added.address, address, "{chain:?} at {path:?}");
+        }
+    }
 }
 
 #[tokio::test]
