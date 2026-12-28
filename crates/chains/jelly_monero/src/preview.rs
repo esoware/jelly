@@ -90,12 +90,6 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
             ),
         ));
     }
-    if plan.recipient.payment_id().is_some() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            "This integrated address includes a payment ID. Integrated addresses are deprecated. Use a subaddress when possible.",
-        ));
-    }
     if built.change_piconero == 0 && plan.target_piconero.is_some() {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,

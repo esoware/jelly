@@ -55,6 +55,10 @@ async fn the_preview_tells_a_primary_address_a_subaddress_and_an_integrated_addr
         .to_string();
     let paid = harness.adapter.build_tx(&payment(&integrated, 1_000)).await.unwrap();
     assert_eq!(row(&paid.preview.details, "Address type"), Some("Integrated address"));
+    let warned = |preview: &TxPreview| {
+        preview.warnings.iter().map(|warning| warning.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(warned(&paid.preview), warned(&primary.preview), "it is as good as any other");
 }
 
 #[tokio::test]
