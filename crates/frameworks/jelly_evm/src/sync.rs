@@ -85,6 +85,7 @@ pub(crate) struct Carried {
     deltas: HashMap<i64, u64>,
     expected: HashMap<B256, Expected>,
     outdated_until: HashMap<i64, Deadline>,
+    missing_balances_until: Option<Deadline>,
     /// The height no reported sheet of each address is older than.
     reported_since: HashMap<i64, u64>,
     taken_nonces: HashMap<B256, TakenNonce>,
@@ -103,6 +104,7 @@ impl Carried {
             deltas: HashMap::new(),
             expected: HashMap::new(),
             outdated_until: HashMap::new(),
+            missing_balances_until: None,
             reported_since: HashMap::new(),
             taken_nonces: HashMap::new(),
             has_old_tip: false,
@@ -150,7 +152,7 @@ pub(crate) async fn run(
     let Polled { spends, credits } =
         poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
-    let sheets = read_sheets(inputs, watched, tip).await?;
+    let sheets = read_sheets(inputs, watched, tip, &mut carried.missing_balances_until).await?;
     // Wide, because a node can trail the one an earlier pass asked.
     let highest = tip.max(sheets.height).saturating_add(inputs.params.indexer_lag_blocks());
     for cursor in cursors.values_mut() {

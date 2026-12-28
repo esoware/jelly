@@ -27,6 +27,9 @@ pub struct EvmParams {
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,
+    /// Balances are read at the tip a pass starts from, not at whatever block the node that answers
+    /// is at. Only where the shipped endpoints serve the state of a tip another one just reported.
+    pub reads_balances_at_tip: bool,
     /// The most blocks a new read of the logs goes back over, where a shipped endpoint serves only
     /// the newest ones.
     pub max_rescan_blocks: Option<u64>,

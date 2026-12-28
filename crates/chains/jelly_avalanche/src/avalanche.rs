@@ -50,6 +50,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // Execution settles at least five seconds after a block runs. The rest covers a
     // public node lagging the one that reported the tip.
     confirmations_target: 10,
+    reads_balances_at_tip: false,
     max_rescan_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,

@@ -49,6 +49,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,
+    reads_balances_at_tip: false,
     max_rescan_blocks: None,
     // Every shipped endpoint that serves logs accepts this width.
     log_window_blocks: 10_000,

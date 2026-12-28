@@ -1,11 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SignedTx, SystemClock,
-    TokenId, Transport, TxDirection, TxOutcome, TxRequest,
-    test_util::{FakeEventSink, MemoryCursorStore, balances},
+    TokenId, Transport, TxDirection, TxOutcome, TxRequest, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_evm::{EvmAdapter, EvmError, EvmParams, PooledNode};
 use jelly_net::{
@@ -166,6 +166,141 @@ async fn a_token_that_answers_two_words_is_read_from_the_first() {
     let read = balances_read(&[&service], vec![added]).await.expect("the pass completes");
     let held = read.into_iter().find(|(asset, _)| *asset == AssetId::Token(added.into()));
     assert_eq!(held.map(|(_, balance)| balance), Some(100));
+}
+
+/// A contract that burns the gas of the aggregate leaves none for the rows after it.
+#[tokio::test]
+async fn bug_a_coin_balance_the_aggregate_could_not_read_is_asked_for_on_its_own() {
+    let service = rpc_service(|method, params| match method {
+        "eth_call" if params.contains("0x82ad56cb") => {
+            let mut rows = vec![Some(5 * ETH); params.matches("70a08231").count() + 1];
+            rows[0] = None;
+            Ok(aggregate(&rows))
+        }
+        _ => healthy(method, params),
+    })
+    .await;
+    let native = native_balance(&[&service], Vec::new()).await;
+    assert!(matches!(native, Ok(Some(balance)) if balance == 5 * ETH), "{native:?}");
+}
+
+#[tokio::test]
+async fn a_pass_asks_endpoints_that_are_down_for_the_balances_once() {
+    let down = LoopbackHttp::start(|request| {
+        if request.body.contains("0x82ad56cb") || request.body.contains("eth_getBalance") {
+            return ("502 Bad Gateway", String::new());
+        }
+        let calls: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
+        let answer = |call: &Value| {
+            let method = call["method"].as_str().expect("a method");
+            let result = healthy(method, &call["params"].to_string()).expect("it is served");
+            let result: Value = serde_json::from_str(&result).expect("a result is json");
+            serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+        };
+        let answers = calls.as_array().map_or_else(
+            || answer(&calls),
+            |calls| calls.iter().map(answer).collect::<Vec<_>>().into(),
+        );
+        ("200 OK", answers.to_string())
+    })
+    .await
+    .expect("the loopback service starts");
+    native_balance(&[&down], Vec::new()).await.expect_err("nobody has the balances");
+    let asked = down
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.body.contains("0x82ad56cb") || request.body.contains("eth_getBalance")
+        })
+        .count();
+    assert_eq!(asked, 1, "a plain read of each balance would fail the same way");
+}
+
+/// Pocket Network's gateway, which ships for Base, gives each call of a batch to a node of its own.
+/// Asked at a block number, a node behind it refuses instead of answering with an older balance.
+#[tokio::test]
+async fn bug_a_balance_from_a_node_behind_the_one_that_gave_the_height_is_no_payment() {
+    let tip = Arc::new(AtomicU64::new(TIP));
+    let is_behind = Arc::new(AtomicBool::new(false));
+    let (reached, lags) = (Arc::clone(&tip), Arc::clone(&is_behind));
+    let split = rpc_service(move |method, params| {
+        let head = reached.load(Ordering::SeqCst);
+        let lags = lags.load(Ordering::SeqCst);
+        match method {
+            "eth_call" if params.contains("0x82ad56cb") => {
+                if lags && params.contains(&format!("{head:#x}")) {
+                    return Err("header not found");
+                }
+                let mut rows = vec![Some(0); params.matches("70a08231").count() + 1];
+                rows[0] = Some(if lags { 5 * ETH } else { 7 * ETH });
+                Ok(aggregate(&rows))
+            }
+            "eth_getBalance" if lags => {
+                if params.contains("latest") {
+                    Ok(quantity(5 * ETH))
+                } else {
+                    Err("header not found")
+                }
+            }
+            _ => synced(BASE, head, method, params),
+        }
+    })
+    .await;
+    let adapter = following(BASE, &[&split]).await;
+    let coin_of = |events: &[WalletEvent]| -> Vec<u128> {
+        balances(events)
+            .into_iter()
+            .filter(|(_, asset, _)| *asset == BASE.native())
+            .map(|(_, _, balance)| balance.base_units())
+            .collect()
+    };
+    assert_eq!(coin_of(&pass(&adapter).await.drain()), [7 * ETH]);
+
+    is_behind.store(true, Ordering::SeqCst);
+    for ahead in 1..=3 {
+        tip.store(TIP + ahead, Ordering::SeqCst);
+        let events = FakeEventSink::new();
+        let deadline = SystemClock.deadline_in(Duration::from_secs(20));
+        let read = adapter.sync(deadline, &events).await;
+        let events = events.drain();
+        assert!(records(&events).is_empty(), "nothing was ever paid: {events:?}");
+        assert_eq!(coin_of(&events), [], "the balance is from before the last payment");
+        read.expect_err("no node has the balances of the tip");
+    }
+    is_behind.store(false, Ordering::SeqCst);
+    let events = pass(&adapter).await.drain();
+    assert_eq!(coin_of(&events), [7 * ETH]);
+    assert!(records(&events).is_empty(), "nothing was ever paid: {events:?}");
+}
+
+/// One endpoint can report a height that no chain has.
+#[tokio::test]
+async fn balances_no_endpoint_has_at_the_tip_are_read_at_the_newest_block_after_ten_minutes() {
+    let service = rpc_service(|method, params| {
+        let is_balance =
+            method == "eth_getBalance" || (method == "eth_call" && params.contains("0x82ad56cb"));
+        if is_balance && !params.contains("latest") {
+            return Err("block not found: 0x1ff2f000");
+        }
+        synced(BASE, 536_000_000, method, params)
+    })
+    .await;
+    let clock = Arc::new(FakeClock::default());
+    let pool = http_pool(ChainId::Base, &[service.url()]);
+    let node = PooledNode::new(BASE, pool, Arc::<FakeClock>::clone(&clock)).expect("a node");
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter =
+        EvmAdapter::builder(BASE, Arc::new(node), cursors, Arc::<FakeClock>::clone(&clock))
+            .config(Setup::default().one_window().config)
+            .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
+    for (waited_secs, is_reported) in [(0, false), (599, false), (1, true), (6, true)] {
+        clock.advance(Duration::from_secs(waited_secs));
+        let events = FakeEventSink::new();
+        let read = adapter.sync(clock.deadline_in(Duration::from_secs(20)), &events).await;
+        assert_eq!(read.is_ok(), is_reported, "{read:?}");
+        assert_eq!(!balances(&events.drain()).is_empty(), is_reported);
+    }
 }
 
 #[tokio::test]

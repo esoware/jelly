@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, Bytes, U256};
-use jelly_core::TokenFacts;
+use jelly_core::{FailureKind, TokenFacts};
+use jelly_net::NetError;
 
 use crate::abi::{self, MULTICALL3};
 use crate::error::EvmError;
@@ -30,21 +31,14 @@ pub(crate) enum BalanceRead {
 }
 
 impl BalanceRead {
-    fn call(self) -> RpcCall {
+    fn call(self, block: BlockNumberOrTag) -> RpcCall {
         match self {
-            Self::Native { owner } => {
-                RpcCall::new(Method::GetBalance, &(owner, BlockNumberOrTag::Latest))
-            }
+            Self::Native { owner } => RpcCall::new(Method::GetBalance, &(owner, block)),
             Self::Token { owner, token } => RpcCall::new(
                 Method::Call,
-                &(
-                    CallObject::read(token.address(), abi::balance_of_calldata(owner)),
-                    BlockNumberOrTag::Latest,
-                ),
+                &(CallObject::read(token.address(), abi::balance_of_calldata(owner)), block),
             ),
-            Self::Nonce { owner } => {
-                RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Latest))
-            }
+            Self::Nonce { owner } => RpcCall::new(Method::GetTransactionCount, &(owner, block)),
         }
     }
 
@@ -293,22 +287,25 @@ impl EvmClient {
         Ok(matches!(found.place_of(txid), None | Some(Place::Block(_))))
     }
 
-    /// Also the height the answering node reports after the reads, which no balance is newer
-    /// than. Multicall3's `getBlockNumber` would be exact, but Arbitrum answers it with an L1
+    /// At the block `at`, or at the newest one of the node that answers.
+    ///
+    /// Also the height no balance is newer than. For the newest block, the node reports it after
+    /// the reads. Multicall3's `getBlockNumber` would be exact, but Arbitrum answers it with an L1
     /// height.
     pub(crate) async fn balances(
         &self,
         reads: &[BalanceRead],
+        at: Option<u64>,
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
-        match self.balances_by_multicall(reads).await {
-            Ok(read) => return Ok(read),
-            Err(error) => tracing::debug!(
+        match self.balances_by_multicall(reads, at).await {
+            Err(error) if has_refused_the_aggregate(&error) => tracing::debug!(
                 target: TARGET,
                 %error,
                 "the aggregate balance read failed, falling back to a json-rpc batch"
             ),
+            read => return read,
         }
-        self.balances_by_batch(reads).await
+        self.balances_by_batch(reads, at).await
     }
 
     /// One call for every question, so a contract that answers some of them is still one answer.
@@ -324,7 +321,8 @@ impl EvmClient {
         ]
         .map(|calldata| abi::call3(contract, calldata));
         let asked = calls.len();
-        let answered = self.node.call(&aggregate_call(calls.to_vec())).await?;
+        let answered =
+            self.node.call(&aggregate_call(calls.to_vec(), BlockNumberOrTag::Latest)).await?;
         let rows = self.aggregated(&answered, 0, asked)?;
         let [decimals, balance, name, symbol] = rows.as_slice() else {
             unreachable!("one row comes back for each call")
@@ -376,6 +374,7 @@ impl EvmClient {
     async fn balances_by_multicall(
         &self,
         reads: &[BalanceRead],
+        at: Option<u64>,
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
         let mut calls = Vec::with_capacity(reads.len());
         let mut nonces = Vec::new();
@@ -387,16 +386,13 @@ impl EvmClient {
                 BalanceRead::Token { owner, token } => {
                     calls.push(abi::call3(token.address(), abi::balance_of_calldata(owner)));
                 }
-                BalanceRead::Nonce { .. } => nonces.push(read.call()),
+                BalanceRead::Nonce { .. } => nonces.push(read.call(block_of(at))),
             }
         }
         let aggregated = calls.len();
-        let mut batch = Vec::with_capacity(nonces.len() + 2);
-        batch.push(aggregate_call(calls));
+        let mut batch = vec![aggregate_call(calls, block_of(at))];
         batch.extend(nonces);
-        batch.push(RpcCall::height(FIRST_SYNCED_BLOCK));
-        let answered = self.node.batch(&batch).await?;
-        let height = height_at(&answered, batch.len() - 1)?;
+        let (answered, height) = self.read_at(batch, at).await?;
         let mut balances = self.aggregated(&answered, 0, aggregated)?.into_iter();
         let mut position = 0;
         let mut rows = Vec::with_capacity(reads.len());
@@ -411,6 +407,10 @@ impl EvmClient {
                     read.decode(&answered, position).ok()
                 }
             };
+            if row.is_none() && matches!(read, BalanceRead::Native { .. }) {
+                let detail = "the aggregate ran out before a coin balance";
+                return Err(EvmError::answer(answered.endpoint(), Method::Call, detail));
+            }
             rows.push(row);
         }
         Ok((rows, height))
@@ -419,22 +419,36 @@ impl EvmClient {
     async fn balances_by_batch(
         &self,
         reads: &[BalanceRead],
+        at: Option<u64>,
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
-        let mut calls: Vec<RpcCall> = reads
+        let calls = reads
             .iter()
             .map(|read| match *read {
-                BalanceRead::Token { .. } => read.call().or_unknown(),
-                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(),
+                BalanceRead::Token { .. } => read.call(block_of(at)).or_unknown(),
+                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(block_of(at)),
             })
             .collect();
-        calls.push(RpcCall::height(FIRST_SYNCED_BLOCK));
-        let answered = self.node.batch(&calls).await?;
+        let (answered, height) = self.read_at(calls, at).await?;
         let rows = reads
             .iter()
             .enumerate()
             .map(|(index, read)| read.decode(&answered, index).ok())
             .collect();
-        Ok((rows, height_at(&answered, reads.len())?))
+        Ok((rows, height))
+    }
+
+    /// The height goes last. After reads of the newest block it bounds them, and beside reads of a
+    /// block by number it is only there to pass over a node that is behind.
+    async fn read_at(
+        &self,
+        mut calls: Vec<RpcCall>,
+        at: Option<u64>,
+    ) -> Result<(Answered, u64), EvmError> {
+        let last = calls.len();
+        calls.push(RpcCall::height(at.unwrap_or(FIRST_SYNCED_BLOCK)));
+        let answered = self.node.batch(&calls).await?;
+        let height = height_at(&answered, last)?;
+        Ok((answered, at.unwrap_or(height)))
     }
 
     pub(crate) async fn fee_history(&self, blocks: u64) -> Result<FeeHistory, EvmError> {
@@ -453,7 +467,10 @@ impl EvmClient {
         fee_history_blocks: Option<u64>,
     ) -> Result<Preflight, EvmError> {
         let native_read = BalanceRead::Native { owner };
-        let mut calls = vec![RpcCall::next_nonce(owner, least_nonce), native_read.call()];
+        let mut calls = vec![
+            RpcCall::next_nonce(owner, least_nonce),
+            native_read.call(BlockNumberOrTag::Latest),
+        ];
         let contract_read = self.contract_read(owner, token);
         let has_contract_read = contract_read.is_some();
         calls.extend(contract_read);
@@ -461,7 +478,7 @@ impl EvmClient {
             calls.push(fee_history_call(blocks));
         }
         let mined_read = BalanceRead::Nonce { owner };
-        calls.push(mined_read.call());
+        calls.push(mined_read.call(BlockNumberOrTag::Latest));
 
         let answered = self.node.batch(&calls).await?;
         let pending: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
@@ -488,11 +505,13 @@ impl EvmClient {
     /// refuses a batch of more than five.
     fn contract_read(&self, owner: Address, token: Option<TokenMeta>) -> Option<RpcCall> {
         if !self.params.has_l1_data_fee {
-            return token.map(|token| BalanceRead::Token { owner, token }.call());
+            return token
+                .map(|token| BalanceRead::Token { owner, token }.call(BlockNumberOrTag::Latest));
         }
         let balance =
             token.map(|token| abi::call3(token.address(), abi::balance_of_calldata(owner)));
-        Some(aggregate_call(balance.into_iter().chain(abi::operator_fee_calls()).collect()))
+        let calls = balance.into_iter().chain(abi::operator_fee_calls()).collect();
+        Some(aggregate_call(calls, BlockNumberOrTag::Latest))
     }
 
     fn contract_answer(
@@ -561,9 +580,21 @@ impl EvmClient {
     }
 }
 
-fn aggregate_call(calls: Vec<abi::Call3>) -> RpcCall {
+fn block_of(at: Option<u64>) -> BlockNumberOrTag {
+    at.map_or(BlockNumberOrTag::Latest, BlockNumberOrTag::Number)
+}
+
+/// Plain reads may get past what a host refused, but not past hosts that can't be reached.
+fn has_refused_the_aggregate(error: &EvmError) -> bool {
+    if let EvmError::Net(NetError::AllFailed { attempts, .. }) = error {
+        return attempts.iter().any(|attempt| attempt.kind == FailureKind::Protocol);
+    }
+    !matches!(error, EvmError::Net(_))
+}
+
+fn aggregate_call(calls: Vec<abi::Call3>, block: BlockNumberOrTag) -> RpcCall {
     let read = CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls));
-    RpcCall::new(Method::Call, &(read, BlockNumberOrTag::Latest))
+    RpcCall::new(Method::Call, &(read, block))
 }
 
 fn l1_fee_call(unsigned_tx_size: usize) -> RpcCall {

@@ -483,7 +483,14 @@ fn is_range_complaint(message: &str) -> bool {
 /// below the history it keeps.
 fn is_log_refusal(message: &str) -> bool {
     let text = message.trim().to_ascii_lowercase();
-    text == "limit exceeded" || text.contains("header not found") || is_behind_head(&text)
+    text == "limit exceeded" || is_unknown_block(&text) || is_behind_head(&text)
+}
+
+/// In geth's, reth's and Erigon's, and Nitro's words.
+pub(crate) fn is_unknown_block(lowercase: &str) -> bool {
+    ["header not found", "block not found", "unsupported block number"]
+        .iter()
+        .any(|needle| lowercase.contains(needle))
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose

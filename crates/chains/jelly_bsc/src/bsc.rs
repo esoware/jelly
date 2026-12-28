@@ -47,6 +47,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_tx_gas: Some(16_777_216),
     // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
+    reads_balances_at_tip: false,
     max_rescan_blocks: None,
     log_window_blocks: 1_000,
     backfill_floor: 0,

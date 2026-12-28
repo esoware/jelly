@@ -429,13 +429,14 @@ fn results_of(
         .collect()
 }
 
-/// Nodes cap the gas of a call differently, so an aggregate one can't finish another may, and
-/// neither is at fault.
+/// Nodes cap the gas of a call differently, so an aggregate one can't finish another may. Behind a
+/// gateway, a node can lack a block that the one beside it has. None of them is at fault.
 fn classify_batch(error: &NetError) -> Outcome {
-    if let NetError::Rpc { message, .. } = error
-        && message.to_ascii_lowercase().contains("out of gas")
-    {
-        return Outcome::Skip;
+    if let NetError::Rpc { message, .. } = error {
+        let text = message.to_ascii_lowercase();
+        if text.contains("out of gas") || error::is_unknown_block(&text) {
+            return Outcome::Skip;
+        }
     }
     error::classify(error)
 }

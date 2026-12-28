@@ -114,10 +114,13 @@ pub(super) struct Sheets {
     pub(super) since: u64,
 }
 
+/// `missing_until` is when a tip whose balances no endpoint has counts as one no chain has. Until
+/// then, the newest balances a node does have may be older than the ones reported last.
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     tip: u64,
+    missing_until: &mut Option<Deadline>,
 ) -> Result<Sheets, EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
@@ -128,7 +131,17 @@ pub(super) async fn read_sheets(
         }
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
-    let (answers, height) = inputs.client.balances(&reads).await?;
+    let at = inputs.params.reads_balances_at_tip.then_some(tip);
+    let mut read = inputs.client.balances(&reads, at).await;
+    if at.is_some() && read.is_err() {
+        let until = missing_until.get_or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
+        if until.is_expired(inputs.clock) {
+            read = inputs.client.balances(&reads, None).await;
+        }
+    } else {
+        *missing_until = None;
+    }
+    let (answers, height) = read?;
     let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
     let rows = watched
