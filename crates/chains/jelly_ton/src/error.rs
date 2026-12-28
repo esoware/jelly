@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError, SendBookError};
 use jelly_net::NetError;
 use tonlib_core::cell::TonCellError;
 use tonlib_core::message::TonMessageError;
@@ -24,6 +24,8 @@ pub enum TonError {
     Key(#[from] KeyError),
     #[error("TON state storage failed")]
     Storage(#[from] CoreError),
+    #[error(transparent)]
+    Sends(#[from] SendBookError),
     #[error("the system clock is unusable")]
     Clock(#[from] ClockError),
     #[error("invalid TON cell encoding")]
@@ -56,6 +58,7 @@ impl From<TonError> for ChainError {
             }
             TonError::Key(source) => Self::internal("TON key operation failed", source),
             TonError::Storage(source) => source.into(),
+            TonError::Sends(source) => source.into(),
             TonError::Clock(source) => Self::internal("TON clock", source),
             TonError::Internal(context) => Self::internal_without_source(context),
         }

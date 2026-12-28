@@ -4,14 +4,16 @@ use std::{iter, mem};
 use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TokenFacts,
-    TokenReader, TxPayload, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SendBookError,
+    SignedTx, TokenFacts, TokenReader, TxPayload, TxRequest, Undelivered, UnsignedTx,
+    WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 
 use crate::address::TonDestination;
 use crate::client::TonClient;
+use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::jetton::{LISTED, listed_wallet};
 use crate::node::TonNode;
@@ -64,13 +66,23 @@ impl TonAdapter {
         };
         send::resolve(&inputs, request).await
     }
+
+    fn check(&self, tx: &SignedTx) -> Result<(), TonError> {
+        if tx.chain() != CHAIN {
+            return Err(TonError::Invalid("The signed TON payment is not valid."));
+        }
+        self.states.sends.ensure_readable()?;
+        let held = self.states.sends.find(&tx.txid).ok_or(SendBookError::NotHeld)?;
+        held.payment.ensure_unexpired(self.clock.as_ref())?;
+        sign::verify(&held.payment, tx)
+    }
 }
 
 #[async_trait]
 impl ChainAdapter for TonAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -80,9 +92,9 @@ impl ChainAdapter for TonAdapter {
             .map(|entry| entry.address_id)
             .collect();
         if !admitted.is_empty() {
-            self.states.load(&admitted).await?;
+            self.states.sends.load(&admitted).await?;
         }
-        self.states.retain(&address_ids);
+        self.states.sends.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
@@ -112,36 +124,40 @@ impl ChainAdapter for TonAdapter {
         let (source_id, payment) = self.resolve(request).await?;
         let tx =
             UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
-        self.states.hold(source_id, payment)?;
+        if !self.states.sends.hold_alone(source_id, payment) {
+            return Err(TonError::Busy.into());
+        }
         Ok(tx)
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let payment = Payment::of(tx)?;
         payment
             .ensure_unexpired(self.clock.as_ref())
-            .inspect_err(|_| self.states.release_unsent(payment))?;
+            .inspect_err(|_| self.states.sends.release_unsent(|held| held.payment == *payment))?;
         let signed = sign::sign(payment, &tx.preview, key)?;
-        self.states.attach_signed(payment, &signed)?;
+        if !self.states.sends.attach_signed(payment, &signed)? {
+            return Err(TonError::Busy.into());
+        }
         Ok(signed)
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
-        let first_attempt =
-            (!self.states.has_left(tx)).then(|| self.states.first_attempts.begin(&tx.txid));
-        self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
-            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
-        })?;
-        match self.client.broadcast(&tx.raw).await {
-            Err(error) if first_attempt.is_some() && error.is_unsent() => {
-                self.states.withdraw(tx).await.map_err(ChainError::unresolved)?;
-                Err(error.into())
+        let sends = &self.states.sends;
+        if let Err(error) = self.check(tx) {
+            if sends.has_left(&tx.txid) {
+                return Err(ChainError::unresolved(error));
             }
-            Err(error) => Err(ChainError::unresolved(error)),
-            Ok(()) => Ok(()),
+            sends.release_unsent(|held| held.signed().is_some_and(|held| held.txid == tx.txid));
+            return Err(error.into());
         }
+        let attempt = async |_payment| {
+            let sent = self.client.broadcast(&tx.raw).await;
+            sent.map_err(|error| Undelivered { is_absent: error.is_unsent(), error: error.into() })
+        };
+        sends.submit(tx, attempt).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -168,7 +184,8 @@ impl TokenReader for TonAdapter {
 #[async_trait]
 impl PendingTracker for TonAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
-        self.states.release_unsent(Payment::of(tx)?);
+        let payment = Payment::of(tx)?;
+        self.states.sends.release_unsent(|held| held.payment == *payment);
         Ok(())
     }
 }

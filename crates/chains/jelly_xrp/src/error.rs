@@ -1,4 +1,4 @@
-use jelly_core::{Amount, ChainError, ClockError, CoreError, FailureKind, KeyError};
+use jelly_core::{Amount, ChainError, ClockError, CoreError, FailureKind, KeyError, SendBookError};
 use jelly_net::NetError;
 
 use crate::config::{MAX_FEE_DROPS, XRP};
@@ -36,6 +36,8 @@ pub enum XrpError {
     Key(#[from] KeyError),
     #[error("XRP state storage failed")]
     Storage(#[from] CoreError),
+    #[error(transparent)]
+    Sends(#[from] SendBookError),
     #[error("the system clock is unusable")]
     Clock(#[from] ClockError),
     #[error("internal: {0}")]
@@ -81,6 +83,7 @@ impl From<XrpError> for ChainError {
             },
             XrpError::Key(source) => Self::internal("XRP signing failed", source),
             XrpError::Storage(source) => source.into(),
+            XrpError::Sends(source) => source.into(),
             XrpError::Clock(source) => Self::internal("XRP clock", source),
             XrpError::Internal(context) => Self::internal_without_source(context),
         }

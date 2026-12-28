@@ -95,6 +95,24 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
 }
 
 #[tokio::test]
+async fn bug_a_send_stored_by_a_write_that_reported_a_failure_never_goes_out() {
+    let node = Node::new();
+    let cursors = Arc::new(MemoryCursorStore::default());
+    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    cursors.lost_answer().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+
+    let restarted = node.adapter_over(cursors);
+    restarted.set_watch_set(&[watched()]).await.unwrap();
+    restarted.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert!(node.state.lock().submissions.is_empty(), "the user was told that nothing was sent");
+}
+
+#[tokio::test]
 async fn bug_a_broadcast_stopped_by_a_failed_write_stops_blocking_the_account() {
     let node = Node::new();
     let cursors = Arc::new(MemoryCursorStore::default());

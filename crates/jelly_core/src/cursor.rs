@@ -147,8 +147,8 @@ pub trait CursorStore: Send + Sync + fmt::Debug {
         cursor: CursorBytes,
     ) -> Result<(), CoreError>;
 
-    /// Durable on success, and an error leaves the old payload. Reserve before broadcast, and
-    /// stop the send if this fails.
+    /// Durable on success. A failed write can still land, so write the old payload again. Reserve
+    /// before broadcast, and stop the send if this fails.
     async fn reserve(
         &self,
         scope: CursorScope,

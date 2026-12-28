@@ -75,7 +75,7 @@ pub(crate) async fn resolve(
     request: &TxRequest,
 ) -> Result<(i64, Payment), TonError> {
     let Inputs { client, states, clock, watched } = *inputs;
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
         return Err(TonError::Invalid("TON takes no custom fee."));
     }
@@ -85,7 +85,7 @@ pub(crate) async fn resolve(
         .iter()
         .find(|entry| entry.address_id == source_id)
         .ok_or(TonError::Invalid(CHOOSE_SOURCE))?;
-    if states.is_held(source_id) {
+    if states.sends.is_held(source_id) {
         return Err(TonError::Busy);
     }
     let mut destination = TonDestination::parse(&request.to)

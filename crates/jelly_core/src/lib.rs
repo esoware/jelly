@@ -23,6 +23,7 @@ mod record;
 mod script;
 mod secret;
 mod send;
+mod send_book;
 mod spec;
 mod table;
 mod token;
@@ -75,9 +76,10 @@ pub use crate::record::{
 pub use crate::script::ScriptKind;
 pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
-    FirstAttempt, FirstAttempts, HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail,
-    TxPayload, TxPreview, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
+    HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest,
+    TxWarning, TxWarningKind, UnsignedTx,
 };
+pub use crate::send_book::{BookedPayment, SendBook, SendBookError, Undelivered};
 pub use crate::spec::ChainSpec;
 pub use crate::table::ChainTable;
 pub use crate::token::{

@@ -1,9 +1,7 @@
 use std::any::Any;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::amount::Amount;
@@ -189,14 +187,14 @@ impl SignedTx {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSend<P> {
     pub payment: P,
     pub stage: SendStage,
 }
 
 /// Only `Sent` is stored.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendStage {
     Built,
     Signed(SignedTx),
@@ -213,35 +211,5 @@ impl<P> HeldSend<P> {
 
     pub const fn is_sent(&self) -> bool {
         matches!(self.stage, SendStage::Sent(_))
-    }
-}
-
-/// Sends whose first attempt is still out.
-///
-/// A pass leaves them alone. If it sent one again meanwhile, an endpoint could have the transaction
-/// when the attempt itself reports that none was offered it.
-#[derive(Debug, Default)]
-pub struct FirstAttempts(Mutex<BTreeSet<String>>);
-
-impl FirstAttempts {
-    pub fn begin(&self, txid: &TxId) -> FirstAttempt<'_> {
-        self.0.lock().insert(txid.value().to_owned());
-        FirstAttempt { attempts: self, txid: txid.value().to_owned() }
-    }
-
-    pub fn is_out(&self, txid: &TxId) -> bool {
-        self.0.lock().contains(txid.value())
-    }
-}
-
-#[derive(Debug)]
-pub struct FirstAttempt<'a> {
-    attempts: &'a FirstAttempts,
-    txid: String,
-}
-
-impl Drop for FirstAttempt<'_> {
-    fn drop(&mut self) {
-        self.attempts.0.lock().remove(&self.txid);
     }
 }

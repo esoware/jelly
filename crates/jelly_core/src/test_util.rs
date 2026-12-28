@@ -333,6 +333,7 @@ pub struct MemoryCursorStore {
     reserve_count: AtomicU64,
     is_refusing_scans: AtomicBool,
     is_refusing_reservations: AtomicBool,
+    is_losing_answer: AtomicBool,
     is_pausing_scans: AtomicBool,
     is_pausing_reservations: AtomicBool,
     entered: Notify,
@@ -366,6 +367,12 @@ impl MemoryCursorStore {
 
     pub const fn reservation_refusal(&self) -> &AtomicBool {
         &self.is_refusing_reservations
+    }
+
+    /// The next reservation lands and is still reported as failed, as when the disk refuses the last
+    /// sync.
+    pub const fn lost_answer(&self) -> &AtomicBool {
+        &self.is_losing_answer
     }
 
     pub const fn scan_pause(&self) -> &AtomicBool {
@@ -462,7 +469,8 @@ impl CursorStore for MemoryCursorStore {
         self.pause_if(&self.is_pausing_reservations).await;
         self.reserve_count.fetch_add(1, Ordering::SeqCst);
         self.reservations.lock().insert((scope, slot), payload);
-        Ok(())
+        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
+        Self::refuse_if(&is_lost)
     }
 
     async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {

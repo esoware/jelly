@@ -41,7 +41,7 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TonError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     let budget = deadline.remaining(clock);
     let quarter = clock.deadline_in(budget / 4);
     let half = clock.deadline_in(budget / 2);
@@ -53,8 +53,8 @@ pub(crate) async fn run(
     let is_shared = watched.len() > 1;
     // Payments in flight first, since they hold money. None starts after a quarter of the pass or
     // goes on after three, so a slow address can't use up every pass. A lone address needs no share.
-    for index in
-        (0..watched.len()).filter(|index| is_shared && states.is_held(watched[*index].address_id))
+    for index in (0..watched.len())
+        .filter(|index| is_shared && states.sends.is_held(watched[*index].address_id))
     {
         if quarter.is_expired(clock) {
             break;
@@ -225,6 +225,7 @@ fn is_answer(error: &TonError) -> bool {
         | TonError::Funds { .. }
         | TonError::Key(_)
         | TonError::Storage(_)
+        | TonError::Sends(_)
         | TonError::Clock(_)
         | TonError::Internal(_) => false,
     }
@@ -452,16 +453,17 @@ impl Pass<'_> {
     /// Call once the history has shown that the payment did not land by `account`'s block.
     async fn follow_up(&self, account: &Account) -> Result<(), TonError> {
         let address_id = self.entry.address_id;
-        let Some(HeldSend { payment, stage }) = self.states.held(address_id) else {
+        let Some(HeldSend { payment, stage }) = self.states.sends.at(address_id).pop() else {
             return Ok(());
         };
         let is_expired = account.sync_utime > payment.valid_until;
         match stage {
-            SendStage::Sent(signed) if self.states.first_attempts.is_out(&signed.txid) => {}
+            SendStage::Sent(signed) if self.states.sends.is_in_first_attempt(&signed.txid) => {}
             SendStage::Sent(signed) if is_expired || account.has_used_sequence_of(&payment) => {
                 // The message can never execute, so it charged no fee.
-                self.report_sent(&payment, signed.txid, TxOutcome::Failed, Amount::ZERO).await;
-                self.states.settle(address_id).await?;
+                let txid = signed.txid.clone();
+                self.report_sent(&payment, txid, TxOutcome::Failed, Amount::ZERO).await;
+                self.states.sends.settle(&signed.txid).await?;
             }
             SendStage::Sent(signed) => {
                 // Its submission may never have got to record it.
@@ -470,7 +472,7 @@ impl Pass<'_> {
                 let _ = self.client.broadcast(&signed.raw).await;
             }
             SendStage::Built | SendStage::Signed(_) if is_expired => {
-                self.states.release_unsent(&payment);
+                self.states.sends.release_unsent(|held| held.payment == payment);
             }
             SendStage::Built | SendStage::Signed(_) => {}
         }
@@ -631,7 +633,7 @@ impl Pass<'_> {
             // A jetton payment reads as Gram alone when it failed before the transfer left, or when
             // the user removed the jetton. The Gram record carries the fee.
             let records = &mut reading.records;
-            if let Some(payment) = &landed
+            if let Some((payment, _)) = &landed
                 && records.iter().all(|record| record.asset != payment.asset())
                 && let Some(gram) = records.iter().find(|record| record.txid.value() == tx.txid)
             {
@@ -645,8 +647,8 @@ impl Pass<'_> {
                 records.push(record);
             }
             self.report(reading).await;
-            if landed.is_some() {
-                self.states.settle_landed(address_id, &tx.txid).await?;
+            if let Some((_, txid)) = landed {
+                self.states.sends.settle(&txid).await?;
             }
             expected = tx.previous;
             last_utime = tx.utime;

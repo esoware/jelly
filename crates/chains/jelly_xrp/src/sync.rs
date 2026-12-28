@@ -35,7 +35,7 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, XrpError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     let ledger = client.newest_ledger(clock).await?;
     let tip = u64::from(ledger.seq);
     let budget = deadline.remaining(clock);
@@ -50,8 +50,8 @@ pub(crate) async fn run(
     let is_shared = watched.len() > 1;
     // Payments in flight first, since they hold money. None starts after a quarter of the pass or
     // goes on after three, so a slow address can't use up every pass. A lone address needs no share.
-    for index in
-        (0..watched.len()).filter(|index| is_shared && states.is_held(watched[*index].address_id))
+    for index in (0..watched.len())
+        .filter(|index| is_shared && states.sends.is_held(watched[*index].address_id))
     {
         if quarter.is_expired(clock) {
             break;
@@ -162,6 +162,7 @@ fn is_answer(error: &XrpError) -> bool {
         | XrpError::FeeAboveMaximum
         | XrpError::Key(_)
         | XrpError::Storage(_)
+        | XrpError::Sends(_)
         | XrpError::Clock(_)
         | XrpError::Internal(_) => false,
     }
@@ -279,12 +280,15 @@ impl Pass<'_> {
             let Some(record) = record::of_transaction(row, entry, ledger.seq)? else {
                 continue;
             };
-            let hash = record.txid.value().to_owned();
-            let awaited = states.awaited(entry.address_id, &hash);
+            let txid = record.txid.clone();
             events.emit(WalletEvent::TxDetected(record)).await;
-            if let Some(payment) = awaited {
-                client.mark_reached(ledger_index(row)?.min(payment.last_ledger));
-                states.settle_landed(entry.address_id, &hash).await?;
+            // The account a payment goes to lists it too.
+            let held = states.sends.at(entry.address_id).into_iter();
+            for HeldSend { payment, stage } in held {
+                if matches!(stage, SendStage::Sent(signed) if signed.txid == txid) {
+                    client.mark_reached(ledger_index(row)?.min(payment.last_ledger));
+                    states.sends.settle(&txid).await?;
+                }
             }
         }
         Ok(())
@@ -297,17 +301,17 @@ impl Pass<'_> {
     ) -> Result<(), XrpError> {
         let Self { client, states, ref ledger, events, .. } = *self;
         let tip = ledger.seq;
-        let Some(HeldSend { payment, stage }) = states.held(entry.address_id) else {
+        let Some(HeldSend { payment, stage }) = states.sends.at(entry.address_id).pop() else {
             return Ok(());
         };
         let has_expired = tip > payment.last_ledger;
         let SendStage::Sent(signed) = stage else {
             if has_expired {
-                states.release_unsent(&payment);
+                states.sends.release_unsent(|held| held.payment == payment);
             }
             return Ok(());
         };
-        if states.first_attempts.is_out(&signed.txid) {
+        if states.sends.is_in_first_attempt(&signed.txid) {
             return Ok(());
         }
         let record = |outcome: TxOutcome, fee: Amount| {
@@ -349,17 +353,20 @@ impl Pass<'_> {
                     .ok_or(XrpError::Protocol)?;
                 client.mark_reached(height);
                 events.emit(WalletEvent::TxDetected(record)).await;
-                return states.settle_landed(entry.address_id, hash).await;
+                states.sends.settle(&signed.txid).await?;
+                return Ok(());
             }
             // The history says how it ended, once a server that keeps those ledgers is asked.
             Verdict::Unknown => {
                 client.mark_reached(payment.last_ledger);
-                return states.settle(entry.address_id).await;
+                states.sends.settle(&signed.txid).await?;
+                return Ok(());
             }
             Verdict::NeverApplied => {}
         }
         let failed = record(TxOutcome::Failed, Amount::ZERO).build();
         events.emit(WalletEvent::TxDetected(failed)).await;
-        states.settle(entry.address_id).await
+        states.sends.settle(&signed.txid).await?;
+        Ok(())
     }
 }

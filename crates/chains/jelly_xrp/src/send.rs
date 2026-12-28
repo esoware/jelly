@@ -53,7 +53,7 @@ pub(crate) async fn resolve(
     watched: &[Watched],
     request: &TxRequest,
 ) -> Result<Resolved, XrpError> {
-    states.ensure_readable()?;
+    states.sends.ensure_readable()?;
     if request.asset != XRP {
         return Err(XrpError::Invalid("Choose XRP."));
     }
@@ -89,7 +89,7 @@ pub(crate) async fn resolve(
              Check the clock, or try another endpoint.",
         ));
     }
-    if states.is_held(source_id) {
+    if states.sends.is_held(source_id) {
         return Err(XrpError::Busy);
     }
     let kind = send_kind(request)?;
