@@ -9,12 +9,10 @@ use crate::payload::{EvmPayload, Intent};
 use crate::rpc::{Landing, Receipt};
 use crate::sign::Envelope;
 
-const TARGET: &str = "jelly::evm::ledger";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
     /// Never stored, because a held slot means nothing after a restart.
-    Held { since_millis: u64 },
+    Held,
     Signed {
         envelope: Envelope,
         /// Times the bytes went out, or may have.
@@ -35,12 +33,12 @@ pub(crate) struct Tracked {
 }
 
 impl Tracked {
-    pub(crate) const fn held(payload: EvmPayload, now_millis: u64) -> Self {
+    pub(crate) const fn held(payload: EvmPayload) -> Self {
         Self {
             payload,
             signed_unix_secs: None,
             unmined_height: None,
-            state: State::Held { since_millis: now_millis },
+            state: State::Held,
             landing: None,
         }
     }
@@ -51,7 +49,7 @@ impl Tracked {
         envelope: Envelope,
     ) -> Self {
         let state = State::Signed { envelope, attempts: 0 };
-        Self { signed_unix_secs, state, ..Self::held(payload, 0) }
+        Self { signed_unix_secs, state, ..Self::held(payload) }
     }
 
     pub(crate) const fn intent(&self) -> Intent {
@@ -64,14 +62,14 @@ impl Tracked {
 
     pub(crate) const fn txid(&self) -> Option<B256> {
         match self.state {
-            State::Held { .. } => None,
+            State::Held => None,
             State::Signed { ref envelope, .. } => Some(envelope.txid),
         }
     }
 
     pub(crate) const fn sent(&self) -> Option<&Envelope> {
         match self.state {
-            State::Held { .. } | State::Signed { attempts: 0, .. } => None,
+            State::Held | State::Signed { attempts: 0, .. } => None,
             State::Signed { ref envelope, .. } => Some(envelope),
         }
     }
@@ -366,18 +364,6 @@ impl Ledger {
         self.settled.len() < before
     }
 
-    pub(crate) fn expire_held(&mut self, now_millis: u64, ttl_millis: u64) {
-        let before = self.entries.len();
-        self.entries.retain(|entry| match entry.state {
-            State::Held { since_millis } => now_millis.saturating_sub(since_millis) < ttl_millis,
-            State::Signed { .. } => true,
-        });
-        let dropped = before - self.entries.len();
-        if dropped > 0 {
-            tracing::debug!(target: TARGET, dropped, "released nonce slots no send claimed");
-        }
-    }
-
     pub(crate) fn retain_senders(&mut self, senders: &[Address]) {
         self.entries.retain(|entry| senders.contains(&entry.intent().from));
         self.settled.retain(|entry| senders.contains(&entry.tracked.intent().from));
@@ -442,7 +428,7 @@ impl Ledger {
                 {
                     Some((entry, envelope))
                 }
-                State::Held { .. } | State::Signed { .. } => None,
+                State::Held | State::Signed { .. } => None,
             },
         )
     }
@@ -620,7 +606,7 @@ mod tests {
         let owner = address(1);
         for (cap, tip) in [(2_000, 10), (1_000, 500)] {
             let fee = FeePair::new(cap, tip).expect("a pair");
-            ledger.hold(Tracked::held(payload(payment(owner, owner), 5, fee), 0));
+            ledger.hold(Tracked::held(payload(payment(owner, owner), 5, fee)));
         }
 
         let floor = ledger.replacement_floor(owner, 5).expect("a floor").expect("occupied");
@@ -675,35 +661,15 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_unsent_slot_does_not_expire_or_become_available_to_another_build() {
+    fn a_signed_unsent_slot_does_not_become_available_to_another_build() {
         let mut ledger = Ledger::new();
         let owner = address(1);
         let txid = txid_of(3);
         ledger.record_signed(signed(owner, 5, 1_000, 3));
 
-        ledger.expire_held(2_000, 1_000);
-        assert_eq!(ledger.len(), 1, "a signed slot outlives the timeout");
         assert_eq!(ledger.next_nonce(owner, at(5)), 6);
         ledger.mark_sent(txid);
         assert_eq!(ledger.watching(), vec![InFlight { txid, from: owner }]);
-    }
-
-    #[test]
-    fn a_held_slot_expires_and_a_sent_one_does_not() {
-        let mut ledger = Ledger::new();
-        let owner = address(1);
-        ledger.hold(held(owner, 5, 1_000));
-        let txid = txid_of(1);
-        ledger.record_signed(signed(owner, 6, 1_000, 1));
-        ledger.mark_sent(txid);
-
-        ledger.expire_held(500, 1_000);
-        assert_eq!(ledger.len(), 2, "inside the window nothing goes");
-        ledger.expire_held(2_000, 1_000);
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(ledger.next_nonce(owner, at(5)), 5, "the expired slot is free again");
-        ledger.hold(held(owner, 5, 1_000));
-        assert_eq!(ledger.next_nonce(owner, at(5)), 7, "the sent slot still holds its nonce");
     }
 
     #[test]

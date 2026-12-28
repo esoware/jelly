@@ -4,7 +4,6 @@ use alloy::consensus::SignableTransaction as _;
 use alloy::primitives::{Address, U256};
 use jelly_core::{
     AddressError, Amount, AssetId, ChainId, CustomFee, SendAmount, TxRequest, UnsignedTx,
-    duration_millis,
 };
 use tokio::join;
 
@@ -93,10 +92,8 @@ impl EvmAdapter {
 
         let (read, market) = self.preflight(from, draft).await?;
 
-        let ttl_millis = duration_millis(self.config.reservation_ttl);
         let (nonce, next_nonce, position, replaces, outgoing) = {
-            let mut ledger = self.ledger.lock();
-            ledger.expire_held(self.clock.elapsed_millis(), ttl_millis);
+            let ledger = self.ledger.lock();
             let next_nonce = ledger.next_nonce(from, read.counts);
             let nonce = overrides.nonce.unwrap_or(next_nonce);
             // Nothing may stand in the way of a cancel, which only lowers what the sends take.
@@ -300,7 +297,7 @@ impl EvmAdapter {
         let _building = self.building.lock().await;
         let plan = self.resolve(draft).await?;
         let (unsigned, payload) = send::build(&plan, &self.tokens)?;
-        self.ledger.lock().hold(Tracked::held(payload, self.clock.elapsed_millis()));
+        self.ledger.lock().hold(Tracked::held(payload));
         Ok(unsigned)
     }
 }

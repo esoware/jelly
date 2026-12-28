@@ -536,7 +536,7 @@ mod tests {
         let send = |asset: AssetId, to: Address| {
             let amount = Amount::from_base_units(1_000);
             let intent = Intent { from: address(1), asset, to, amount, is_send_max: false };
-            Tracked::held(EvmPayload::new(TxEip1559::default(), intent), 0)
+            Tracked::held(EvmPayload::new(TxEip1559::default(), intent))
         };
         let receipt = |status: Option<u8>| Receipt {
             status,

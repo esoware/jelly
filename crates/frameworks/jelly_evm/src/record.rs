@@ -591,7 +591,7 @@ mod tests {
         let native = held(address(1), 0, 1_000);
         let asset = AssetId::Token(TokenId::LinkErc20.into());
         let intent = Intent { asset, ..native.intent() };
-        let token = Tracked::held(payload(intent, 0, pair(1_000)), 0);
+        let token = Tracked::held(payload(intent, 0, pair(1_000)));
         assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
         assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
     }

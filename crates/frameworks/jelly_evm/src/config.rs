@@ -10,8 +10,6 @@ pub struct EvmConfig {
     /// Catches activity that nets out between passes, such as tokens an approved spender takes
     /// straight back.
     pub history_sweep: Duration,
-    /// How long an unsigned build holds its nonce slot without a discard.
-    pub reservation_ttl: Duration,
 }
 
 impl Default for EvmConfig {
@@ -21,7 +19,6 @@ impl Default for EvmConfig {
             max_forward_windows: 8,
             max_backfill_windows: 4,
             history_sweep: Duration::from_secs(600),
-            reservation_ttl: Duration::from_mins(15),
         }
     }
 }

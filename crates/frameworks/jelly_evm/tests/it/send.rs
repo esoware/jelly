@@ -701,29 +701,6 @@ async fn a_wrong_nonce_a_sync_judged_never_becomes_the_nonce_of_a_payment() {
 }
 
 #[tokio::test]
-async fn a_held_slot_the_interface_abandoned_is_released_by_its_own_timeout() {
-    let mut setup = common::Setup::default();
-    setup.config.reservation_ttl = Duration::from_secs(60);
-    let harness = Harness::new(setup);
-    harness.watch_owner().await.unwrap();
-    ready(&harness, 5, 5 * ETH, None);
-
-    build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1);
-
-    harness.clock.advance(Duration::from_secs(120));
-    let after = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
-        .await
-        .unwrap();
-    assert_eq!(
-        detail(&after.preview.details, "Nonce"),
-        "5",
-        "a slot no send ever claimed does not push the next nonce up for ever"
-    );
-    assert_eq!(harness.adapter.in_flight(), 1);
-}
-
-#[tokio::test]
 async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();

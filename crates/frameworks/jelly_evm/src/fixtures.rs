@@ -99,7 +99,7 @@ pub(crate) fn payload(intent: Intent, nonce: u64, fee: FeePair) -> EvmPayload {
 }
 
 pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {
-    Tracked::held(payload(payment(from, address(9)), nonce, pair(cap)), 0)
+    Tracked::held(payload(payment(from, address(9)), nonce, pair(cap)))
 }
 
 pub(crate) fn envelope(seed: u8) -> Envelope {

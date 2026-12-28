@@ -324,7 +324,7 @@ mod tests {
         let shape = Shape::of(None, address(9), 1, Some(&deposit));
         let tx = payload::transaction(&ETHEREUM, 4, 60_000, pair(1_000), &shape);
         let call = EvmPayload::new(tx, payment(owner, address(9)));
-        ledger.hold(Tracked::held(call.clone(), 0));
+        ledger.hold(Tracked::held(call.clone()));
         let txid = sent(&mut ledger, call);
         assert_eq!(ledger.len(), 1, "the build's slot was filled in");
 
@@ -483,7 +483,7 @@ mod tests {
             self.builds += 1;
             let fee = pair(1_000 * self.builds);
             let payload = payload(payment(address(1), address(9)), nonce, fee);
-            ledger.hold(Tracked::held(payload.clone(), 0));
+            ledger.hold(Tracked::held(payload.clone()));
             self.slots.push(Slot { payload, txid: None, attempts: 0 });
         }
     }
