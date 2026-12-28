@@ -304,9 +304,8 @@ async fn walk(
     let listed = list(inputs, &targets, &mut walks, tip, deadline).await;
 
     let found = interleave(&walks);
-    let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
     let Emitted { dealt_with, unserved, moved, failure } =
-        emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await;
+        emit_records(inputs, watched, &walks, &found, tip, deadline, events).await;
     if dealt_with.is_empty()
         && let Some(error) = failure
     {
@@ -369,6 +368,9 @@ async fn walk(
 }
 
 /// Takes at most half of what the pass has left, so the rows it finds still get recorded.
+///
+/// Each batch goes on until its walks are done, since a pass that ran out of time after everyone's
+/// first page would never get to a second one.
 async fn list(
     inputs: &PassInputs<'_>,
     targets: &[Target<'_>],
@@ -379,22 +381,36 @@ async fn list(
     let least_slot = tip.slot.saturating_sub(TIP_LAG_SLOTS);
     let deadline = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
     let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
+    let batch_size = inputs.client.batch_size();
+    let mut asked_pages = 0;
     loop {
-        let (mut asking, requests) = next_pages(targets, walks, Source::Any);
-        let mut has_asked = !requests.is_empty();
-        let batch_size = inputs.client.batch_size();
-        let batches = asking.chunks_mut(batch_size).zip(requests.chunks(batch_size));
-        for (index, (walks, batch)) in batches.enumerate() {
-            if deadline.is_expired(inputs.clock) {
-                inputs.states.set_first_listed(Some(batch[0].0));
-                return Ok(());
-            }
-            // Before it asks, so a batch that fails on every pass can't hold up the ones after it.
-            let (next, _) = requests.get((index + 1) * batch_size).unwrap_or(&requests[0]);
-            inputs.states.set_first_listed(Some(next));
-            let pages = inputs.client.signature_pages(batch, least_slot, Source::Any).await?;
-            for (walk, page) in walks.iter_mut().zip(pages) {
-                walk.accept(page);
+        let mut has_asked = false;
+        for start in (0..targets.len()).step_by(batch_size) {
+            let end = targets.len().min(start + batch_size);
+            let next = targets.get(end).unwrap_or(&targets[0]).account.as_str();
+            let mut asked_here = 0;
+            loop {
+                let (asking, requests) =
+                    next_pages(&targets[start..end], &mut walks[start..end], Source::Any);
+                let Some((first, _)) = requests.first() else { break };
+                if deadline.is_expired(inputs.clock) {
+                    // One page only shows what is new. A batch that got no further than that goes
+                    // first in the next pass, unless this one had no time for another.
+                    let is_cut_short = asked_here == 0 || (asked_here == 1 && asked_pages > 1);
+                    inputs.states.set_first_listed(Some(if is_cut_short { first } else { next }));
+                    return Ok(());
+                }
+                // Before it asks, so a batch that fails on every pass can't hold up the ones after
+                // it.
+                inputs.states.set_first_listed(Some(next));
+                let pages =
+                    inputs.client.signature_pages(&requests, least_slot, Source::Any).await?;
+                for (walk, page) in asking.into_iter().zip(pages) {
+                    walk.accept(page);
+                }
+                asked_here += 1;
+                asked_pages += 1;
+                has_asked = true;
             }
         }
 
@@ -486,27 +502,34 @@ enum Served {
     Unanswered,
 }
 
-/// A missing transaction counts as dealt with only once an archive node lacks it too. A new one
-/// may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
+/// A missing transaction counts as dealt with only once an archive node keeps lacking it too. A new
+/// one may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
 ///
-/// A failed read stops the pass there, so no cursor moves past history this build can't read.
+/// No cursor moves past a row that wasn't dealt with, so the rest of its walk waits. A row that can't
+/// be read is no reason to stop the other walks, unless one of theirs can't be either, which is what
+/// an outage looks like.
 async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
+    walks: &[Walk],
     rows: &'a [SignatureRow],
-    is_archived: impl Fn(&str) -> bool,
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Emitted<'a> {
     let mut emitted = Emitted::default();
+    let mut waiting: HashSet<&str> = HashSet::new();
     let mut archive_reads = 0;
     for row in rows {
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let signature = row.signature.as_str();
-        let is_archive_row = is_archived(signature);
+        if waiting.contains(signature) {
+            continue;
+        }
+        let its_walks = || walks.iter().filter(|walk| walk.has_row(signature)).flat_map(Walk::rows);
+        let is_archive_row = walks.iter().any(|walk| walk.is_archived(signature));
         let read = read_transaction(inputs, row, is_archive_row, tip, &mut archive_reads);
         // One that outlasts the pass's grace would cost the progress of the rows before it.
         let Ok(served) = timeout(deadline.remaining(inputs.clock), read).await else { break };
@@ -529,14 +552,20 @@ async fn emit_records<'a>(
                 continue;
             }
             Ok(Served::Unanswered) => {
-                if !is_archive_row {
+                if is_archive_row {
+                    waiting.extend(its_walks().map(|row| row.signature.as_str()));
+                } else {
                     emitted.unserved.insert(signature);
                 }
                 continue;
             }
             Err(error) => {
+                if emitted.failure.is_some() {
+                    break;
+                }
                 emitted.failure = Some(error);
-                break;
+                waiting.extend(its_walks().map(|row| row.signature.as_str()));
+                continue;
             }
         }
         emitted.dealt_with.insert(signature);
@@ -560,14 +589,19 @@ async fn read_transaction(
             return Ok(Served::NotYet);
         }
     }
-    if *archive_reads >= ARCHIVE_READS_PER_PASS || !inputs.states.can_ask_archive(inputs.clock) {
+    let signature = row.signature.as_str();
+    if *archive_reads >= ARCHIVE_READS_PER_PASS
+        || !inputs.states.can_ask_archive(inputs.clock)
+        || !inputs.states.can_ask_for(signature, inputs.clock)
+    {
         return Ok(Served::Unanswered);
     }
     *archive_reads += 1;
     Ok(match inputs.client.transaction(row, Source::Archive).await {
         Ok(Some(found)) => Served::Transaction(Box::new(found)),
         Ok(None) if is_recent => Served::NotYet,
-        Ok(None) => Served::Nowhere,
+        Ok(None) if inputs.states.is_null_final(signature, inputs.clock) => Served::Nowhere,
+        Ok(None) => Served::Unanswered,
         Err(error) => {
             pause_archive(inputs, &error);
             Served::Unanswered

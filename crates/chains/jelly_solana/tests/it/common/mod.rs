@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -217,6 +217,7 @@ pub(crate) struct FakeNode {
     calls: Mutex<Vec<Call>>,
     documents: Mutex<Vec<usize>>,
     archived: Mutex<Option<Answer>>,
+    archive_lacks: Mutex<HashSet<String>>,
     archive_documents: Mutex<Vec<Vec<Method>>>,
     archive_listed: Mutex<Vec<String>>,
     slot: AtomicU64,
@@ -328,6 +329,18 @@ impl FakeNode {
     /// Makes the ordinary nodes report a pruned ledger too.
     pub(crate) fn archive_answers(&self, transaction: Answer) -> &Self {
         *self.archived.lock() = Some(transaction);
+        self
+    }
+
+    /// Makes the archive answer `null` for one transaction it lists, as Agave does when its long-term
+    /// storage fails to look one up.
+    pub(crate) fn archive_lacks(&self, signature: &str, is_lacking: bool) -> &Self {
+        let mut lacking = self.archive_lacks.lock();
+        if is_lacking {
+            lacking.insert(signature.to_owned());
+        } else {
+            lacking.remove(signature);
+        }
         self
     }
 
@@ -448,7 +461,12 @@ impl FakeNode {
             .archived
             .lock()
             .clone()
-            .filter(|_| is_archive && call.method() == Method::GetTransaction);
+            .filter(|_| is_archive && call.method() == Method::GetTransaction)
+            .map(|answer| {
+                let selector = Self::selector(call).unwrap_or_default();
+                let is_lacking = self.archive_lacks.lock().contains(&selector);
+                if is_lacking { Answer::ok(&Value::Null) } else { answer }
+            });
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => Ok(raw(&json)),

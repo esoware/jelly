@@ -260,10 +260,14 @@ impl Position {
     }
 
     /// Pass only whole pages, since a page the caller cut short still has rows below it.
+    ///
+    /// A short page with rows proves nothing, since a node can list fewer than it was asked for. The
+    /// empty one after it does.
     fn end_phase_if_short(&mut self, end: PageEnd) -> bool {
         if end.row_count >= end.limit as usize {
             return false;
         }
+        let can_have_more = end.row_count > 0 && !end.has_reached_until;
         match self.phase {
             Phase::Forward => {
                 let first_slot = end
@@ -271,12 +275,17 @@ impl Position {
                     .unwrap_or_else(|| self.tip_slot.saturating_sub(UNREPORTED_LEDGER_SLOTS));
                 let is_covered = end.has_reached_until
                     || self.through_slot().is_some_and(|through| first_slot <= through);
+                if is_covered && can_have_more {
+                    return false;
+                }
                 self.end_forward(is_covered);
                 true
             }
             Phase::Backfill => {
                 if !end.has_reached_until && end.first_slot != Some(0) {
                     self.cursor.should_ask_archive = true;
+                } else if can_have_more {
+                    return false;
                 } else if let Some(Interrupted { before, until }) = self.cursor.interrupted.take() {
                     self.before = Some(before);
                     self.cursor.backfill_until = until;
@@ -404,6 +413,10 @@ impl Walk {
 
     pub(crate) fn is_archived(&self, signature: &str) -> bool {
         self.archived.contains(signature)
+    }
+
+    pub(crate) fn has_row(&self, signature: &str) -> bool {
+        self.found.iter().any(|row| row.signature == signature)
     }
 
     /// One signature can appear in two walks, so the caller deduplicates across them.
@@ -727,10 +740,11 @@ mod tests {
 
     #[test]
     fn a_pruned_node_does_not_end_the_history_it_no_longer_keeps() {
+        let config = SolanaConfig { page_budget: 3, ..config() };
         for kept in [0, 2, 4] {
             let mut ledger = Ledger::new(6);
             ledger.pruned = Some((kept, 9_000_000));
-            let (cursor, found, _) = pass(&ledger, SignatureCursor::default(), &config());
+            let (cursor, found, _) = pass(&ledger, SignatureCursor::default(), &config);
             assert!(cursor.is_complete(), "{kept} kept: {cursor:?}");
             assert_eq!(found.len(), 6, "{kept} kept: {found:?}");
         }
@@ -780,7 +794,7 @@ mod tests {
 
     #[test]
     fn new_history_is_read_while_no_archive_answers() {
-        let config = config();
+        let config = SolanaConfig { page_budget: 3, ..config() };
         let mut ledger = Ledger::new(6);
         ledger.pruned = Some((0, 9_000_000));
         let without_archive = |ledger: &Ledger, cursor: SignatureCursor| {
@@ -937,6 +951,29 @@ mod tests {
         assert!(cursor.is_complete(), "{cursor:?}");
         let expected: Vec<String> = (0..6).map(|i| format!("sig{i:05}")).collect();
         assert_eq!(seen, expected, "every row once, in order");
+    }
+
+    /// A provider can cap a page below the limit asked for, and Agave before 4.5 could list too few
+    /// while it uploaded a block.
+    #[test]
+    fn bug_a_short_page_with_rows_ends_nothing() {
+        let config = SolanaConfig { page_budget: 20, ..config() };
+        let capped = |ledger: &Ledger, cursor: SignatureCursor| {
+            let mut walk = Walk::new(cursor, &config, TIP);
+            while let Some(request) = walk.next_page() {
+                let capped = PageRequest { limit: 3, ..request.clone() };
+                let page = ledger.page(&capped);
+                walk.accept(SignaturePage::new(page.rows, &request, Some(0)));
+            }
+            let found: Vec<String> = walk.rows().iter().map(|row| row.signature.clone()).collect();
+            (walk.finish(found.len(), false), found.len())
+        };
+        let mut ledger = Ledger::new(10);
+        let (settled, found) = capped(&ledger, SignatureCursor::default());
+        assert_eq!((found, settled.is_complete()), (10, true));
+        ledger.prepend(7);
+        let (settled, found) = capped(&ledger, settled);
+        assert_eq!((found, settled.is_complete()), (7, true));
     }
 
     #[test]

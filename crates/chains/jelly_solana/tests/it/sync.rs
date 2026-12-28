@@ -671,7 +671,7 @@ mod walking {
         harness.node.seed_signatures(&account, 1);
         harness.node.forget_calls();
         harness.sync().await.unwrap();
-        assert_eq!(walked(), vec![OWNER.to_owned(), account]);
+        assert_eq!(walked(), vec![OWNER.to_owned(), account.clone(), account]);
         assert_eq!(harness.node.count(Method::GetTransaction), 1, "the held account's transfer");
     }
 
@@ -770,9 +770,10 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 3);
         assert_eq!(
             harness.node.documents(),
-            vec![1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
+            vec![1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 2, 1, 1, 1],
             "the tip, the balances, one signature page for the owner and each of its token \
-             accounts with the first block the node keeps, then one request per transaction"
+             accounts with the first block the node keeps, the empty page below the owner's, then \
+             one request per transaction"
         );
     }
 
@@ -833,6 +834,8 @@ mod walking {
 /// older signature as if it never happened, and answers `null` for its transaction.
 mod pruned {
     use std::time::Duration;
+
+    use jelly_core::Clock as _;
 
     use super::*;
 
@@ -960,6 +963,52 @@ mod pruned {
     }
 
     #[tokio::test]
+    async fn bug_a_transaction_the_archive_lacked_once_is_asked_for_again() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        for _ in 0..5 {
+            harness.sync().await.unwrap();
+        }
+        assert!(harness.records().is_empty(), "nothing below it is passed off as read");
+
+        harness.node.archive_lacks("sig00000", false);
+        let mut recorded = Vec::new();
+        for _ in 0..10 {
+            harness.clock.advance(Duration::from_secs(60));
+            let progress = harness.sync().await.unwrap();
+            let records = harness.records();
+            recorded.extend(records.iter().map(|record| record.txid.value().to_owned()));
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        let expected: Vec<String> = (0..6).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(recorded, expected);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_the_archive_keeps_lacking_is_given_up_after_some_minutes() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        let started = harness.clock.elapsed_millis();
+        let mut recorded = 0;
+        for _ in 0..60 {
+            let progress = harness.sync().await.unwrap();
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+            harness.clock.advance(Duration::from_secs(8));
+        }
+        assert_eq!(recorded, 5, "every other transaction");
+        let waited = Duration::from_millis(harness.clock.elapsed_millis() - started);
+        assert!(waited >= Duration::from_secs(120), "{waited:?}");
+        let asked = harness.node.first_params(Method::GetTransaction);
+        let asked = asked.iter().filter(|signature| *signature == "sig00000").count();
+        assert!(asked < 10, "asked {asked} times");
+    }
+
+    #[tokio::test]
     async fn a_listed_transaction_no_node_serves_does_not_hold_back_newer_history() {
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -982,10 +1031,10 @@ mod pruned {
 
         harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
         harness.clock.advance(Duration::from_secs(60));
-        let progress = harness.sync().await.unwrap();
-        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
+        harness.sync().await.unwrap();
         assert_eq!(harness.records().len(), 1, "the archive had it");
-        assert!(progress.is_history_complete);
+        assert!(harness.sync().await.unwrap().is_history_complete, "and nothing below it");
+        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
     }
 }
 
@@ -1115,6 +1164,28 @@ mod budget {
     }
 
     #[tokio::test]
+    async fn bug_a_transaction_that_cannot_be_read_holds_back_no_other_address() {
+        let cases: [(&[&str], &[&str]); 2] = [
+            (&["new00000"], &["new00000", "sig00000", "sig00001", "sig00002"]),
+            (&["new00000", "sig00001"], &["new00000", "sig00000", "sig00001"]),
+        ];
+        for (unreadable, expected) in cases {
+            let harness = Harness::with(paged());
+            harness.node.quiet();
+            harness.node.seed_signatures(OWNER, 3).prepend_signatures(PEER, 3);
+            harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+            for signature in unreadable {
+                let answer = Answer::refused(-32015, "Transaction version (2) is not supported");
+                harness.node.at(Method::GetTransaction, signature, answer);
+            }
+            harness.watch(&[watched(7, OWNER), watched(9, PEER)]).await.unwrap();
+            harness.sync().await.expect_err("a history is not read");
+            let fetched = harness.node.first_params(Method::GetTransaction);
+            assert_eq!(fetched, expected, "a second walk's failure may be an outage");
+        }
+    }
+
+    #[tokio::test]
     async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read() {
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -1196,6 +1267,31 @@ mod budget {
         }
         assert!(!events.records().is_empty(), "no pass asked about the last address");
         assert!(is_complete, "every account was read, though not all by one pass");
+    }
+
+    /// Two pages fit in a pass, and every account has one of its own.
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_long_history_on_a_slow_endpoint_is_read_without_holding_up_the_others() {
+        let node = FakeNode::new();
+        node.quiet();
+        node.seed_signatures(OWNER, 9).prepend_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let config = SolanaConfig { max_batch: 1, signature_page_size: 2, ..paged() };
+        let is_slow = |method| method == Method::GetSignaturesForAddress;
+        let (adapter, clock, _) =
+            adapter_over(Arc::clone(&node), config, Duration::from_secs(20), is_slow);
+        adapter.set_watch_set(&[watched(7, OWNER), watched(9, PEER)]).await.unwrap();
+
+        let events = FakeEventSink::new();
+        let mut is_complete = false;
+        for _ in 0..8 * ACCOUNTS_PER_OWNER {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            is_complete = adapter.sync(deadline, &events).await.unwrap().is_history_complete;
+        }
+        let read = node.first_params(Method::GetTransaction);
+        assert!(read.contains(&String::from("sig00008")), "{read:?}");
+        assert!(read.iter().take(5).any(|signature| signature == "new00000"), "{read:?}");
+        assert!(is_complete);
     }
 
     #[tokio::test]

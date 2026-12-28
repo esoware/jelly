@@ -27,6 +27,11 @@ const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
+/// Agave answers `null` for a transaction one lookup in its long-term storage failed to find, so only
+/// this many, spread over some minutes, say that nobody keeps it.
+const NULLS_TO_GIVE_UP: u8 = 3;
+const NULL_RECHECK: Duration = Duration::from_secs(60);
+
 /// About 300 slots.
 const STALLED_AFTER_MILLIS: u64 = 60_000;
 
@@ -151,6 +156,8 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
+    /// Transactions an archive listed and then answered `null` for, how often, and when to ask again.
+    nulls: Mutex<BTreeMap<String, (u8, Deadline)>>,
     /// Where the next pass starts to list.
     first_listed: Mutex<Option<String>>,
     read_through: Mutex<BTreeSet<String>>,
@@ -171,6 +178,7 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
+            nulls: Mutex::default(),
             first_listed: Mutex::new(None),
             read_through: Mutex::default(),
             handed_out: Mutex::default(),
@@ -256,6 +264,25 @@ impl States {
 
     pub(crate) fn pause_archive(&self, clock: &dyn Clock) {
         *self.archive_paused_until.lock() = Some(clock.deadline_in(ARCHIVE_PAUSE));
+    }
+
+    pub(crate) fn can_ask_for(&self, signature: &str, clock: &dyn Clock) -> bool {
+        self.nulls
+            .lock()
+            .get(signature)
+            .is_none_or(|(_, ask_again_at)| ask_again_at.is_expired(clock))
+    }
+
+    /// Whether the last of these nulls says that nobody keeps the transaction.
+    pub(crate) fn is_null_final(&self, signature: &str, clock: &dyn Clock) -> bool {
+        let mut nulls = self.nulls.lock();
+        let count = nulls.get(signature).map_or(1, |(count, _)| count + 1);
+        if count >= NULLS_TO_GIVE_UP {
+            nulls.remove(signature);
+            return true;
+        }
+        nulls.insert(signature.to_owned(), (count, clock.deadline_in(NULL_RECHECK)));
+        false
     }
 
     pub(crate) fn first_listed(&self) -> Option<String> {

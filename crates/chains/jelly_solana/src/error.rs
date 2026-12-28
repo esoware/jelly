@@ -271,10 +271,11 @@ const fn code_outcome(code: i64) -> Outcome {
     match code {
         PARSE_ERROR
         | INVALID_REQUEST
-        | INVALID_PARAMS
         | SIGNATURE_VERIFY_FAILED
         | SIGNATURE_LENGTH_MISMATCH
         | UNSUPPORTED_TRANSACTION_VERSION => Outcome::Fail,
+        // Agave answers its own storage errors with it.
+        INVALID_PARAMS => Outcome::Skip,
         _ => Outcome::Rotate,
     }
 }
@@ -384,9 +385,10 @@ mod tests {
 
     #[test]
     fn an_availability_code_rotates_and_a_malformed_request_stops_the_walk() {
-        for code in [-32700, -32600, -32602, -32003, -32013, -32015] {
+        for code in [-32700, -32600, -32003, -32013, -32015] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
         }
+        assert_eq!(classify(&rpc(-32602, "BlockCleanedUp")), Outcome::Skip);
         for code in [-32601, -32005, -32004, -32010, -32011, -32603, 429] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Rotate, "{code}");
         }
