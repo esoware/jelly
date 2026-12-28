@@ -7,7 +7,6 @@ use crate::params::MEMPOOL_BLOCKS;
 pub struct MoneroConfig {
     pub batch_blocks: u64,
     pub blocks_per_pass: u64,
-    pub reorg_overlap_blocks: u64,
     pub checkpoint_interval: Duration,
     /// Monero limits weight, not inputs. wallet2 targets two thirds of the weight limit,
     /// which a ring of 16 reaches at about 145 inputs.
@@ -24,7 +23,6 @@ impl Default for MoneroConfig {
         Self {
             batch_blocks: 100,
             blocks_per_pass: 20_000,
-            reorg_overlap_blocks: 10,
             checkpoint_interval: Duration::from_secs(30),
             max_inputs: 140,
             lookahead_major: 10,

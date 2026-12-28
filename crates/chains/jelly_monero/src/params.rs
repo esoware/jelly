@@ -28,9 +28,15 @@ pub(crate) const RING_LEN: u8 = 16;
 /// constant only names the version in [`crate::MoneroError::ProtocolTooNew`].
 pub(crate) const MAX_HARDFORK_VERSION: u8 = 16;
 
+/// The first block of [`MAX_HARDFORK_VERSION`], from monerod's fork table.
+pub(crate) const LAST_HARDFORK_BLOCK: u64 = 2_689_608;
+
 /// A deeper reorg falls back to a rescan from the birthday. Mainnet has never
 /// reorganized anywhere near this deep.
 pub(crate) const REORG_WINDOW: u64 = 128;
+
+/// Undone on one node's word. Mainnet's deepest reorg took 18 blocks, in September 2025.
+pub(crate) const TRUSTED_REORG_BLOCKS: u64 = 20;
 
 /// monerod's `CRYPTONOTE_MEMPOOL_TX_LIVETIME`, three days.
 pub(crate) const MEMPOOL_BLOCKS: u64 = 2_160;
@@ -47,7 +53,7 @@ pub(crate) const FIRST_DERIVED_BLOCK: u64 = 1_600_000;
 /// wallet2's `get_approximate_blockchain_height`, which counts from the last hard fork, with 90
 /// days on each side instead of wallet2's 30, for a clock set wrong.
 pub(crate) fn height_range_at(unix_secs: i64) -> RangeInclusive<u64> {
-    const FORK_HEIGHT: i64 = 2_689_608;
+    const FORK_HEIGHT: i64 = LAST_HARDFORK_BLOCK.cast_signed();
     const FORK_SECS: i64 = 1_656_629_118;
     const BLOCK_SECS: i64 = 120;
     const ROLLED_BACK_BLOCKS: i64 = 33_600;

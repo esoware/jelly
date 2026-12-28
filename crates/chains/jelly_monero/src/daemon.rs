@@ -11,6 +11,7 @@ use monero_interface::{
     EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks, ScannableBlock,
     TransactionsError,
 };
+use monero_wallet::block::Block;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
 use parking_lot::Mutex;
@@ -21,9 +22,10 @@ use tokio::join;
 use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
+use crate::params::{LAST_HARDFORK_BLOCK, MAX_HARDFORK_VERSION};
 use crate::rpc::{
-    FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer, TipAnswer,
-    TransactionsAnswer,
+    FeeEstimateAnswer, Header, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer,
+    TipAnswer, TransactionsAnswer,
 };
 use crate::{distribution, identity};
 
@@ -35,7 +37,7 @@ const FEE_GRACE_BLOCKS: u32 = 10;
 /// The library scales this for JSON and HTTP overhead.
 const SMALL_ANSWER_BYTES: usize = 4096;
 
-const HEADERS_ANSWER_BYTES: usize = 16_384;
+const HEADER_ANSWER_BYTES: usize = 1_638;
 
 /// Room for any transaction monerod relays, which weighs at most 149400.
 const TRANSACTION_ANSWER_BYTES: usize = 150_000;
@@ -161,7 +163,45 @@ impl DaemonEndpoint {
         let end = *range.end() as u64;
         let answer =
             ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await;
-        self.checked_at(end, answer).await
+        let blocks = self.checked_at(end, answer).await?;
+        if blocks.iter().any(|block| is_past_its_fork(&block.block)) {
+            // A node that missed the fork can go on extending a chain the network left.
+            return Err(MoneroError::answer(self.label(), "its chain missed a hard fork").into());
+        }
+        Ok(blocks)
+    }
+
+    pub(crate) async fn block_hashes(
+        &self,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<[u8; 32]>, NetError> {
+        let headers = self.headers(range.clone()).await?;
+        let unusable = || MoneroError::answer(self.label(), "the block headers cannot be used");
+        if !headers.iter().map(|header| header.height).eq(range) {
+            return Err(unusable().into());
+        }
+        headers
+            .iter()
+            .map(|header| {
+                let hash = hex::decode(&header.hash).ok().and_then(|hash| hash.try_into().ok());
+                hash.ok_or_else(|| unusable().into())
+            })
+            .collect()
+    }
+
+    async fn headers(&self, range: RangeInclusive<u64>) -> Result<Vec<Header>, NetError> {
+        let (start, end) = (*range.start(), *range.end());
+        let count = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
+        let params = json!({ "start_height": start, "end_height": end });
+        let limit = HEADER_ANSWER_BYTES.saturating_mul(count.saturating_add(1));
+        let answer: HeadersAnswer =
+            self.json_rpc("get_block_headers_range", &params, limit).await?;
+        if answer.status != "OK" {
+            return Err(
+                MoneroError::answer(self.label(), "the node reported no block headers").into()
+            );
+        }
+        Ok(answer.headers)
     }
 
     pub(crate) async fn output_distribution(&self, height: u64) -> Result<Vec<u64>, NetError> {
@@ -261,15 +301,8 @@ impl DaemonEndpoint {
             return Ok(MoneroPriority::Normal);
         };
         let start = end.saturating_sub(recent - 1);
-        let params = json!({ "start_height": start, "end_height": end });
-        let answer: HeadersAnswer =
-            self.json_rpc("get_block_headers_range", &params, HEADERS_ANSWER_BYTES).await?;
-        if answer.status != "OK" {
-            return Err(
-                MoneroError::answer(self.label(), "the node reported no block headers").into()
-            );
-        }
-        let weights: Vec<u64> = answer.headers.iter().map(|header| header.block_weight).collect();
+        let headers = self.headers(start..=end).await?;
+        let weights: Vec<u64> = headers.iter().map(|header| header.block_weight).collect();
         Ok(fee::automatic_priority(pool.pool_stats.bytes_total, &weights, info.block_weight_limit))
     }
 
@@ -349,6 +382,11 @@ impl DaemonEndpoint {
     }
 }
 
+fn is_past_its_fork(block: &Block) -> bool {
+    block.header.hardfork_version < MAX_HARDFORK_VERSION
+        && block.number() as u64 >= LAST_HARDFORK_BLOCK
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MoneroConnector {
     client: HttpClient,
@@ -383,8 +421,35 @@ mod tests {
     use jelly_core::Transport;
     use jelly_net::test_util::LoopbackHttp;
 
+    use monero_wallet::block::BlockHeader;
+    use monero_wallet::transaction::{Input, Timelock, TransactionPrefix};
+
     use super::*;
     use crate::params::CHAIN;
+
+    #[test]
+    fn a_block_of_an_older_version_past_the_last_fork_is_from_a_chain_that_missed_it() {
+        let block = |height: u64, version| {
+            let prefix = TransactionPrefix {
+                additional_timelock: Timelock::None,
+                inputs: vec![Input::Gen(usize::try_from(height).unwrap())],
+                outputs: Vec::new(),
+                extra: Vec::new(),
+            };
+            let header = BlockHeader {
+                hardfork_version: version,
+                hardfork_signal: version,
+                timestamp: 0,
+                previous: [0; 32],
+                nonce: 0,
+            };
+            Block::new(header, Transaction::V2 { prefix, proofs: None }, Vec::new()).unwrap()
+        };
+        assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK - 1, 15)));
+        assert!(is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 15)));
+        assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 16)));
+        assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 17)), "the scan halts at that one");
+    }
 
     #[tokio::test]
     async fn bug_a_transaction_the_daemon_does_not_hold_is_reported_as_unknown() {

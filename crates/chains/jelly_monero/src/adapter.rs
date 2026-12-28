@@ -505,7 +505,7 @@ mod tests {
     use super::*;
     use crate::daemon::MoneroConnector;
     use crate::fixtures::{account, compressed, distributions_answer};
-    use crate::node::PooledNode;
+    use crate::node::{NodeChoice, PooledNode};
 
     const HEIGHT: u64 = 3_000_000;
     const GENESIS: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
@@ -690,7 +690,7 @@ mod tests {
         let synced = daemon(HEIGHT, true, "OK").await;
         let (runtime, node) = pooled(&[&syncing, &synced]);
         let tip = node.tip_height().await.unwrap();
-        node.blocks(tip - 1..=tip).await.expect_err("the fake serves no blocks");
+        node.blocks(NodeChoice::Any, tip - 1..=tip).await.expect_err("the fake serves no blocks");
         node.distribution(tip, &[]).await.expect_err("nor a distribution");
         let failures =
             |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).health.failures;

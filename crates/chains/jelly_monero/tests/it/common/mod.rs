@@ -4,7 +4,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -246,9 +246,25 @@ const fn first_output_of(height: u64) -> u64 {
     height.saturating_sub(FIRST_RINGCT_BLOCK) * OUTPUTS_PER_BLOCK
 }
 
+type Chain = BTreeMap<u64, ScannableBlock>;
+
+fn chain_of(blocks: Vec<ScannableBlock>) -> Chain {
+    blocks.into_iter().map(|block| (block.block.number() as u64, block)).collect()
+}
+
+/// The node behind [`OTHER_ENDPOINT`].
+enum OtherNode {
+    SameChain,
+    Absent,
+    Chain(Chain),
+}
+
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
-    blocks: Mutex<BTreeMap<u64, ScannableBlock>>,
+    blocks: Mutex<Chain>,
+    other: Mutex<OtherNode>,
+    is_distrusted: AtomicBool,
+    hash_calls: Mutex<Vec<(String, RangeInclusive<u64>)>>,
     /// The first block with a `RingCT` output, and what the chain holds through each block.
     outputs_through: Mutex<(u64, OutputsThrough)>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
@@ -301,6 +317,9 @@ impl FakeNode {
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
+            other: Mutex::new(OtherNode::SameChain),
+            is_distrusted: AtomicBool::new(false),
+            hash_calls: Mutex::new(Vec::new()),
             outputs_through: Mutex::new((
                 FIRST_RINGCT_BLOCK,
                 Box::new(|block| first_output_of(block + 1)),
@@ -349,11 +368,46 @@ impl FakeNode {
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
-        let mut guard = self.blocks.lock();
-        guard.clear();
-        for block in blocks {
-            guard.insert(block.block.number() as u64, block);
+        *self.blocks.lock() = chain_of(blocks);
+    }
+
+    pub(crate) fn serve_elsewhere(&self, blocks: Vec<ScannableBlock>) {
+        *self.other.lock() = OtherNode::Chain(chain_of(blocks));
+    }
+
+    pub(crate) fn leave_no_other_node(&self) {
+        *self.other.lock() = OtherNode::Absent;
+    }
+
+    /// The endpoint and the range of every request for block ids.
+    pub(crate) fn hash_calls(&self) -> Vec<(String, RangeInclusive<u64>)> {
+        self.hash_calls.lock().clone()
+    }
+
+    fn endpoint_for(&self, choice: NodeChoice<'_>) -> Result<String, MoneroError> {
+        let is_absent = matches!(*self.other.lock(), OtherNode::Absent);
+        let endpoint = match choice {
+            NodeChoice::Any if self.is_distrusted.load(Ordering::SeqCst) && !is_absent => {
+                OTHER_ENDPOINT
+            }
+            NodeChoice::Only(url) => url,
+            NodeChoice::AnyBut(ENDPOINT) if is_absent => {
+                let chain = ChainId::Monero;
+                return Err(MoneroError::Net(NetError::NoEndpoints { chain }));
+            }
+            NodeChoice::AnyBut(ENDPOINT) => OTHER_ENDPOINT,
+            NodeChoice::Any | NodeChoice::AnyBut(_) => ENDPOINT,
+        };
+        Ok(endpoint.to_owned())
+    }
+
+    fn read_chain<T>(&self, endpoint: &str, read: impl FnOnce(&Chain) -> T) -> T {
+        if endpoint == OTHER_ENDPOINT
+            && let OtherNode::Chain(ref chain) = *self.other.lock()
+        {
+            return read(chain);
         }
+        read(&self.blocks.lock())
     }
 
     pub(crate) fn set_tip(&self, tip: u64) {
@@ -464,10 +518,20 @@ impl FakeNode {
 #[async_trait]
 impl MoneroNode for FakeNode {
     async fn tip_height(&self) -> Result<u64, MoneroError> {
+        let endpoint = self.endpoint_for(NodeChoice::Any)?;
+        if endpoint == OTHER_ENDPOINT
+            && let OtherNode::Chain(ref chain) = *self.other.lock()
+        {
+            return Ok(*chain.keys().last().expect("the other node has a chain"));
+        }
         Ok(*self.tip.lock())
     }
 
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
+    async fn blocks(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Answered<Vec<ScannableBlock>>, MoneroError> {
         let before = self.before_blocks.lock().as_ref().map(|hook| hook(&range));
         if let Some(before) = before {
             before.await;
@@ -476,19 +540,30 @@ impl MoneroNode for FakeNode {
         if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
             return Err(timed_out());
         }
-        let guard = self.blocks.lock();
-        let blocks: Vec<ScannableBlock> =
-            range.filter_map(|height| guard.get(&height).cloned()).collect();
-        self.blocks_served.fetch_add(blocks.len(), Ordering::SeqCst);
-        Ok(blocks)
+        let endpoint = self.endpoint_for(choice)?;
+        let value: Vec<ScannableBlock> = self.read_chain(&endpoint, |chain| {
+            range.filter_map(|height| chain.get(&height).cloned()).collect()
+        });
+        self.blocks_served.fetch_add(value.len(), Ordering::SeqCst);
+        Ok(Answered { value, endpoint })
     }
 
-    async fn blocks_from(
+    async fn block_hashes(
         &self,
-        _choice: NodeChoice<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError> {
-        self.blocks(range).await
+    ) -> Result<Vec<[u8; 32]>, MoneroError> {
+        let endpoint = self.endpoint_for(choice)?;
+        self.hash_calls.lock().push((endpoint.clone(), range.clone()));
+        let hashes: Option<Vec<[u8; 32]>> = self.read_chain(&endpoint, |chain| {
+            range.map(|height| Some(chain.get(&height)?.block.hash())).collect()
+        });
+        hashes.ok_or_else(timed_out)
+    }
+
+    fn distrust(&self, endpoint: &str) {
+        assert_eq!(endpoint, ENDPOINT, "only the first node is on another branch");
+        self.is_distrusted.store(true, Ordering::SeqCst);
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -560,16 +635,13 @@ impl MoneroNode for FakeNode {
         choice: NodeChoice<'_>,
         txid: [u8; 32],
     ) -> Result<Answered<bool>, MoneroError> {
-        let (asked, endpoint) = match choice {
-            NodeChoice::Any => (None, OTHER_ENDPOINT),
-            NodeChoice::Only(url) => (Some(url), url),
-            NodeChoice::AnyBut(_) => (Some(OTHER_ENDPOINT), OTHER_ENDPOINT),
-        };
+        let endpoint = self.endpoint_for(choice)?;
+        let asked = (!matches!(choice, NodeChoice::Any)).then_some(endpoint.as_str());
         self.known_endpoints.lock().push(asked.map(str::to_owned));
         self.refuse_named(asked)?;
         let is_claimed = endpoint == ENDPOINT && self.withheld_txids.lock().contains(&txid);
         let value = is_claimed || self.known_txids.lock().contains(&txid);
-        Ok(Answered { value, endpoint: endpoint.to_owned() })
+        Ok(Answered { value, endpoint })
     }
 }
 
@@ -594,7 +666,6 @@ pub(crate) fn config() -> MoneroConfig {
     MoneroConfig {
         batch_blocks: 500,
         blocks_per_pass: 5_000,
-        reorg_overlap_blocks: 4,
         lookahead_major: 2,
         lookahead_minor: 2,
         checkpoint_interval: Duration::from_secs(0),

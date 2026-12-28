@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use jelly_net::{BestAnswer, Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
+use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
@@ -41,14 +43,20 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
 
     /// Each block builds on the one before and carries the transactions its header
     /// names.
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
-
-    /// For a second opinion, since nothing in a block proves the output positions a node gives.
-    async fn blocks_from(
+    async fn blocks(
         &self,
         choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError>;
+    ) -> Result<Answered<Vec<ScannableBlock>>, MoneroError>;
+
+    async fn block_hashes(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<[u8; 32]>, MoneroError>;
+
+    /// Asks every other node before this one from now on.
+    fn distrust(&self, endpoint: &str);
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
@@ -85,17 +93,30 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
 
 pub(crate) struct PooledNode {
     pool: Arc<Pool<DaemonEndpoint>>,
+    /// By URL. The pool's own ranking counts answers, and a node on another branch gives them.
+    distrusted: Mutex<BTreeSet<String>>,
 }
 
 impl fmt::Debug for PooledNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledNode").field("endpoints", &self.pool.endpoints().len()).finish()
+        f.debug_struct("PooledNode")
+            .field("endpoints", &self.pool.endpoints().len())
+            .field("distrusted", &self.distrusted.lock().len())
+            .finish()
     }
 }
 
 impl PooledNode {
     pub(crate) const fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Self {
-        Self { pool }
+        Self { pool, distrusted: Mutex::new(BTreeSet::new()) }
+    }
+
+    fn standing(&self, endpoint: &Endpoint) -> Standing {
+        if self.distrusted.lock().contains(endpoint.url()) {
+            Standing::Fallback
+        } else {
+            Standing::Preferred
+        }
     }
 
     async fn ask<T, F, Fut>(
@@ -109,16 +130,21 @@ impl PooledNode {
         F: Fn(Arc<DaemonEndpoint>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, NetError>> + Send,
     {
-        match choice {
-            NodeChoice::Any => self.pool.call(operation, classify, read).await,
-            NodeChoice::Only(url) => self.pool.call_at(url, operation, classify, read).await,
-            NodeChoice::AnyBut(url) => {
-                let standing = |endpoint: &Endpoint| {
-                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
-                };
-                self.pool.call_ranked(operation, classify, standing, read).await
+        let excluded = match choice {
+            NodeChoice::Any => None,
+            NodeChoice::Only(url) => {
+                return self.pool.call_at(url, operation, classify, read).await;
             }
-        }
+            NodeChoice::AnyBut(url) => Some(url),
+        };
+        let standing = |endpoint: &Endpoint| {
+            if excluded == Some(endpoint.url()) {
+                Standing::Excluded
+            } else {
+                self.standing(endpoint)
+            }
+        };
+        self.pool.call_ranked(operation, classify, standing, read).await
     }
 }
 
@@ -128,8 +154,7 @@ impl MoneroNode for PooledNode {
     async fn tip_height(&self) -> Result<u64, MoneroError> {
         let best = BestAnswer::default();
         let answered = self
-            .pool
-            .call("monero.tip_height", classify, async |node: Arc<DaemonEndpoint>| {
+            .ask(NodeChoice::Any, "monero.tip_height", async |node: Arc<DaemonEndpoint>| {
                 let tip = node.tip().await?;
                 if tip.is_synchronized {
                     return Ok(tip.height);
@@ -140,35 +165,36 @@ impl MoneroNode for PooledNode {
         Ok(best.settle(answered)?)
     }
 
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
-        let from = height_index(*range.start())?;
-        let to = height_index(*range.end())?;
-        Ok(self
-            .pool
-            .call("monero.blocks", classify, async |node: Arc<DaemonEndpoint>| {
-                node.scannable_blocks(from..=to).await
-            })
-            .await?)
-    }
-
-    async fn blocks_from(
+    async fn blocks(
         &self,
         choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
-    ) -> Result<Vec<ScannableBlock>, MoneroError> {
+    ) -> Result<Answered<Vec<ScannableBlock>>, MoneroError> {
         let from = height_index(*range.start())?;
         let to = height_index(*range.end())?;
-        let read = async |node: Arc<DaemonEndpoint>| node.scannable_blocks(from..=to).await;
-        Ok(self.ask(choice, "monero.blocks_from", read).await?)
+        let read = async |node: Arc<DaemonEndpoint>| {
+            let value = node.scannable_blocks(from..=to).await?;
+            Ok(Answered { value, endpoint: node.url().to_owned() })
+        };
+        Ok(self.ask(choice, "monero.blocks", read).await?)
+    }
+
+    async fn block_hashes(
+        &self,
+        choice: NodeChoice<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<[u8; 32]>, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| node.block_hashes(range.clone()).await;
+        Ok(self.ask(choice, "monero.block_hashes", read).await?)
+    }
+
+    fn distrust(&self, endpoint: &str) {
+        self.distrusted.lock().insert(endpoint.to_owned());
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
-        Ok(self
-            .pool
-            .call("monero.fee_ladder", classify, async |node: Arc<DaemonEndpoint>| {
-                node.fee_ladder().await
-            })
-            .await?)
+        let read = async |node: Arc<DaemonEndpoint>| node.fee_ladder().await;
+        Ok(self.ask(NodeChoice::Any, "monero.fee_ladder", read).await?)
     }
 
     async fn distribution(
@@ -179,8 +205,7 @@ impl MoneroNode for PooledNode {
         let best = BestAnswer::default();
         let has_passed_over = AtomicBool::new(false);
         let answered = self
-            .pool
-            .call("monero.distribution", classify, async |node: Arc<DaemonEndpoint>| {
+            .ask(NodeChoice::Any, "monero.distribution", async |node: Arc<DaemonEndpoint>| {
                 let cumulative_outputs = node.output_distribution(height).await?;
                 let distribution = Distribution::new(cumulative_outputs, height, node.url());
                 if own.iter().all(|&output| distribution.holds(output))
@@ -199,15 +224,8 @@ impl MoneroNode for PooledNode {
         endpoint: &str,
         indexes: &[u64],
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
-        Ok(self
-            .pool
-            .call_at(
-                endpoint,
-                "monero.ring_members",
-                classify,
-                async |node: Arc<DaemonEndpoint>| node.ring_members(indexes).await,
-            )
-            .await?)
+        let read = async |node: Arc<DaemonEndpoint>| node.ring_members(indexes).await;
+        Ok(self.ask(NodeChoice::Only(endpoint), "monero.ring_members", read).await?)
     }
 
     async fn broadcast(

@@ -107,11 +107,13 @@ pub(crate) struct PoolStats {
 #[derive(Debug, Deserialize)]
 pub(crate) struct HeadersAnswer {
     pub(crate) status: String,
-    pub(crate) headers: Vec<HeaderWeight>,
+    pub(crate) headers: Vec<Header>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct HeaderWeight {
+pub(crate) struct Header {
+    pub(crate) height: u64,
+    pub(crate) hash: String,
     pub(crate) block_weight: u64,
 }
 

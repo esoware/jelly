@@ -300,16 +300,21 @@ mod tests {
 
         async fn blocks(
             &self,
+            _choice: NodeChoice<'_>,
             _range: RangeInclusive<u64>,
-        ) -> Result<Vec<ScannableBlock>, MoneroError> {
+        ) -> Result<Answered<Vec<ScannableBlock>>, MoneroError> {
             unreachable!("a ring asks for members only")
         }
 
-        async fn blocks_from(
+        async fn block_hashes(
             &self,
             _choice: NodeChoice<'_>,
             _range: RangeInclusive<u64>,
-        ) -> Result<Vec<ScannableBlock>, MoneroError> {
+        ) -> Result<Vec<[u8; 32]>, MoneroError> {
+            unreachable!("a ring asks for members only")
+        }
+
+        fn distrust(&self, _endpoint: &str) {
             unreachable!("a ring asks for members only")
         }
 

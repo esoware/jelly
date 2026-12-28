@@ -481,22 +481,23 @@ impl ScanState {
         }
     }
 
-    pub(crate) fn fork_in(&self, links: &[BlockLink]) -> Option<u64> {
-        for link in links {
-            if let Some(known) = self.hash_at(link.height) {
-                if known == link.hash {
-                    continue;
-                }
-                return Some(link.height);
-            }
-            if let Some(parent_height) = link.height.checked_sub(1)
-                && let Some(parent) = self.hash_at(parent_height)
-                && parent != link.previous
-            {
-                return Some(parent_height);
-            }
-        }
-        None
+    /// Whether the blocks belong to another branch than the ones remembered.
+    pub(crate) fn has_forked_from(&self, links: &[BlockLink]) -> bool {
+        links.iter().any(|link| {
+            let replaced = |height, hash| self.hash_at(height).is_some_and(|known| known != hash);
+            replaced(link.height, link.hash)
+                || link.height.checked_sub(1).is_some_and(|parent| replaced(parent, link.previous))
+        })
+    }
+
+    /// The lowest of `hashes`, which count from `from`, that isn't the id of the block remembered
+    /// there.
+    pub(crate) fn first_replaced(&self, from: u64, hashes: &[[u8; 32]]) -> Option<BlockRef> {
+        (from..).zip(hashes).find_map(|(height, &hash)| {
+            self.hash_at(height)
+                .is_some_and(|known| known != hash)
+                .then_some(BlockRef { height, hash })
+        })
     }
 
     fn hash_at(&self, height: u64) -> Option<[u8; 32]> {
@@ -1184,16 +1185,24 @@ mod tests {
             state.note_block(BlockRef { height: height.into(), hash: [height; 32] });
         }
         let same = BlockLink { height: 105, hash: [105; 32], previous: [104; 32] };
-        assert_eq!(state.fork_in(&[same]), None);
+        assert!(!state.has_forked_from(&[same]));
 
         let changed = BlockLink { height: 105, hash: [0xee; 32], previous: [104; 32] };
-        assert_eq!(state.fork_in(&[changed]), Some(105));
+        assert!(state.has_forked_from(&[same, changed]));
 
         let orphaned = BlockLink { height: 110, hash: [110; 32], previous: [0xee; 32] };
-        assert_eq!(state.fork_in(&[orphaned]), Some(109), "a different parent forks below");
+        assert!(state.has_forked_from(&[orphaned]), "a different parent forks below");
 
         let unknown = BlockLink { height: 400, hash: [1; 32], previous: [2; 32] };
-        assert_eq!(state.fork_in(&[unknown]), None, "nothing to compare against");
+        assert!(!state.has_forked_from(&[unknown]), "nothing to compare against");
+
+        let branch = |fork: u8| -> Vec<[u8; 32]> {
+            (98..112).map(|height| [if height < fork { height } else { 0xee }; 32]).collect()
+        };
+        let replaced = |height| Some(BlockRef { height, hash: [0xee; 32] });
+        assert_eq!(state.first_replaced(98, &branch(107)), replaced(107));
+        assert_eq!(state.first_replaced(98, &branch(98)), replaced(100), "the oldest remembered");
+        assert_eq!(state.first_replaced(98, &branch(110)), None);
     }
 
     #[test]
