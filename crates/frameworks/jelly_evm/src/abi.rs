@@ -251,6 +251,25 @@ mod tests {
         }
     }
 
+    /// The mainnet answers of MATIC and MKR that `MetaMask`'s ERC-20 tests record. A proxy without
+    /// the function answers nothing.
+    #[test]
+    fn a_recorded_symbol_reads_in_either_shape() {
+        for (answered, symbol) in [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000020\
+                 0000000000000000000000000000000000000000000000000000000000000005\
+                 4d41544943000000000000000000000000000000000000000000000000000000",
+                Some("MATIC"),
+            ),
+            ("4d4b520000000000000000000000000000000000000000000000000000000000", Some("MKR")),
+            ("", None),
+        ] {
+            let answered = hex::decode(answered).expect("hex");
+            assert_eq!(decode_label(&answered).as_deref(), symbol);
+        }
+    }
+
     #[test]
     fn decimals_wider_than_a_byte_are_refused_rather_than_truncated() {
         let answered = |value: u64| U256::from(value).to_be_bytes::<32>();

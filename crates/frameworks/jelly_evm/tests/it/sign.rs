@@ -5,15 +5,15 @@ use alloy::consensus::SignableTransaction as _;
 use alloy::consensus::TxEip1559;
 use alloy::hex;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, KeyKind, TxPayload, UnsignedTx,
+    AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, TokenId, TxPayload, UnsignedTx,
     test_util::{key_material as fill_key, key_material_of},
 };
 use jelly_evm::Method;
 use serde_json::Value;
 
 use crate::common::{
-    Answer, GWEI, Harness, OTHER_KEY, PEER, Setup, TEST_KEY, key_material, payment, pinned, usdt,
-    word,
+    Answer, ETH, GWEI, Harness, OTHER_KEY, PEER, Setup, TEST_KEY, key_material, payment, pinned,
+    usdt, watched, word,
 };
 
 fn vectors() -> Value {
@@ -35,10 +35,19 @@ async fn native_build(harness: &Harness) -> UnsignedTx {
     harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds")
 }
 
-/// The token transfer `signing.json` pins.
-async fn token_build(harness: &Harness) -> UnsignedTx {
+/// The USDT transfer `signing.json` pins.
+async fn usdt_build(harness: &Harness) -> UnsignedTx {
     let mut request = pinned(PEER, usdt(), 2_500_000, 40 * GWEI, 2 * GWEI, 65_000);
     request.nonce = Some(12);
+    harness.adapter.build_tx(&request).await.expect("the token transfer builds")
+}
+
+/// The DAI transfer `signing.json` pins.
+async fn dai_build(harness: &Harness) -> UnsignedTx {
+    let payee = "0x5322b34c88ed0691971bf52a7047448f0f4efc84";
+    let dai = AssetId::Token(TokenId::DaiErc20.into());
+    let mut request = pinned(payee, dai, 2 * ETH, 3 * GWEI, 2 * GWEI, 78_009);
+    request.nonce = Some(0);
     harness.adapter.build_tx(&request).await.expect("the token transfer builds")
 }
 
@@ -56,15 +65,18 @@ fn consensus(unsigned: &UnsignedTx) -> TxEip1559 {
 async fn the_pinned_vectors_reproduce_byte_for_byte() {
     let file = vectors();
     let cases = file.get("cases").and_then(Value::as_array).expect("a case table");
-    assert_eq!(cases.len(), 2);
+    assert_eq!(cases.len(), 3);
 
     for case in cases {
         let field = |key: &str| case.get(key).and_then(Value::as_str).expect(key);
         let name = field("name");
-        let harness = signer_wallet(Some(10_000_000)).await;
+        let harness = signer_wallet(Some(2 * ETH)).await;
+        let sender = watched(7, ChainId::Ethereum, field("address"));
+        harness.watch(&[sender]).await.expect("the sender is watched");
         let unsigned = match field("kind") {
             "native" => native_build(&harness).await,
-            "token" => token_build(&harness).await,
+            "usdt" => usdt_build(&harness).await,
+            "dai" => dai_build(&harness).await,
             other => panic!("{name}: no vector kind {other}"),
         };
         assert_eq!(unsigned.preview.from, [field("address")], "{name}: the sender the key derives");

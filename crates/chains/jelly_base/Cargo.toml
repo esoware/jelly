@@ -13,6 +13,3 @@ workspace = true
 jelly_core = { workspace = true }
 jelly_evm  = { workspace = true }
 jelly_net  = { workspace = true }
-
-[dev-dependencies]
-jelly_evm = { workspace = true, features = ["test-util"] }

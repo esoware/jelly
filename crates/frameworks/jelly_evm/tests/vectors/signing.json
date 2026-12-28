@@ -1,5 +1,5 @@
 {
-    "_source": "EIP-1559 signing over two fixed transactions. secretKey is throwaway test material, not a wallet key, and address is the EIP-55 sender this crate derives from it. signatureHash is keccak256 over the 0x02-prefixed RLP of the unsigned transaction, rawTx is the EIP-2718 wire encoding, and txid is keccak256 over those bytes.",
+    "_source": "EIP-1559 signing over fixed transactions. The DAI transfer is trustwallet/wallet-core's test_sign_transaction_eip1559_erc20_transfer, whose key, digest, and raw bytes are its own, and the other two are this crate's output. secretKey is throwaway test material, not a wallet key, and address is the EIP-55 sender this crate derives from it. signatureHash is keccak256 over the 0x02-prefixed RLP of the unsigned transaction, rawTx is the EIP-2718 wire encoding, and txid is keccak256 over those bytes.",
     "cases": [
         {
             "name": "ethereum native transfer",
@@ -12,12 +12,21 @@
         },
         {
             "name": "ethereum usdt transfer",
-            "kind": "token",
+            "kind": "usdt",
             "secretKey": "8f2a55949038a9610f50fb23b5883af3b4ecb3c3bb792cbcefbd1542c692be63",
             "address": "0xFE3B557E8Fb62b89F4916B721be55cEb828dBd73",
             "signatureHash": "0x0e04380322e3daca996ca1a9f4d06ce007b201b8455de221a47a3b7a0594d452",
             "rawTx": "0x02f8b0010c84773594008509502f900082fde894dac17f958d2ee523a2206206994597c13d831ec780b844a9059cbb0000000000000000000000005041ed759dd4afc3a72b8192c143f72f4724081a00000000000000000000000000000000000000000000000000000000002625a0c080a001258ab89cd93497aaddfa5e0bb2a02d32949d61565be84cf0c142043287c43ea04e89dd21b508302ca329ba323b3a1bc414049d093e6740f0948b54c2caace973",
             "txid": "0x6d7380a0612e0c8359b23195dd8aac719eaa6f4c11fa09b6c58850d09e098aff"
+        },
+        {
+            "name": "ethereum dai transfer",
+            "kind": "dai",
+            "secretKey": "608dcb1742bb3fb7aec002074e3420e4fab7d00cced79ccdac53ed5b27138151",
+            "address": "0xAa9d131E33158bE2Cb1603b61fD17aD4f9E178ce",
+            "signatureHash": "0xaa0ec30afa12acb48a080aa7157254193eeb2a4d248538b0747535baab98141f",
+            "rawTx": "0x02f8b00180847735940084b2d05e00830130b9946b175474e89094c44da98b954eedeac495271d0f80b844a9059cbb0000000000000000000000005322b34c88ed0691971bf52a7047448f0f4efc840000000000000000000000000000000000000000000000001bc16d674ec80000c080a0adfcfdf98d4ed35a8967a0c1d78b42adb7c5d831cf5a3272654ec8f8bcd7be2ea011641e065684f6aa476f4fd250aa46cd0b44eccdb0a6e1650d658d1998684cdf",
+            "txid": "0x75d9966501dec85f4a0e96ef700a18f40fc634146a78ba549e8beb1f80d00a1a"
         }
     ]
 }
