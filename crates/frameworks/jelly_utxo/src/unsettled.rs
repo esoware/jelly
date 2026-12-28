@@ -42,6 +42,16 @@ impl Unsettled {
         self.txs.values()
     }
 
+    /// Payments that no address of the wallet spent from, and that whoever sent them can still take
+    /// back.
+    pub(crate) fn strangers(&self) -> BTreeSet<Txid> {
+        self.txs
+            .values()
+            .filter(|tx| tx.direction == TxDirection::Incoming && tx.height.is_none())
+            .map(|tx| tx.txid)
+            .collect()
+    }
+
     pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
         self.txs
             .values()

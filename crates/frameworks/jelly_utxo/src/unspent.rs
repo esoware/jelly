@@ -64,6 +64,8 @@ pub(crate) struct Funding<'a> {
 impl Funding<'_> {
     fn is_own(&self, txid: Txid, tx: &Transaction) -> bool {
         !self.unsigned.contains_key(&txid)
+            // BIP-431 lets only another version 3 transaction spend from one in the mempool.
+            && tx.version.0 != 3
             && !tx.input.is_empty()
             && tx.input.iter().all(|txin| {
                 self.prevouts.get(txin.previous_output).is_some_and(|txout| {
@@ -156,6 +158,7 @@ mod tests {
 
     use bitcoin::ScriptBuf;
     use bitcoin::consensus::deserialize;
+    use bitcoin::transaction::Version;
     use serde::Deserialize;
 
     use super::*;
@@ -506,6 +509,32 @@ mod tests {
         let plain = Funding { params: &without_slp, ..on_bitcoin_cash };
         let (kept, _) = verified_unspents(&listed, &script, &[], &plain);
         assert!(kept.iter().all(|coin| !coin.has_tokens()));
+    }
+
+    /// BIP-431 lets only another version 3 transaction spend its outputs before it confirms.
+    #[test]
+    fn bug_unconfirmed_change_of_a_version_3_transaction_is_not_trusted() {
+        let received = received();
+        for (version, is_trusted) in [(Version::TWO, true), (Version::non_standard(3), false)] {
+            let outputs = [(received.ours.script_pubkey(), CHANGE_SAT)];
+            let change = Transaction { version, ..tx_spending(&received.payment, 0, &outputs) };
+            let txs: BTreeMap<Txid, Transaction> = [&received.funding, &received.payment, &change]
+                .into_iter()
+                .map(|tx| (tx.compute_txid(), tx.clone()))
+                .collect();
+            let prevouts = PrevoutMap::index(txs.values());
+            let outpoint = OutPoint { txid: change.compute_txid(), vout: 0 };
+            for height in [None, Some(MINED_AT)] {
+                let value = bitcoin::Amount::from_sat(CHANGE_SAT);
+                let (kept, _) = verified_unspents(
+                    &[Unspent { outpoint, value, height }],
+                    received.ours.script(),
+                    &[],
+                    &funding(&txs, &BTreeSet::new(), &prevouts, &received.ours),
+                );
+                assert_eq!(kept[0].is_trusted(), is_trusted || height.is_some(), "{version}");
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::slice::from_ref;
+use std::sync::Arc;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
@@ -11,13 +12,16 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, tx_spending, units},
+    test_util::{
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, signed_by, test_key, tx_paying, tx_spending,
+        units,
+    },
 };
 
 use crate::common::{
     BITCOIN, BITCOIN_CASH, CHAINS, CHANGE_VOUT, DOGECOIN, Harness, LITECOIN, Ledger,
-    RECIPIENT_VOUT, Setup, Wallet, coinbase_paying, drain, kind_of, payload, quoted, synced,
-    watched,
+    RECIPIENT_VOUT, ScriptLedger, Setup, Wallet, coinbase_paying, drain, kind_of, payload, quoted,
+    synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -304,6 +308,75 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             }
         }
     }
+}
+
+/// Another wallet on the same seed can spend a stranger's payment before it confirms.
+#[tokio::test]
+async fn bug_change_on_top_of_a_strangers_unconfirmed_payment_waits_for_it() {
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[200_000]);
+    let change = 150_000;
+    let outputs = [(wallet.theirs.script_pubkey(), 40_000), (wallet.ours.script_pubkey(), change)];
+    let sent = wallet.spending(&wallet.payment, 0, &outputs);
+    let waiting = Ledger::new().known(&wallet.funding).mempool(&wallet.payment);
+    let settled = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    harness.watch(&[wallet.address()]).await.unwrap();
+    for (ledger, is_spent) in [(waiting, false), (settled, true)] {
+        let ledger = ledger.mempool(&sent).unconfirmed(&sent, CHANGE_VOUT, change);
+        ledger.serve(&harness);
+        harness.sync().await.unwrap();
+        // Has only the cursor to go by.
+        let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+        ledger.serve(&restarted);
+        restarted.watch(&[wallet.address()]).await.unwrap();
+        for harness in [&harness, &restarted] {
+            let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
+            match harness.adapter.build_tx(&request).await {
+                Ok(unsigned) => {
+                    assert!(is_spent, "the stranger can still take the payment back");
+                    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+                }
+                Err(error) => {
+                    assert!(!is_spent, "{error}");
+                    assert_eq!(
+                        error.to_string(),
+                        "0.0015 BTC of the balance comes from payments that are not confirmed yet. \
+                         Send it once they confirm."
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every send between two addresses of the wallet is an incoming one at the second.
+#[tokio::test]
+async fn what_the_wallet_moves_between_its_addresses_can_be_spent_at_once() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [first, second, theirs] = [1, 3, 2].map(|seed| harness.key(ScriptKind::P2wpkh, seed));
+    let funding = tx_paying(&[(theirs.script_pubkey(), 210_000)]);
+    let payment = tx_spending(&funding, 0, &[(first.script_pubkey(), 200_000)]);
+    let spend = |parent: &Transaction, vout, by: &TestKey, outputs: &[(ScriptBuf, u64)]| {
+        signed_by(&BITCOIN, &[by], &[parent], tx_spending(parent, vout, outputs))
+    };
+    let moved = spend(&payment, 0, &first, &[(second.script_pubkey(), 190_000)]);
+    let outputs = [(theirs.script_pubkey(), 30_000), (second.script_pubkey(), 150_000)];
+    let sent = spend(&moved, 0, &second, &outputs);
+    ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&payment, MINED_AT, &[&first])
+        .pending(&moved, &[&first, &second])
+        .pending(&sent, &[&second])
+        .unspent(&sent, 1, 0)
+        .serve(&harness, &[&first, &second]);
+    // The address the transfer only paid comes first.
+    harness
+        .watch(&[(7, &second), (8, &first)].map(|(id, key)| watched(&BITCOIN, id, key.address())))
+        .await
+        .unwrap();
+    harness.sync().await.unwrap();
+    let request = harness.request(theirs.address(), PAYMENT_SAT, "2");
+    harness.adapter.build_tx(&request).await.expect("only the wallet can replace either");
 }
 
 #[tokio::test]

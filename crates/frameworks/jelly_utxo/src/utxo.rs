@@ -78,6 +78,13 @@ impl Utxo {
         self.height.is_some()
     }
 
+    /// For the wallet's change on top of a stranger's unconfirmed payment.
+    #[must_use]
+    pub(crate) const fn distrusted(mut self) -> Self {
+        self.origin = Origin::Ordinary;
+        self
+    }
+
     /// A stranger can replace their own unconfirmed payment and take back a coin
     /// spent from it.
     pub(crate) const fn is_trusted(&self) -> bool {
