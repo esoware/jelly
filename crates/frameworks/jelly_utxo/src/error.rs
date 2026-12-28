@@ -138,7 +138,9 @@ pub enum UtxoError {
         "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
     )]
     SharedFunding { txid: Txid },
-    #[error("No server has transaction {txid} any more, so Jelly cannot speed it up.")]
+    #[error(
+        "No server has transaction {txid} any more, and Jelly has no copy of it, so it cannot be sped up or canceled."
+    )]
     LostOriginal { txid: Txid },
     /// Can also be a real one whose witness a server damaged.
     #[error(

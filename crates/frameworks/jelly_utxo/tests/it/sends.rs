@@ -382,7 +382,8 @@ async fn bug_a_speed_up_of_a_payment_no_server_has_never_blames_the_servers() {
         assert_eq!(
             *detail,
             format!(
-                "No server has transaction {} any more, so Jelly cannot speed it up.",
+                "No server has transaction {} any more, and Jelly has no copy of it, so it cannot \
+                 be sped up or canceled.",
                 txid.value()
             )
         );
