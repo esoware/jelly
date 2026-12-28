@@ -395,11 +395,11 @@ impl ChainAdapter for FakeAdapter {
         let tip = self.state.tip.load(Ordering::SeqCst);
         if let Some(address_id) = emits_for {
             events
-                .emit(WalletEvent::BalanceChanged(BalanceUpdate {
+                .emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
                     address_id,
-                    asset: self.asset(),
-                    balance: Amount::from_base_units(u128::from(pass_number) + 1),
-                }))
+                    self.asset(),
+                    Amount::from_base_units(u128::from(pass_number) + 1),
+                )))
                 .await;
             let record = TxRecord::builder(
                 self.asset(),

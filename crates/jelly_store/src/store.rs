@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
+use crate::balance::AssetBalance;
 use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
@@ -77,7 +78,7 @@ forward! { read =>
         |reader| reader.hidden_tokens(wallet_id);
 
     fn list_balances(wallet_id: i64) -> Vec<BalanceUpdate> = |reader| reader.list_balances(wallet_id);
-    fn balance_totals(wallet_id: i64, without_address_ids: Vec<i64>) -> BTreeMap<AssetId, Amount> =
+    fn balance_totals(wallet_id: i64, without_address_ids: Vec<i64>) -> BTreeMap<AssetId, AssetBalance> =
         |reader| reader.balance_totals(wallet_id, &without_address_ids);
 
     fn list_tx_notes(wallet_id: i64) -> Vec<TxNoteRow> = |reader| reader.list_tx_notes(wallet_id);
@@ -391,11 +392,7 @@ mod tests {
         };
         let batch = SyncBatch {
             txs: (0..500).map(received).collect(),
-            balances: vec![BalanceUpdate {
-                address_id: address.id,
-                asset: native,
-                balance: Amount::from_base_units(500),
-            }],
+            balances: vec![BalanceUpdate::new(address.id, native, Amount::from_base_units(500))],
             scans: vec![ScanAdvance {
                 scope,
                 stream: ScanStream::BitcoinElectrumStatus,

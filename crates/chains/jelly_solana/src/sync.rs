@@ -154,17 +154,17 @@ async fn emit_balances(
                 inputs.client.other_holdings(&entry.owner, others, least_slot).await?;
         }
         for (entry, holdings) in entries.iter().zip(read) {
-            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: NATIVE,
-                balance: Amount::from(holdings.lamports),
-            }));
+            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+                entry.address_id,
+                NATIVE,
+                Amount::from(holdings.lamports),
+            )));
             for holding in &holdings.tokens {
-                events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                    address_id: entry.address_id,
-                    asset: holding.token.asset(),
-                    balance: Amount::from(holdings.total(holding)),
-                }));
+                events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+                    entry.address_id,
+                    holding.token.asset(),
+                    Amount::from(holdings.total(holding)),
+                )));
             }
             memory.holdings.insert(entry.address_id, holdings);
         }

@@ -280,11 +280,11 @@ async fn a_refused_window_advances_no_cursor() {
 
     // The database refuses a balance for an unknown address, taking down the window's row
     // and cursor.
-    sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
-        address_id: 987_654,
-        asset: AssetId::Native(ChainId::Bitcoin),
-        balance: Amount::from_base_units(1),
-    }))
+    sink.emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+        987_654,
+        AssetId::Native(ChainId::Bitcoin),
+        Amount::from_base_units(1),
+    )))
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "refused"))).await;
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"past refused")).await.unwrap();
@@ -322,11 +322,11 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(scope, disposable).await.unwrap(), b"checkpoint"));
 
-    sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
-        address_id: 987_654,
-        asset: AssetId::Native(ChainId::Bitcoin),
-        balance: Amount::from_base_units(1),
-    }))
+    sink.emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+        987_654,
+        AssetId::Native(ChainId::Bitcoin),
+        Amount::from_base_units(1),
+    )))
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "dropped"))).await;
 
@@ -459,11 +459,8 @@ async fn bug_a_payment_is_not_forgotten_after_the_row_of_its_end_was_lost() {
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"sent")).await.unwrap();
 
     // The database refuses a balance for an unknown address, and the row beside it.
-    let refused = BalanceUpdate {
-        address_id: 987_654,
-        asset: AssetId::Native(ChainId::Bitcoin),
-        balance: Amount::from_base_units(1),
-    };
+    let refused =
+        BalanceUpdate::new(987_654, AssetId::Native(ChainId::Bitcoin), Amount::from_base_units(1));
     sink.emit(WalletEvent::BalanceChanged(refused)).await;
     sink.emit(failed(id, "ended")).await;
     settled(&harness.engine).await;

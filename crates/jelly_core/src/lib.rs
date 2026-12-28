@@ -61,7 +61,9 @@ pub use crate::entry::{AccountKeyFormat, ChainEntry, ImportedAccount, ImportedKe
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };
-pub use crate::event::{BalanceUpdate, ChainSyncProgress, EventSink, TxRetraction, WalletEvent};
+pub use crate::event::{
+    BalanceUpdate, ChainSyncProgress, EventSink, HeldReason, TxRetraction, WalletEvent,
+};
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
 pub use crate::lag::is_too_young_to_lag;

@@ -243,7 +243,7 @@ async fn bug_a_token_the_user_added_is_one_token_once_jelly_lists_it() {
         let expected: &[_] =
             if has_same_scale { &[(2, asset, 43), (7, asset, 7)] } else { &[(2, asset, 43)] };
         assert_eq!(found, expected, "{has_same_scale}: the listed row wins");
-        let total = store.balance_totals(SAVINGS, Vec::new()).await.unwrap()[&asset];
+        let total = store.balance_totals(SAVINGS, Vec::new()).await.unwrap()[&asset].amount;
         let sum = if has_same_scale { 50 } else { 43 };
         assert_eq!(total, Amount::from_base_units(sum), "{has_same_scale}");
 

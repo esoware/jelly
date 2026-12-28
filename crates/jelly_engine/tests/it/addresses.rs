@@ -489,7 +489,7 @@ async fn bug_the_last_balance_of_an_address_without_a_key_is_not_counted() {
     let sink = test_util::event_sink(engine);
     for (address_id, units) in [(honest.id, 5), (keyless_id, 7)] {
         let balance = Amount::from_base_units(units);
-        let update = BalanceUpdate { address_id, asset: ASSET, balance };
+        let update = BalanceUpdate::new(address_id, ASSET, balance);
         sink.emit(WalletEvent::BalanceChanged(update)).await;
     }
     test_util::settled(engine).await;

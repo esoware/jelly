@@ -1,7 +1,21 @@
-use jelly_core::{Amount, AssetId, BalanceUpdate, CoreError};
+use std::collections::BTreeMap;
+
+use jelly_core::{Amount, AssetId, BalanceUpdate, CoreError, HeldReason};
+use jelly_store::AssetBalance;
 use serde::Serialize;
 
 use crate::WalletEngine;
+
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldAmount {
+    pub reason: HeldReason,
+    pub amount: Amount,
+}
+
+fn held_amounts(held: BTreeMap<HeldReason, Amount>) -> Vec<HeldAmount> {
+    held.into_iter().map(|(reason, amount)| HeldAmount { reason, amount }).collect()
+}
 
 /// No write time, because each pass restates the balance and its age is the chain's sync
 /// state.
@@ -11,12 +25,16 @@ use crate::WalletEngine;
 pub struct BalanceRecord {
     pub address_id: i64,
     pub asset: AssetId,
+    /// With all that is held.
     pub amount: Amount,
+    /// What can't be spent now, and why.
+    pub held: Vec<HeldAmount>,
 }
 
 impl From<BalanceUpdate> for BalanceRecord {
     fn from(row: BalanceUpdate) -> Self {
-        Self { address_id: row.address_id, asset: row.asset, amount: row.balance }
+        let BalanceUpdate { address_id, asset, balance, held } = row;
+        Self { address_id, asset, amount: balance, held: held_amounts(held) }
     }
 }
 
@@ -26,6 +44,7 @@ impl From<BalanceUpdate> for BalanceRecord {
 pub struct AssetTotal {
     pub asset: AssetId,
     pub amount: Amount,
+    pub held: Vec<HeldAmount>,
 }
 
 impl WalletEngine {
@@ -41,7 +60,12 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let keyless_ids = self.keyless_ids().await?;
         let totals = self.inner.store.balance_totals(session.wallet_id(), keyless_ids).await?;
-        Ok(totals.into_iter().map(|(asset, amount)| AssetTotal { asset, amount }).collect())
+        let total = |(asset, AssetBalance { amount, held })| AssetTotal {
+            asset,
+            amount,
+            held: held_amounts(held),
+        };
+        Ok(totals.into_iter().map(total).collect())
     }
 
     /// The addresses whose last known balances no pass reads again and no payment can spend.

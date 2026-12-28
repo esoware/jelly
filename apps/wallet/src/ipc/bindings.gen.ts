@@ -287,6 +287,7 @@ export type AssetMeta = {
 export type AssetTotal = {
 	asset: AssetId,
 	amount: Amount,
+	held: HeldAmount[],
 };
 
 export type BackdropSetting = "blur" | "solid";
@@ -300,7 +301,10 @@ export type BalanceChanged = null;
 export type BalanceRecord = {
 	addressId: number,
 	asset: AssetId,
+	/**  With all that is held. */
 	amount: Amount,
+	/**  What can't be spent now, and why. */
+	held: HeldAmount[],
 };
 
 export type Candle = {
@@ -505,6 +509,24 @@ export type FeeSelection =
 
 /**  Every one but the dollar needs a Kraken pair against the dollar. */
 export type FiatCurrency = "usd" | "eur" | "gbp" | "aud" | "cad" | "jpy" | "chf";
+
+export type HeldAmount = {
+	reason: HeldReason,
+	amount: Amount,
+};
+
+/**  Why a part of a balance can't be spent now. */
+export type HeldReason = 
+/**  A payment that has too few confirmations brought it. */
+"confirming" | 
+/**  The network locks mining rewards, and coins that left MWEB, for a number of blocks. */
+"maturing" | 
+/**  It is on coins that also hold tokens, which Jelly never spends. */
+"with_tokens" | 
+/**  A payment that is on its way takes it. */
+"sending" | 
+/**  The network asks the account to keep it. */
+"reserve" | "staked";
 
 /**  The frontend branches on `code` and `detail`, never on the wording. */
 export type IpcError = {

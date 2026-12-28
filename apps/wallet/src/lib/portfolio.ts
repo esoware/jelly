@@ -95,7 +95,7 @@ export function holdsFunds(
     return balances.some((row) => addressIds.includes(row.addressId) && !isZeroAmount(row.amount))
 }
 
-export interface AssetValue extends AssetTotal {
+export interface AssetValue extends Pick<AssetTotal, "asset" | "amount"> {
     value: bigint
     isPriced: boolean
     isStale: boolean

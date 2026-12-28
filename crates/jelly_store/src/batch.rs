@@ -47,7 +47,7 @@ impl Writer<'_> {
         }
         for update in balances {
             if self.put_balance(update)? {
-                writes.balances.push(*update);
+                writes.balances.push(update.clone());
             }
         }
         for advance in scans {

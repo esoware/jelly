@@ -215,11 +215,11 @@ pub(super) fn judge_balances(
         }
         reported_since.insert(entry.address_id, sheets.since);
         if let Some(balance) = sheet.native {
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: native_asset,
-                balance: Amount::from_base_units(balance),
-            }));
+            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+                entry.address_id,
+                native_asset,
+                Amount::from_base_units(balance),
+            )));
             let nonce = sheet.nonce;
             let own = match (cursor.native_nonce, nonce) {
                 (_, None) => Explained::Deferred,
@@ -274,11 +274,11 @@ pub(super) fn judge_balances(
         }
         for (token, slot) in table.iter().zip(sheet.tokens.iter().copied()) {
             let Some(balance) = slot else { continue };
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: token.asset(),
-                balance: Amount::from_base_units(balance),
-            }));
+            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+                entry.address_id,
+                token.asset(),
+                Amount::from_base_units(balance),
+            )));
         }
     }
     unexplained

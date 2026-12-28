@@ -177,11 +177,11 @@ impl Reads<'_> {
             tracing::debug!(target: TARGET, height, "a node answered from an older block");
             return Ok(None);
         }
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(account.balance_nanogram()),
-        }));
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            entry.address_id,
+            AssetId::Native(CHAIN),
+            Amount::from(account.balance_nanogram()),
+        )));
         Ok(Some(Read { cursor, height, account }))
     }
 
@@ -542,11 +542,11 @@ impl Pass<'_> {
         let jetton = &mut cursor.jettons[index];
         jetton.mark_seen(tip, account.seen_utime(self.clock));
         let is_recognized = jetton.is_recognized();
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: self.entry.address_id,
-            asset: AssetId::Token(token),
-            balance: jetton.balance(),
-        }));
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            self.entry.address_id,
+            AssetId::Token(token),
+            jetton.balance(),
+        )));
         self.states.advance(self.entry.address_id, cursor).await?;
         // Confirming a jetton can start the wallet walk over. A refused transfer belongs to the
         // nearest send before it, so the sends come first.

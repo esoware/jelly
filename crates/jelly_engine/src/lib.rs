@@ -37,7 +37,7 @@ mod wallet;
 
 pub use crate::account::{AccountInput, AccountPreview};
 pub use crate::address::{AddressRecord, UnlistedKey};
-pub use crate::balance::{AssetTotal, BalanceRecord};
+pub use crate::balance::{AssetTotal, BalanceRecord, HeldAmount};
 pub use crate::config::EngineConfig;
 pub use crate::contact::ContactRecord;
 pub use crate::engine::{DatabaseRebuilt, EngineDeps, StartFailure, Started, WalletEngine};

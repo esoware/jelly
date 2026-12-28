@@ -14,11 +14,11 @@ async fn one_batch_commits_records_balances_and_progress_together() {
 
     let batch = SyncBatch {
         txs: vec![record(address.id, "batched", Some(1_700_000_000))],
-        balances: vec![BalanceUpdate {
-            address_id: address.id,
-            asset: AssetId::Native(ChainId::Bitcoin),
-            balance: Amount::from_base_units(7),
-        }],
+        balances: vec![BalanceUpdate::new(
+            address.id,
+            AssetId::Native(ChainId::Bitcoin),
+            Amount::from_base_units(7),
+        )],
         scans: vec![ScanAdvance {
             scope: CursorScope::Address(address.id),
             stream,

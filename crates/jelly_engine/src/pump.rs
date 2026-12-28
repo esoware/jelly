@@ -5,8 +5,8 @@ use std::sync::Weak;
 
 use futures_util::FutureExt as _;
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
+    AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes, CursorScope,
+    ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
 };
 use jelly_store::{Refusal, SyncBatch, SyncWrites, TxWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -119,7 +119,7 @@ const fn address_of(emitted: &Emitted) -> Option<i64> {
             Some(record.address_id)
         }
         WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
-        WalletEvent::BalanceChanged(update) => Some(update.address_id),
+        WalletEvent::BalanceChanged(ref update) => Some(update.address_id),
         WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_) | WalletEvent::SyncProgress(_) => {
             None
         }
@@ -133,7 +133,7 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
         }
         WalletEvent::TxRetracted(ref retraction) => retraction.txid.chain(),
         WalletEvent::TxConfirmed(ref txid) | WalletEvent::TxDropped(ref txid) => txid.chain(),
-        WalletEvent::BalanceChanged(update) => update.asset.chain(),
+        WalletEvent::BalanceChanged(ref update) => update.asset.chain(),
         WalletEvent::SyncProgress(progress) => progress.chain,
     }
 }
@@ -145,7 +145,7 @@ fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> Vec<T> {
 
 #[derive(Debug, Default)]
 struct Flush {
-    balances: BTreeMap<(i64, AssetId), Amount>,
+    balances: BTreeMap<(i64, AssetId), BalanceUpdate>,
     progress: BTreeMap<ChainId, ChainSyncProgress>,
     lossless: Vec<Emitted>,
     scans: Scans,
@@ -158,7 +158,7 @@ impl Flush {
     fn carrying(carry: Carry) -> Self {
         let mut flush = Self::default();
         for balance in carry.balances {
-            flush.balances.insert((balance.address_id, balance.asset), balance.balance);
+            flush.balances.insert((balance.address_id, balance.asset), balance);
         }
         flush.scans = carry.scans;
         flush.secrets = carry.secrets;
@@ -213,7 +213,7 @@ impl Flush {
         };
         match emitted.event {
             WalletEvent::BalanceChanged(update) => {
-                self.balances.insert((update.address_id, update.asset), update.balance);
+                self.balances.insert((update.address_id, update.asset), update);
             }
             WalletEvent::SyncProgress(progress) => {
                 self.progress.insert(progress.chain, progress);
@@ -252,10 +252,7 @@ impl Flush {
     }
 
     fn balance_updates(&self) -> Vec<BalanceUpdate> {
-        self.balances
-            .iter()
-            .map(|(&(address_id, asset), &balance)| BalanceUpdate { address_id, asset, balance })
-            .collect()
+        self.balances.values().cloned().collect()
     }
 
     /// Vault cursors can't join the `SQLite` transaction, so they're written after it.
@@ -579,7 +576,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use jelly_core::{Clock, ClockError, EventSink as _, TxDirection, test_util::FakeClock};
+    use jelly_core::{
+        Amount, Clock, ClockError, EventSink as _, TxDirection, test_util::FakeClock,
+    };
     use jelly_store::TxFilter;
     use tokio::sync::broadcast::{self, error::RecvError};
     use tokio::time::timeout;
@@ -605,11 +604,11 @@ mod tests {
     }
 
     fn balance(units: u128) -> Inbound {
-        Inbound::Event(emitted(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: 1,
-            asset: AssetId::Native(ChainId::Bitcoin),
-            balance: Amount::from_base_units(units),
-        })))
+        Inbound::Event(emitted(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            1,
+            AssetId::Native(ChainId::Bitcoin),
+            Amount::from_base_units(units),
+        ))))
     }
 
     fn detected(txid: &str) -> Inbound {
@@ -683,11 +682,11 @@ mod tests {
     fn a_carried_window_is_overwritten_by_anything_newer() {
         let carry = Carry {
             events: vec![emitted(WalletEvent::TxDetected(record("carried")))],
-            balances: vec![BalanceUpdate {
-                address_id: 1,
-                asset: AssetId::Native(ChainId::Bitcoin),
-                balance: Amount::from_base_units(7),
-            }],
+            balances: vec![BalanceUpdate::new(
+                1,
+                AssetId::Native(ChainId::Bitcoin),
+                Amount::from_base_units(7),
+            )],
             ..Carry::default()
         };
         let mut flush = Flush::carrying(carry);

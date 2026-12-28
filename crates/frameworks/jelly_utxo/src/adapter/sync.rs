@@ -300,9 +300,9 @@ async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass
             events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
         }
     }
-    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-        address_id: pass.address_id,
-        asset: AssetId::Native(params.chain),
+    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+        pass.address_id,
+        AssetId::Native(params.chain),
         balance,
-    }));
+    )));
 }

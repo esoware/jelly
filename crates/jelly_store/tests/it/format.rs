@@ -32,11 +32,11 @@ async fn money_is_sixteen_big_endian_bytes_and_nothing_else() {
         .store
         .apply_sync_batch(SyncBatch {
             txs: vec![record],
-            balances: vec![BalanceUpdate {
-                address_id: address.id,
-                asset: AssetId::Native(ChainId::Bitcoin),
-                balance: Amount::MAX,
-            }],
+            balances: vec![BalanceUpdate::new(
+                address.id,
+                AssetId::Native(ChainId::Bitcoin),
+                Amount::MAX,
+            )],
             ..SyncBatch::default()
         })
         .await

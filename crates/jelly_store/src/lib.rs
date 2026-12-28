@@ -20,6 +20,7 @@ mod tx;
 mod wallet;
 
 pub use crate::address::{AddressRow, NewAddress};
+pub use crate::balance::AssetBalance;
 pub use crate::batch::{SyncBatch, SyncWrites};
 pub use crate::contact::{ContactEdit, ContactRow, NewContact};
 pub use crate::db::Recovered;

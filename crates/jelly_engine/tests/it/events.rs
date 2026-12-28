@@ -25,11 +25,11 @@ async fn balance_updates_coalesce_to_the_latest_in_the_window() {
     let sink = test_util::event_sink(&harness.engine);
 
     for units in 1u128..=3 {
-        sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: added.id,
-            asset: asset(),
-            balance: Amount::from_base_units(units),
-        }))
+        sink.emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            added.id,
+            asset(),
+            Amount::from_base_units(units),
+        )))
         .await;
     }
     sink.emit(WalletEvent::TxDetected(record(added.id, "coalescing-marker"))).await;
@@ -130,8 +130,8 @@ async fn bug_a_balance_stated_again_is_not_announced() {
     let sink = test_util::event_sink(&harness.engine);
     for (units, is_news) in [(5, true), (5, false), (6, true), (6, false)] {
         let balance = Amount::from_base_units(units);
-        let update = BalanceUpdate { address_id: added.id, asset: asset(), balance };
-        sink.emit(WalletEvent::BalanceChanged(update)).await;
+        let update = BalanceUpdate::new(added.id, asset(), balance);
+        sink.emit(WalletEvent::BalanceChanged(update.clone())).await;
         test_util::settled(&harness.engine).await;
         let announced = common::drain(&mut events);
         let expected = is_news.then_some(WalletEvent::BalanceChanged(update));
@@ -293,8 +293,8 @@ async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
     let sink = test_util::event_sink(&harness.engine);
     let balance = Amount::from_base_units(7);
     for update in [
-        BalanceUpdate { address_id: deleted.id, asset: asset(), balance },
-        BalanceUpdate { address_id: kept.id, asset: AssetId::Native(ChainId::Ethereum), balance },
+        BalanceUpdate::new(deleted.id, asset(), balance),
+        BalanceUpdate::new(kept.id, AssetId::Native(ChainId::Ethereum), balance),
     ] {
         sink.emit(WalletEvent::BalanceChanged(update)).await;
     }
@@ -320,11 +320,11 @@ async fn bug_a_row_the_database_never_takes_holds_up_no_other_chain() {
     let mut unstorable = record(lied_to.id, "beyond any block");
     unstorable.height = TxHeight::Block(u64::MAX);
     sink.emit(WalletEvent::TxDetected(unstorable)).await;
-    let update = BalanceUpdate {
-        address_id: honest.id,
-        asset: AssetId::Native(ChainId::Ethereum),
-        balance: Amount::from_base_units(7),
-    };
+    let update = BalanceUpdate::new(
+        honest.id,
+        AssetId::Native(ChainId::Ethereum),
+        Amount::from_base_units(7),
+    );
     sink.emit(WalletEvent::BalanceChanged(update)).await;
     timeout(Duration::from_secs(30), test_util::settled(&harness.engine))
         .await

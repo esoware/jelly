@@ -133,7 +133,7 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> Chai
 }
 
 fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance: Amount) {
-    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate { address_id, asset, balance }));
+    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(address_id, asset, balance)));
 }
 
 async fn follow_up(

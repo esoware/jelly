@@ -176,11 +176,11 @@ impl Pass<'_> {
         let balance_drops =
             account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
         if states.admit_balance(entry.address_id, ledger, clock.now_secs()?) {
-            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-                address_id: entry.address_id,
-                asset: XRP,
-                balance: Amount::from(balance_drops),
-            }));
+            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+                entry.address_id,
+                XRP,
+                Amount::from(balance_drops),
+            )));
         }
         Ok(account)
     }

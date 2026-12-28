@@ -246,11 +246,11 @@ impl Pass<'_> {
         if newest.next_page().is_none() {
             newest.check_count()?;
         }
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(newest.balance_zat),
-        }));
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
+            entry.address_id,
+            AssetId::Native(CHAIN),
+            Amount::from(newest.balance_zat),
+        )));
         if !replace(&mut self.has_answer, true) {
             self.events.try_emit(WalletEvent::SyncProgress(ChainSyncProgress::at_tip(
                 CHAIN,

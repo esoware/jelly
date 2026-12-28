@@ -217,8 +217,8 @@ pub(crate) async fn run(pass: &Pass<'_>, carried: &mut Carried) -> Result<Passed
         (synced, guard.balances(guard.tip_height(), now_secs))
     };
     for update in balance_changes(pass.watched, &carried.announced, &balances) {
-        pass.events.emit(WalletEvent::BalanceChanged(update)).await;
         carried.announced.insert(update.address_id, update.balance);
+        pass.events.emit(WalletEvent::BalanceChanged(update)).await;
     }
     pass.blobs.write_scan(pass.state).await?;
     carried.pooled = pooled;
@@ -617,7 +617,7 @@ fn balance_changes(
         if announced.get(&address_id) == Some(&balance) {
             continue;
         }
-        updates.push(BalanceUpdate { address_id, asset: ASSET, balance });
+        updates.push(BalanceUpdate::new(address_id, ASSET, balance));
     }
     updates
 }
