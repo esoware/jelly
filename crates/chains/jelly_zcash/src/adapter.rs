@@ -145,7 +145,6 @@ impl ChainAdapter for ZcashAdapter {
     /// The custom fee excludes dropped change, so choosing it rebuilds the same
     /// transaction.
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let _guard = self.gate.lock().await;
         let Resolved { payment, normal_fee_zat } = self.resolve(request).await?;
         let paid_zat = payment.fee_zat - payment.dropped_change_zat;
         Ok(FeeQuote {

@@ -13,11 +13,12 @@ use jelly_keypair::Secp256k1Key;
 use jelly_net::NetError;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey,
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey, request,
     transaction, watched,
 };
 
@@ -391,6 +392,55 @@ async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_pages_it_read() {
         "expected the fifty transactions of the page that was read to be kept when the next read \
          fails, so the next pass goes on from there: {progress:?}"
     );
+}
+
+/// Holds a pass inside its first read of whole transactions.
+#[derive(Debug)]
+struct ParkedNode {
+    node: Arc<Node>,
+    parked: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl ZcashNode for ParkedNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        if matches!(route, Route::HistoryTxs { .. }) {
+            self.parked.notify_one();
+            self.release.notified().await;
+        }
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_quote_answers_while_a_pass_is_running() {
+    let node = Node::new();
+    let parked = Arc::new(ParkedNode {
+        node: Arc::clone(&node),
+        parked: Notify::new(),
+        release: Notify::new(),
+    });
+    let adapter = ZcashAdapter::new(
+        Arc::<ParkedNode>::clone(&parked),
+        Arc::<MemoryCursorStore>::clone(&node.cursors),
+        Arc::<FakeClock>::clone(&node.clock),
+    );
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let quoting = async {
+        parked.parked.notified().await;
+        let quote = timeout(Duration::from_secs(1), adapter.quote_fee(&request())).await;
+        parked.release.notify_one();
+        quote
+    };
+    let (pass, quote) = tokio::join!(adapter.sync(Deadline::NEVER, &sink), quoting);
+    assert!(pass.unwrap().is_history_complete);
+    quote.expect("the quote waits for the pass").unwrap();
 }
 
 #[tokio::test]

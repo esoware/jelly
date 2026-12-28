@@ -42,6 +42,9 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 struct View {
     expected_height: u32,
+    /// The newest status. Its block replaces the one below once its hash is read, so a quote
+    /// leaves a pass its view until then.
+    reported: Option<(u32, EndpointLabel)>,
     height: u32,
     hash: Option<String>,
     endpoints: BTreeSet<EndpointLabel>,
@@ -98,22 +101,31 @@ impl PooledNode {
             .await;
         let (height, label, document) = best.settle(answered)?;
         if let Some(height) = height {
-            *self.view.write() = View {
-                expected_height: expected_height.max(height),
-                height,
-                hash: None,
-                endpoints: BTreeSet::from([label]),
-            };
+            let mut view = self.view.write();
+            view.expected_height = expected_height.max(height);
+            view.reported = Some((height, label));
         }
         Ok(document)
     }
 
     async fn read_in_view(&self, route: Route<'_>) -> Result<Value, ZcashError> {
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let reported = self
+            .view
+            .read()
+            .reported
+            .clone()
+            .filter(|(height, _)| matches!(route, Route::BlockHash(asked) if asked == *height));
+        let standing = |endpoint: &Endpoint| match &reported {
+            Some((_, label)) if label == endpoint.label() => Standing::Preferred,
+            Some(_) => Standing::Fallback,
+            None => self.standing(endpoint),
+        };
         let (label, value) = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                self.require_view(&endpoint).await?;
+                if reported.is_none() {
+                    self.require_view(&endpoint).await?;
+                }
                 let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
                 // Blockbook names no hash for a block it doesn't have.
                 if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
@@ -122,12 +134,15 @@ impl PooledNode {
                 Ok((endpoint.label().clone(), value))
             })
             .await?;
-        if let Route::BlockHash(height) = route {
+        if let Some((height, _)) = reported {
             let mut view = self.view.write();
-            if view.hash.is_none() && view.height == height {
-                view.hash = hash_of(&value).map(str::to_owned);
-                view.endpoints = BTreeSet::from([label]);
-            }
+            *view = View {
+                expected_height: view.expected_height,
+                reported: None,
+                height,
+                hash: hash_of(&value).map(str::to_owned),
+                endpoints: BTreeSet::from([label]),
+            };
         }
         Ok(value)
     }
@@ -387,6 +402,8 @@ mod tests {
         let node = node_over(&[&current, &behind]);
         let client = ZcashClient::new(Arc::<PooledNode>::clone(&node));
         assert_eq!(client.tip().await.unwrap().height, HEIGHT);
+        // A quote looks for a newer tip while a pass is reading at this one.
+        node.get(Route::Status).await.unwrap();
         drop(current);
         node.get(Route::History { address: RECIPIENT, page: 1 }).await.unwrap_err();
         let refused = node.broadcast("00").await.unwrap_err();
