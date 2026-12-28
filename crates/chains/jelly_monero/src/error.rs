@@ -36,12 +36,12 @@ pub enum MoneroError {
     Cursor(#[source] CoreError),
     #[error("a persisted monero blob is unusable: {what}")]
     Blob { what: &'static str },
-    #[error("monero wallet state is too large to persist: {what}")]
-    TooLargeToPersist { what: &'static str },
     #[error("the block scan did not finish")]
     ScanTask,
     #[error("monero block {height} a node served does not scan")]
     UnscannableBlock { height: u64 },
+    #[error("two monero nodes follow different chains")]
+    ChainSplit,
 
     #[error("{} is not monero", chain.display_name())]
     ForeignChain { chain: ChainId },
@@ -125,9 +125,9 @@ impl MoneroError {
             | Self::ProtocolTooNew { .. }
             | Self::Cursor(_)
             | Self::Blob { .. }
-            | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
+            | Self::ChainSplit
             | Self::ForeignChain { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignFeeSelection
@@ -168,9 +168,9 @@ impl MoneroError {
             | Self::ProtocolTooNew { .. }
             | Self::Cursor(_)
             | Self::Blob { .. }
-            | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
+            | Self::ChainSplit
             | Self::ForeignChain { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignFeeSelection
@@ -239,9 +239,6 @@ impl From<MoneroError> for ChainError {
             }
 
             blob @ MoneroError::Blob { .. } => Self::internal("monero wallet blob", blob),
-            too_large @ MoneroError::TooLargeToPersist { .. } => {
-                Self::internal("monero wallet state", too_large)
-            }
             MoneroError::ScanTask => {
                 Self::internal_without_source("the monero block scan did not finish")
             }
@@ -250,6 +247,7 @@ impl From<MoneroError> for ChainError {
             | MoneroError::FeeCeiling { .. }
             | MoneroError::HeightOutOfRange { .. }
             | MoneroError::UnscannableBlock { .. }
+            | MoneroError::ChainSplit
             | MoneroError::Decoys) => Self::rpc(error),
 
             error @ (MoneroError::ForeignChain { .. } | MoneroError::ForeignAsset { .. }) => {

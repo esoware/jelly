@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Address, ChainEntry, ChainId, ChainSpec, ChainTable, CoreError, DerivationPath, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText,
+    Address, ChainAdapter, ChainEntry, ChainId, ChainSpec, ChainTable, CoreError, DerivationPath,
+    ImportedKey, KeyError, KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText, Subaddresses,
 };
 use jelly_keypair::{
     Bip32Path, PathTemplate, account_prefix, child_index, generate_key, parse_path, purpose_of,
@@ -18,6 +18,7 @@ use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use crate::engine::Inner;
 use crate::error::derivation_slot;
 use crate::session::Session;
 use crate::wallet::ACCOUNT_INDEX;
@@ -162,22 +163,8 @@ impl WalletEngine {
             attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
             let minor = next_minor(&rows, major);
-            let address = session
-                .derive(move |session| {
-                    let account = session.account_key(chain)?;
-                    Ok::<_, CoreError>(session.entry(chain).subaddress(account, major, minor)?)
-                })
-                .await?;
-            let new = NewAddress {
-                wallet_id: session.wallet_id(),
-                chain,
-                address,
-                source: KeySource::Subaddress { major, minor },
-                script_kind: None,
-                derivation_index: Some(minor),
-                label: label.clone(),
-            };
-            match self.insert_address(new).await {
+            let index = (major, minor);
+            match insert_subaddress(&self.inner, session, chain, index, label.clone()).await {
                 Err(CoreError::AlreadyExists { .. }) if attempt < ALLOCATION_ATTEMPTS => {}
                 Ok(added) => {
                     self.register_subaddress(chain, major, minor).await;
@@ -502,6 +489,60 @@ impl WalletEngine {
             );
         }
     }
+}
+
+/// Adds a row for each subaddress another copy of the wallet was paid on, and for those below it.
+/// Returns whether it added any.
+pub(crate) async fn list_paid_subaddresses(
+    inner: &Inner,
+    session: &Arc<Session>,
+    chain: ChainId,
+    adapter: &dyn ChainAdapter,
+) -> bool {
+    let unlisted = adapter.subaddresses().map_or_default(Subaddresses::unlisted);
+    let mut has_added = false;
+    for (major, minors) in unlisted {
+        for minor in minors {
+            match insert_subaddress(inner, session, chain, (major, minor), None).await {
+                Ok(_) => has_added = true,
+                Err(CoreError::AlreadyExists { .. }) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        %error,
+                        "could not list a subaddress that was paid"
+                    );
+                    return has_added;
+                }
+            }
+        }
+    }
+    has_added
+}
+
+async fn insert_subaddress(
+    inner: &Inner,
+    session: &Arc<Session>,
+    chain: ChainId,
+    (major, minor): (u32, u32),
+    label: Option<String>,
+) -> Result<AddressRecord, CoreError> {
+    let address = session
+        .derive(move |session| {
+            let account = session.account_key(chain)?;
+            Ok::<_, CoreError>(session.entry(chain).subaddress(account, major, minor)?)
+        })
+        .await?;
+    let new = NewAddress {
+        wallet_id: session.wallet_id(),
+        chain,
+        address,
+        source: KeySource::Subaddress { major, minor },
+        script_kind: None,
+        derivation_index: Some(minor),
+        label,
+    };
+    Ok(AddressRecord::from(inner.store.insert_address(new).await?))
 }
 
 /// A TON seed uses BIP-39's words and passes as a BIP-39 phrase about once in 256 tries,

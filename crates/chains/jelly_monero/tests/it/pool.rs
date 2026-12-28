@@ -1,0 +1,178 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use jelly_core::{
+    Amount, ChainAdapter as _, Clock as _, SignedTx, TxDirection, TxRecord, TxRetraction,
+    UnsignedTx, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
+};
+use jelly_monero::{MoneroAccount, MoneroAdapter, test_util::account_balance};
+use monero_wallet::transaction::{NotPruned, Pruned, Transaction};
+
+use crate::common::{
+    ChainBuilder, FakeNode, Harness, PRIMARY_ID, base_chain, config, payment, stranger, watched,
+};
+
+async fn sync(harness: &Harness, adapter: &MoneroAdapter) -> Vec<WalletEvent> {
+    let events = FakeEventSink::new();
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    adapter.sync(deadline, &events).await.expect("a sync");
+    events.drain()
+}
+
+/// A wallet that has read nothing yet, with its primary address alone.
+async fn wallet_of(harness: &Harness, account: MoneroAccount) -> MoneroAdapter {
+    let primary = account.address(0, 0);
+    let adapter = MoneroAdapter::new(
+        Arc::<FakeNode>::clone(&harness.node),
+        account,
+        config(),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&harness.clock),
+        harness.height,
+    )
+    .await
+    .expect("the adapter builds");
+    let rows = [watched(PRIMARY_ID, 0, 0, &primary)];
+    adapter.set_watch_set(&rows).await.expect("the watch set is taken");
+    adapter
+}
+
+async fn paid_to_stranger(harness: &Harness, amount: u64) -> (UnsignedTx, SignedTx) {
+    let request = payment(&stranger().address(0, 0), amount);
+    let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
+    harness.adapter.broadcast(&signed).await.expect("it broadcasts");
+    (unsigned, signed)
+}
+
+fn unmined(events: &[WalletEvent]) -> Vec<TxRecord> {
+    records(events).into_iter().filter(|record| record.height.is_none()).collect()
+}
+
+fn retracted(events: &[WalletEvent]) -> Vec<TxRetraction> {
+    let of_event = |event: &WalletEvent| match event {
+        WalletEvent::TxRetracted(retraction) => Some(retraction.clone()),
+        WalletEvent::BalanceChanged(_)
+        | WalletEvent::TxDetected(_)
+        | WalletEvent::TxUpdated(_)
+        | WalletEvent::TxConfirmed(_)
+        | WalletEvent::TxDropped(_)
+        | WalletEvent::SyncProgress(_) => None,
+    };
+    events.iter().filter_map(of_event).collect()
+}
+
+fn pruned(signed: &SignedTx) -> ([u8; 32], Transaction<Pruned>) {
+    let transaction =
+        Transaction::<NotPruned>::read(&mut signed.raw.as_bytes()).expect("it decodes");
+    (transaction.hash(), transaction.into())
+}
+
+/// Replaces the chain, which ends at its last block.
+fn serve(harness: &Harness, chain: ChainBuilder) {
+    let last = chain.blocks().last().expect("a block");
+    harness.node.set_tip(last.block.number() as u64);
+    harness.node.serve(chain.finish());
+}
+
+/// The harness's chain and `blocks` more, none of which hold a transaction.
+fn go_on(harness: &Harness, blocks: u64) {
+    serve(harness, base_chain(harness.height).run(harness.tip + 1, blocks, 1));
+}
+
+#[tokio::test]
+async fn bug_a_send_from_another_device_holds_its_coins_before_a_block_has_it() {
+    let harness = Harness::new().await;
+    let running = wallet_of(&harness, harness.account.clone()).await;
+    sync(&harness, &running).await;
+    let held = account_balance(&running, 0).total();
+    let (unsigned, signed) = paid_to_stranger(&harness, 1_000).await;
+    let restored = wallet_of(&harness, harness.account.clone()).await;
+
+    for (case, adapter) in [("running", &running), ("restored", &restored)] {
+        let events = sync(&harness, adapter).await;
+        let [record] = <[TxRecord; 1]>::try_from(unmined(&events)).expect("a pending send");
+        assert_eq!((record.txid, record.address_id), (signed.txid.clone(), PRIMARY_ID), "{case}");
+        assert_eq!(
+            (record.direction, record.amount, record.fee),
+            (TxDirection::Outgoing, Amount::from(1_000), Some(unsigned.preview.fee)),
+            "{case}"
+        );
+        let balance = account_balance(adapter, 0);
+        assert_eq!(balance.total(), held, "{case}: nothing has moved yet");
+        assert!(balance.spendable() < held, "{case}: the node would refuse these coins");
+        assert!(records(&sync(&harness, adapter).await).is_empty(), "{case}: it shows once");
+    }
+    let own = harness.sync().await.1;
+    assert!(records(&own).is_empty(), "the sender has a row for it already: {own:?}");
+
+    // No pool holds it anymore, and no block ever did.
+    harness.node.forget(&pruned(&signed).0);
+    sync(&harness, &running).await;
+    assert!(account_balance(&running, 0).spendable() < held, "another node may still have it");
+    go_on(&harness, 10);
+    let gone = retracted(&sync(&harness, &running).await);
+    assert_eq!(gone, [TxRetraction { address_id: PRIMARY_ID, txid: signed.txid }]);
+    assert_eq!(account_balance(&running, 0).spendable(), held, "the coins are free again");
+}
+
+#[tokio::test]
+async fn bug_a_payment_shows_before_a_block_has_it() {
+    let harness = Harness::new().await;
+    let payee = wallet_of(&harness, stranger()).await;
+    sync(&harness, &payee).await;
+    let (_, signed) = paid_to_stranger(&harness, 600).await;
+
+    let [record] = <[TxRecord; 1]>::try_from(unmined(&sync(&harness, &payee).await)).unwrap();
+    assert_eq!((&record.txid, record.address_id), (&signed.txid, PRIMARY_ID));
+    assert_eq!((record.direction, record.amount), (TxDirection::Incoming, Amount::from(600)));
+    assert_eq!(account_balance(&payee, 0).total(), Amount::ZERO, "it can't be spent yet");
+
+    // Mined, and then taken back out by a reorganization.
+    let mined = harness.tip + 1;
+    let base = || base_chain(harness.height);
+    serve(&harness, base().landed(mined, 1, &signed).run(mined + 1, 1, 1));
+    let events = sync(&harness, &payee).await;
+    let [record] = <[TxRecord; 1]>::try_from(records(&events)).unwrap();
+    assert_eq!((&record.txid, record.height), (&signed.txid, Some(mined)));
+    serve(&harness, base().run(mined, 3, 2));
+    let events = sync(&harness, &payee).await;
+    assert!(events.contains(&WalletEvent::TxDropped(signed.txid.clone())), "{events:?}");
+    serve(&harness, base().run(mined, 20, 2));
+    let events = sync(&harness, &payee).await;
+    assert!(retracted(&events).is_empty(), "a pool has it, so it may still be mined: {events:?}");
+
+    harness.node.forget(&pruned(&signed).0);
+    serve(&harness, base().run(mined, 30, 2));
+    let gone = retracted(&sync(&harness, &payee).await);
+    assert_eq!(gone, [TxRetraction { address_id: PRIMARY_ID, txid: signed.txid }]);
+}
+
+#[tokio::test]
+async fn every_transaction_in_the_pool_is_asked_for_once() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let (own, transaction) = pruned(&signed);
+    // A hundred more under made-up ids, which a node wouldn't list.
+    for made_up in 0..=99 {
+        harness.node.relay([made_up; 32], transaction.clone());
+    }
+    let before = harness.node.pool_requests().len();
+    harness.sync().await;
+    harness.sync().await;
+    let requests = harness.node.pool_requests().split_off(before);
+    let sizes: Vec<usize> = requests.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [100, 1], "a restricted node takes a hundred at once");
+    assert!(requests.concat().contains(&own), "leaving out its own would point it out");
+
+    // A pass that fails may have lost what it read.
+    go_on(&harness, 1);
+    harness.node.time_out_blocks_when(|_| true);
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    harness.adapter.sync(deadline, &FakeEventSink::new()).await.expect_err("no block arrives");
+    harness.node.time_out_blocks_when(|_| false);
+    let before = harness.node.pool_requests().len();
+    harness.sync().await;
+    assert_eq!(harness.node.pool_requests().split_off(before).concat().len(), 101);
+}

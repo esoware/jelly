@@ -790,6 +790,30 @@ mod tests {
         }
     }
 
+    /// Hosts answer this for a missing key, which says nothing about the request.
+    #[tokio::test]
+    async fn bug_a_host_that_calls_a_valid_request_invalid_is_passed_over_for_the_next() {
+        for status in ["200 OK", "401 Unauthorized", "403 Forbidden"] {
+            for code in [-32600, -32700] {
+                let refusing = LoopbackHttp::start(move |_| {
+                    let error = json!({ "code": code, "message": "Must be authenticated!" });
+                    (status, json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string())
+                })
+                .await
+                .expect("a loopback server");
+                let working = serving(&[(Method::GetBlockHeight, "7")]).await;
+                let node = node(&[refusing.url(), working.url()]);
+                node.take_no_batches();
+                node.call(&height_call()).await.expect("the second endpoint answers");
+                assert_eq!(refusing.requests().len(), 1, "{status}, {code}");
+                node.call(&height_call()).await.expect("the second endpoint answers");
+                assert_eq!(refusing.requests().len(), 1, "{status}, {code}: it lost its place");
+                node.singles.lock().clear();
+                node.batch(&[height_call(), height_call()]).await.expect("one at a time");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_first_block_from_another_node_does_not_end_a_history() {
         let garbling_all_but = |served: Method, result: &'static str| {

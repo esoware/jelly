@@ -13,6 +13,7 @@ use jelly_tron::{
 };
 use serde_json::Value;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
     Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, ready, request,
@@ -320,6 +321,72 @@ async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
         "a second payment built on the same head has an id of its own, since the network answers \
          one under the first's id as a duplicate and never makes it"
     );
+}
+
+/// Keeps the first history read waiting until it is let go.
+#[derive(Debug)]
+struct HeldHistory {
+    inner: Arc<FakeNode>,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl TronNode for HeldHistory {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() == Route::NativeHistory {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn a_payment_leaves_while_a_pass_waits_on_a_request() {
+    let fake = sender();
+    let held = Arc::new(HeldHistory {
+        inner: Arc::clone(&fake),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::<HeldHistory>::clone(&held),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let paying = async {
+        held.entered.notified().await;
+        let sent = timeout(Duration::from_secs(5), async {
+            let payment = request(TRX, RECIPIENT, 1_000_000);
+            let discarded = adapter.build_tx(&payment).await.unwrap();
+            adapter.pending_tracker().unwrap().discard(&discarded).await.unwrap();
+            let unsigned = adapter.build_tx(&payment).await.unwrap();
+            let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+            adapter.broadcast(&signed).await.unwrap();
+        })
+        .await;
+        held.release.notify_one();
+        sent
+    };
+    let events = FakeEventSink::new();
+    let deadline = clock.deadline_in(Duration::from_secs(30));
+    let (progress, sent) = tokio::join!(adapter.sync(deadline, &events), paying);
+    sent.expect("the pass holds nothing a payment needs");
+    progress.unwrap();
+    assert_eq!(fake.count(Route::BroadcastHex), 1);
+    assert_eq!(adapter.in_flight(), 1);
 }
 
 #[derive(Debug)]

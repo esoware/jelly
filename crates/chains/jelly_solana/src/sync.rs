@@ -522,7 +522,15 @@ async fn list(
 
         // Once a pass, after the ordinary pages, so a walk that just ran off a pruned ledger goes
         // on in the same round. Together the pages list no more rows than `emit_records` reads.
-        let (asking, mut requests) = next_pages(targets, walks, Source::Archive);
+        let (asking, requests) = next_pages(targets, walks, Source::Archive);
+        let (asking, mut requests): (Vec<_>, Vec<_>) = asking
+            .into_iter()
+            .zip(requests)
+            .filter(|(_, (_, page))| {
+                let anchor = page.before.as_deref();
+                anchor.is_none_or(|anchor| inputs.states.can_ask_for(anchor, inputs.clock))
+            })
+            .unzip();
         if can_ask_archive && !requests.is_empty() {
             can_ask_archive = false;
             has_asked = true;
@@ -536,8 +544,16 @@ async fn list(
             }
             match inputs.client.signature_pages(&requests, least_slot, Source::Archive).await {
                 Ok(pages) => {
-                    for (walk, page) in asking.into_iter().zip(pages) {
-                        walk.accept(page);
+                    for ((walk, (_, request)), page) in asking.into_iter().zip(&requests).zip(pages)
+                    {
+                        // One node behind the archive's name can lack what the others have.
+                        let is_doubtful = page.has_false_anchor()
+                            && request.before.as_deref().is_none_or(|anchor| {
+                                !inputs.states.is_null_final(anchor, inputs.clock)
+                            });
+                        if !is_doubtful {
+                            walk.accept(page);
+                        }
                     }
                 }
                 Err(error) => pause_archive(inputs, &error),

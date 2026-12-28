@@ -53,7 +53,7 @@ pub(crate) fn sign(
         spend.copy_from_slice(bytes);
         Ok(spend)
     })?;
-    let scalar = account.signing_key(&spend, subaddress)?;
+    let scalar = account.signing_key(&spend)?;
 
     let signed = signable.sign(&mut OsRng, &scalar).map_err(|error| {
         // The key already matched this account, so a wrong-key failure here means

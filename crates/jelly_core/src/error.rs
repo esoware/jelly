@@ -326,6 +326,8 @@ pub enum KeyError {
     NoSubaddresses { chain: ChainId },
     #[error("{} has no seed words of its own.", chain.display_name())]
     NoSeedWords { chain: ChainId },
+    #[error("{} has no view key.", chain.display_name())]
+    NoViewKey { chain: ChainId },
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
@@ -407,6 +409,7 @@ impl From<KeyError> for CoreError {
             | KeyError::ScriptNotApplicable { .. }
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
+            | KeyError::NoViewKey { .. }
             | KeyError::UnknownFormat
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase

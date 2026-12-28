@@ -1,7 +1,11 @@
 use std::fs;
+use std::time::Duration;
 
-use jelly_core::{ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText};
-use jelly_engine::{AddressRecord, test_util};
+use jelly_core::{
+    ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText, WalletColor,
+};
+use jelly_engine::{AddressRecord, PassphraseInput, test_util};
+use tokio::time::{sleep, timeout};
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, secret};
 
@@ -191,6 +195,71 @@ async fn monero_hands_out_the_account_address_then_subaddresses() {
         .add_address_at(ChainId::Monero, &DerivationPath::new("m/44'/128'/0'"), None, None)
         .await;
     assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
+}
+
+/// trezor-firmware's `tests/device_tests/monero/test_getaddress.py`. Trezor is the one other
+/// wallet that opens the same Monero account from the same words.
+#[tokio::test]
+async fn a_seed_phrase_opens_the_monero_account_a_trezor_opens() {
+    const PHRASE: &str =
+        "alcohol woman abuse must during monitor noble actual mixed trade anger aisle";
+    let harness = harness().await;
+    harness
+        .engine
+        .import_seed_wallet(
+            "trezor",
+            WalletColor::default(),
+            secret(PASSWORD),
+            SecretText::new(PHRASE.to_owned()),
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    assert_eq!(
+        primary.address,
+        "4Ahp23WfMrMFK3wYL2hLWQFGt87ZTeRkufS6JoQZu6MEFDokAQeGWmu9MA3GFq1yVLSJQbKJqVAn9F9DLYGpRzRAEXqAXKM"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_restored_wallet_lists_every_subaddress_it_was_paid_on() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    harness.seed_wallet("restored").await;
+    let state = harness.builder.state(ChainId::Monero);
+    *state.unlisted.lock() = vec![(0, 1..=3), (2, 0..=1)];
+    harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    harness.engine.sync_now(Some(ChainId::Monero)).await.unwrap();
+
+    let expected = [(0, 0), (0, 1), (0, 2), (0, 3), (2, 0), (2, 1)];
+    let listed = async || {
+        let rows = harness.engine.list_addresses(Some(ChainId::Monero)).await.unwrap();
+        let mut sources: Vec<(u32, u32)> = rows
+            .into_iter()
+            .map(|row| {
+                let KeySource::Subaddress { major, minor } = row.source else {
+                    panic!("{:?} is no subaddress", row.source);
+                };
+                (major, minor)
+            })
+            .collect();
+        sources.sort_unstable();
+        sources
+    };
+    // The rows a pass adds are in the watch set of the next one.
+    let watches_them_all = async {
+        while state.last_watch_set.lock().len() < expected.len() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let is_watched = timeout(Duration::from_secs(1), watches_them_all).await.is_ok();
+    assert_eq!(
+        listed().await,
+        expected,
+        "expected rows for the subaddresses the scan found coins on, and for those below them"
+    );
+    assert!(is_watched, "the next pass starts at once, so their balances show");
 }
 
 #[tokio::test]

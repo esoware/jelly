@@ -10,6 +10,7 @@ use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::address::list_paid_subaddresses;
 use crate::chains::ChainSlot;
 use crate::derive;
 use crate::engine::Inner;
@@ -105,6 +106,10 @@ impl ChainLoop {
                 if let Some(tip) = progress.tip_height {
                     let prior_tip = self.slot.announce_tip(tip);
                     announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
+                }
+                if list_paid_subaddresses(inner, &session, chain, self.adapter.as_ref()).await {
+                    // Their balances and payments come with the next pass.
+                    self.slot.kick();
                 }
                 Ok(true)
             }
