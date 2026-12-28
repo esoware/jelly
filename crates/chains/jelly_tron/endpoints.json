@@ -1,6 +1,6 @@
 {
     "chain": "tron",
-    "note": "Public TRON full-node HTTP APIs plus TronGrid, each verified with POST /wallet/getblockbynum for block zero, /wallet/getblock, /wallet/getaccount, /wallet/triggerconstantcontract, and the transaction lookups. The /wallet routes go to the full nodes and reach TronGrid only when those fail or TronGrid is pinned. The /v1 history routes go only to TronGrid, whose free tier answers without a key, and a user's TronGrid key raises the rate limit. Tatum's gateway is left out because it refuses keyless use beyond about one request every few seconds, TronStack because it announced its shutdown for the end of 2026, and Pocket Network's gateway because it sometimes routes a constant call to a node that refuses it.",
+    "note": "Public TRON full-node HTTP APIs plus TronGrid, each verified with POST /wallet/getblockbynum for block zero, /wallet/getblock, /wallet/getaccount, /wallet/triggerconstantcontract, and the transaction lookups. The /wallet routes go to the full nodes and reach TronGrid only when those fail or TronGrid is pinned. The /v1 history routes go only to TronGrid, whose free tier answers without a key, and a user's TronGrid key raises the rate limit. Without one it allows 300 credits a second, and a page of token transfers costs 200, so its requests go out 1.1 seconds apart. Tatum's gateway is left out because it refuses keyless use beyond about one request every few seconds, TronStack because it announced its shutdown for the end of 2026, and Pocket Network's gateway because it sometimes routes a constant call to a node that refuses it.",
     "endpoints": [
         {
             "url": "https://tron-rpc.publicnode.com",
@@ -15,6 +15,7 @@
         {
             "url": "https://api.trongrid.io",
             "transport": "tron_http",
+            "min_interval_millis": 1100,
             "note": "TronGrid, serves history and stands in when the full nodes fail"
         }
     ]

@@ -207,7 +207,10 @@ pub struct PooledNode {
 }
 
 impl PooledNode {
-    pub const fn new(pool: Arc<Pool<HttpEndpoint>>, api_key: Option<SecretText>) -> Self {
+    pub fn new(pool: Arc<Pool<HttpEndpoint>>, api_key: Option<SecretText>) -> Self {
+        if api_key.is_some() {
+            pool.lift_min_intervals();
+        }
         Self { pool, api_key }
     }
 

@@ -19,6 +19,7 @@ use jelly_tron::{
     PooledNode, TronAdapter, TronIdentity,
     test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, account_resource},
 };
+use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::time::timeout;
 
@@ -134,6 +135,7 @@ struct Hosts {
     registry: EndpointRegistry,
     local: HashMap<String, Endpoint>,
     servers: BTreeMap<String, LoopbackHttp>,
+    is_paced: bool,
 }
 
 impl Hosts {
@@ -165,12 +167,17 @@ impl Hosts {
             );
             servers.insert(entry.url.clone(), server);
         }
-        Self { clock, runtime, registry, local, servers }
+        Self { clock, runtime, registry, local, servers, is_paced: false }
     }
 
     /// On a fake clock, the pacer's cooldown after a refusal would never end.
     fn pace_by_the_system_clock(&mut self) {
         self.runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+    }
+
+    fn pace_as_shipped(&mut self) {
+        self.runtime = NetRuntime::new(Arc::new(SystemClock));
+        self.is_paced = true;
     }
 
     fn configured(&self, rows: Vec<EndpointOverride>) -> Vec<Endpoint> {
@@ -198,6 +205,9 @@ impl Hosts {
         let connector = Redirect { client, local: self.local.clone() };
         let pool =
             self.runtime.pool(ChainId::Tron, Transport::TronHttp, Arc::new(connector), endpoints);
+        if !self.is_paced {
+            pool.lift_min_intervals();
+        }
         let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())));
         let adapter =
             TronAdapter::new(Arc::new(node), cursors, Arc::<FakeClock>::clone(&self.clock), &[]);
@@ -838,4 +848,65 @@ async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
         PAYMENTS,
         "three payments with the longest memo the network takes do not block the history for good"
     );
+}
+
+/// `TronGrid` gives a caller without a key 300 credits a second, and a page of token transfers costs
+/// 200.
+async fn metered_trongrid() -> LoopbackHttp {
+    const CREDITS_PER_SEC: usize = 300;
+    const PAGE_CREDITS: usize = 200;
+    let served_millis: Mutex<Vec<u64>> = Mutex::default();
+    LoopbackHttp::start(move |request| {
+        if request.path() == IDENTITY_PATH {
+            return ("200 OK", MAINNET_BLOCK_ZERO.to_owned());
+        }
+        let mut served_millis = served_millis.lock();
+        let now_millis = SystemClock.elapsed_millis();
+        served_millis.retain(|millis| now_millis - millis < 1_000);
+        let has_key = request.header(KEY_HEADER).is_some();
+        if !has_key && (served_millis.len() + 1) * PAGE_CREDITS > CREDITS_PER_SEC {
+            return ("429 Too Many Requests", String::from("{}"));
+        }
+        served_millis.push(now_millis);
+        ("200 OK", fixture!("page_empty").to_owned())
+    })
+    .await
+    .expect("a loopback server")
+}
+
+#[tokio::test]
+async fn bug_one_pass_reads_every_history_list_within_the_indexers_budget() {
+    let trongrid = metered_trongrid().await;
+    let mut hosts = Hosts::start(&[]).await;
+    hosts.pace_as_shipped();
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+
+    let sink = FakeEventSink::new();
+    let deadline = hosts.clock.deadline_in(Duration::from_secs(120));
+    let progress = adapter.sync(deadline, &sink).await.expect("the pass completes");
+    let asked: Vec<String> =
+        trongrid.requests().iter().map(|request| request.path().to_owned()).collect();
+    assert_eq!(history_reads(&asked).len(), 3, "each list once: {asked:?}");
+    assert!(progress.is_history_complete, "no list was refused: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_key_lifts_the_interval_between_requests_to_the_indexer() {
+    let trongrid = metered_trongrid().await;
+    let mut hosts = Hosts::start(&[]).await;
+    hosts.pace_as_shipped();
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), Some(KEY)).await;
+    let started_millis = SystemClock.elapsed_millis();
+    hosts.pass_events(&adapter).await;
+    let elapsed_millis = SystemClock.elapsed_millis() - started_millis;
+    assert!(elapsed_millis < 2_200, "{elapsed_millis}");
+    let asked: Vec<String> =
+        trongrid.requests().iter().map(|request| request.path().to_owned()).collect();
+    assert_eq!(history_reads(&asked).len(), 3, "{asked:?}");
 }
