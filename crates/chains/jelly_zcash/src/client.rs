@@ -524,6 +524,10 @@ impl ZcashClient {
         Ok(rows)
     }
 
+    pub(crate) async fn rebroadcast(&self, raw_hex: &str) -> Result<(), ZcashError> {
+        self.node.rebroadcast(raw_hex).await.map(drop)
+    }
+
     pub(crate) async fn broadcast(&self, raw_hex: &str, txid: &str) -> Result<(), ZcashError> {
         if self.node.broadcast(raw_hex).await? != txid {
             return Err(ZcashError::Protocol);

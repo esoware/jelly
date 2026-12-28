@@ -86,7 +86,7 @@ impl ZcashAdapter {
         let Err(error) = self.client.broadcast(&raw_hex, txid).await else {
             return Ok(());
         };
-        // No pass resends a payment, so one that no endpoint took is simply not sent.
+        // A pass sends a stored payment again, so one the user is told wasn't sent has to go.
         if !can_have_landed && error.is_unsent() && self.states.withdraw(&payment).await.is_ok() {
             self.submitted.write().remove(txid);
             return Err(error.into());

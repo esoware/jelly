@@ -84,6 +84,10 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_largest() {
 
     assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
     let raw_hex = hex::encode(signed.raw.as_bytes());
+    node.state.lock().address_history.insert(second.clone(), Vec::new());
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let submissions = node.state.lock().submissions.clone();
+    assert_eq!(submissions, vec![raw_hex.clone(); 2], "offered again once, not per address");
     for address_id in [1, SECOND_ID] {
         let saved = node
             .cursors

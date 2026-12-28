@@ -570,3 +570,38 @@ async fn a_payment_an_endpoint_may_have_read_stays_unresolved_however_a_later_at
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     assert_unresolved("already mined and settled").await;
 }
+
+#[tokio::test]
+async fn bug_a_payment_the_server_lost_is_offered_again_until_it_expires() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    // The payment went out, or the app stopped just before it did.
+    node.state.lock().has_submission_error = true;
+    adapter.broadcast(&signed).await.unwrap_err();
+    let adapter = node.adapter().await;
+    let raw_hex = hex::encode(signed.raw.as_bytes());
+    let pass = async || {
+        node.state.lock().submissions.clear();
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        node.state.lock().submissions.clone()
+    };
+    assert_eq!(pass().await, [raw_hex.as_str()], "a refusal ends neither the pass nor the payment");
+    node.state.lock().has_submission_error = false;
+    assert_eq!(pass().await, [raw_hex.as_str()]);
+
+    let txid = signed.txid.value().to_owned();
+    {
+        let mut state = node.state.lock();
+        let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        state.transactions.insert(txid.clone(), document(&tx, None));
+        state.history.insert(0, txid);
+    }
+    assert!(pass().await.is_empty(), "the server has it");
+    node.state.lock().history.remove(0);
+    assert_eq!(pass().await, [raw_hex], "and then lost it");
+
+    node.state.lock().height += 122;
+    assert!(pass().await.is_empty(), "no block can take it any more");
+}

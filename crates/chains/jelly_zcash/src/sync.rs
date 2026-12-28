@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
-    WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, SignedTx, TxId,
+    TxOutcome, WalletEvent,
 };
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
@@ -17,6 +17,8 @@ use crate::record::{self, Record};
 use crate::route::TXS_PER_PAGE;
 use crate::state::States;
 use crate::watched::Watched;
+
+const TARGET: &str = "jelly::zcash::sync";
 
 /// Reads are two seconds apart, so this many pages leave room for the rest of the pass.
 const MAX_PAGES_PER_PASS: usize = 40;
@@ -465,6 +467,7 @@ impl Pass<'_> {
         }
 
         let mut finished = Vec::new();
+        let mut unlisted = Vec::new();
         for send in states.held(entry.address_id) {
             let is_past_expiry = tip_height > send.payment.expiry_height;
             let Some(signed) = send.signed() else {
@@ -479,11 +482,14 @@ impl Pass<'_> {
             let is_expired = is_complete && is_past_expiry && is_absent;
             // The engine recorded it under its first source. Any other source it was seen under has
             // a record of its own here.
-            let should_report = send.is_sent()
+            let is_missing = send.is_sent()
                 && send.payment.sources[0].address_id == entry.address_id
-                && is_absent
-                && !dropped.contains_key(txid)
-                && !expired.contains_key(txid);
+                && is_absent;
+            if is_missing && is_complete && tip_height < send.payment.expiry_height {
+                unlisted.push(signed.clone());
+            }
+            let should_report =
+                is_missing && !dropped.contains_key(txid) && !expired.contains_key(txid);
             if should_report {
                 let record = Record::from_payment(&send.payment, txid);
                 let reported = if is_expired {
@@ -514,6 +520,26 @@ impl Pass<'_> {
             is_complete,
             own: self.own.clone(),
         };
-        states.advance(entry.address_id, &cursor).await
+        states.advance(entry.address_id, &cursor).await?;
+        for signed in unlisted {
+            self.offer_again(&signed).await;
+        }
+        Ok(())
+    }
+
+    /// The server may have lost the payment, or the app stopped before it left.
+    async fn offer_again(&self, signed: &SignedTx) {
+        if self.deadline.is_expired(self.clock) {
+            return;
+        }
+        let offered = self.client.rebroadcast(&hex::encode(signed.raw.as_bytes())).await;
+        if let Err(error) = offered {
+            tracing::debug!(
+                target: TARGET,
+                txid = signed.txid.value(),
+                %error,
+                "no endpoint took a payment its history does not list"
+            );
+        }
     }
 }

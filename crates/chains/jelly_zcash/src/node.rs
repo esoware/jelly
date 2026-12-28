@@ -32,6 +32,11 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
     /// One attempt, never repeated. The node's refusal is a [`NetError::Rpc`] with its code.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
+    /// For a payment that may be in a mempool already. An endpoint that has it refuses it, and then
+    /// the next one is offered it too.
+    async fn rebroadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.broadcast(raw_hex).await
+    }
     /// Each [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
     fn endpoint_count(&self) -> usize {
@@ -75,6 +80,14 @@ const fn classify_broadcast(error: &NetError) -> Outcome {
     if matches!(error, NetError::Rpc { .. }) { Outcome::Accept } else { Outcome::Rotate }
 }
 
+const fn classify_rebroadcast(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Rpc { .. }) { Outcome::Skip } else { Outcome::Rotate }
+}
+
+fn submitted_txid(response: &Value) -> Result<String, ZcashError> {
+    response.get("result").and_then(Value::as_str).map(str::to_owned).ok_or(ZcashError::Protocol)
+}
+
 impl PooledNode {
     pub(crate) fn new(
         pool: Arc<Pool<HttpEndpoint>>,
@@ -90,6 +103,13 @@ impl PooledNode {
         } else {
             Standing::Fallback
         }
+    }
+
+    async fn submit(&self, endpoint: &HttpEndpoint, raw_hex: &str) -> Result<Value, NetError> {
+        // An endpoint stuck on an old block would keep the payment from every other node.
+        self.require_view(endpoint).await.map_err(|_| behind(endpoint))?;
+        let request = HttpRequest::post_bytes("text/plain", raw_hex.as_bytes(), REQUEST_TIMEOUT);
+        fetch(endpoint, "api/v2/sendtx/", "", request).await
     }
 
     /// Falls back to the best status below the expected height, which the caller judges.
@@ -261,18 +281,21 @@ impl ZcashNode for PooledNode {
         let response = self
             .pool
             .broadcast_once(BROADCAST, classify_broadcast, async |endpoint: Arc<HttpEndpoint>| {
-                // An endpoint stuck on an old block would keep the payment from every other node.
-                self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
-                let request =
-                    HttpRequest::post_bytes("text/plain", raw_hex.as_bytes(), REQUEST_TIMEOUT);
-                fetch(&endpoint, "api/v2/sendtx/", "", request).await
+                self.submit(&endpoint, raw_hex).await
             })
             .await?;
-        response
-            .get("result")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or(ZcashError::Protocol)
+        submitted_txid(&response)
+    }
+
+    async fn rebroadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        let _guard = self.gate.lock().await;
+        let response = self
+            .pool
+            .call(BROADCAST, classify_rebroadcast, async |endpoint: Arc<HttpEndpoint>| {
+                self.submit(&endpoint, raw_hex).await
+            })
+            .await?;
+        submitted_txid(&response)
     }
 
     fn expect_height(&self, height: u32) {
@@ -388,6 +411,32 @@ mod tests {
         let quote = adapter.quote_fee(&request).await.unwrap();
         assert!(quote.fee.base_units() >= 2_000);
         assert!(quote.max_amount.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_payment_offered_again_goes_on_to_the_next_server_when_one_already_has_it() {
+        let taking = async |answer: Value| {
+            LoopbackHttp::start(move |request| {
+                let answer = if request.path().ends_with("sendtx/") {
+                    answer.clone()
+                } else {
+                    json!({"blockHash":""})
+                };
+                ("200 OK", answer.to_string())
+            })
+            .await
+            .unwrap()
+        };
+        let has_it = taking(json!({"error":"-27: transaction already in mempool"})).await;
+        let lacks_it = taking(json!({"result":"aa"})).await;
+        let submissions = |server: &LoopbackHttp| {
+            server.requests().iter().filter(|request| request.path().ends_with("sendtx/")).count()
+        };
+        let node = node_over(&[&has_it, &lacks_it]);
+        node.broadcast("00").await.unwrap_err();
+        assert_eq!((submissions(&has_it), submissions(&lacks_it)), (1, 0), "one attempt");
+        assert_eq!(node.rebroadcast("00").await.unwrap(), "aa");
+        assert_eq!((submissions(&has_it), submissions(&lacks_it)), (2, 1));
     }
 
     #[tokio::test]
