@@ -16,7 +16,7 @@ use crate::config::{CHAIN, TRX};
 use crate::cursor::Position;
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::rpc::{ContractResult, EventLog, TransactionInfo};
+use crate::rpc::{EventLog, ReportedResult, TransactionInfo};
 use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
@@ -144,7 +144,7 @@ struct NativeRet {
     #[serde(default)]
     fee: u64,
     #[serde(rename = "contractRet", default)]
-    contract_ret: Option<String>,
+    contract_ret: Option<ReportedResult>,
 }
 
 impl NativeRow {
@@ -157,11 +157,8 @@ impl NativeRow {
     }
 
     fn outcome(&self) -> TxOutcome {
-        match self.ret.first().and_then(|entry| entry.contract_ret.as_deref()) {
-            None => TxOutcome::Unknown,
-            Some(text) if ContractResult::classify(text).is_success() => TxOutcome::Success,
-            Some(_) => TxOutcome::Failed,
-        }
+        let result = self.ret.first().and_then(|entry| entry.contract_ret.as_ref());
+        result.map_or(TxOutcome::Unknown, |result| result.named().outcome())
     }
 
     pub(crate) fn sender(&self) -> Option<String> {

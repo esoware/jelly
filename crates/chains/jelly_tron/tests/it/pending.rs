@@ -13,8 +13,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, block_kept, body_of, clock_at_head, head_after, history_page,
-    key_material, ready, request, sender, set_clock_after, transfer_row, watched,
+    Answer, FakeNode, Harness, TRX, USDT_ASSET, block_kept, body_of, clock_at_head, head_after,
+    history_page, key_material, ready, request, sender, set_clock_after, transfer_row, watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -154,6 +154,36 @@ async fn bug_a_send_fails_only_once_a_second_endpoint_says_so() {
         reported.dedup();
         assert_eq!(reported.first(), outcomes.first(), "{second}: {reported:?}");
         assert_eq!(harness.adapter.in_flight(), in_flight, "{second}");
+    }
+}
+
+/// java-tron names both results of every contract call, and only a gateway in between can drop one.
+/// It has no name for a code newer than itself, and gives its number.
+#[tokio::test]
+async fn bug_a_token_send_succeeded_only_if_its_receipt_says_so() {
+    for (asset, results, outcome) in [
+        (USDT_ASSET, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""result":"FAILED","receipt":{"result":"DEFAULT"}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""receipt":{"result":17}"#, TxOutcome::Failed),
+        (USDT_ASSET, r#""receipt":{}"#, TxOutcome::Unknown),
+        (USDT_ASSET, r#""receipt":{"result":"DEFAULT"}"#, TxOutcome::Unknown),
+        (USDT_ASSET, r#""receipt":{"result":"SUCCESS"}"#, TxOutcome::Success),
+        (TRX, r#""result":"FAILED","receipt":{}"#, TxOutcome::Failed),
+        (TRX, r#""receipt":{}"#, TxOutcome::Success),
+    ] {
+        let receipt = format!(r#"{{"id":"aa","blockNumber":85304800,"fee":345000,{results}}}"#);
+        let fake = sender().on(Route::TransactionInfoById, Answer::body(&receipt));
+        let harness = ready(&fake).await;
+        let unsigned = harness.adapter.build_tx(&request(asset, RECIPIENT, 1)).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+        harness.adapter.broadcast(&signed).await.unwrap();
+
+        let sink = FakeEventSink::new();
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        let [record] = records(&sink.drain()).try_into().expect("the send, once");
+        let moved = Amount::from_base_units(u128::from(outcome != TxOutcome::Failed));
+        assert_eq!((record.outcome, record.amount), (outcome, moved), "{asset:?}: {results}");
+        assert_eq!(harness.adapter.in_flight(), 0, "a settled block is the end of it");
     }
 }
 

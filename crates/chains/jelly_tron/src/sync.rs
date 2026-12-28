@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
     WalletEvent,
 };
 
@@ -11,7 +11,7 @@ use crate::config::{CHAIN, TRX, TronConfig};
 use crate::error::TronError;
 use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
-use crate::rpc::{BlockRef, Head};
+use crate::rpc::{BlockRef, ContractResult, Head};
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::walk;
@@ -181,7 +181,10 @@ async fn follow_up_send(
     } else {
         inputs.client.receipt(&entry.txid, Some(mined_millis), head).await?
     };
-    let receipt = if receipt.row.height().is_some() && !receipt.row.result().is_success() {
+    let is_call = entry.is_call();
+    let has_failed =
+        receipt.row.height().is_some() && receipt.row.outcome(is_call) == TxOutcome::Failed;
+    let receipt = if has_failed {
         // A user told that a payment failed pays again, so it takes a second endpoint to say so.
         let first = &receipt.endpoint;
         let second =
@@ -201,14 +204,14 @@ async fn follow_up_send(
     let is_held = !is_missing
         || !is_over
         || inputs.client.holds_transaction(&entry.txid, mined_millis, head).await?;
-    match pending::verdict(&receipt.row, is_held, &tip) {
+    match pending::verdict(&receipt.row, is_call, is_held, &tip) {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
-            if !landed.result.is_success() {
+            if landed.outcome == TxOutcome::Failed {
                 tracing::info!(
                     target: TARGET,
                     txid = %entry.txid,
-                    reason = landed.result.as_str(),
+                    reason = receipt.row.result().map(ContractResult::as_str),
                     "a transaction this wallet sent landed and failed"
                 );
             }
