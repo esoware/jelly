@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
+use jelly_core::{
+    Amount, AssetId, EndpointLabel, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{StatusReading, Tip};
@@ -34,6 +36,9 @@ pub(crate) struct Tracked {
     pub(crate) raw: String,
     #[serde(rename = "sent")]
     pub(crate) is_sent: bool,
+    /// Endpoints that took it. A node retries what it took by itself and ignores a resend.
+    #[serde(skip)]
+    pub(crate) had_by: Vec<EndpointLabel>,
 }
 
 impl Tracked {

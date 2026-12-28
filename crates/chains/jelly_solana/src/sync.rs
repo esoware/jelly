@@ -8,7 +8,7 @@ use jelly_core::{
 use solana_pubkey::Pubkey;
 use tokio::time::timeout;
 
-use crate::broadcast::Attempt;
+use crate::broadcast::{Attempt, Delivery};
 use crate::client::{Holdings, SolanaClient, Source, Tip};
 use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
@@ -263,12 +263,18 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
         );
         return;
     };
-    match broadcast::deliver(inputs.client, &raw, &entry.signature, Attempt::Rebroadcast).await {
-        Ok(_) => tracing::debug!(
-            target: TARGET,
-            signature = %entry.signature,
-            "resent a transaction that has not landed yet"
-        ),
+    let attempt = Attempt::Rebroadcast { had_by: &entry.had_by };
+    match broadcast::deliver(inputs.client, &raw, &entry.signature, attempt).await {
+        Ok(delivery) => {
+            if let Delivery::Accepted { endpoint } = delivery {
+                inputs.states.set_had_by(&entry.signature, endpoint);
+            }
+            tracing::debug!(
+                target: TARGET,
+                signature = %entry.signature,
+                "resent a transaction that has not landed yet"
+            );
+        }
         Err(error) => tracing::debug!(
             target: TARGET,
             signature = %entry.signature,

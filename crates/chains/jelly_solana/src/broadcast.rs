@@ -169,15 +169,18 @@ impl BroadcastReply {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Attempt {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Attempt<'a> {
     First,
-    Rebroadcast,
+    /// Goes to an endpoint that isn't in `had_by`, if one is up.
+    Rebroadcast {
+        had_by: &'a [EndpointLabel],
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Delivery {
-    Accepted,
+    Accepted { endpoint: EndpointLabel },
     AlreadyLanded,
 }
 
@@ -185,12 +188,12 @@ pub(crate) async fn deliver(
     client: &SolanaClient,
     raw: &[u8],
     signature: &str,
-    attempt: Attempt,
+    attempt: Attempt<'_>,
 ) -> Result<Delivery, SolanaError> {
     match client.send_transaction(raw, attempt).await? {
         BroadcastReply::Accepted { endpoint, signature: echoed } => {
             if echoed == signature {
-                Ok(Delivery::Accepted)
+                Ok(Delivery::Accepted { endpoint })
             } else {
                 Err(SolanaError::SignatureEcho { endpoint })
             }

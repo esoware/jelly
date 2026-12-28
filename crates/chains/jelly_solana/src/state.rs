@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use jelly_core::{
     AssetId, Clock, CoreError, CursorBytes, CursorScope, CursorStore, CustomToken, Deadline,
-    ReservationSlot, ScanStream, Token,
+    EndpointLabel, ReservationSlot, ScanStream, Token,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -608,6 +608,16 @@ impl States {
             return true;
         }
         self.handed_out.lock().contains(&attempt.signature)
+    }
+
+    pub(crate) fn set_had_by(&self, signature: &str, endpoint: EndpointLabel) {
+        let mut addresses = self.addresses.lock();
+        let mut pending = addresses.values_mut().flat_map(|state| &mut state.pending);
+        if let Some(held) = pending.find(|held| held.signature == signature)
+            && !held.had_by.contains(&endpoint)
+        {
+            held.had_by.push(endpoint);
+        }
     }
 
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {

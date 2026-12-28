@@ -250,6 +250,7 @@ impl ChainAdapter for SolanaAdapter {
             charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
             raw: BASE64.encode(signed.raw.as_bytes()),
             is_sent: false,
+            had_by: Vec::new(),
         });
         Ok(signed)
     }
@@ -269,13 +270,15 @@ impl ChainAdapter for SolanaAdapter {
             });
         }
         match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
-            Ok(delivery) => {
-                if delivery == Delivery::AlreadyLanded {
-                    tracing::info!(
-                        target: TARGET,
-                        "the network already had this transaction, so the send is done"
-                    );
-                }
+            Ok(Delivery::Accepted { endpoint }) => {
+                self.states.set_had_by(signature, endpoint);
+                Ok(tx.txid.clone())
+            }
+            Ok(Delivery::AlreadyLanded) => {
+                tracing::info!(
+                    target: TARGET,
+                    "the network already had this transaction, so the send is done"
+                );
                 Ok(tx.txid.clone())
             }
             Err(refused @ SolanaError::Rejected(_)) => {

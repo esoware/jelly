@@ -475,20 +475,19 @@ impl SolanaClient {
     pub(crate) async fn send_transaction(
         &self,
         raw: &[u8],
-        attempt: Attempt,
+        attempt: Attempt<'_>,
     ) -> Result<BroadcastReply, SolanaError> {
-        let call = RpcCall::new(
-            Method::SendTransaction,
-            &(
-                BASE64.encode(raw),
-                SendQuery {
-                    encoding: Encoding::Base64,
-                    skip_preflight: attempt == Attempt::Rebroadcast,
-                    preflight_commitment: READ_COMMITMENT,
-                },
-            ),
-        );
-        self.node.broadcast(&call).await
+        let (skip_preflight, had_by) = match attempt {
+            Attempt::First => (false, &[][..]),
+            Attempt::Rebroadcast { had_by } => (true, had_by),
+        };
+        let query = SendQuery {
+            encoding: Encoding::Base64,
+            skip_preflight,
+            preflight_commitment: READ_COMMITMENT,
+        };
+        let call = RpcCall::new(Method::SendTransaction, &(BASE64.encode(raw), query));
+        self.node.broadcast(&call.had_by(had_by)).await
     }
 
     /// `None` from a node that hasn't rooted it, or has none.

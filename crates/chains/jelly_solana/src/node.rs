@@ -8,8 +8,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind};
 use jelly_net::{
-    BestAnswer, Endpoint, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool,
-    Standing,
+    BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest,
+    NetError, Pool, Standing,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -46,13 +46,22 @@ pub struct RpcCall {
     params: Box<RawValue>,
     least_expiry_height: u64,
     least_slot: u64,
+    had_by: Vec<EndpointLabel>,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params, least_expiry_height: 0, least_slot: 0 }
+        Self { method, params, least_expiry_height: 0, least_slot: 0, had_by: Vec::new() }
+    }
+
+    /// Asks these endpoints last. The user pinned one to keep the others from learning of a payment,
+    /// so a pin goes first all the same.
+    #[must_use]
+    pub(crate) fn had_by(mut self, endpoints: &[EndpointLabel]) -> Self {
+        self.had_by = endpoints.to_vec();
+        self
     }
 
     pub(crate) fn block_height(commitment: Commitment) -> Self {
@@ -284,6 +293,11 @@ impl PooledNode {
         Ok(Answered::new(endpoint.label().clone(), results))
     }
 
+    fn is_pinned(&self) -> bool {
+        let mut endpoints = self.pool.endpoints().iter();
+        endpoints.any(|endpoint| endpoint.origin() == EndpointOrigin::Pinned)
+    }
+
     fn takes_no_batch(&self, endpoint: &EndpointLabel) -> bool {
         let recheck_at = self.singles.lock().get(endpoint).copied();
         recheck_at.is_some_and(|recheck_at| !recheck_at.is_expired(self.clock.as_ref()))
@@ -364,10 +378,19 @@ impl SolanaNode for PooledNode {
 
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
         let request = self.document(call)?;
+        let is_pinned = self.is_pinned();
+        let standing = |endpoint: &Endpoint| {
+            if !is_pinned && call.had_by.contains(endpoint.label()) {
+                Standing::Fallback
+            } else {
+                Standing::Preferred
+            }
+        };
         self.pool
-            .broadcast_once(
+            .broadcast_once_ranked(
                 Method::SendTransaction.as_str(),
                 error::classify,
+                standing,
                 move |endpoint: Arc<HttpEndpoint>| {
                     let request = request.clone();
                     async move {
@@ -520,11 +543,12 @@ mod tests {
             FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
         },
     };
-    use jelly_net::test_util::{LoopbackHttp, http_pool};
+    use jelly_net::test_util::{LoopbackHttp, http_pool, http_pool_over};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::adapter::SolanaAdapter;
+    use crate::broadcast::Attempt;
     use crate::client::{SolanaClient, Source, Tip};
     use crate::config::{NATIVE, SolanaConfig};
     use crate::cursor::{SignatureCursor, Walk};
@@ -1125,6 +1149,48 @@ mod tests {
         let reply = node(&[stale.url()]).broadcast(&call).await.unwrap();
         let BroadcastReply::Refused(rejection) = reply else { panic!("{reply:?}") };
         assert_eq!(rejection.kind, RejectionKind::StaleReference);
+    }
+
+    /// The first endpoint is the user's pin if `is_pinned`.
+    fn node_over(servers: &[&LoopbackHttp], is_pinned: bool) -> PooledNode {
+        let endpoint = |(index, server): (usize, &&LoopbackHttp)| {
+            let origin =
+                if is_pinned && index == 0 { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+            Endpoint::parse(ChainId::Solana, Transport::HttpJsonrpc, server.url())
+                .expect("an endpoint url")
+                .with_origin(origin)
+        };
+        let endpoints = servers.iter().enumerate().map(endpoint).collect();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let pool =
+            http_pool_over(ChainId::Solana, Transport::HttpJsonrpc, Arc::clone(&clock), endpoints);
+        PooledNode::new(pool, clock)
+    }
+
+    async fn taking_everything() -> LoopbackHttp {
+        answering(|_, _| Ok(json!("sig"))).await
+    }
+
+    #[tokio::test]
+    async fn a_resend_goes_to_an_endpoint_that_has_not_had_the_payment() {
+        for (is_pinned, asked) in [(false, [2, 1]), (true, [3, 0])] {
+            let servers = [taking_everything().await, taking_everything().await];
+            let node = node_over(&servers.each_ref(), is_pinned);
+            let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+            let mut had_by = Vec::new();
+            for index in 0..3 {
+                let attempt = if index == 0 {
+                    Attempt::First
+                } else {
+                    Attempt::Rebroadcast { had_by: &had_by }
+                };
+                let reply = client.send_transaction(b"bytes", attempt).await.unwrap();
+                let BroadcastReply::Accepted { endpoint, .. } = reply else { panic!("{reply:?}") };
+                had_by.push(endpoint);
+            }
+            let requests = servers.map(|server| server.requests().len());
+            assert_eq!(requests, asked, "pinned: {is_pinned}");
+        }
     }
 
     fn answered(results: &[&str]) -> Answered {
