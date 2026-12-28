@@ -249,6 +249,7 @@ jobs:
                       ;;
                     macOS)
                       data="$HOME/Library/Application Support/Jelly"
+                      mkdir -p "$RUNNER_TEMP/dmg"
                       hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$release"/bundle/dmg/*.dmg
                       app=("$RUNNER_TEMP/dmg/Jelly.app/Contents/MacOS/jelly")
                       ;;
