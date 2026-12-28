@@ -224,6 +224,13 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self.endpoints
     }
 
+    /// The intervals of the pool's endpoints are for a caller without a key.
+    pub fn lift_min_intervals(&self) {
+        for endpoint in &self.endpoints {
+            self.runtime.pacer().lift_min_interval(endpoint.url());
+        }
+    }
+
     pub async fn call<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -550,6 +557,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     identity = detail,
                     "endpoint identity confirmed"
                 );
+                // The check was a request too, and the permit is for one.
+                sleep(self.runtime.pacer().take_turn(endpoint.url())).await;
                 Ok(())
             }
             Identity::Unchecked => Ok(()),

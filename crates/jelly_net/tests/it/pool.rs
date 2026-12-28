@@ -1192,3 +1192,19 @@ async fn bug_a_pool_and_a_probe_give_a_dial_the_time_its_route_needs() {
         assert_eq!(matches!(report, ProbeReport::Reachable { .. }), is_enough, "{budget}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_request_after_an_identity_check_waits_for_a_turn_of_its_own() {
+    const INTERVAL: Duration = Duration::from_millis(1_100);
+    for (min_interval, budget_millis, is_enough) in
+        [(None, 1, true), (Some(INTERVAL), 1_099, false), (Some(INTERVAL), 1_101, true)]
+    {
+        let harness = harness(&[]);
+        let endpoint = endpoint(ENDPOINT_A).expect("a canonical url");
+        let pool = harness.pool_over(vec![endpoint.with_min_interval(min_interval)]);
+        let asked = pool.call("head", rotate, echo);
+        let answered = timeout(Duration::from_millis(budget_millis), asked).await;
+        assert_eq!(harness.connector.identity_checks.lock().len(), 1);
+        assert_eq!(answered.is_ok(), is_enough, "{budget_millis}");
+    }
+}
