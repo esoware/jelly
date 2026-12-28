@@ -202,6 +202,7 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
     subscribe(events.txDetected, (detected) => {
         scheduleInvalidation(txKeys.root)
         scheduleInvalidation(moneyKeys.root)
+        scheduleInvalidation(addressQueries.list(detected.txid.chain).queryKey)
         void announceIncoming(client, detected)
     })
 
