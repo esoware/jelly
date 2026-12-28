@@ -160,7 +160,7 @@ impl WalletEngine {
         let unresolved = match adapter.broadcast(&signed).await {
             Ok(()) => None,
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
-            Err(error @ ChainError::Unresolved(_)) => Some(error),
+            Err(ChainError::Unresolved(source)) => Some(source),
             Err(error) => {
                 self.release(&spent).await;
                 return Err(if matches!(error, ChainError::Expired) {
@@ -188,14 +188,14 @@ impl WalletEngine {
             ),
         }
         self.wake_chain(spent.chain());
-        if let Some(error) = unresolved {
+        if let Some(source) = unresolved {
             tracing::warn!(
                 target: TARGET,
                 chain = spent.chain().as_str(),
-                %error,
+                error = %source,
                 "a transaction may have been broadcast"
             );
-            return Err(CoreError::Chain(error));
+            return Err(CoreError::Unresolved { txid, source });
         }
         tracing::info!(target: TARGET, chain = spent.chain().as_str(), "transaction broadcast");
         Ok(txid)
