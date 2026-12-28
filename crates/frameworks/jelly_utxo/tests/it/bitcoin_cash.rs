@@ -285,7 +285,7 @@ async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
 }
 
 #[tokio::test]
-async fn the_normal_level_pays_the_floor_without_asking_anyone() {
+async fn the_normal_level_pays_the_floor_without_asking_for_a_price() {
     let api =
         Arc::new(FakeFeeApi::answering(every_level_at(FeeRate::from_sat_per_kwu(25_000), None)));
     let (harness, wallet) = synced(
@@ -313,7 +313,7 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
     assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: "1".to_owned() }));
     let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
     assert_eq!(levels, [FeeLevel::Normal], "a flat market offers only the normal level");
-    for method in [Method::MempoolInfo, Method::EstimateFee, Method::FeeHistogram] {
+    for method in [Method::EstimateFee, Method::FeeHistogram] {
         assert_eq!(harness.calls(method), 0, "{method}");
     }
     assert_eq!(api.calls(), 0);

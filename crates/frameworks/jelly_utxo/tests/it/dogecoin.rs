@@ -42,7 +42,7 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
 }
 
 #[tokio::test]
-async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
+async fn the_normal_level_pays_the_recommended_rate_without_asking_for_an_estimate() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     harness.serve(Method::EstimateFee, "1.63426479");
     harness.forget_calls();
@@ -56,7 +56,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     .build();
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.custom, Some(FeeSelection::Rate { rate: "1000".to_owned() }));
-    for method in [Method::MempoolInfo, Method::EstimateFee, Method::FeeHistogram] {
+    for method in [Method::EstimateFee, Method::FeeHistogram] {
         assert_eq!(harness.calls(method), 0, "{method}");
     }
 

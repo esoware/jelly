@@ -73,6 +73,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     // Bitcoin Cash has no replacement, so only mempool limiting uses this.
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
+    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
     // Blocks hold 32 MB or more, and every wallet pays the 1 sat/B floor.

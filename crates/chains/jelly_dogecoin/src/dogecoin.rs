@@ -70,6 +70,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     dust: DustRule::Fixed(Amount::from_base_units(1_000_000)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25_000),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
+    max_stated_floor: FeeRate::from_sat_per_kwu(1_250_000),
     // `MAX_MONEY` bounds one transaction's outputs. Dogecoin has no supply cap.
     max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250_000),

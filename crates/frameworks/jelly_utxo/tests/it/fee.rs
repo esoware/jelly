@@ -12,8 +12,8 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    AUCTIONED, BITCOIN, CHANGE_VOUT, FakeFeeApi, Harness, Ledger, Setup, Wallet, at, decode, drain,
-    every_level_at, fee_rate_vectors, number, quoted_rate, synced, text,
+    AUCTIONED, BITCOIN, BITCOIN_CASH, CHANGE_VOUT, DOGECOIN, FakeFeeApi, Harness, Ledger, Setup,
+    Wallet, at, decode, drain, every_level_at, fee_rate_vectors, number, quoted_rate, synced, text,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -190,6 +190,56 @@ async fn an_unreadable_server_floor_falls_back_to_the_fee_services_floor() {
 
         let quote = quote_over(&harness, &wallet).await.unwrap();
         assert_eq!(quoted_rate(&quote), kwu(3_000));
+    }
+}
+
+const ABSURD_FLOORS: &str =
+    r#"{"mempoolminfee":0.05,"minrelaytxfee":0.00001,"incrementalrelayfee":0.05}"#;
+
+#[tokio::test]
+async fn bug_one_servers_absurd_floor_never_sets_the_fee_or_refuses_a_sane_rate() {
+    let two = every_level_at(kwu(500), Some(kwu(250)));
+    // Without the fee service nothing vouches for a floor, so it counts up to a limit.
+    for (fees, highest) in [(Some(two), 500), (None, 12_500)] {
+        let api = Arc::new(fees.map_or_else(FakeFeeApi::silent, FakeFeeApi::answering));
+        let setup = Setup::with_fees(&BITCOIN, api);
+        let (harness, wallet) = synced(setup, ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        harness.serve(Method::MempoolInfo, ABSURD_FLOORS);
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), kwu(highest), "one server claims 5000 sat/vB");
+        let custom = payment(&wallet, &BITCOIN, at(kwu(highest)));
+        harness.adapter.build_tx(&custom).await.expect("a rate the market takes");
+    }
+}
+
+#[tokio::test]
+async fn an_absurd_market_rate_is_offered_only_up_to_a_limit() {
+    for params in AUCTIONED {
+        let api = Arc::new(FakeFeeApi::answering(every_level_at(kwu(10_000_000), None)));
+        let (harness, wallet) =
+            synced(Setup::with_fees(&params, api), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote).format_sat_per_vb(), "1500", "{}", params.chain);
+    }
+}
+
+/// Neither chain's node is asked for a price, but either can want more than the usual minimum.
+#[tokio::test]
+async fn a_flat_market_still_asks_what_its_node_takes() {
+    for (params, stated, floor) in
+        [(BITCOIN_CASH, "0.00002", "2"), (DOGECOIN, "0.002", "200"), (DOGECOIN, "9", "5000")]
+    {
+        let harness = Harness::new(Setup::on(&params));
+        harness.serve(Method::ServerVersion, r#"["ElectrumX 1.16.0","1.4"]"#);
+        harness.serve(Method::RelayFee, stated);
+        let wallet = Wallet::new(&params, ScriptKind::P2pkh, &[10_000_000_000]);
+        wallet.ledger().serve(&harness);
+        harness.watch(&[wallet.address()]).await.unwrap();
+        harness.sync().await.unwrap();
+        let request = harness.request(wallet.theirs.address(), 1_000_000_000, "1.5");
+        let error = harness.adapter.build_tx(&request).await.unwrap_err();
+        let minimum = format!("below the network minimum of {floor} {}.", params.fee_rate_unit);
+        assert!(error.to_string().contains(&minimum), "{}: {error}", params.chain);
     }
 }
 

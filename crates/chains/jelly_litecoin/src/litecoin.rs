@@ -80,6 +80,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(7_500)),
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
+    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(84_000_000 * 100_000_000),
     // Litecoin Core's `DEFAULT_TRANSACTION_MINFEE` of 10000 lit/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(2_500),

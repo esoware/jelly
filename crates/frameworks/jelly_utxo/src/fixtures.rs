@@ -53,6 +53,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         dust,
         min_relay_fee,
         incremental_relay_fee,
+        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market,
@@ -86,6 +87,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         min_relay_fee,
         incremental_relay_fee,
+        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market: match fee_market {

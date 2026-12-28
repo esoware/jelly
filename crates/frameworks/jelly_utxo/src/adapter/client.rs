@@ -36,8 +36,6 @@ impl UtxoClient {
         self.call("tip", async |client| Ok(client.tip_height().await?)).await
     }
 
-    /// Needs protocol 1.6. On an older server the call fails unsent and penalizes no
-    /// server.
     pub(super) async fn mempool_info(&self) -> Result<MempoolInfo, UtxoError> {
         self.call("mempool info", async |client| Ok(client.mempool_info().await?)).await
     }

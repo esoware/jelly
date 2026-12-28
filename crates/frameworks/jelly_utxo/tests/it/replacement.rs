@@ -709,6 +709,42 @@ async fn the_replacement_floor_follows_the_servers_incremental_relay_fee() {
     assert!(higher > compiled, "{higher:?} must exceed {compiled:?}");
 }
 
+/// Most public servers negotiate below the protocol that added `mempool.get_info`.
+#[tokio::test]
+async fn bug_an_old_servers_relay_fee_is_the_least_a_send_pays_and_a_replacement_adds() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    harness.serve(Method::ServerVersion, r#"["ElectrumX 1.16.0","1.4"]"#);
+    harness.serve(Method::RelayFee, "0.00001");
+    harness.serve(Method::EstimateFee, "0.00001");
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+    wallet.ledger().serve(&harness);
+    harness.watch(&[wallet.address()]).await.unwrap();
+    harness.sync().await.unwrap();
+
+    let to = wallet.theirs.address();
+    let refused = harness.adapter.build_tx(&harness.request(to, PAYMENT_SAT, "0.5")).await;
+    assert!(
+        matches!(refused, Err(ChainError::InvalidInput { ref detail, .. })
+            if detail.contains("below the network minimum of 1 sat/vB")),
+        "the server's node takes nothing under 1 sat/vB: {refused:?}"
+    );
+
+    let unsigned = harness.adapter.build_tx(&harness.request(to, PAYMENT_SAT, "1")).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    let original = decode(signed.raw.as_bytes());
+    harness.queue_transactions(from_ref(&original));
+    harness.queue_transactions(from_ref(&wallet.payment));
+    let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+    let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    let (old_fee, _) = priced(&original, FUNDING_SAT);
+    let paid = replacement.preview.fee;
+    assert!(
+        paid >= units(old_fee + 141),
+        "a node that adds 1 sat/vB for each replacement wants {}, not {paid}",
+        old_fee + 141
+    );
+}
+
 #[tokio::test]
 async fn a_replacement_at_a_level_pays_the_higher_of_the_estimate_and_the_floor() {
     let sent = sent(&BITCOIN).await;

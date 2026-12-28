@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jelly_core::{Clock, FeeLevel, FeeRate, FeeSelection};
-use jelly_electrum::EstimationMode;
+use jelly_electrum::{EstimationMode, MempoolInfo};
 use tokio::sync::Mutex;
 
 use crate::adapter::client::UtxoClient;
@@ -13,6 +13,9 @@ use crate::params::{Auction, BumpMethod, FeeMarket, UtxoParams};
 const TARGET: &str = "jelly::utxo::fee";
 
 const FEE_CACHE_TTL_MILLIS: u64 = 30_000;
+
+/// Electrum's `FEERATE_MAX_DYNAMIC` of 1500 per virtual byte.
+const MAX_MARKET_RATE: FeeRate = FeeRate::from_sat_per_kwu(375_000);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FeeContext {
@@ -75,14 +78,29 @@ impl FeeContext {
     }
 }
 
+async fn stated_floors(params: &UtxoParams, client: &UtxoClient) -> Option<MempoolInfo> {
+    let chain = params.chain.as_str();
+    client
+        .mempool_info()
+        .await
+        .inspect_err(|error| {
+            tracing::debug!(target: TARGET, chain, %error, "no relay floor from the server");
+        })
+        .ok()
+}
+
 /// The table's rate is the market too, so a custom rate is judged slow against what
 /// the reference wallet pays.
-fn flat(params: &UtxoParams) -> FeeContext {
+async fn flat(params: &UtxoParams, client: &UtxoClient) -> FeeContext {
+    let stated = stated_floors(params, client).await;
+    let limit = params.max_stated_floor;
+    // Dogecoin's increment is a tenth of its relay fee, so the relay fee never stands in for it.
+    let increment = stated.and_then(|info| info.incremental_relay_fee);
     FeeContext::settle(
         params,
         [params.min_tx_fee; 3],
-        params.min_relay_fee,
-        params.incremental_relay_fee,
+        params.relay_floor(stated.and_then(MempoolInfo::relay_floor), limit),
+        params.incremental_relay_floor(increment, limit),
     )
 }
 
@@ -93,13 +111,7 @@ async fn bid(
     fee_api: Option<&dyn FeeApi>,
 ) -> FeeContext {
     let chain = params.chain.as_str();
-    let observed = match client.mempool_info().await {
-        Ok(info) => Some(info),
-        Err(error) => {
-            tracing::debug!(target: TARGET, chain, %error, "no relay floor from the server");
-            None
-        }
-    };
+    let observed = stated_floors(params, client).await;
     let recommended = match fee_api {
         None => None,
         Some(api) => match api.recommended().await {
@@ -111,15 +123,22 @@ async fn bid(
         },
     };
 
-    // A send goes to this server, so when it answers without a floor, the compiled
-    // minimum beats the fee service's view of another node.
-    let floor = observed
-        .map(|info| info.relay_floor().unwrap_or(FeeRate::ZERO))
-        .or_else(|| recommended?.minimum);
-    let relay_floor = params.relay_floor(floor);
-    let incremental_relay_fee =
-        params.incremental_relay_floor(observed.and_then(|info| info.incremental_relay_fee));
+    // No real floor is above what the market pays.
+    let limit = recommended.map_or(params.max_stated_floor, |fees| {
+        let highest = fees.minimum.map_or(fees.fastest, |minimum| minimum.max(fees.fastest));
+        highest.min(MAX_MARKET_RATE).max(params.min_tx_fee)
+    });
+    let mut floor = observed.and_then(MempoolInfo::relay_floor);
+    // An old server doesn't say what a full mempool charges, so the fee service's node does.
+    if observed.is_none_or(|info| info.mempool_min_fee.is_none()) {
+        floor = floor.max(recommended.and_then(|fees| fees.minimum));
+    }
+    let relay_floor = params.relay_floor(floor, limit);
+    // Core has always used one default for both, and an old server states only the first.
+    let increment = observed.and_then(|info| info.incremental_relay_fee.or(info.min_relay_tx_fee));
+    let incremental_relay_fee = params.incremental_relay_floor(increment, limit);
     let settle = |market: [FeeRate; 3]| {
+        let market = market.map(|rate| rate.min(MAX_MARKET_RATE));
         FeeContext::settle(params, market, relay_floor, incremental_relay_fee)
     };
 
@@ -205,7 +224,7 @@ impl FeeCache {
             FeeMarket::Auction(auction) => {
                 bid(params, &auction, client, self.fee_api.as_deref()).await
             }
-            FeeMarket::Flat => flat(params),
+            FeeMarket::Flat => flat(params, client).await,
         };
         *held = Some(Reading { at_elapsed_millis: now_millis, context: fresh });
         fresh
