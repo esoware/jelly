@@ -256,9 +256,8 @@ mod txs {
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("one transaction");
-        let served = fetched.first().expect("one txid, one transaction");
-        assert_eq!(served.tx.compute_txid(), txid);
-        assert!(!served.is_hogex, "a canonical serialization is not a HogEx");
+        let tx = fetched.first().expect("one txid, one transaction");
+        assert_eq!(tx.compute_txid(), txid);
     }
 
     #[tokio::test]
@@ -318,16 +317,15 @@ mod txs {
     }
 
     #[tokio::test]
-    async fn a_litecoin_hogex_decodes_keeps_its_id_and_is_marked_as_one() {
+    async fn a_litecoin_hogex_decodes_and_keeps_its_id() {
         let fake = FakeElectrum::new();
         fake.always(Method::GetTransaction, Answer::Result(quoted(LITECOIN_HOGEX)));
         let client = fake.client().await.expect("the fake negotiates");
         let txid: Txid = LITECOIN_HOGEX_TXID.parse().expect("a txid");
         let fetched = client.txs(&[txid]).await.expect("a HogEx is a transaction");
-        let served = fetched.first().expect("one txid, one transaction");
-        assert_eq!(served.tx.compute_txid(), txid);
-        assert_eq!((served.tx.input.len(), served.tx.output.len()), (2, 1));
-        assert!(served.is_hogex, "the MWEB serialization marks a HogEx");
+        let tx = fetched.first().expect("one txid, one transaction");
+        assert_eq!(tx.compute_txid(), txid);
+        assert_eq!((tx.input.len(), tx.output.len()), (2, 1));
     }
 
     /// Litecoin Core's `SerializeTransaction` puts the MWEB body of a transaction that waits in the
@@ -339,7 +337,7 @@ mod txs {
         let peg_in = format!("00e1f50500000000225920{}", "22".repeat(32));
         let change = format!("80f0fa0200000000160014{}", "33".repeat(20));
         let witness = format!("0248{}2102{}", "44".repeat(72), "55".repeat(32));
-        let every_byte: String = (0..=u8::MAX).map(|byte| format!("{byte:02x}")).collect();
+        let every_byte = hex::encode((0..=u8::MAX).collect::<Vec<u8>>());
         let served =
             |body: &str| format!("{head}0009{input}02{peg_in}{change}{witness}{body}40ac2700");
         let txid: Txid = "8592423a6a8849bd05e526d443bebdc4b433e1db0575d37c89ca282ba79ee3dc"
@@ -350,12 +348,11 @@ mod txs {
         for body in [format!("01{every_byte}"), "01".to_owned()] {
             fake.always(Method::GetTransaction, Answer::Result(quoted(&served(&body))));
             let fetched = client.txs(&[txid]).await.expect("a peg-in is a transaction");
-            let served = fetched.first().expect("one txid, one transaction");
-            assert_eq!(served.tx.compute_txid(), txid);
-            assert_eq!(served.tx.output.len(), 2);
-            assert_eq!(served.tx.input[0].witness.len(), 2);
-            assert_eq!(served.tx.lock_time.to_consensus_u32(), 2_600_000);
-            assert!(!served.is_hogex, "its change is no peg-out");
+            let tx = fetched.first().expect("one txid, one transaction");
+            assert_eq!(tx.compute_txid(), txid);
+            assert_eq!(tx.output.len(), 2);
+            assert_eq!(tx.input[0].witness.len(), 2);
+            assert_eq!(tx.lock_time.to_consensus_u32(), 2_600_000);
         }
 
         fake.always(Method::GetTransaction, Answer::Result(quoted(&served(""))));

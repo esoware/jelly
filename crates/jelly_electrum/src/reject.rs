@@ -53,11 +53,7 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("bad-txns-oversize", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("tx-size", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-in-belowout", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
-    (
-        "bad-txns-premature-spend-of-coinbase",
-        RejectionKind::Unclassified,
-        RetryPolicy::FinalEverywhere,
-    ),
+    ("bad-txns-premature-spend", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-fee-outofrange", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-vout-negative", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
     ("bad-txns-vout-toolarge", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),

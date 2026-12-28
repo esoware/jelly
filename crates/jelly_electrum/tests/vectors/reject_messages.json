@@ -47,6 +47,11 @@
             "retry": "final_everywhere"
         },
         {
+            "message": "the transaction was rejected by network rules.\n\nbad-txns-premature-spend-of-pegout, tried to spend pegout output at depth 3",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
             "message": "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent",
             "kind": "missing_or_spent",
             "retry": "did_not_land"

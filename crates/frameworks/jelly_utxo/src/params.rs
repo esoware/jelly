@@ -1,5 +1,7 @@
 use bitcoin::hashes::Hash as _;
-use bitcoin::{BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Txid};
+use bitcoin::{
+    BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid, WitnessVersion,
+};
 use jelly_core::{
     AddressCodec, AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream,
     ScriptKind, TxId,
@@ -118,6 +120,17 @@ impl UtxoParams {
             FeeMarket::Auction(_) => &FeeLevel::ALL,
             FeeMarket::Flat => &[FeeLevel::Normal],
         }
+    }
+
+    /// Whether `tx` is the block's MWEB integrating transaction, whose outputs after the first are
+    /// peg-outs. Litecoin's consensus wants a witness version 8 program in the first.
+    ///
+    /// The MWEB serialization flag says so too, but the txid doesn't cover it.
+    pub(crate) fn is_hogex(&self, tx: &Transaction) -> bool {
+        self.pegout_maturity > 0
+            && tx.output.first().is_some_and(|txout| {
+                txout.script_pubkey.witness_version() == Some(WitnessVersion::V8)
+            })
     }
 
     /// No sequence is final, so the anti-fee-sniping locktime always applies.

@@ -60,15 +60,10 @@ impl UtxoClient {
     pub(super) async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
         self.call("original transaction", async |client| {
             let mut fetched = client.txs(&[txid]).await?;
-            let tx = fetched.pop().expect("the client refuses a short batch").tx;
+            let tx = fetched.pop().expect("the client refuses a short batch");
             let parents: BTreeSet<Txid> =
                 tx.input.iter().map(|txin| txin.previous_output.txid).collect();
-            let funding: Vec<Transaction> = client
-                .txs(&parents.into_iter().collect::<Vec<Txid>>())
-                .await?
-                .into_iter()
-                .map(|parent| parent.tx)
-                .collect();
+            let funding = client.txs(&parents.into_iter().collect::<Vec<Txid>>()).await?;
             Original::new(tx, &funding)
                 .map_err(|error| UtxoError::from_server(client.label(), error))
         })

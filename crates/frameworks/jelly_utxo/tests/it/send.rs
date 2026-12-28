@@ -7,7 +7,7 @@ use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeSelection, ScriptKind, SendAmount,
-    TxRequest, TxWarningKind, WalletEvent,
+    TxDirection, TxRequest, TxWarningKind, WalletEvent, test_util::records,
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
@@ -533,9 +533,7 @@ async fn bug_a_send_max_says_that_it_leaves_dust_behind() {
 
 #[tokio::test]
 async fn an_immature_litecoin_pegout_output_is_never_selected() {
-    let harness = Harness::new(Setup::on(&LITECOIN));
-    let ours = harness.key(ScriptKind::P2wpkh, 1);
-    let theirs = harness.key(ScriptKind::P2wpkh, 2);
+    let [ours, theirs] = [1, 2].map(|seed| test_key(&LITECOIN, ScriptKind::P2wpkh, seed));
     let mut hog_bytes = vec![0x58, 0x20];
     hog_bytes.extend_from_slice(&[0x11; 32]);
     let hog_address = ScriptBuf::from(hog_bytes);
@@ -560,43 +558,50 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
             },
         ],
     };
-    // Litecoin Core serves a `HogEx` with the MWEB flag and an empty MWEB body.
-    let legacy = serialize(&hogex);
-    let (head, tail) = legacy.split_at(4);
+    let plain = serialize(&hogex);
+    let (head, tail) = plain.split_at(4);
     let (body, lock_time) = tail.split_at(tail.len() - 4);
-    let mut served = head.to_vec();
-    served.extend_from_slice(&[0x00, 0x08]);
-    served.extend_from_slice(body);
-    served.push(0x00);
-    served.extend_from_slice(lock_time);
+    let with_flag = [head, &[0x00, 0x08], body, &[0x00], lock_time].concat();
 
     let mined = TIP - 2;
-    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-    harness.chain.header(BLOCK_UNIX_SECONDS);
-    harness.chain.history(&[(hogex.compute_txid(), i32::try_from(mined).unwrap())]);
-    harness.chain.unspent(&[(hogex.compute_txid(), 1, FUNDING_SAT, mined)]);
-    harness
-        .chain
-        .server
-        .on(Method::GetTransaction, Answer::Each(vec![quoted(&hex::encode(&served))]));
-    harness.queue_transactions(from_ref(&previous));
-    harness.watch(&[watched(&LITECOIN, 7, ours.address())]).await.unwrap();
-    harness.sync().await.unwrap();
-    assert!(
-        harness.drain().iter().any(|event| matches!(
-            *event,
-            WalletEvent::BalanceChanged(ref update)
-                if update.address_id == 7 && update.balance == units(FUNDING_SAT)
-        )),
-        "the sync counted the immature pegout"
-    );
+    // A node with `-rpcserialversion=1` leaves out the MWEB flag and the empty MWEB body.
+    for served in [with_flag, plain] {
+        let harness = Harness::new(Setup::on(&LITECOIN));
+        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        harness.chain.header(BLOCK_UNIX_SECONDS);
+        harness.chain.history(&[(hogex.compute_txid(), i32::try_from(mined).unwrap())]);
+        harness.chain.unspent(&[(hogex.compute_txid(), 1, FUNDING_SAT, mined)]);
+        harness
+            .chain
+            .server
+            .on(Method::GetTransaction, Answer::Each(vec![quoted(&hex::encode(&served))]));
+        harness.queue_transactions(from_ref(&previous));
+        harness.watch(&[watched(&LITECOIN, 7, ours.address())]).await.unwrap();
+        harness.sync().await.unwrap();
+        let emitted = harness.drain();
+        assert!(
+            emitted.iter().any(|event| matches!(
+                *event,
+                WalletEvent::BalanceChanged(ref update)
+                    if update.address_id == 7 && update.balance == units(FUNDING_SAT)
+            )),
+            "the sync counted the immature pegout"
+        );
+        let recorded = records(&emitted);
+        let [record] = recorded.as_slice() else { panic!("{recorded:?}") };
+        assert_eq!((record.direction, record.amount), (TxDirection::Incoming, units(FUNDING_SAT)));
+        assert_eq!(record.counterparty, None, "nobody holds a key to what a HogEx spends");
 
-    let error = harness
-        .adapter
-        .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
-        .await
-        .expect_err("the only coin is immature");
-    assert_eq!(error.to_string(), "The network locks 0.005 LTC of the balance for 3 more blocks.");
+        let error = harness
+            .adapter
+            .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
+            .await
+            .expect_err("the only coin is immature");
+        assert_eq!(
+            error.to_string(),
+            "The network locks 0.005 LTC of the balance for 3 more blocks."
+        );
+    }
 }
 
 #[tokio::test]

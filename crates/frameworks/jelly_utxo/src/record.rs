@@ -39,12 +39,14 @@ fn summarize(
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
     let mut has_stranger = false;
+    // It spends the last one's first output and the peg-ins, whose addresses nobody has keys for.
+    let is_hogex = params.is_hogex(tx);
 
     for previous in tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output)) {
         let locking = params.locking(previous.script_pubkey.as_script()).script;
         if locking == script_pubkey {
             ours_in = sum([ours_in, value_of(previous)]);
-        } else if sender.is_none() {
+        } else if sender.is_none() && !is_hogex {
             sender = params.address_of(previous.script_pubkey.as_script());
         }
         if own_scripts.contains(&locking) {

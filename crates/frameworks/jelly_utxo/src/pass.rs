@@ -6,7 +6,7 @@ use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EventSink, TxOutcome, TxRecord, WalletEvent, confirmations,
 };
-use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, ServedTx, Unspent};
+use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, Unspent};
 
 use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
 use crate::error::UtxoError;
@@ -336,19 +336,12 @@ pub(crate) struct Round {
 #[derive(Debug, Default)]
 pub(crate) struct Fetched {
     txs: BTreeMap<Txid, Transaction>,
-    hogexes: BTreeSet<Txid>,
     pub(crate) headers: BTreeMap<u32, block::Header>,
 }
 
 impl Fetched {
-    pub(crate) fn add(&mut self, served: Vec<ServedTx>) {
-        for ServedTx { tx, is_hogex } in served {
-            let txid = tx.compute_txid();
-            if is_hogex {
-                self.hogexes.insert(txid);
-            }
-            self.txs.insert(txid, tx);
-        }
+    pub(crate) fn add(&mut self, served: Vec<Transaction>) {
+        self.txs.extend(served.into_iter().map(|tx| (tx.compute_txid(), tx)));
     }
 
     pub(crate) fn lacking<'a>(&self, txids: impl IntoIterator<Item = &'a Txid>) -> Vec<Txid> {
@@ -375,7 +368,6 @@ impl Fetched {
     /// Rounds go newest first, so a round's parents are often history a later one decodes.
     pub(crate) fn keep_later(&mut self, round: &Round) {
         self.txs.retain(|txid, _| round.later.contains(txid));
-        self.hogexes.retain(|txid| round.later.contains(txid));
         self.headers.clear();
     }
 }
@@ -404,7 +396,6 @@ pub(crate) fn reconcile(
     let funding = Funding {
         params,
         txs: &fetched.txs,
-        hogexes: &fetched.hogexes,
         prevouts: &prevouts,
         own_scripts,
         unsigned: &snapshot.unsigned,
@@ -1046,7 +1037,7 @@ mod tests {
             let round = snapshot.next_round(&watched, 1);
             let mut fetched = Fetched::default();
             let served = [&forged[0], &forged[1], &chain.payment, &chain.funding];
-            fetched.add(served.map(|tx| ServedTx { tx: tx.clone(), is_hogex: false }).to_vec());
+            fetched.add(served.map(Transaction::clone).to_vec());
             let outcome = reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
             let [address] = <[AddressPass; 1]>::try_from(outcome.addresses).unwrap();
             decoded.extend(address.records.into_iter().map(|record| record.txid));
@@ -1077,13 +1068,8 @@ mod tests {
         let wanted = BTreeSet::from([chain.payment.compute_txid(), newer.compute_txid()]);
         assert_eq!(round.txids, wanted, "the coin's transaction and the newest of the rest");
         let mut fetched = Fetched::default();
-        let served = |tx: &Transaction| ServedTx { tx: tx.clone(), is_hogex: false };
-        fetched.add(vec![
-            served(&chain.payment),
-            served(&newer),
-            served(&chain.funding),
-            served(&older),
-        ]);
+        let served = [&chain.payment, &newer, &chain.funding, &older];
+        fetched.add(served.map(Transaction::clone).to_vec());
         let first = reconcile(&BITCOIN, &watched, &mut snapshot, &round, &fetched, &events);
         fetched.keep_later(&round);
         assert_eq!(fetched.txs.len(), 1, "only what a later round decodes is kept");

@@ -15,7 +15,7 @@ use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
 use crate::script_hash::ElectrumScriptHash;
-use crate::tx::{ServedTx, tx_from_bytes};
+use crate::tx::tx_from_bytes;
 use crate::unspent::Unspent;
 use crate::version::{ProtocolVersion, ServerVersion};
 
@@ -196,20 +196,20 @@ impl Connection {
         self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
-    pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
+    pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<Transaction>, ElectrumError> {
         let params: Vec<(Txid,)> = txids.iter().map(|txid| (*txid,)).collect();
         let hexes: Vec<String> = self.socket.call_many(Method::GetTransaction, &params).await?;
         let mut txs = Vec::with_capacity(hexes.len());
         for (text, wanted) in hexes.iter().zip(txids) {
-            let served = self.decode_tx(text)?;
-            if served.tx.compute_txid() != *wanted {
+            let tx = self.decode_tx(text)?;
+            if tx.compute_txid() != *wanted {
                 return Err(ElectrumError::protocol(
                     self.label(),
                     Method::GetTransaction,
                     "the server answered with a different transaction",
                 ));
             }
-            txs.push(served);
+            txs.push(tx);
         }
         Ok(txs)
     }
@@ -302,7 +302,7 @@ impl Connection {
         })
     }
 
-    fn decode_tx(&self, text: &str) -> Result<ServedTx, ElectrumError> {
+    fn decode_tx(&self, text: &str) -> Result<Transaction, ElectrumError> {
         let bytes = hex::decode(text.trim()).map_err(|_| {
             ElectrumError::protocol(
                 self.label(),

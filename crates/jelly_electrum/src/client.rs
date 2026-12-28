@@ -14,7 +14,6 @@ use crate::connection::Connection;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::history::HistoryEntry;
-use crate::tx::ServedTx;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
 use crate::version::ProtocolVersion;
@@ -120,7 +119,7 @@ impl ElectrumClient {
         self.read(async |connection| connection.unspents(scripts).await).await
     }
 
-    pub async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
+    pub async fn txs(&self, txids: &[Txid]) -> Result<Vec<Transaction>, ElectrumError> {
         self.read(async |connection| connection.txs(txids).await).await
     }
 

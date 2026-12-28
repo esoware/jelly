@@ -25,6 +25,5 @@ pub use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo, read_sat_per_
 pub use crate::history::{HistoryDigest, HistoryEntry};
 pub use crate::method::Method;
 pub use crate::rpc_socket::MAX_BATCH;
-pub use crate::tx::ServedTx;
 pub use crate::unspent::Unspent;
 pub use crate::version::ProtocolVersion;
