@@ -4,7 +4,7 @@ import type { ComponentProps, ReactNode } from "react"
 
 import { preparedOf } from "@/features/wallet/send-state.ts"
 import type { SendController } from "@/features/wallet/send-state.ts"
-import type { PendingTxId, TxPreview, TxWarningKind } from "@/ipc/bindings.gen.ts"
+import type { PendingTxId, TxPreview, TxWarning, TxWarningKind } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -167,7 +167,7 @@ const WARNING_CALLOUTS = {
     note: { tone: "info", heading: "Good to know" },
     caution: { tone: "warn", heading: "Review before sending" },
     lost_funds: { tone: "danger", heading: "Funds could be lost" },
-    missing_memo: { tone: "warn", heading: "Check if a memo is needed" },
+    missing_memo: { tone: "warn", heading: "Check if a tag or comment is needed" },
     dust_output: { tone: "danger", heading: "Payment below the network minimum" },
     high_fee: { tone: "warn", heading: "Check the transaction fee" },
     dropped_change: { tone: "warn", heading: "No change returned" },
@@ -180,6 +180,14 @@ const WARNING_CALLOUTS = {
     estimated: { tone: "warn", heading: "Estimated values" },
     repeated_payment: { tone: "warn", heading: "Same payment still pending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
+
+const TONE_ORDER = ["danger", "warn", "info"] as const
+
+function byTone(warnings: readonly TxWarning[]): TxWarning[] {
+    return TONE_ORDER.flatMap((tone) =>
+        warnings.filter((warning) => WARNING_CALLOUTS[warning.kind].tone === tone),
+    )
+}
 
 interface ReviewStepProps {
     flow: Pick<SendController<unknown>, "state" | "reset" | "confirm">
@@ -240,7 +248,7 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
             </DialogHeader>
 
             <DialogBody>
-                {preview.warnings.map((warning, i) => (
+                {byTone(preview.warnings).map((warning, i) => (
                     <Callout
                         key={`${String(i)}:${warning.kind}`}
                         {...WARNING_CALLOUTS[warning.kind]}
