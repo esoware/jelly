@@ -9,7 +9,7 @@ use jelly_core::{Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, T
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
-use crate::adapter::market::FeeContext;
+use crate::adapter::market::{FeeContext, MAX_MARKET_RATE};
 use crate::adapter::replacing::Replacing;
 use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
@@ -18,7 +18,7 @@ use crate::cpfp::{Unconfirmed, Waiting, shortfall};
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::original::Original;
-use crate::params::{BumpMethod, UtxoParams};
+use crate::params::{BumpMethod, FeeMarket, UtxoParams};
 use crate::pass::Decoded;
 use crate::preview::conflict_warning;
 use crate::unsettled::Unsettled;
@@ -34,6 +34,7 @@ enum Bumping {
 }
 
 struct ResolvedBump {
+    txid: Txid,
     bumping: Bumping,
     /// What a replacement waits for. A child pays for its own.
     ancestors: Option<Vec<Unconfirmed>>,
@@ -56,15 +57,22 @@ struct BumpRate {
 }
 
 impl ResolvedBump {
-    fn at_level(&self, level_rate: FeeRate) -> BumpRate {
+    /// A recipient who works with a server can claim any fee for what spends the original, so past
+    /// the most a market asks for, the user has to say so.
+    fn at_level(&self, params: &UtxoParams, level_rate: FeeRate) -> Result<BumpRate, UtxoError> {
+        let floor = self.floor.max(self.stepped);
+        if matches!(params.fee_market, FeeMarket::Auction(_)) && floor > MAX_MARKET_RATE {
+            let unit = params.fee_rate_unit;
+            return Err(UtxoError::AboveFeeLevels { txid: self.txid, floor, unit });
+        }
         let chosen = level_rate.max(self.stepped);
-        BumpRate { paid: chosen.max(self.floor), chosen }
+        Ok(BumpRate { paid: chosen.max(self.floor), chosen })
     }
 
     fn rate_of(&self, params: &UtxoParams, fee: &FeeSelection) -> Result<BumpRate, UtxoError> {
         let rate = self.fee_context.rate_of(params, fee)?;
         if matches!(fee, FeeSelection::Level { .. }) {
-            Ok(self.at_level(rate))
+            self.at_level(params, rate)
         } else {
             Ok(BumpRate { paid: rate, chosen: rate })
         }
@@ -134,6 +142,7 @@ impl UtxoAdapter {
         let method =
             self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let original = self.pending_original(txid).await?;
+        let txid = original.txid();
         let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
                 let unsettled = self.unsettled();
@@ -178,6 +187,7 @@ impl UtxoAdapter {
         }
         let tip_height = send::tip_height(&self.client, tip).await?;
         Ok(ResolvedBump {
+            txid,
             bumping,
             ancestors,
             coins,
@@ -195,7 +205,8 @@ impl UtxoAdapter {
         let rate = resolved.rate_of(&self.params, fee)?;
         let (built, _) = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            let (built, _) = resolved.build(&self.params, resolved.at_level(level_rate))?;
+            let (built, _) =
+                resolved.build(&self.params, resolved.at_level(&self.params, level_rate)?)?;
             Ok(built.payload.fee())
         });
         Ok(FeeQuote {

@@ -1265,7 +1265,7 @@ async fn a_replacement_pays_for_what_the_recipient_really_spent() {
 }
 
 /// With a server that lists a coin nobody has, a recipient can sign a child that claims any fee.
-/// Only the fee ceiling limits it, so the review has to say what is wrong.
+/// At a custom rate only the fee ceiling limits it, so the review has to say what is wrong.
 #[tokio::test]
 async fn a_bump_that_the_recipient_made_dear_says_so() {
     let recipient = test_key(&BITCOIN, ScriptKind::P2wpkh, 9);
@@ -1287,6 +1287,50 @@ async fn a_bump_that_the_recipient_made_dear_says_so() {
     let warnings = &unsigned.preview.warnings;
     for part in ["far above the fast rate", "also cancels a later"] {
         assert!(warnings.iter().any(|warning| warning.message.contains(part)), "{warnings:?}");
+    }
+}
+
+/// The same child, whose fee a level would otherwise pay without a question.
+#[tokio::test]
+async fn bug_a_fee_level_never_outbids_whatever_a_recipient_claims_to_have_paid() {
+    let recipient = test_key(&BITCOIN, ScriptKind::P2wpkh, 9);
+    // The first comes to some 1,430 sat/vB of the send's 141 vbytes, the second to 1,570.
+    for (claimed, is_refused) in [(200_000, false), (220_000, true)] {
+        let sent = sent_to(&BITCOIN, ScriptKind::P2wpkh, recipient.address()).await;
+        let made_up = tx_paying(&[(recipient.script_pubkey(), claimed)]);
+        let spent =
+            [&sent.original, &made_up].map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 });
+        let outputs = [(sent.wallet.ours.script_pubkey(), PAYMENT_SAT)];
+        let child = signed_by(
+            &BITCOIN,
+            &[&recipient],
+            &[&sent.original, &made_up],
+            tx_spending_each(&spent, &outputs),
+        );
+        sent.listing(&sent.original).known(&made_up).mempool(&child).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+
+        let bump = sent.harness.adapter.fee_bump().expect("the adapter can replace one");
+        for level in FeeLevel::ALL {
+            let fee = FeeSelection::Level { level };
+            let quoted = bump.quote_bump(&sent.signed.txid, &fee).await.map(|quote| quote.fee);
+            let built = bump.build_bump(&sent.signed.txid, &fee).await;
+            let built = built.map(|unsigned| unsigned.preview.fee);
+            for outcome in [quoted, built] {
+                match outcome {
+                    Ok(fee) => assert!(!is_refused && fee > units(claimed), "{claimed}: {fee}"),
+                    Err(error) => {
+                        assert!(is_refused, "{claimed}: {error}");
+                        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
+                        assert!(error.to_string().contains("Enter a custom fee rate"), "{error}");
+                    }
+                }
+            }
+        }
+        let (quoted, unsigned) = sent.sped_up_on(&sent.harness).await.unwrap();
+        assert_eq!(quoted, unsigned.preview.fee);
+        let quote = bump.quote_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap();
+        assert_eq!(quote.levels.is_empty(), is_refused, "{:?}", quote.levels);
     }
 }
 
