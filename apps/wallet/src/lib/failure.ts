@@ -84,6 +84,7 @@ const REJECTION_MESSAGES: Record<RejectionKind, string> = {
     replacement_underpriced: "Increase the fee further to replace the earlier transaction.",
     gas_too_low: "The gas limit is too low for this transaction.",
     stale_reference: "The transaction refers to an expired block.",
+    not_yet_final: "The server has not seen the newest block yet.",
     reverted: "The contract rejected this transaction.",
     unclassified: "The network refused the transaction.",
 }
