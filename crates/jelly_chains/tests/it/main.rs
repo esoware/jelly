@@ -2,6 +2,7 @@ mod common;
 
 mod bitcoin_payment;
 mod defaults;
+mod ethereum_payment;
 mod factory;
 mod links;
 mod live;

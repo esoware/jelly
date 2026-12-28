@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -98,6 +100,26 @@ impl Desk {
         Self { engine, address, clock, chain, wallet_id, keystore, builder, scratch }
     }
 
+    /// The wallet that 0.5.0 left with a Bitcoin and an Ethereum payment on their way.
+    pub(crate) async fn upgraded(chain: ChainId, builder: Arc<dyn AdapterBuilder>) -> Self {
+        const STORED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stored/0.5.0");
+        const VAULT: &str = "vaults/wallet-1.vault";
+        let (stored, scratch) = (Path::new(STORED), TempDir::new().expect("a scratch directory"));
+        fs::create_dir(scratch.path().join("vaults")).expect("a new directory");
+        for file in ["jelly.sqlite", VAULT] {
+            fs::copy(stored.join(file), scratch.path().join(file)).expect("the file is copied");
+        }
+        let key = fs::read_to_string(stored.join("master-key")).expect("a master key");
+        let key = hex::decode(key).expect("it is hex").try_into().expect("a master key");
+        let keystore = Arc::new(MemoryKeyStore::with_key("1", key));
+        let clock = Arc::default();
+        let engine = start(&scratch, &clock, &keystore, &builder).await;
+        engine.unlock_wallet(1, password(), None).await.expect("the wallet opens");
+        let addresses = engine.list_addresses(Some(chain)).await.expect("the addresses load");
+        let [address] = addresses.try_into().expect("one address on each chain");
+        Self { engine, address, clock, chain, wallet_id: 1, keystore, builder, scratch }
+    }
+
     pub(crate) async fn reopened(self) -> Self {
         self.engine.shutdown().await.expect("the engine shuts down");
         self.clock.set_broken(false);
@@ -132,7 +154,8 @@ impl Desk {
 
     /// What came in goes first.
     pub(crate) async fn activity(&self) -> Vec<Listed> {
-        let page = self.engine.list_txs(TxQuery::default()).await.expect("the rows are listed");
+        let query = TxQuery { chain: Some(self.chain), ..TxQuery::default() };
+        let page = self.engine.list_txs(query).await.expect("the rows are listed");
         let mut rows = page.rows;
         rows.sort_by_key(|row| row.direction != TxDirection::Incoming);
         let listed = |row: TxEntry| Listed {
@@ -149,6 +172,8 @@ impl Desk {
 
     pub(crate) async fn balance(&self) -> u128 {
         let balances = self.engine.list_balances().await.expect("the balances are listed");
-        balances.iter().map(|balance| balance.amount.base_units()).sum()
+        let coin = AssetId::Native(self.chain);
+        let held = balances.iter().filter(|balance| balance.asset == coin);
+        held.map(|balance| balance.amount.base_units()).sum()
     }
 }
