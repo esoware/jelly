@@ -818,6 +818,25 @@ mod token_transfers {
     }
 
     #[tokio::test]
+    async fn a_token_its_issuer_can_take_back_is_warned_about() {
+        const WARNING: &str =
+            "The issuer of this token can move or burn it in any account, including yours.";
+        for (token, is_expected) in [
+            (TokenId::PyusdSpl, true),
+            (TokenId::UsdgSpl, true),
+            (TokenId::PumpSpl, false),
+            (TokenId::UsdcSpl, false),
+        ] {
+            let harness = Harness::priced().await;
+            common::stock_token(&harness.node, token, 10_000_000, false);
+            let wanted = request(PEER, AssetId::Token(token.into()), 1_000_000);
+            let unsigned = harness.adapter.build_tx(&wanted).await.unwrap();
+            let is_told = unsigned.preview.warnings.iter().any(|entry| entry.message == WARNING);
+            assert_eq!(is_told, is_expected, "{token:?}: {:?}", unsigned.preview.warnings);
+        }
+    }
+
+    #[tokio::test]
     async fn a_recipient_token_account_of_another_token_is_refused() {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, true);

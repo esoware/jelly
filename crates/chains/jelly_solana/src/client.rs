@@ -24,7 +24,7 @@ use crate::rpc::{
     PageQuery, PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus,
     SimulateQuery, Simulation, StatusQuery, TransactionRow, TxQuery,
 };
-use crate::token::{Destination, SolanaToken};
+use crate::token::{Destination, SolanaToken, has_permanent_delegate};
 
 const TARGET: &str = "jelly::solana::client";
 const MAX_STATUS_SIGNATURES: usize = 256;
@@ -120,6 +120,7 @@ pub(crate) struct BuildReads {
     pub(crate) recipient_program: Option<Pubkey>,
     pub(crate) recipient_data_bytes: u32,
     pub(crate) destination: Option<Destination>,
+    pub(crate) has_permanent_delegate: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,16 +310,20 @@ impl SolanaClient {
         let lamports = payer_lamports(payer.value.as_ref())?;
         let available_lamports = available(lamports, NATIVE, payer.context.slot);
         let recipient = account_at(&answered, 2)?;
+        let mint = match route.leg {
+            Leg::Token { token, .. } if token.is_token_2022() => {
+                let mint = account_at(&answered, 5)?.ok_or(SolanaError::TokenConfiguration)?;
+                token.validate_mint(&mint)?;
+                Some(mint)
+            }
+            Leg::Native | Leg::Token { .. } => None,
+        };
         let (spendable, destination) = match route.leg {
             Leg::Native => (available_lamports, None),
             Leg::Token { token, destination: associated, .. } => {
                 let associated_account = account_at(&answered, 3)?;
                 let source: Contextual<Option<RawAccount>> =
                     answered.decode_at(4, Method::GetAccountInfo)?;
-                if token.is_token_2022() {
-                    let mint = account_at(&answered, 5)?;
-                    token.validate_mint(mint.as_ref().ok_or(SolanaError::TokenConfiguration)?)?;
-                }
                 let balance = token.spendable_by(&route.payer, source.value.as_ref())?;
                 let spendable = available(balance, token.asset(), source.context.slot);
                 let destination = token.destination(
@@ -339,6 +344,7 @@ impl SolanaClient {
                 .and_then(|account| u32::try_from(account.data?.len()).ok())
                 .unwrap_or(0),
             destination,
+            has_permanent_delegate: mint.as_ref().is_some_and(has_permanent_delegate),
         })
     }
 

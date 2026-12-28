@@ -154,6 +154,12 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
             "The quoted priority fee exceeds Jelly's limit. This estimate uses the limit.",
         ));
     }
+    if plan.has_permanent_delegate {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "The issuer of this token can move or burn it in any account, including yours.",
+        ));
+    }
     warnings.extend(recipient_warnings(plan));
     warnings.extend(rent_warnings(plan, remainder));
     warnings

@@ -12,7 +12,8 @@ use spl_token_2022_interface::{
         BaseStateWithExtensions as _, ExtensionType, StateWithExtensions,
         account_len::try_calculate_account_len_from_mint_data,
         default_account_state::DefaultAccountState, memo_transfer::memo_required,
-        pausable::PausableConfig, transfer_fee::TransferFeeConfig, transfer_hook::TransferHook,
+        pausable::PausableConfig, permanent_delegate::get_permanent_delegate,
+        transfer_fee::TransferFeeConfig, transfer_hook::TransferHook,
     },
     state::{Account, AccountState, Mint},
 };
@@ -157,6 +158,14 @@ fn check_transferable(account: &RawAccount) -> Result<(), SolanaError> {
         }
     }
     Ok(())
+}
+
+/// One whose authority was given up can take nothing.
+pub(crate) fn has_permanent_delegate(mint: &RawAccount) -> bool {
+    mint.data
+        .as_deref()
+        .and_then(|data| StateWithExtensions::<Mint>::unpack(data).ok())
+        .is_some_and(|mint| get_permanent_delegate(&mint).is_some())
 }
 
 pub(crate) fn metaplex_address(mint: &Pubkey) -> Pubkey {

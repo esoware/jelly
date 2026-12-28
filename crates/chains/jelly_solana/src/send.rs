@@ -136,6 +136,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         account_rent,
         token_account_rent,
         recipient_program: reads.recipient_program,
+        has_permanent_delegate: reads.has_permanent_delegate,
     })
 }
 
@@ -230,6 +231,7 @@ pub(crate) struct Plan {
     pub(crate) account_rent: RentQuote,
     pub(crate) token_account_rent: Option<RentQuote>,
     pub(crate) recipient_program: Option<Pubkey>,
+    pub(crate) has_permanent_delegate: bool,
 }
 
 impl Plan {
