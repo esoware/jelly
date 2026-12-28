@@ -45,6 +45,7 @@ import {
     txTitle,
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
+import { txPageQuery, txQueries } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useHistoricalPrice, usePrices } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -453,39 +454,49 @@ function prepareReplacement(intent: ReplacementIntent): Promise<PreparedTx> {
 }
 
 interface TxDetailContentProps {
-    row: TxEntry
-    title: string
+    opened: TxEntry
+    addressId: number | null
+    shouldNameNative: boolean
     onClose: () => void
 }
 
-function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
-    const chain = assetChain(row.asset)
-    const [replacement, setReplacement] = useState<Replacement | null>(null)
+function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDetailContentProps) {
+    const { asset } = opened
+    const chain = assetChain(asset)
+    const current = useQuery({
+        ...txQueries.page(txPageQuery({ chain, asset, addressId, txid: opened.txid })),
+        staleTime: 0,
+    })
+    const row = current.data?.rows.at(0) ?? opened
+    const [chosenReplacement, setChosenReplacement] = useState<Replacement | null>(null)
 
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
     const txid: TxId = { chain, value: row.txid }
-    const quoteTarget: QuoteTarget = { kind: replacement ?? "bump", txid }
-    const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
 
     const flow = useSend<ReplacementIntent>({
         prepare: prepareReplacement,
         prepareErrorTitle:
-            replacement === "cancel"
+            chosenReplacement === "cancel"
                 ? "Could not build the cancel"
                 : "Could not build the replacement",
         onSubmitted: onClose,
     })
 
+    const isOffered = chosenReplacement === "cancel" ? canCancel(row) : canBumpFee(row)
+    const replacement = isOffered || flow.isBusy ? chosenReplacement : null
+    const quoteTarget: QuoteTarget = { kind: replacement ?? "bump", txid }
+    const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
+
     function begin(next: Replacement): void {
         setFee(NORMAL_FEE)
-        setReplacement(next)
+        setChosenReplacement(next)
     }
 
     let step: Step = "details"
     let content: ReactNode = (
         <>
             <DialogHeader>
-                <DialogTitle>{title}</DialogTitle>
+                <DialogTitle>{txTitle(row, assetSymbol(asset), shouldNameNative)}</DialogTitle>
                 <DialogDescription>
                     <TxAmount row={row} />
                 </DialogDescription>
@@ -516,7 +527,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
                 error={flow.error}
                 onBack={() => {
                     flow.reset()
-                    setReplacement(null)
+                    setChosenReplacement(null)
                 }}
                 onSubmit={() => {
                     flow.start({ replacement, txid, fee })
@@ -542,6 +553,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
 
 interface TxDetailDialogProps extends DialogStateProps {
     row: TxEntry | null
+    addressId?: number | null | undefined
     shouldNameNative?: boolean | undefined
 }
 
@@ -550,6 +562,7 @@ export function TxDetailDialog({
     onOpenChange,
     onOpenChangeComplete,
     row,
+    addressId = null,
     shouldNameNative = false,
 }: TxDetailDialogProps) {
     if (row === null) {
@@ -559,8 +572,9 @@ export function TxDetailDialog({
         <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
             <DialogPopup>
                 <TxDetailContent
-                    row={row}
-                    title={txTitle(row, assetSymbol(row.asset), shouldNameNative)}
+                    opened={row}
+                    addressId={addressId}
+                    shouldNameNative={shouldNameNative}
                     onClose={() => {
                         onOpenChange(false)
                     }}
