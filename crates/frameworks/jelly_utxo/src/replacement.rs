@@ -54,35 +54,51 @@ struct Priced {
     reduced_payment: Option<PaymentReduction>,
 }
 
+/// What a node asks of any transaction that takes the place of `original`, beside the fee.
+pub(crate) fn check_raises(
+    params: &UtxoParams,
+    original: &Original,
+    rate: FeeRate,
+) -> Result<(), UtxoError> {
+    let txid = original.txid();
+    if !original.is_replaceable() {
+        return Err(UtxoError::NotReplaceable { txid });
+    }
+    if rate <= original.rate() {
+        let unit = params.fee_rate_unit;
+        return Err(UtxoError::RateNotIncreased { txid, old: original.rate(), unit });
+    }
+    Ok(())
+}
+
+/// The confirmed coins a replacement can add, in the order to add them.
+pub(crate) fn extras_beside(
+    params: &UtxoParams,
+    original: &Original,
+    coins: &[Utxo],
+    rate: FeeRate,
+    tip_height: u32,
+) -> Vec<Utxo> {
+    let already = original.spends();
+    ordered_candidates(coins, rate, Eligible::Confirmed)
+        .into_iter()
+        .filter(|coin| {
+            !already.contains(&coin.outpoint()) && coin.is_selectable(params, tip_height)
+        })
+        .collect()
+}
+
 fn plan_replacement(
     params: &UtxoParams,
     original: &Original,
     request: &ReplacementRequest<'_>,
 ) -> Result<PlannedReplacement, UtxoError> {
-    if !original.is_replaceable() {
-        return Err(UtxoError::NotReplaceable { txid: original.txid() });
-    }
-    if request.fee_rate <= original.rate() {
-        return Err(UtxoError::RateNotIncreased {
-            txid: original.txid(),
-            old: original.rate(),
-            unit: params.fee_rate_unit,
-        });
-    }
-
+    check_raises(params, original, request.fee_rate)?;
     let own = request.sources[0].script;
     let layout = request.layout;
     let payment = &original.tx().output[layout.recipient];
-
-    let already = original.spends();
-    let extras: Vec<Utxo> =
-        ordered_candidates(request.extras, request.fee_rate, Eligible::Confirmed)
-            .into_iter()
-            .filter(|coin| {
-                !already.contains(&coin.outpoint())
-                    && coin.is_selectable(params, request.tip_height)
-            })
-            .collect();
+    let extras =
+        extras_beside(params, original, request.extras, request.fee_rate, request.tip_height);
 
     let planner = Planner {
         request,
@@ -117,6 +133,7 @@ pub(crate) fn build_replacement(
             replaces: Some(Replaced {
                 txid: original.txid(),
                 reduced_payment: priced.reduced_payment,
+                is_canceled: false,
             }),
             pays_for: None,
         },
@@ -124,19 +141,16 @@ pub(crate) fn build_replacement(
     Ok(BuiltTx { payload, left_out: LeftOut::default() })
 }
 
-/// Assumes the replacement weighs the same as the original. Uses
-/// [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
+/// Uses [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
 pub(crate) fn min_replacement_rate(
     incremental_relay_fee: FeeRate,
     original: &Original,
+    replacement_weight: Weight,
     descendant_fee: Amount,
 ) -> Result<FeeRate, UtxoError> {
-    let floor = fee::replacement_floor(
-        incremental_relay_fee,
-        original.evicted_fee(descendant_fee),
-        original.weight(),
-    );
-    let by_floor = fee::rate_that_pays(floor, original.weight())?;
+    let evicted_fee = original.evicted_fee(descendant_fee);
+    let floor = fee::replacement_floor(incremental_relay_fee, evicted_fee, replacement_weight);
+    let by_floor = fee::rate_that_pays(floor, replacement_weight)?;
     let above_old = FeeRate::from_sat_per_kwu(original.rate().sat_per_kwu().saturating_add(1));
     Ok(by_floor.max(above_old))
 }
@@ -465,7 +479,9 @@ mod tests {
     fn the_lowest_rate_the_network_will_take_clears_rule_four() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         let compiled = story.scene.params.incremental_relay_fee;
-        let minimum = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
+        let minimum =
+            min_replacement_rate(compiled, &story.original, story.original.weight(), Amount::ZERO)
+                .unwrap();
         assert!(
             minimum > story.original.rate(),
             "{minimum:?} must beat {:?}",
@@ -476,7 +492,13 @@ mod tests {
         assert!(fee_for(minimum, story.original.weight()) >= floor);
         assert!(story.plan(minimum).is_ok(), "the minimum has to be plannable");
 
-        let raised = min_replacement_rate(kwu(2_500), &story.original, Amount::ZERO).unwrap();
+        let raised = min_replacement_rate(
+            kwu(2_500),
+            &story.original,
+            story.original.weight(),
+            Amount::ZERO,
+        )
+        .unwrap();
         assert!(raised > minimum, "{raised:?} must exceed {minimum:?}");
     }
 
@@ -491,8 +513,16 @@ mod tests {
         let floor = replacement_floor(compiled, evicted, plan.priced.weight);
         assert!(plan.priced.fee >= floor, "{} must reach {floor}", plan.priced.fee);
 
-        let alone = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
-        let evicting = min_replacement_rate(compiled, &story.original, descendant_fee).unwrap();
+        let alone =
+            min_replacement_rate(compiled, &story.original, story.original.weight(), Amount::ZERO)
+                .unwrap();
+        let evicting = min_replacement_rate(
+            compiled,
+            &story.original,
+            story.original.weight(),
+            descendant_fee,
+        )
+        .unwrap();
         assert!(evicting > alone, "{evicting:?} must exceed {alone:?}");
     }
 

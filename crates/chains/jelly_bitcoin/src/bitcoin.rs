@@ -39,7 +39,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
     can_bump_fee: true,
-    can_cancel: false,
+    can_cancel: true,
     can_track_sends: false,
     can_delete_account: false,
     has_destination_tags: false,

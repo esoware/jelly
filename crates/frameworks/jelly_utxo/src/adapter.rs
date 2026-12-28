@@ -20,7 +20,7 @@ use bitcoin::Txid;
 use jelly_core::{
     Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
     Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, ScriptProbe,
-    SignedTx, TxRequest, UnsignedTx, WatchedAddress,
+    SignedTx, TxCancel, TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -313,6 +313,10 @@ impl ChainAdapter for UtxoAdapter {
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
         self.params.bump_method.is_some().then_some::<&dyn FeeBump>(self)
+    }
+
+    fn tx_cancel(&self) -> Option<&dyn TxCancel> {
+        self.params.can_replace().then_some::<&dyn TxCancel>(self)
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {

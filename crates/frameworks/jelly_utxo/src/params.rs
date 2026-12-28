@@ -142,6 +142,10 @@ impl UtxoParams {
         }
     }
 
+    pub(crate) const fn can_replace(&self) -> bool {
+        matches!(self.bump_method, Some(BumpMethod::Replace { .. }))
+    }
+
     /// Electron Cash signs with Schnorr, which `secp256k1` can't check, and a send that fails would
     /// vanish.
     pub(crate) const fn can_check_signatures(&self) -> bool {

@@ -33,7 +33,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_address_url: Some("https://dogechain.info/address/{address}"),
     transports: &[Transport::ElectrumSsl],
     can_bump_fee: true,
-    can_cancel: false,
+    can_cancel: true,
     can_track_sends: false,
     can_delete_account: false,
     has_destination_tags: false,

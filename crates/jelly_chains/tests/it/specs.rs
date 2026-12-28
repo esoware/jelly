@@ -98,7 +98,7 @@ fn exactly_the_byte_priced_chains_name_a_fee_rate_unit() {
     }
 }
 
-/// EVM chains replace by nonce, which can also cancel.
+/// EVM chains replace by nonce, and Bitcoin and Dogecoin by outbidding, which can also cancel.
 ///
 /// The Bitcoin family's adapter records nothing about a send, so it learns of one only
 /// from a server.
@@ -108,7 +108,9 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
         let spec = chains().spec(chain);
         let can_cancel = matches!(
             chain,
-            ChainId::Ethereum
+            ChainId::Bitcoin
+                | ChainId::Dogecoin
+                | ChainId::Ethereum
                 | ChainId::Arbitrum
                 | ChainId::Base
                 | ChainId::Optimism

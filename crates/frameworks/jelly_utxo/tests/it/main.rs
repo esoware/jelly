@@ -4,6 +4,7 @@ mod addresses;
 mod bitcoin_cash;
 mod blocks;
 mod broadcast;
+mod cancel;
 mod chains;
 mod cpfp;
 mod dogecoin;
