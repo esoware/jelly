@@ -74,6 +74,10 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
         None
     }
 
+    fn resender(&self) -> Option<&dyn Resender> {
+        None
+    }
+
     /// `Some` exactly where the spec has search paths.
     fn address_search(&self) -> Option<&dyn AddressSearch> {
         None
@@ -150,6 +154,28 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
     fn should_check_derived_keys(&self) -> bool {
         true
     }
+}
+
+/// For a chain whose passes never send a payment again by themselves, since the user may have paid
+/// another way meanwhile.
+#[async_trait]
+pub trait Resender: Send + Sync + fmt::Debug {
+    /// The wallet's own payments that no server has shown for about ten minutes. One that a server
+    /// took is listed within seconds.
+    fn unseen(&self) -> Vec<UnseenTx>;
+
+    /// Offers the stored payment to servers again.
+    ///
+    /// Whatever they answer, the wallet goes on following it, since an earlier attempt may have
+    /// reached one that still has it.
+    async fn resend(&self, txid: &TxId) -> Result<(), ChainError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnseenTx {
+    pub txid: TxId,
+    /// False without a copy of it, or once the wallet has sent another payment in its place.
+    pub can_resend: bool,
 }
 
 /// Tells which addresses of a phrase another wallet used, once the user asks for them.
