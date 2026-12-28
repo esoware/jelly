@@ -9,6 +9,9 @@ use jelly_keypair::{
 };
 use jelly_zcash::{ENTRY, SPEC};
 use serde::Deserialize;
+use zcash_address::unified::{Address, Encoding as _, MetadataItem, Receiver, Revision, Uitem};
+use zcash_address::{ToAddress as _, ZcashAddress};
+use zcash_protocol::consensus::NetworkType;
 use zeroize::Zeroizing;
 
 use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET, TEX};
@@ -93,6 +96,53 @@ fn bug_a_tex_address_keeps_its_own_spelling() {
     }
 }
 
+/// Published in librustzcash's `test_vectors.rs`, with P2PKH and Sapling receivers.
+const UNIFIED: &str = "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp\
+                       7fkf3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf";
+
+#[test]
+fn a_unified_address_pays_its_transparent_receiver_and_keeps_its_spelling() {
+    // The second has an Orchard receiver too.
+    let all_receivers = "u1pg2aaph7jp8rpf6yhsza25722sg5fcn3vaca6ze27hqjw7jvvhhuxkpcg0ge9xh6drsgdkda\
+                         8qjq5chpehkcpxf87rnjryjqwymdheptpvnljqqrjqzjwkc2ma6hcq666kgwfytxwac8eyex6\
+                         ndgr6ezte66706e3vaqrd25dzvzkc69kw0jgywtd0cmq52q5lkw6uh7hyvzjse8ksx";
+    for (address, hash) in [
+        (UNIFIED, "7bb83570b8fae146e03c5331a020b1e0892f631d"),
+        (all_receivers, "cad268758c5e71493066446b98e71df9d1d6a5ca"),
+    ] {
+        let script = ENTRY.codec().script_pubkey(address).unwrap();
+        assert_eq!(hex::encode(script), format!("76a914{hash}88ac"));
+        for spelling in [address, &address.to_uppercase(), &format!("zcash:{address}?amount=1")] {
+            assert_eq!(ENTRY.validate_address(spelling).unwrap().value(), address);
+        }
+    }
+
+    let script_hash = Receiver::P2sh([7; 20]);
+    let sapling = Receiver::Sapling([7; 43]);
+    let items = [script_hash, sapling].map(Uitem::Data).to_vec();
+    let address = Address::try_from_items(Revision::R0, items).unwrap();
+    let address = ZcashAddress::from_unified(NetworkType::Main, address).encode();
+    let script = ENTRY.codec().script_pubkey(&address).unwrap();
+    assert_eq!(hex::encode(script), format!("a914{}87", "07".repeat(20)));
+}
+
+#[test]
+fn a_unified_address_with_an_expiry_or_only_shielded_receivers_is_refused() {
+    let shielded = "u1ay3aawlldjrmxqnjf5medr5ma6p3acnet464ht8lmwplq5cd3ugytcmlf96rrmtgwldc75x94qn4\
+                    n8pgen36y8tywlq6yjk7lkf3fa8wzjrav8z2xpxqnrnmjxh8tmz6jhfh425t7f3vy6p4pd3zmqayq4\
+                    9efl2c4xydc0gszg660q9p";
+    assert_eq!(ENTRY.validate_address(shielded), Err(AddressError::Shielded));
+    let items = vec![
+        Uitem::Data(Receiver::P2pkh([0; 20])),
+        Uitem::Data(Receiver::Orchard([0; 43])),
+        Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
+    ];
+    let expiring = Address::try_from_items(Revision::R2, items).unwrap();
+    let expiring = ZcashAddress::from_unified(NetworkType::Main, expiring).encode();
+    assert!(expiring.starts_with("tu1"), "{expiring}");
+    assert_eq!(ENTRY.validate_address(&expiring), Err(AddressError::Shielded));
+}
+
 #[test]
 fn only_transparent_mainnet_addresses_and_requests_jelly_can_honor_are_read() {
     let invalid = AddressError::Invalid { chain: CHAIN };
@@ -111,8 +161,8 @@ fn only_transparent_mainnet_addresses_and_requests_jelly_can_honor_are_read() {
             AddressError::Shielded,
         ),
         (
-            "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt2\
-             7ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf",
+            "u1ddnjsdcpm36r6aq79n3s68shjweksnmwtdltrh046s8m6xcws9ygyawalxx8n6hg6vegk0wh8zjnafxgh6m\
+             sppjsljvyt0ynece3lvm0",
             AddressError::Shielded,
         ),
     ] {

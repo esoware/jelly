@@ -1,5 +1,6 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
+use crate::address::unified_receiver;
 use crate::config::CHAIN;
 use crate::fee::conventional_fee;
 use crate::payload::{LeftOut, Payment};
@@ -9,10 +10,16 @@ pub(crate) fn zec(zat: u64) -> String {
 }
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
-    let mut warnings = vec![TxWarning::new(
-        TxWarningKind::Other,
-        "This is a transparent payment. The addresses and amount are public.",
-    )];
+    let notice = unified_receiver(&payment.to).map_or_else(
+        || String::from("This is a transparent payment. The addresses and amount are public."),
+        |receiver| {
+            format!(
+                "Jelly pays the transparent receiver of this unified address, {receiver}. The \
+                 addresses and amount are public."
+            )
+        },
+    );
+    let mut warnings = vec![TxWarning::new(TxWarningKind::Other, notice)];
     if payment.dropped_change_zat > 0 {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,

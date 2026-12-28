@@ -8,7 +8,7 @@ use jelly_core::{
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_keypair::Secp256k1Key;
-use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
+use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::consensus::BranchId;
@@ -216,6 +216,30 @@ async fn an_amount_below_the_output_minimum_is_refused_without_asking_for_a_rebu
         &adapter.quote_fee(&request).await.unwrap_err(),
         "The amount of 0.00000001 ZEC is below the minimum output amount of 0.00000546 ZEC.",
     );
+}
+
+#[tokio::test]
+async fn a_payment_to_a_unified_address_names_the_transparent_receiver_it_pays() {
+    let unified = "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fk\
+                   f3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf";
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let request = TxRequest { to: unified.to_owned(), ..request() };
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(unsigned.preview.to, unified);
+    let receiver = "t1V9mnyk5Z5cTNMCkLbaDwSskgJZucTLdgW";
+    assert_eq!(
+        unsigned.preview.warnings[0].message,
+        format!(
+            "Jelly pays the transparent receiver of this unified address, {receiver}. The addresses \
+             and amount are public."
+        )
+    );
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    let paid = &decoded.transparent_bundle().unwrap().vout()[0];
+    assert_eq!(paid.script_pubkey().0.0, ENTRY.codec().script_pubkey(receiver).unwrap());
+    adapter.broadcast(&signed).await.unwrap();
 }
 
 #[tokio::test]
