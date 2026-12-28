@@ -385,6 +385,30 @@ mod tests {
         );
     }
 
+    /// `MetaMask`'s own vector for the estimator these levels follow. Its slow tip is one gwei, the
+    /// floor Jelly leaves out.
+    #[test]
+    fn the_levels_give_the_numbers_metamask_published_for_blocks_whose_columns_are_out_of_order() {
+        let body = r#"{
+            "baseFeePerGas":["0x45d964b800","0x174876e800","0x2e90edd000"],
+            "reward":[
+                ["0x0","0x3b9aca00","0x0"],
+                ["0x1dcd6500","0x5f5e1000","0xb2d05e00"],
+                ["0x1dcd6500","0x77359400","0xb2d05e00"]
+            ]
+        }"#;
+        let market = FeeMarket::from_history(&history(body), &ETHEREUM).expect("a market");
+        for (level, tip, cap) in [
+            (FeeLevel::Slow, 470_000_000, 220_470_000_000),
+            (FeeLevel::Normal, 1_552_000_000, 241_552_000_000),
+            (FeeLevel::Fast, 2_940_000_000, 252_940_000_000),
+        ] {
+            let pair = market.level(level);
+            assert_eq!(pair.max_priority_fee_per_gas(), tip, "{level}");
+            assert_eq!(pair.max_fee_per_gas(), cap, "{level}");
+        }
+    }
+
     #[test]
     fn a_faster_level_never_pays_less_than_a_slower_one() {
         let lopsided = r#"{
@@ -504,6 +528,28 @@ mod tests {
             GasLimit::estimated(u64::MAX, &ETHEREUM),
             Err(EvmError::GasAboveCap { .. })
         ));
+    }
+
+    /// `MetaMask`'s recorded estimates before and after EIP-2780, with that EIP's final price for a
+    /// new account.
+    #[test]
+    fn a_limit_covers_the_estimate_of_every_transfer_on_both_sides_of_eip_2780() {
+        for (transfer, estimates) in [
+            ("to oneself", [21_000, 12_000]),
+            ("of nothing", [21_000, 15_000]),
+            ("to an existing account", [21_000, 21_000]),
+            ("to a delegated account", [26_000, 27_500]),
+            ("from a delegated account", [27_000, 29_492]),
+            ("to a new account", [21_000, 204_600]),
+        ] {
+            for estimate in estimates {
+                let gas = GasLimit::estimated(estimate, &ETHEREUM).expect("a limit");
+                assert!(gas.limit() >= estimate, "{transfer}: {} for {estimate}", gas.limit());
+                assert_eq!(gas.expected(), estimate, "{transfer}");
+            }
+        }
+        let to_new = GasLimit::estimated(204_600, &ETHEREUM).expect("a limit");
+        assert_eq!(to_new.limit(), 245_520, "the estimate and a fifth again");
     }
 
     #[test]

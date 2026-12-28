@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, SystemClock,
-    TokenId, Transport, TxDirection,
+    AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, SystemClock, TokenId,
+    Transport, TxDirection,
     test_util::{FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_evm::{EvmAdapter, EvmError, EvmParams, PooledNode};
@@ -75,6 +75,16 @@ async fn native_balance(
     services: &[&LoopbackHttp],
     tokens: Vec<CustomToken>,
 ) -> Result<Option<u128>, ChainError> {
+    let read = balances_read(services, tokens).await?;
+    Ok(read
+        .into_iter()
+        .find_map(|(asset, balance)| (asset == ETHEREUM.native()).then_some(balance)))
+}
+
+async fn balances_read(
+    services: &[&LoopbackHttp],
+    tokens: Vec<CustomToken>,
+) -> Result<Vec<(AssetId, u128)>, ChainError> {
     let clock = Arc::new(SystemClock);
     let urls: Vec<&str> = services.iter().map(|service| service.url()).collect();
     let as_clock = Arc::<SystemClock>::clone(&clock);
@@ -90,10 +100,10 @@ async fn native_balance(
     adapter.set_watch_set(&[owner]).await.expect("the owner is watched");
     let events = FakeEventSink::new();
     adapter.sync(deadline, &events).await?;
-    let native = balances(&events.drain())
+    Ok(balances(&events.drain())
         .into_iter()
-        .find_map(|(_, asset, balance)| (asset == ETHEREUM.native()).then_some(balance));
-    Ok(native.map(Amount::base_units))
+        .map(|(_, asset, balance)| (asset, balance.base_units()))
+        .collect())
 }
 
 /// `Multicall3` copies whatever a call returns and can't cap the call's gas, so one contract can
@@ -116,6 +126,37 @@ async fn bug_a_token_whose_calls_run_out_of_gas_does_not_hide_the_other_balances
         matches!(native, Ok(Some(balance)) if balance == 5 * ETH),
         "one token's contract stops the whole network's balances: {native:?}"
     );
+}
+
+#[tokio::test]
+async fn an_aggregate_with_the_wrong_number_of_rows_is_read_again_as_a_batch() {
+    let service = rpc_service(|method, params| match method {
+        "eth_call" if params.contains("0x82ad56cb") => Ok(aggregate(&[Some(ETH)])),
+        _ => healthy(method, params),
+    })
+    .await;
+    let native = native_balance(&[&service], Vec::new()).await;
+    assert!(
+        matches!(native, Ok(Some(balance)) if balance == 5 * ETH),
+        "one row can't answer for every asset: {native:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_token_that_answers_two_words_is_read_from_the_first() {
+    const HOLDS_100: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+    let token = HOLDS_100.trim_start_matches("0x").to_ascii_lowercase();
+    let service = rpc_service(move |method, params| match method {
+        // No Multicall3, so each balance is asked for on its own.
+        "eth_call" if params.contains("0x82ad56cb") => Ok(String::from(r#""0x""#)),
+        "eth_call" if params.contains(&token) => Ok(format!(r#""0x{:064x}{:064x}""#, 100, 0)),
+        _ => healthy(method, params),
+    })
+    .await;
+    let added = CustomToken::new(ChainId::Ethereum, HOLDS_100, 18).expect("a spelled contract");
+    let read = balances_read(&[&service], vec![added]).await.expect("the pass completes");
+    let held = read.into_iter().find(|(asset, _)| *asset == AssetId::Token(added.into()));
+    assert_eq!(held.map(|(_, balance)| balance), Some(100));
 }
 
 #[tokio::test]

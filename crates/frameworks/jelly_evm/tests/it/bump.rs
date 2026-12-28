@@ -1,14 +1,15 @@
 use alloy::hex;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
-    FeeSelection, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
+    FeeSelection, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxRequest, TxWarningKind,
+    UnsignedTx,
 };
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup,
-    custom_fee, detail, evm_fee, fixture, payment, pinned, quantity, receipt_for, sheet, watched,
-    word,
+    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY,
+    TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
+    receipt_for, sheet, watched, word,
 };
 
 const NONCE: u64 = 7;
@@ -330,6 +331,72 @@ async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_sel
         "{records:?}"
     );
     assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_cancel_refused_because_the_payment_was_mined_leaves_the_payment_followed() {
+    let sent = sent_with(Setup::default().one_window()).await;
+    let harness = &sent.harness;
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
+    let signed = harness.adapter.sign_tx(&cancel, &[key_material(TEST_KEY)]).unwrap();
+    harness
+        .node
+        .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.adapter.broadcast(&signed).await.expect_err("the payment took the nonce");
+
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
+    let landed = receipt_for(sent.signed.txid.value(), TIP - 100);
+    harness.node.on(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let payment = records.iter().find(|record| record.txid == sent.signed.txid);
+    assert!(
+        payment.is_some_and(
+            |record| record.outcome == TxOutcome::Success && record.amount.base_units() == ETH
+        ),
+        "{records:?}"
+    );
+    assert_eq!(harness.adapter.in_flight(), 0, "nothing at that nonce is left to follow");
+
+    // The node asked next trails the one that gave the receipt.
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE))));
+    let next = harness.adapter.build_tx(&payment_at_any_nonce()).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "8", "the payment spent nonce 7");
+}
+
+#[tokio::test]
+async fn a_cancel_that_lost_to_its_payment_is_replaced_and_paid_nothing() {
+    let sent = sent_with(Setup::default().one_window()).await;
+    let harness = &sent.harness;
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
+    let canceling = harness.send_built(&cancel).await;
+    harness.drain();
+
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    let landed = receipt_for(sent.signed.txid.value(), TIP - 100);
+    harness.node.on(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+
+    let records = harness.records();
+    let outcome_of = |txid: &TxId| {
+        let record = records.iter().find(|record| record.txid == *txid).expect("a record");
+        (record.outcome, record.amount.base_units())
+    };
+    assert_eq!(outcome_of(&sent.signed.txid), (TxOutcome::Success, ETH));
+    assert_eq!(outcome_of(&canceling.txid), (TxOutcome::Replaced, 0));
+    let canceled = records.iter().find(|record| record.txid == canceling.txid).expect("a record");
+    assert_eq!(canceled.fee, Some(Amount::ZERO));
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+fn payment_at_any_nonce() -> TxRequest {
+    TxRequest { nonce: None, ..payment(PEER, NONCE) }
 }
 
 #[tokio::test]

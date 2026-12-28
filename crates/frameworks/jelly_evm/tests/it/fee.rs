@@ -141,6 +141,44 @@ async fn a_send_max_quote_leaves_the_worst_case_behind() {
     assert_eq!(quote.max_amount.map(Amount::base_units), Some(ETH - worst));
 }
 
+/// A contract's `receive` code, or a new account after EIP-2780.
+#[tokio::test]
+async fn a_send_max_whose_recipient_costs_more_gas_leaves_the_padded_limit_behind() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(204_600)));
+
+    let mut request = request(PEER, ETHEREUM.native(), 0);
+    request.amount = SendAmount::Max;
+    let quote = harness.adapter.quote_fee(&request).await.unwrap();
+    let (limit, cap, _) = custom_fee(&quote);
+    assert_eq!(limit, 245_520, "the estimate and a fifth again");
+    let left = ETH - u128::from(limit) * cap;
+    assert_eq!(quote.max_amount.map(Amount::base_units), Some(left));
+
+    let built = harness.adapter.build_tx(&request).await.expect("the balance covers it exactly");
+    assert_eq!(built.preview.amount.base_units(), left);
+}
+
+/// A node given a price caps the gas by what the balance can pay, and its refusal then reads as a
+/// revert.
+#[tokio::test]
+async fn an_estimate_names_no_price_even_when_the_fee_is_set_by_hand() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    preflight(&harness, 3, 5 * ETH, "result");
+
+    let mut request = request(PEER, ETHEREUM.native(), ETH);
+    request.fee = evm_fee(None, Some(99 * GWEI), Some(3 * GWEI));
+    harness.adapter.quote_fee(&request).await.unwrap();
+    let estimates = harness.node.calls_to(Method::EstimateGas);
+    let [estimate] = estimates.as_slice() else { panic!("one estimate: {estimates:?}") };
+    for price in ["gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"] {
+        assert!(!estimate.params.contains(price), "{price}: {}", estimate.params);
+    }
+}
+
 #[tokio::test]
 async fn a_native_send_max_estimates_gas_with_its_value_attached() {
     let harness = Harness::ethereum();

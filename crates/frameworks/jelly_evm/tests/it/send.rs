@@ -325,6 +325,21 @@ async fn a_short_balance_names_the_asset_that_is_short() {
 }
 
 #[tokio::test]
+async fn a_balance_of_exactly_the_payment_and_its_worst_case_fee_is_enough() {
+    const FEE_WEI: u128 = 30 * GWEI * 21_000;
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    let payment = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+
+    ready(&harness, 0, ETH + FEE_WEI - 1, None);
+    let short = build(&harness, &payment).await;
+    assert!(matches!(short, Err(ChainError::InsufficientFunds { .. })), "{short:?}");
+    ready(&harness, 0, ETH + FEE_WEI, None);
+    let preview = build(&harness, &payment).await.expect("not one wei short").preview;
+    assert_eq!(detail(&preview.details, "Native balance after"), "0 ETH");
+}
+
+#[tokio::test]
 async fn the_hazards_a_build_can_see_become_typed_warnings() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
