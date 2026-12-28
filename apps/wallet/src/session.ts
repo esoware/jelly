@@ -113,9 +113,9 @@ async function loadStartupStatus(client: QueryClient): Promise<void> {
 
 async function followLockState(router: RegisteredRouter, state: LockState): Promise<void> {
     const routeIds = new Set(router.state.matches.map((match) => match.routeId))
-    const isIdleOnSetup =
-        state.kind === "locked" && state.reason === "idle" && routeIds.has("/setup")
-    if ((state.kind === "locked" && routeIds.has("/_unlocked")) || isIdleOnSetup) {
+    const hasLockedOnSetup =
+        state.kind === "locked" && state.reason !== "requested" && routeIds.has("/setup")
+    if ((state.kind === "locked" && routeIds.has("/_unlocked")) || hasLockedOnSetup) {
         await router.navigate({ to: "/unlock", replace: true })
     } else if (state.kind === "unlocked" && routeIds.has("/unlock")) {
         await router.navigate({ to: "/wallet", replace: true })
@@ -148,6 +148,11 @@ function applyLockState(client: QueryClient, router: RegisteredRouter, state: Lo
     if (state.kind === "locked") {
         if (state.reason === "idle") {
             notify.warning("The wallet locked automatically", "Unlock the wallet to continue.")
+        } else if (state.reason === "failed") {
+            notify.failure(
+                "The wallet locked automatically",
+                "Jelly can no longer save what it syncs. Restart Jelly.",
+            )
         }
         void retireSession(client, router, state)
         return
