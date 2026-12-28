@@ -2,7 +2,6 @@
 //! consumed, so the limit is measured rather than guessed generously.
 
 use jelly_core::FeeLevel;
-use parking_lot::Mutex;
 
 use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
@@ -12,7 +11,11 @@ use crate::rpc::PrioritizationFee;
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
-const COMPUTE_UNIT_MARGIN_PERMILLE: u64 = 200;
+/// The network's default for a transaction that names no limit.
+const MAX_LOADED_DATA_BYTES: u32 = 64 * 1024 * 1024;
+/// Loaded account data is charged by the page.
+const LOADED_DATA_PAGE_BYTES: u64 = 32 * 1024;
+const MARGIN_PERMILLE: u64 = 200;
 const MICRO_LAMPORTS_PER_LAMPORT: u128 = 1_000_000;
 
 /// Rounds up, as the runtime does.
@@ -100,10 +103,32 @@ impl Pricing {
     }
 }
 
+/// A transaction that loads more than its limit fails and still pays its fee.
+pub(crate) fn loaded_data_limit(seen_bytes: u32) -> u32 {
+    let widened = (u64::from(seen_bytes) * (1_000 + MARGIN_PERMILLE)).div_ceil(1_000);
+    let paged = widened.next_multiple_of(LOADED_DATA_PAGE_BYTES);
+    u32::try_from(paged).map_or(MAX_LOADED_DATA_BYTES, |bytes| bytes.min(MAX_LOADED_DATA_BYTES))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Budget {
+    pub(crate) units: ComputeUnits,
+    pub(crate) micro_lamports_per_unit: u64,
+    pub(crate) loaded_data_bytes: Option<u32>,
+}
+
+impl Budget {
+    /// For the simulation, so that no limit of ours can fail it.
+    pub(crate) const PROBE: Self = Self {
+        units: ComputeUnits::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled),
+        micro_lamports_per_unit: 0,
+        loaded_data_bytes: Some(MAX_LOADED_DATA_BYTES),
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitSource {
     Simulated,
-    Cached,
     Compiled,
 }
 
@@ -123,7 +148,7 @@ impl ComputeUnits {
     /// since running out of compute units still charges the fee.
     pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
         let widened = consumed
-            .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
+            .checked_mul(1_000 + MARGIN_PERMILLE)
             .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?
             .div_ceil(1_000);
         let limit = u32::try_from(widened.min(u64::from(MAX_COMPUTE_UNIT_LIMIT)))
@@ -131,21 +156,21 @@ impl ComputeUnits {
         Ok(Self::new(limit, UnitSource::Simulated))
     }
 
-    /// Each is a ceiling over what the shape consumes on mainnet.
-    pub(crate) const fn compiled(shape: Shape) -> Self {
-        let limit = match (shape.kind, shape.is_account_creation) {
+    /// Each is a ceiling over what the shape consumes on mainnet. A memo of 921 bytes takes 324,683
+    /// units, by Agave's `scheduler_cost_adjustment` tests.
+    pub(crate) fn compiled(shape: Shape, memo: Option<&str>) -> Self {
+        let transfer = match (shape.kind, shape.is_account_creation) {
             (TransferKind::Native, _) => 1_000,
             (TransferKind::Token, false) => 20_000,
             (TransferKind::Token, true) => 45_000,
-            (TransferKind::Token2022 { .. }, false) => 30_000,
-            (TransferKind::Token2022 { .. }, true) => 80_000,
+            (TransferKind::Token2022, false) => 30_000,
+            (TransferKind::Token2022, true) => 80_000,
         };
+        let memo = memo.map_or(0, |memo| {
+            u32::try_from(memo.len()).unwrap_or(u32::MAX).saturating_mul(400).saturating_add(10_000)
+        });
+        let limit = memo.saturating_add(transfer).min(MAX_COMPUTE_UNIT_LIMIT);
         Self { limit, source: UnitSource::Compiled }
-    }
-
-    #[must_use]
-    const fn cached(self) -> Self {
-        Self { source: UnitSource::Cached, ..self }
     }
 
     #[must_use]
@@ -163,33 +188,6 @@ impl ComputeUnits {
 
     pub(crate) const fn is_fallback(self) -> bool {
         matches!(self.source, UnitSource::Compiled)
-    }
-}
-
-/// Consumption depends on which instructions run, not on the amount or counterparty, so
-/// one measurement serves the shape.
-///
-/// Opening a token account is the exception, since the runtime charges 1,500 units for each bump
-/// seed it tries.
-#[derive(Debug, Default)]
-pub(crate) struct UnitCache {
-    entries: Mutex<Vec<(Shape, ComputeUnits)>>,
-}
-
-impl UnitCache {
-    pub(crate) fn get(&self, shape: Shape) -> Option<ComputeUnits> {
-        self.entries.lock().iter().find(|(seen, _)| *seen == shape).map(|(_, units)| units.cached())
-    }
-
-    pub(crate) fn put(&self, shape: Shape, units: ComputeUnits) {
-        if shape.is_account_creation {
-            return;
-        }
-        let mut entries = self.entries.lock();
-        if entries.iter().any(|(seen, _)| *seen == shape) {
-            return;
-        }
-        entries.push((shape, units));
     }
 }
 
@@ -296,20 +294,5 @@ mod tests {
     #[should_panic(expected = "a compute unit limit of zero")]
     fn zero_compute_units_are_never_a_usable_limit() {
         ComputeUnits::new(0, UnitSource::Simulated);
-    }
-
-    #[test]
-    fn the_cache_answers_the_second_time_and_keeps_the_first_measurement_per_shape() {
-        let cache = UnitCache::default();
-        let native = Shape { kind: TransferKind::Native, is_account_creation: false };
-        let token = Shape { kind: TransferKind::Token, is_account_creation: false };
-        assert_eq!(cache.get(native), None);
-
-        cache.put(native, ComputeUnits::new(500, UnitSource::Simulated));
-        cache.put(native, ComputeUnits::new(900, UnitSource::Simulated));
-        let cached = cache.get(native).expect("a measurement");
-        assert_eq!(cached.limit(), 500, "the first measurement stands");
-        assert_eq!(cached.source(), UnitSource::Cached);
-        assert_eq!(cache.get(token), None);
     }
 }

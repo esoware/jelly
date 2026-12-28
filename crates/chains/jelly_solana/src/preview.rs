@@ -46,13 +46,17 @@ pub(crate) fn of(
 fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, SolanaError> {
     let unit_source = match plan.units.source() {
         UnitSource::Simulated => "Measured by simulation",
-        UnitSource::Cached => "Measured earlier this session",
         UnitSource::Compiled => "Fallback estimate",
     };
     let mut details = vec![
         TxDetail::new("Fee payer", plan.route.payer.to_string()),
         TxDetail::new("Recipient", plan.route.recipient.to_string()),
         TxDetail::new("Amount", amount_text(plan.route.leg.asset(), plan.amount)),
+    ];
+    if let Some(memo) = &plan.route.memo {
+        details.push(TxDetail::new("Comment", memo));
+    }
+    details.extend([
         TxDetail::new("Recent blockhash", plan.blockhash.to_string()),
         TxDetail::new("Valid until block height", plan.expiry_height.to_string()),
         TxDetail::new("Base fee", lamports_text(LAMPORTS_PER_SIGNATURE)),
@@ -64,7 +68,7 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
         ),
         TxDetail::new("Priority fee", lamports_text(plan.priority_fee()?)),
         TxDetail::new("Fee", lamports_text(plan.fee()?)),
-    ];
+    ]);
     if let Some(rent) = plan.token_account_rent {
         details.push(TxDetail::new("Token account rent", lamports_text(rent.lamports())));
     }
@@ -137,6 +141,12 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
             "Rent could not be checked. This estimate uses Jelly's fallback ceiling.",
         ));
     }
+    if plan.has_failed_simulation {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "A test run of this transfer failed, so the network may refuse it. If funds arrived just now, wait a moment and review it again.",
+        ));
+    }
     if plan.units.is_fallback() {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
@@ -149,16 +159,26 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
             "The quoted priority fee exceeds Jelly's limit. This estimate uses the limit.",
         ));
     }
+    if plan.has_permanent_delegate {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "The issuer of this token can move or burn it in any account, including yours.",
+        ));
+    }
     warnings.extend(recipient_warnings(plan));
     warnings.extend(rent_warnings(plan, remainder));
     warnings
 }
 
-/// Native only, since the build already refused any token recipient the tokens couldn't
-/// reach. These warn rather than refuse, because a program can be paid on purpose.
+/// These warn rather than refuse, because a program can be paid on purpose. An associated token
+/// account is off the curve itself, so one named as the recipient gets no warning.
 fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let Leg::Native = plan.route.leg else { return warnings };
+    if let Leg::Token { destination, .. } = plan.route.leg
+        && destination == plan.route.recipient
+    {
+        return warnings;
+    }
     if let Some(program) = plan.recipient_program.filter(|program| *program != SYSTEM_PROGRAM) {
         warnings.push(TxWarning::new(
             TxWarningKind::AmbiguousAddress,

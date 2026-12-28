@@ -1,7 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, SendAmount, TokenId, TxWarningKind,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, SendAmount, TokenId, TxRequest,
+    TxWarningKind,
 };
 use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
 use serde_json::json;
@@ -11,9 +12,6 @@ use crate::common::{
     request, send_max, sent, signed, statuses, stock_usdc, system_account, token_account_address,
     token_program_account, usdc, wallet_account, warns, watched,
 };
-
-/// 450 simulated units plus the 20% margin.
-const SIMULATED_LIMIT: u32 = 540;
 
 mod native_transfers {
     use super::*;
@@ -65,23 +63,17 @@ mod native_transfers {
     }
 
     #[tokio::test]
-    async fn a_first_build_costs_three_round_trips_and_the_next_costs_two() {
+    async fn every_build_costs_three_round_trips() {
         let harness = Harness::priced().await;
-        harness.node.forget_calls();
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            harness.node.documents(),
-            vec![4, 2, 1],
-            "the build reads, the optional reads, and one simulation"
-        );
-
-        harness.node.forget_calls();
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            harness.node.documents(),
-            vec![4, 2],
-            "the measurement and the rent figures are already known"
-        );
+        for _ in 0..2 {
+            harness.node.forget_calls();
+            harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+            assert_eq!(
+                harness.node.documents(),
+                vec![4, 2, 1],
+                "the build reads, the optional reads, and one simulation"
+            );
+        }
     }
 
     #[tokio::test]
@@ -415,7 +407,7 @@ mod rent_and_warnings {
     }
 
     #[tokio::test]
-    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate_and_not_cached() {
+    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate() {
         let failed =
             common::contextual(&json!({ "err": "AccountNotFound", "unitsConsumed": null }));
         for simulation in [failed, common::simulation(0), common::simulation(u64::MAX)] {
@@ -439,45 +431,101 @@ mod rent_and_warnings {
     }
 
     #[tokio::test]
-    async fn a_custom_fee_after_a_quote_reuses_its_measurement() {
+    async fn bug_a_simulation_that_fails_is_told_in_the_review_of_every_build() {
+        const WARNING: &str = "A test run of this transfer failed, so the network may refuse it. If \
+                               funds arrived just now, wait a moment and review it again.";
         let harness = Harness::priced().await;
-        let quote = harness.adapter.quote_fee(&request(PEER, native(), 1_000)).await.unwrap();
-        let mut chosen = request(PEER, native(), 1_000);
-        chosen.fee = quote.custom.expect("a solana quote names its priority fee");
+        stock_usdc(&harness.node, 50_000_000, false);
+        for asset in [native(), usdc()] {
+            for wanted in [request(PEER, asset, 1_000_000), send_max(PEER, asset)] {
+                let build = async || {
+                    let unsigned = harness.adapter.build_tx(&wanted).await.expect("no refusal");
+                    let warnings = unsigned.preview.warnings.into_iter();
+                    warnings.filter(|warning| warning.message == WARNING).count()
+                };
+                harness
+                    .node
+                    .always(Method::SimulateTransaction, Answer::ok(&common::simulation(450)));
+                assert_eq!(build().await, 0, "{asset:?}");
+                let refused = json!({ "err": { "InstructionError": [2, { "Custom": 1 }] },
+                    "unitsConsumed": 300, "logs": [] });
+                harness
+                    .node
+                    .always(Method::SimulateTransaction, Answer::ok(&common::contextual(&refused)));
+                assert_eq!(build().await, 1, "{asset:?}, after one that went well");
+                harness.node.always(Method::SimulateTransaction, Answer::Unreachable);
+                assert_eq!(build().await, 0, "{asset:?}, no answer is no failure");
+            }
+        }
+    }
 
-        let unsigned = harness.adapter.build_tx(&chosen).await.unwrap();
-        assert!(
-            !warns(&unsigned.preview.warnings, TxWarningKind::Estimated),
-            "{:?}",
-            unsigned.preview.warnings
-        );
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 1);
+    /// `04` and four bytes, little endian. Without the instruction the network charges for 64 MiB.
+    #[tokio::test]
+    async fn a_transfer_asks_for_no_more_account_data_than_it_was_seen_to_load() {
+        const EVERYTHING: u32 = 64 * 1024 * 1024;
+        let limit_data = |bytes: u32| format!("04{}", hex::encode(bytes.to_le_bytes()));
+        for (loaded, recipient_bytes, limit) in [
+            (json!(270), 0, Some(32_768)),
+            (json!(27_306), 0, Some(32_768)),
+            (json!(27_307), 0, Some(65_536)),
+            (json!(1_360_000), 0, Some(1_638_400)),
+            (json!(EVERYTHING), 0, Some(EVERYTHING)),
+            // The node that ran it had not seen how much the recipient holds.
+            (json!(270), 40_000, Some(65_536)),
+            (json!(0), 0, None),
+            (json!(null), 40_000, None),
+        ] {
+            let harness = Harness::priced().await;
+            let mut recipient = wallet_account(5_000_000);
+            recipient["value"]["data"] = json!([BASE64.encode(vec![0; recipient_bytes]), "base64"]);
+            harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&recipient));
+            let ran =
+                json!({ "err": null, "unitsConsumed": 600, "loadedAccountsDataSize": loaded });
+            harness.node.always(Method::SimulateTransaction, Answer::ok(&common::contextual(&ran)));
+            let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+
+            let simulated = harness.node.first_params(Method::SimulateTransaction).remove(0);
+            let simulated = BASE64.decode(simulated).unwrap();
+            let simulated = common::instructions(&wincode::deserialize_exact(&simulated).unwrap());
+            assert_eq!(simulated.len(), 4, "it runs with every instruction the transfer can have");
+            assert_eq!(simulated[2].1, limit_data(EVERYTHING));
+
+            let signed = harness.adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
+            let sent = common::instructions(&common::wire(&signed));
+            let limits: Vec<&String> =
+                sent.iter().map(|(_, data)| data).filter(|data| data.starts_with("04")).collect();
+            let expected: Vec<String> = limit.into_iter().map(limit_data).collect();
+            assert_eq!(limits, expected.iter().collect::<Vec<_>>(), "{loaded}, {recipient_bytes}");
+            assert_eq!(
+                detail(&unsigned.preview.details, "Instruction 2")
+                    .filter(|text| text.starts_with("Compute budget")),
+                limit.map(|bytes| {
+                    format!("Compute budget: limit loaded account data to {bytes} bytes")
+                })
+            );
+        }
     }
 
     #[tokio::test]
-    async fn a_measured_limit_carries_the_margin_and_is_reused() {
+    async fn a_measured_limit_carries_the_margin() {
         let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit"),
-            Some(SIMULATED_LIMIT.to_string()),
-            "450 units plus the configured margin"
-        );
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
-            Some("Measured by simulation")
-        );
-
-        let again = harness.adapter.build_tx(&request(PEER, native(), 2_000)).await.unwrap();
-        assert_eq!(
-            detail(&again.preview.details, "Compute unit limit"),
-            Some(SIMULATED_LIMIT.to_string())
-        );
-        assert_eq!(
-            detail(&again.preview.details, "Compute unit limit source").as_deref(),
-            Some("Measured earlier this session")
-        );
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 1);
+        for consumed in [450, 900] {
+            harness
+                .node
+                .always(Method::SimulateTransaction, Answer::ok(&common::simulation(consumed)));
+            let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+            let details = &unsigned.preview.details;
+            assert_eq!(
+                detail(details, "Compute unit limit"),
+                Some((consumed * 6 / 5).to_string()),
+                "each build has a measurement of its own"
+            );
+            assert_eq!(
+                detail(details, "Compute unit limit source").as_deref(),
+                Some("Measured by simulation")
+            );
+            assert!(!warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
+        }
     }
 }
 
@@ -544,7 +592,7 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn usdg_rechecks_its_mint_after_a_successful_cached_build() {
+    async fn usdg_rechecks_its_mint_on_every_build() {
         let harness = Harness::priced().await;
         common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
         let request = request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000);
@@ -578,29 +626,6 @@ mod token_transfers {
             error,
             ChainError::InsufficientFunds { asset: AssetId::Native(ChainId::Solana), .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn a_classic_token_measurement_is_not_reused_for_usdg() {
-        let harness = Harness::priced().await;
-        common::stock_token(&harness.node, TokenId::UsdsSpl, 10_000_000, false);
-        harness
-            .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdsSpl.into()), 1_000_000))
-            .await
-            .unwrap();
-        common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
-        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(30_000)));
-        let unsigned = harness
-            .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000))
-            .await
-            .unwrap();
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 2);
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
-            Some("36000")
-        );
     }
 
     #[tokio::test]
@@ -776,7 +801,7 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn a_recipient_account_that_requires_a_memo_is_refused_because_jelly_cannot_attach_one() {
+    async fn a_recipient_account_that_requires_a_memo_is_paid_only_with_a_comment() {
         let harness = Harness::priced().await;
         let token = TokenId::UsdgSpl;
         common::stock_token(&harness.node, token, 10_000_000, false);
@@ -786,11 +811,34 @@ mod token_transfers {
             &token_account_address(PEER, token),
             Answer::ok(&common::token_account_in(PEER, token.contract(), 0, memo)),
         );
+        let asset = AssetId::Token(token.into());
         assert_eq!(
-            refusal(&harness, PEER, AssetId::Token(token.into())).await,
-            "The recipient's USDG token account only accepts transfers that carry a memo, and \
-             Jelly can't attach a memo."
+            refusal(&harness, PEER, asset).await,
+            "The recipient's USDG token account only accepts transfers with a comment. Add a \
+             comment and try again."
         );
+        let mut commented = request(PEER, asset, 1_000);
+        commented.comment = Some(String::from("rent"));
+        harness.adapter.build_tx(&commented).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_its_issuer_can_take_back_is_warned_about() {
+        const WARNING: &str =
+            "The issuer of this token can move or burn it in any account, including yours.";
+        for (token, is_expected) in [
+            (TokenId::PyusdSpl, true),
+            (TokenId::UsdgSpl, true),
+            (TokenId::PumpSpl, false),
+            (TokenId::UsdcSpl, false),
+        ] {
+            let harness = Harness::priced().await;
+            common::stock_token(&harness.node, token, 10_000_000, false);
+            let wanted = request(PEER, AssetId::Token(token.into()), 1_000_000);
+            let unsigned = harness.adapter.build_tx(&wanted).await.unwrap();
+            let is_told = unsigned.preview.warnings.iter().any(|entry| entry.message == WARNING);
+            assert_eq!(is_told, is_expected, "{token:?}: {:?}", unsigned.preview.warnings);
+        }
     }
 
     #[tokio::test]
@@ -812,17 +860,65 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn an_off_curve_recipient_that_is_not_a_token_account_is_refused() {
-        for account in [system_account(), missing_account()] {
-            let harness = Harness::priced().await;
-            stock_usdc(&harness.node, 50_000_000, true);
-            harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&account));
-            assert_eq!(
-                refusal(&harness, common::DERIVED, usdc()).await,
-                "This address belongs to a program, not a wallet. Paste the recipient's USDC \
-                 token account address instead."
-            );
-        }
+    async fn a_vault_that_holds_sol_is_sent_tokens_with_the_warning_a_sol_send_shows() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&system_account()));
+        let vault_account = token_account_address(common::DERIVED, TokenId::UsdcSpl);
+        harness.node.at(Method::GetAccountInfo, &vault_account, Answer::ok(&missing_account()));
+        let told = async |asset| {
+            let wanted = request(common::DERIVED, asset, 2_000_000);
+            let preview = harness.adapter.build_tx(&wanted).await.unwrap().preview;
+            let warnings = preview.warnings.iter();
+            let ambiguous: Vec<String> = warnings
+                .filter(|warning| warning.kind == TxWarningKind::AmbiguousAddress)
+                .map(|warning| warning.message.clone())
+                .collect();
+            (ambiguous, detail(&preview.details, "Destination token account"))
+        };
+        let (of_sol, _) = told(native()).await;
+        let (of_tokens, destination) = told(usdc()).await;
+        assert_eq!(of_tokens.len(), 1, "{of_tokens:?}");
+        assert_eq!(of_tokens, of_sol);
+        assert_eq!(destination, Some(format!("{vault_account}, created here")));
+    }
+
+    /// An associated token account nobody has opened has such an address too.
+    #[tokio::test]
+    async fn an_off_curve_recipient_that_does_not_exist_is_refused_until_it_holds_sol() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&missing_account()));
+        assert_eq!(
+            refusal(&harness, common::DERIVED, usdc()).await,
+            "This address has no private key and holds nothing yet. If it is a multisig vault, \
+             send it some SOL first. Otherwise, paste the recipient's wallet address."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_off_curve_recipient_that_a_program_owns_is_refused() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let mut account = system_account();
+        account["value"]["owner"] = json!(common::RECORDED);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&account));
+        assert_eq!(
+            refusal(&harness, common::DERIVED, usdc()).await,
+            "This address belongs to a program, not a wallet. Paste the recipient's USDC \
+             token account address instead."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_account_named_as_the_recipient_is_no_vault() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let named = common::token_account(PEER, common::USDC_MINT, 7);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&named));
+        let wanted = request(common::DERIVED, usdc(), 1_000_000);
+        let preview = harness.adapter.build_tx(&wanted).await.unwrap().preview;
+        assert!(!warns(&preview.warnings, TxWarningKind::AmbiguousAddress), "{preview:?}");
     }
 
     /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
@@ -927,5 +1023,84 @@ mod construction {
             "the tip, one document per address, then a signature page for each owner with the \
              first block the node keeps"
         );
+    }
+}
+
+mod comments {
+    use super::*;
+
+    const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+    fn commented(to: &str, asset: AssetId, comment: &str) -> TxRequest {
+        TxRequest { comment: Some(comment.to_owned()), ..request(to, asset, 1_000_000) }
+    }
+
+    /// Token-2022 looks for the memo in the instruction before the transfer.
+    #[tokio::test]
+    async fn a_comment_is_a_memo_right_before_the_transfer() {
+        const COMMENT: &str = "Order 7, \u{e9}t\u{e9}";
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        for (asset, is_opening) in [(native(), false), (usdc(), true)] {
+            let link = format!("solana:{PEER}?memo=Order+7%2C%20%C3%A9t%C3%A9");
+            for wanted in [commented(PEER, asset, COMMENT), request(&link, asset, 1_000_000)] {
+                let unsigned = harness.adapter.build_tx(&wanted).await.unwrap();
+                assert_eq!(unsigned.preview.to, PEER);
+                assert_eq!(detail(&unsigned.preview.details, "Comment").as_deref(), Some(COMMENT));
+                let signed = harness.adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
+                let sent = common::wire(&signed);
+                let rows = common::instructions(&sent);
+                assert_eq!(rows.len(), if is_opening { 5 } else { 4 });
+                let index = rows.len() - 2;
+                assert_eq!(rows[index], (MEMO_PROGRAM.to_owned(), hex::encode(COMMENT)));
+                assert!(common::accounts_of(&sent, index).is_empty(), "nobody signs the memo");
+                assert_eq!(
+                    detail(&unsigned.preview.details, &format!("Instruction {index}")),
+                    Some(format!("Memo: {COMMENT:?}"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_comment_is_none() {
+        let harness = Harness::priced().await;
+        let transaction = signed(&harness, &commented(PEER, native(), "")).await;
+        assert_eq!(common::instructions(&transaction).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_refused_beside_the_one_of_the_payment_request() {
+        let harness = Harness::priced().await;
+        let link = format!("solana:{PEER}?memo=order-7");
+        let refused = harness.adapter.quote_fee(&commented(&link, native(), "mine")).await;
+        let Err(ChainError::InvalidInput { detail, .. }) = refused else { panic!("{refused:?}") };
+        assert_eq!(
+            detail,
+            "The payment request already includes a comment. Clear this field to use it."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_does_not_fit_is_refused_before_a_node_runs_it() {
+        let harness = Harness::priced().await;
+        harness.adapter.quote_fee(&commented(PEER, native(), &"a".repeat(900))).await.unwrap();
+        harness.node.forget_calls();
+        let too_long = commented(PEER, native(), &"a".repeat(1_100));
+        let refused = harness.adapter.quote_fee(&too_long).await;
+        let Err(ChainError::InvalidInput { detail, .. }) = refused else { panic!("{refused:?}") };
+        assert!(detail.ends_with("The maximum is 1232 bytes. Shorten the comment."), "{detail}");
+        assert_eq!(harness.node.count(Method::SimulateTransaction), 0);
+    }
+
+    /// The memo and its units are from Agave's `scheduler_cost_adjustment` tests.
+    #[tokio::test]
+    async fn a_limit_that_could_not_be_measured_has_room_for_the_comment() {
+        let harness = Harness::priced().await;
+        harness.node.always(Method::SimulateTransaction, Answer::Unreachable);
+        let memo = "The quick brown fox jumped over the lazy dog. ".repeat(20) + "!";
+        let unsigned = harness.adapter.build_tx(&commented(PEER, native(), &memo)).await.unwrap();
+        let limit = detail(&unsigned.preview.details, "Compute unit limit").unwrap();
+        assert!(limit.parse::<u32>().unwrap() >= 324_683 + 600, "{limit}");
     }
 }

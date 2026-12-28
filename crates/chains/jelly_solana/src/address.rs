@@ -1,8 +1,10 @@
 use bs58::decode::Error as Base58Error;
-use jelly_core::{Address, AddressError};
+use jelly_core::{Address, AddressError, payment_uri};
 use solana_pubkey::Pubkey;
+use url::form_urlencoded;
 
 use crate::config::CHAIN;
+use crate::entry::SPEC;
 use crate::error::SolanaError;
 
 /// What thirty-two bytes take in Base58 at most.
@@ -11,6 +13,36 @@ const MAX_ADDRESS_CHARS: usize = 44;
 pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
     address_bytes(value)?;
     Ok(Address::assume_canonical(CHAIN, value.trim()))
+}
+
+/// What a bare address or a Solana Pay link asks to pay.
+#[derive(Debug)]
+pub(crate) struct Payment {
+    pub(crate) recipient: Pubkey,
+    pub(crate) memo: Option<String>,
+}
+
+impl Payment {
+    pub(crate) fn parse(value: &str) -> Result<Self, AddressError> {
+        let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
+            return Ok(Self { recipient: address_bytes(value)?.into(), memo: None });
+        };
+        let mut memo = None;
+        for (name, value) in form_urlencoded::parse(uri.query.as_bytes()) {
+            match name.as_ref() {
+                // Bytes that aren't UTF-8 arrive as the replacement character.
+                "memo" if memo.is_none() && !value.contains(char::REPLACEMENT_CHARACTER) => {
+                    memo = Some(value.into_owned());
+                }
+                "memo" | "reference" | "spl-token" => {
+                    return Err(AddressError::UnsupportedRequest { chain: CHAIN });
+                }
+                _ => {}
+            }
+        }
+        let recipient = address_bytes(uri.target)?.into();
+        Ok(Self { recipient, memo: memo.filter(|memo| !memo.is_empty()) })
+    }
 }
 
 /// Program-derived addresses are off the curve by design, so this doesn't check the curve. The

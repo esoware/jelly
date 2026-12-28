@@ -364,8 +364,8 @@ impl WalletEngine {
     /// Verifies each sending address, so a command can't smuggle in a foreign address or a
     /// different key.
     ///
-    /// TON keeps the validated payment URI as the recipient, because its comment is part of
-    /// the signed transfer.
+    /// TON and Solana keep a validated payment URI with a comment as the recipient, because the
+    /// comment is part of the signed transfer.
     async fn resolve_request(
         &self,
         session: &Arc<Session>,
@@ -396,7 +396,7 @@ impl WalletEngine {
             return Err(CoreError::invalid_input("Only XRP payments use a destination tag."));
         }
         if request.comment.is_some() && !spec.has_comments {
-            return Err(CoreError::invalid_input("Only TON payments use a comment."));
+            return Err(CoreError::invalid_input("Only TON and Solana payments use a comment."));
         }
         if request.should_delete_account && !spec.can_delete_account {
             return Err(CoreError::invalid_input("Only an XRP account can be deleted."));
