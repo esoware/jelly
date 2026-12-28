@@ -117,10 +117,11 @@ impl EventSink for EngineSink {
     }
 }
 
-pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEvent {
+pub(crate) fn announcement(record: TxRecord, write: TxWrite) -> Option<WalletEvent> {
     match write {
-        TxWrite::Inserted => WalletEvent::TxDetected(record),
-        TxWrite::Updated => WalletEvent::TxUpdated(record),
+        TxWrite::Inserted => Some(WalletEvent::TxDetected(record)),
+        TxWrite::Updated => Some(WalletEvent::TxUpdated(record)),
+        TxWrite::Unchanged => None,
     }
 }
 

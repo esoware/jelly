@@ -96,19 +96,46 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
+    let seen = |height: u64| {
+        let mut seen = record(added.id, "seen");
+        seen.height = Some(height);
+        WalletEvent::TxDetected(seen)
+    };
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
-    sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
+    sink.emit(seen(100)).await;
     assert_eq!(
         next_sightings(&mut events, 2).await,
         vec![("detected", String::from("seen")), ("updated", String::from("seen"))]
     );
 
-    sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
+    sink.emit(seen(100)).await;
+    sink.emit(seen(101)).await;
     sink.emit(WalletEvent::TxDetected(record(added.id, "new"))).await;
     assert_eq!(
         next_sightings(&mut events, 2).await,
-        vec![("updated", String::from("seen")), ("detected", String::from("new"))]
+        vec![("updated", String::from("seen")), ("detected", String::from("new"))],
+        "a sighting that says nothing new isn't announced"
     );
+    test_util::settled(&harness.engine).await;
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bug_a_balance_stated_again_is_not_announced() {
+    let harness = harness().await;
+    harness.seed_wallet("restated").await;
+    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
+    let sink = test_util::event_sink(&harness.engine);
+    for (units, is_news) in [(5, true), (5, false), (6, true), (6, false)] {
+        let balance = Amount::from_base_units(units);
+        let update = BalanceUpdate { address_id: added.id, asset: asset(), balance };
+        sink.emit(WalletEvent::BalanceChanged(update)).await;
+        test_util::settled(&harness.engine).await;
+        let announced = common::drain(&mut events);
+        let expected = is_news.then_some(WalletEvent::BalanceChanged(update));
+        assert_eq!(announced, Vec::from_iter(expected), "{units}");
+    }
 }
 
 #[tokio::test]
@@ -198,13 +225,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
     let orphaned = transfer.seen_at(1_700_000_000).outcome(TxOutcome::Unknown).build();
     sink.emit(WalletEvent::TxDetected(orphaned)).await;
-    loop {
-        if let WalletEvent::TxUpdated(record) = events.recv().await.unwrap()
-            && record.txid.value() == txid
-        {
-            break;
-        }
-    }
+    test_util::settled(&harness.engine).await;
 
     let query = TxQuery { chain: Some(chain), txid: Some(txid.clone()), ..TxQuery::default() };
     let page = harness.engine.list_txs(query).await.unwrap();

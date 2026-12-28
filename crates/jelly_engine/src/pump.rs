@@ -8,7 +8,7 @@ use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
     CursorScope, ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
 };
-use jelly_store::{Refusal, SyncBatch, TxWrite};
+use jelly_store::{Refusal, SyncBatch, SyncWrites, TxWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -302,7 +302,7 @@ impl Flush {
                     for Correction { mut preceding, fix } in corrections {
                         preceding.retain(|record| is_kept(record.address_id));
                         let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
-                        written.writes.extend(writer.apply_sync_batch(&rows)?);
+                        written.writes.extend(writer.apply_sync_batch(&rows)?.txs);
                         match fix {
                             Fix::DroppedInclusion { wallet_id, txid } => {
                                 writer.clear_tx_inclusion(wallet_id, &txid)?;
@@ -315,7 +315,9 @@ impl Flush {
                     batch.txs.retain(|record| is_kept(record.address_id));
                     batch.balances.retain(|update| is_kept(update.address_id));
                     batch.scans.retain(|advance| advance.scope.address_id().is_none_or(is_kept));
-                    written.writes.extend(writer.apply_sync_batch(&batch)?);
+                    let SyncWrites { txs, balances } = writer.apply_sync_batch(&batch)?;
+                    written.writes.extend(txs);
+                    written.balances = balances;
                     Ok(written)
                 })
                 .await
@@ -332,7 +334,7 @@ impl Flush {
                 for chain in chains {
                     inner.chains.status.set_lost_rows(chain, false);
                 }
-                rebroadcast(inner, lossless, balances, written);
+                rebroadcast(inner, lossless, written);
                 Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
             }
         };
@@ -368,15 +370,11 @@ struct Written {
     deleted: BTreeSet<i64>,
     writes: Vec<TxWrite>,
     retractions: Vec<bool>,
+    balances: Vec<BalanceUpdate>,
 }
 
-fn rebroadcast(
-    inner: &Inner,
-    lossless: Vec<Emitted>,
-    balances: Vec<BalanceUpdate>,
-    written: Written,
-) {
-    let Written { deleted, writes, retractions } = written;
+fn rebroadcast(inner: &Inner, lossless: Vec<Emitted>, written: Written) {
+    let Written { deleted, writes, retractions, balances } = written;
     let mut writes = writes.into_iter();
     let mut retractions = retractions.into_iter();
     for Emitted { event, .. } in lossless {
@@ -385,7 +383,11 @@ fn rebroadcast(
                 if deleted.contains(&record.address_id) {
                     continue;
                 }
-                announcement(record, writes.next().expect("the store answers once per record"))
+                let write = writes.next().expect("the store answers once per record");
+                let Some(event) = announcement(record, write) else {
+                    continue;
+                };
+                event
             }
             WalletEvent::TxRetracted(_) => {
                 if !retractions.next().expect("the store answers once per retraction") {
@@ -401,9 +403,7 @@ fn rebroadcast(
         inner.events.publish(event);
     }
     for update in balances {
-        if !deleted.contains(&update.address_id) {
-            inner.events.publish(WalletEvent::BalanceChanged(update));
-        }
+        inner.events.publish(WalletEvent::BalanceChanged(update));
     }
 }
 

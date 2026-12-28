@@ -13,14 +13,13 @@ use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
 use crate::balance::BalanceRow;
-use crate::batch::SyncBatch;
+use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
 use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
-use crate::tx::TxWrite;
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
 #[derive(Debug)]
@@ -145,7 +144,7 @@ forward! { transact =>
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
 
-    fn apply_sync_batch(batch: SyncBatch) -> Vec<TxWrite> =
+    fn apply_sync_batch(batch: SyncBatch) -> SyncWrites =
         |writer| writer.apply_sync_batch(&batch);
 }
 
@@ -372,7 +371,7 @@ mod tests {
         assert!(store.load_scans(vec![scope], streams).await.unwrap().is_empty());
 
         store.set_disk_full(false).await;
-        assert_eq!(store.apply_sync_batch(batch).await.unwrap().len(), 500);
+        assert_eq!(store.apply_sync_batch(batch).await.unwrap().txs.len(), 500);
         store.reserve(scope, ReservationSlot::EvmNonces, signed()).await.unwrap();
     }
 }

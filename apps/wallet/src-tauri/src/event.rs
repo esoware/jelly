@@ -140,6 +140,8 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             Ok(WalletEvent::SyncProgress(_)) => {}
             Err(RecvError::Lagged(dropped)) => {
                 tracing::warn!(target: TARGET, dropped, "the interface fell behind the events");
+                // It rereads balances for this one too.
+                emit(&handle, &TxUpdated);
             }
             Err(RecvError::Closed) => return,
         }

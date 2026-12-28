@@ -19,7 +19,7 @@ mod wallet;
 
 pub use crate::address::{AddressRow, NewAddress};
 pub use crate::balance::BalanceRow;
-pub use crate::batch::SyncBatch;
+pub use crate::batch::{SyncBatch, SyncWrites};
 pub use crate::contact::{ContactEdit, ContactRow, NewContact};
 pub use crate::db::Recovered;
 pub use crate::error::{Refusal, StoreError};

@@ -166,7 +166,11 @@ impl WalletEngine {
         // Persist before announcing, so a record the database refused is announced only by
         // the retry that lands it.
         match record_sent(&self.inner, record.clone()).await {
-            Ok(write) => self.inner.events.publish(announcement(record, write)),
+            Ok(write) => {
+                if let Some(event) = announcement(record, write) {
+                    self.inner.events.publish(event);
+                }
+            }
             Err(error) => {
                 tracing::warn!(
                     target: TARGET,
@@ -365,7 +369,9 @@ impl WalletEngine {
                 };
                 match record_sent(&inner, record.clone()).await {
                     Ok(write) => {
-                        inner.events.publish(announcement(record, write));
+                        if let Some(event) = announcement(record, write) {
+                            inner.events.publish(event);
+                        }
                         return;
                     }
                     Err(error) => tracing::warn!(
@@ -521,7 +527,7 @@ fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecor
 async fn record_sent(inner: &Inner, record: TxRecord) -> Result<TxWrite, StoreError> {
     let batch = SyncBatch { txs: vec![record], ..SyncBatch::default() };
     let writes = inner.store.apply_sync_batch(batch).await?;
-    Ok(writes[0])
+    Ok(writes.txs[0])
 }
 
 /// Resolves key material inside the blocking task, so it never exists on a runtime worker
