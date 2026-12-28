@@ -2,8 +2,8 @@ use std::fs;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText,
-    WalletColor, test_util::TxRequestBuilder,
+    Amount, AssetId, BalanceUpdate, ChainId, CoreError, DerivationPath, KeySource, ScriptKind,
+    SecretText, WalletColor, WalletEvent, test_util::TxRequestBuilder,
 };
 use jelly_engine::{AddressRecord, PassphraseInput, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
@@ -465,6 +465,37 @@ async fn bug_a_row_whose_address_is_not_its_key_hides_no_other_address() {
     engine.delete_address(id).await.unwrap();
     assert!(engine.list_mismatched_addresses().await.unwrap().is_empty());
     assert_eq!(engine.list_addresses(None).await.unwrap(), [honest]);
+}
+
+#[tokio::test]
+async fn bug_the_last_balance_of_an_address_without_a_key_is_not_counted() {
+    const ASSET: AssetId = AssetId::Native(ChainId::Bitcoin);
+    let harness = harness().await;
+    let wallet_id = harness.seed_wallet("tampered").await.wallet.id;
+    let engine = &harness.engine;
+    let honest = engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    let keyless_id = test_util::insert_underived_address(
+        engine,
+        wallet_id,
+        ChainId::Bitcoin,
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        DerivationPath::new("m/86'/0'/0'/0/0"),
+        ScriptKind::P2tr,
+    )
+    .await;
+    let sink = test_util::event_sink(engine);
+    for (address_id, units) in [(honest.id, 5), (keyless_id, 7)] {
+        let balance = Amount::from_base_units(units);
+        let update = BalanceUpdate { address_id, asset: ASSET, balance };
+        sink.emit(WalletEvent::BalanceChanged(update)).await;
+    }
+    test_util::settled(engine).await;
+
+    let balances = engine.list_balances().await.unwrap();
+    assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);
+    let totals = engine.list_balance_totals().await.unwrap();
+    let totals: Vec<_> = totals.iter().map(|total| (total.asset, total.amount)).collect();
+    assert_eq!(totals, [(ASSET, Amount::from_base_units(5))]);
 }
 
 /// The first derived row used to be what told a wrong passphrase.

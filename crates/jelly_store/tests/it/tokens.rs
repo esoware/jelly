@@ -124,7 +124,7 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
 
     harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();
     harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();
-    let totals = harness.store.balance_totals(wallet.id).await.unwrap();
+    let totals = harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap();
     assert_eq!(totals.keys().copied().collect::<Vec<_>>(), [NATIVE]);
     assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 2, "funds are funds");
 
@@ -149,7 +149,7 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
 
     harness.store.set_token_hidden(wallet.id, token, false).await.unwrap();
     assert_eq!(harness.store.list_txs(all).await.unwrap().rows.len(), 2);
-    assert_eq!(harness.store.balance_totals(wallet.id).await.unwrap().len(), 2);
+    assert_eq!(harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap().len(), 2);
 }
 
 #[tokio::test]

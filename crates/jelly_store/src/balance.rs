@@ -27,7 +27,7 @@ statements! {
 
     /// Leaves out what the user hid, which `LIST` keeps so no address with funds looks empty.
     TOTALS =
-        "SELECT b.asset AS asset, b.amount AS amount \
+        "SELECT a.id AS address_id, b.asset AS asset, b.amount AS amount \
          FROM addresses a JOIN balances b ON b.address_id = a.id \
          WHERE a.wallet_id = ?1 \
            AND NOT EXISTS (SELECT 1 FROM hidden_assets h \
@@ -61,12 +61,14 @@ impl Reader<'_> {
     pub(crate) fn balance_totals(
         &self,
         wallet_id: i64,
+        without_address_ids: &[i64],
     ) -> Result<BTreeMap<AssetId, Amount>, StoreError> {
-        let rows = sql::all(self.connection, TOTALS, params![wallet_id], |row| {
-            Ok((codec::wire(row, ASSET, AssetId::parse_key)?, codec::amount(row, AMOUNT)?))
-        })?;
+        let rows = sql::all(self.connection, TOTALS, params![wallet_id], map)?;
         let mut totals: BTreeMap<AssetId, Amount> = BTreeMap::new();
-        for (asset, amount) in rows {
+        for BalanceRow { address_id, asset, amount } in rows {
+            if without_address_ids.contains(&address_id) {
+                continue;
+            }
             let running = totals.entry(asset).or_insert(Amount::ZERO);
             *running = asset
                 .checked_add(*running, amount)

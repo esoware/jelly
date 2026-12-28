@@ -95,7 +95,7 @@ async fn totals_add_across_addresses_and_stay_per_asset() {
     .await
     .unwrap();
 
-    let totals = harness.store.balance_totals(wallet.id).await.unwrap();
+    let totals = harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap();
     assert_eq!(
         totals,
         BTreeMap::from([
@@ -117,7 +117,8 @@ async fn a_total_that_cannot_be_represented_is_refused() {
         .await
         .unwrap();
 
-    let error = harness.store.balance_totals(wallet.id).await.expect_err("the total overflows");
+    let error =
+        harness.store.balance_totals(wallet.id, Vec::new()).await.expect_err("the total overflows");
     assert!(
         matches!(error, StoreError::Overflow { entity: "balance", column: "amount" }),
         "{error:?}"
@@ -147,7 +148,7 @@ async fn an_added_token_that_claims_an_absurd_balance_leaves_the_other_totals_al
     .await
     .unwrap();
     assert_eq!(
-        harness.store.balance_totals(wallet.id).await.unwrap(),
+        harness.store.balance_totals(wallet.id, Vec::new()).await.unwrap(),
         BTreeMap::from([(native, Amount::from_base_units(5)), (absurd, Amount::MAX)])
     );
 }

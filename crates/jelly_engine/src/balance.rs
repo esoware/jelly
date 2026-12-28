@@ -32,13 +32,22 @@ pub struct AssetTotal {
 impl WalletEngine {
     pub async fn list_balances(&self) -> Result<Vec<BalanceRecord>, CoreError> {
         let session = self.require_session().await?;
+        let keyless_ids = self.keyless_ids().await?;
         let rows = self.inner.store.list_balances(session.wallet_id()).await?;
-        Ok(rows.into_iter().map(BalanceRecord::from).collect())
+        let is_ours = |row: &BalanceRow| !keyless_ids.contains(&row.address_id);
+        Ok(rows.into_iter().filter(is_ours).map(BalanceRecord::from).collect())
     }
 
     pub async fn list_balance_totals(&self) -> Result<Vec<AssetTotal>, CoreError> {
         let session = self.require_session().await?;
-        let totals = self.inner.store.balance_totals(session.wallet_id()).await?;
+        let keyless_ids = self.keyless_ids().await?;
+        let totals = self.inner.store.balance_totals(session.wallet_id(), keyless_ids).await?;
         Ok(totals.into_iter().map(|(asset, amount)| AssetTotal { asset, amount }).collect())
+    }
+
+    /// The addresses whose last known balances no pass reads again and no payment can spend.
+    async fn keyless_ids(&self) -> Result<Vec<i64>, CoreError> {
+        let keyless = self.list_mismatched_addresses().await?;
+        Ok(keyless.into_iter().map(|address| address.id).collect())
     }
 }

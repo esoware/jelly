@@ -803,10 +803,7 @@ export type TxRequest = {
 	fee: FeeSelection,
 	/**  Overrides the next nonce where the spec allows it. */
 	nonce: number | null,
-	/**
-	 *  Hex calldata, `0x` optional, sent in place of the generated transfer where the spec
-	 *  allows it.
-	 */
+	/**  Hex calldata, `0x` optional, sent beside an amount of the coin where the spec allows it. */
 	data: string | null,
 };
 
