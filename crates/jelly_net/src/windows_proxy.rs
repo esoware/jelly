@@ -1,10 +1,9 @@
-use std::env;
 use std::iter::repeat;
 
 use hyper_util::client::proxy::matcher::Matcher;
 use windows_registry::CURRENT_USER;
 
-use crate::proxy::NO_SUCH_PROXY;
+use crate::proxy::{NO_SUCH_PROXY, followable, variable};
 
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -26,7 +25,6 @@ struct Variables {
 
 /// hyper-util's own reader takes a proxy per protocol, and a script, for no proxy at all.
 pub(crate) fn matcher() -> Matcher {
-    let variable = |name| env::var(name).unwrap_or_default();
     let variables = Variables {
         all: variable("ALL_PROXY"),
         http: variable("HTTP_PROXY"),
@@ -48,6 +46,7 @@ pub(crate) fn matcher() -> Matcher {
 /// Only a browser can run a script, so without another proxy it leads nowhere rather than direct.
 fn matcher_of(variables: Variables, settings: &Settings) -> Matcher {
     let Variables { all, http, https, no } = variables;
+    let [all, http, https] = [all, http, https].map(followable);
     let ([named_http, named_https], named_no) = if settings.is_enabled {
         (addresses(&settings.server), bypassed(&settings.bypass))
     } else {
@@ -95,13 +94,8 @@ fn addresses(server: &str) -> [String; 2] {
                 Some(if has_scheme { address.to_owned() } else { format!("socks5h://{address}") })
             })
             .unwrap_or_default();
-        if address.is_empty() || is_readable(&address) { address } else { NO_SUCH_PROXY.to_owned() }
+        followable(address)
     })
-}
-
-fn is_readable(address: &str) -> bool {
-    let target = "http://target.invalid".parse().expect("a uri");
-    Matcher::builder().all(address).build().intercept(&target).is_some()
 }
 
 /// `10.*;*.example` as the list of networks and domains a [`Matcher`] reads.
@@ -198,6 +192,25 @@ mod tests {
         }
         let off = Settings { server: "127.0.0.1:3128".to_owned(), ..Settings::default() };
         assert_eq!(proxy(&read(&off), TLS).expect("a proxy that is off"), None);
+    }
+
+    #[test]
+    fn bug_a_variable_jelly_cannot_read_is_refused_rather_than_bypassed() {
+        for address in [
+            "\"http://proxy.example:3128\"",
+            "http://proxy.example:3128 ",
+            "http:/proxy.example:3128",
+            "http://proxy.example:31280000",
+            "socks5a://proxy.example:1080",
+            "http://user:pass word@proxy.example:3128",
+            "http://user:pass|word@proxy.example:3128",
+        ] {
+            let variables = Variables { all: address.to_owned(), ..Variables::default() };
+            let route = Route::System(matcher_of(variables, &Settings::default()).into());
+            for target in [TLS, PLAINTEXT] {
+                proxy(&route, target).expect_err(address);
+            }
+        }
     }
 
     #[test]

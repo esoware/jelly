@@ -1,7 +1,7 @@
-use std::io;
 use std::net::Ipv6Addr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::{env, io};
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -98,11 +98,45 @@ impl SystemRoute {
     }
 }
 
+/// `address` in a form hyper-util reads. What it can't read, it takes for no proxy at all.
+pub(crate) fn followable(address: String) -> String {
+    // The form GNOME Terminal exports.
+    let address = match address.strip_prefix("socks://") {
+        Some(host) => format!("socks5h://{host}"),
+        None => address,
+    };
+    let target = "http://target.invalid".parse().expect("a uri");
+    let is_readable = Matcher::builder().all(address.as_str()).build().intercept(&target).is_some();
+    if address.is_empty() || is_readable { address } else { NO_SUCH_PROXY.to_owned() }
+}
+
+pub(crate) fn variable(name: &str) -> String {
+    env::var_os(name).unwrap_or_default().to_string_lossy().into_owned()
+}
+
 fn system_matcher() -> Matcher {
     #[cfg(windows)]
     return crate::windows_proxy::matcher();
     #[cfg(not(windows))]
-    Matcher::from_system()
+    matcher_of(|name| {
+        let lowercase = name.to_ascii_lowercase();
+        variable(if env::var_os(name).is_some() { name } else { &lowercase })
+    })
+}
+
+#[cfg(any(test, not(windows)))]
+fn matcher_of(variable: impl Fn(&str) -> String) -> Matcher {
+    let named = ["ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY"].map(&variable);
+    let followed = named.clone().map(followable);
+    if followed == named {
+        return Matcher::from_system();
+    }
+    let [mut all, http, https] = followed;
+    // The settings of macOS can name a proxy too, which only `from_system` reads.
+    if cfg!(target_os = "macos") && all.is_empty() {
+        NO_SUCH_PROXY.clone_into(&mut all);
+    }
+    Matcher::builder().all(all).http(http).https(https).no(variable("NO_PROXY")).build()
 }
 
 /// Holds the system proxy as it was read, since a client that asks twice about one request has to
@@ -624,9 +658,30 @@ mod tests {
 
     #[test]
     fn a_variable_naming_no_proxy_is_no_route() {
-        for value in ["", "ftp://proxy.example"] {
-            assert_eq!(system(value).expect(value), None, "{value}");
+        assert_eq!(system("").expect("no proxy"), None);
+    }
+
+    #[test]
+    fn a_variable_that_cannot_be_read_is_refused_rather_than_bypassed() {
+        let through = |value: &str| {
+            let named =
+                |name: &str| if name == "ALL_PROXY" { value.to_owned() } else { String::new() };
+            system_route(&matcher_of(named), &tls_endpoint())
+        };
+        for value in [
+            "ftp://proxy.example",
+            "\"http://proxy.example:3128\"",
+            "http://proxy.example:3128 ",
+            "http://user:pass word@proxy.example:3128",
+        ] {
+            let refused = through(value);
+            let is_refused = matches!(refused, Err(NetError::Config { context: UNUSABLE, .. }));
+            assert!(is_refused, "{value}: {refused:?}");
         }
+        assert_eq!(
+            through("socks://127.0.0.1:9050/").expect("the form of GNOME Terminal"),
+            Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
+        );
     }
 
     #[test]
