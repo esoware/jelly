@@ -56,6 +56,10 @@ impl Dialer {
         Ok(Self { trust, proxy, connect_timeout })
     }
 
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
     pub async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         within(endpoint.label(), self.connect_timeout, self.open(endpoint)).await
     }

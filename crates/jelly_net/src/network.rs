@@ -9,7 +9,7 @@ use crate::dialer::Dialer;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::health::HealthTracker;
-use crate::http::{CONNECT_TIMEOUT, HttpClient, HttpConnector, HttpEndpoint};
+use crate::http::{HttpClient, HttpConnector, HttpEndpoint};
 use crate::pool::Pool;
 use crate::registry::{ChainEntries, EndpointRegistry};
 use crate::runtime::NetRuntime;
@@ -119,11 +119,11 @@ impl Network {
     }
 
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(self.proxy(), CONNECT_TIMEOUT)
+        Dialer::ca_validated(self.proxy(), self.http().connect_timeout())
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), CONNECT_TIMEOUT)
+        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), self.http().connect_timeout())
     }
 
     pub fn primary_pool<C, K>(

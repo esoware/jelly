@@ -461,6 +461,10 @@ impl WsConnector {
 
 #[async_trait]
 impl Connect<WsClient> for WsConnector {
+    fn connect_timeout(&self) -> Duration {
+        self.dialer.connect_timeout()
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<WsClient>, NetError> {
         let sockets = Box::new(DialedSockets::new(self.dialer.clone(), endpoint.clone()));
         let url = endpoint.url().to_owned();

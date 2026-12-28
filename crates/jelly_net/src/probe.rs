@@ -7,10 +7,10 @@ use crate::connect::{Connect, Identity};
 use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::{NetError, within};
 use crate::http::{HttpClient, HttpRequest};
+use crate::pool::TimeoutPolicy;
 
 const TARGET: &str = "jelly::net::probe";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
 wire_enum! {
@@ -78,7 +78,7 @@ impl ProbeReport {
     }
 }
 
-/// `connector` must be the one the endpoint's pool uses.
+/// `connector` must be the one the endpoint's pool uses, whose budgets a probe shares.
 pub async fn probe<C, K>(connector: &K, clock: &dyn Clock, endpoint: &Endpoint) -> ProbeReport
 where
     C: Send + Sync,
@@ -86,10 +86,11 @@ where
 {
     let started_millis = clock.elapsed_millis();
     let run = async {
-        let connection = connector.connect(endpoint).await?;
+        let dial = connector.connect(endpoint);
+        let connection = within(endpoint.label(), connector.connect_timeout(), dial).await?;
         connector.identify(endpoint, &connection).await
     };
-    let outcome = within(endpoint.label(), PROBE_TIMEOUT, run).await;
+    let outcome = within(endpoint.label(), attempt_budget(endpoint), run).await;
     report(endpoint, outcome, clock.elapsed_millis() - started_millis)
 }
 
@@ -99,7 +100,7 @@ pub async fn probe_reachable(
     endpoint: &Endpoint,
 ) -> ProbeReport {
     let started_millis = clock.elapsed_millis();
-    let request = HttpRequest::get(PROBE_TIMEOUT).with_max_bytes(MAX_PROBE_BYTES);
+    let request = HttpRequest::get(attempt_budget(endpoint)).with_max_bytes(MAX_PROBE_BYTES);
     let outcome = match http.send(endpoint, "", request).await {
         Ok(response) if response.status() < 500 => Ok(Identity::Unchecked),
         Ok(response) => {
@@ -108,6 +109,10 @@ pub async fn probe_reachable(
         Err(error) => Err(error),
     };
     report(endpoint, outcome, clock.elapsed_millis() - started_millis)
+}
+
+const fn attempt_budget(endpoint: &Endpoint) -> Duration {
+    TimeoutPolicy::for_transport(endpoint.transport()).per_attempt
 }
 
 fn report(

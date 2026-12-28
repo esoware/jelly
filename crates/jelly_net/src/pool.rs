@@ -15,7 +15,6 @@ use crate::connect::{Connect, Identity};
 use crate::endpoint::{Endpoint, EndpointOrigin};
 use crate::error::{NetError, within};
 use crate::health::HealthClass;
-use crate::http::CONNECT_TIMEOUT;
 use crate::pacer::Refusal;
 use crate::runtime::NetRuntime;
 
@@ -514,7 +513,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 
     async fn dial(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
-        let budget = turn.remaining(self.clock()).min(CONNECT_TIMEOUT);
+        let budget = turn.remaining(self.clock()).min(self.connector.connect_timeout());
         within(endpoint.label(), budget, self.connector.connect(endpoint))
             .await
             .map_err(Failed::Dial)

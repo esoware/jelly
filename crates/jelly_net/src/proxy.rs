@@ -28,6 +28,12 @@ const UNMATCHABLE: &str = "the endpoint can't be checked against the system prox
 /// Stands for a proxy that can't be read. RFC 6761 keeps the name from ever resolving.
 pub(crate) const NO_SUCH_PROXY: &str = "http://proxy.invalid";
 
+pub(crate) const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A new Tor circuit, and an onion service above all, can take longer than a direct connection. The
+/// 15 seconds of a pool's attempt still leave time for the request.
+const PROXIED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
 /// The Connection Attempt Delay of RFC 8305, section 5.
@@ -120,6 +126,12 @@ impl Route {
             Self::Named(url) => Ok(Some(url.clone())),
             Self::System(matcher) => system_proxy(matcher, target),
         }
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        let is_direct = SystemRoute { tls: RouteKind::Direct, plaintext: RouteKind::Direct }
+            == SystemRoute::of(self);
+        if is_direct { DIRECT_CONNECT_TIMEOUT } else { PROXIED_CONNECT_TIMEOUT }
     }
 
     pub(crate) fn is_direct(&self, target: &Url) -> bool {
@@ -586,6 +598,20 @@ mod tests {
             system_route(&matcher, &plaintext_endpoint()).expect("an http proxy"),
             Some(route("plain.example", 3128, ProxyProtocol::HttpConnect))
         );
+    }
+
+    #[test]
+    fn a_connection_through_a_proxy_gets_longer_than_a_direct_one() {
+        let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
+        let system = |matcher: Matcher| Route::System(Arc::new(matcher));
+        for (route, seconds) in [
+            (Route::Direct, 5),
+            (system(Matcher::builder().build()), 5),
+            (system(Matcher::builder().https("http://proxy.example:3128").build()), 10),
+            (Route::of(Some(&socks)).expect("a route"), 10),
+        ] {
+            assert_eq!(route.connect_timeout(), Duration::from_secs(seconds));
+        }
     }
 
     #[test]

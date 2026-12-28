@@ -18,12 +18,10 @@ use crate::error::NetError;
 use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
 };
-use crate::proxy::Route;
+use crate::proxy::{DIRECT_CONNECT_TIMEOUT, Route};
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
-
-pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USER_AGENT: &str = "jelly";
 
@@ -49,7 +47,7 @@ impl HttpClient {
         clippy::disallowed_methods,
         reason = "the one place the workspace builds a reqwest client"
     )]
-    fn builder() -> Result<reqwest::ClientBuilder, NetError> {
+    fn builder(route: &Route) -> Result<reqwest::ClientBuilder, NetError> {
         let config = tls::ca_validated_client_config()?;
         // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
@@ -63,7 +61,7 @@ impl HttpClient {
         Ok(reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
             .user_agent(USER_AGENT)
-            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_timeout(route.connect_timeout())
             .redirect(redirect))
     }
 
@@ -73,9 +71,12 @@ impl HttpClient {
 
     pub(crate) fn routed(route: Route) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = route.apply(Self::builder()?).build().map_err(unbuilt)?;
-        let public =
-            Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
+        let inner = route.apply(Self::builder(&route)?).build().map_err(unbuilt)?;
+        let public = Route::Direct
+            .apply(Self::builder(&Route::Direct)?)
+            .dns_resolver(PublicResolver)
+            .build()
+            .map_err(unbuilt)?;
         Ok(Self { inner, public, route })
     }
 
@@ -102,7 +103,17 @@ impl HttpClient {
         url: &str,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        send_with(&self.inner, label, url, request).await
+        send_with(&self.inner, label, url, self.allowed(request)).await
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.route.connect_timeout()
+    }
+
+    /// A request's timeout covers connecting, so a proxy adds the time it may take longer.
+    fn allowed<'a>(&self, request: HttpRequest<'a>) -> HttpRequest<'a> {
+        let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
+        HttpRequest { timeout: request.timeout + extra, ..request }
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
@@ -113,8 +124,10 @@ impl HttpClient {
         url: &Url,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
-        send_with(client, label, url.as_str(), request).await
+        if self.route.is_direct(url) {
+            return send_with(&self.public, label, url.as_str(), request).await;
+        }
+        self.send_to(label, url.as_str(), request).await
     }
 }
 
@@ -352,6 +365,10 @@ impl HttpConnector {
 
 #[async_trait]
 impl Connect<HttpEndpoint> for HttpConnector {
+    fn connect_timeout(&self) -> Duration {
+        self.client.connect_timeout()
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<HttpEndpoint>, NetError> {
         Ok(Arc::new(HttpEndpoint::new(self.client.clone(), endpoint.clone())))
     }

@@ -10,7 +10,8 @@ use jelly_core::{
 };
 use jelly_net::{
     BestAnswer, Connect, Endpoint, EndpointOrigin, HealthClass, HttpEndpoint, HttpRequest,
-    Identity, NetError, NetRuntime, Outcome, PacerPolicy, Pool, Standing, TimeoutPolicy,
+    Identity, NetError, NetRuntime, Outcome, PacerPolicy, Pool, ProbeReport, Standing,
+    TimeoutPolicy, probe,
     test_util::{LoopbackHttp, ServedRequest, http_pool},
 };
 use tokio::sync::{Barrier, Notify};
@@ -1117,4 +1118,47 @@ async fn a_long_error_text_is_cut_before_it_is_reported() {
     };
     let [attempt] = attempts.as_slice() else { panic!("one attempt: {attempts:?}") };
     assert_eq!(attempt.message.chars().count(), 300);
+}
+
+#[derive(Debug)]
+struct SlowDial(Duration);
+
+#[async_trait]
+impl Connect<FakeConnection> for SlowDial {
+    fn connect_timeout(&self) -> Duration {
+        self.0
+    }
+
+    async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<FakeConnection>, NetError> {
+        sleep(Duration::from_secs(8)).await;
+        Ok(Arc::new(FakeConnection { url: endpoint.url().to_owned() }))
+    }
+
+    async fn identify(
+        &self,
+        _endpoint: &Endpoint,
+        _connection: &FakeConnection,
+    ) -> Result<Identity, NetError> {
+        Ok(Identity::Unchecked)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pool_and_a_probe_give_a_dial_the_time_its_route_needs() {
+    let endpoint = endpoint(ENDPOINT_A).expect("a canonical url");
+    for (budget, is_enough) in [(5, false), (10, true)] {
+        let connector = Arc::new(SlowDial(Duration::from_secs(budget)));
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+        let pool = runtime.pool(
+            ChainId::Ethereum,
+            Transport::HttpJsonrpc,
+            Arc::<SlowDial>::clone(&connector),
+            vec![endpoint.clone()],
+        );
+        let answered = pool.call("head", rotate, echo).await;
+        assert_eq!(answered.is_ok(), is_enough, "{budget}: {answered:?}");
+        let report = probe(connector.as_ref(), clock.as_ref(), &endpoint).await;
+        assert_eq!(matches!(report, ProbeReport::Reachable { .. }), is_enough, "{budget}");
+    }
 }
