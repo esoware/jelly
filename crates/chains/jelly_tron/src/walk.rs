@@ -64,7 +64,8 @@ impl Listed for InternalRow {
     }
 }
 
-/// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
+/// Swallows failures, since the `/v1` routes have one host, and neither a balance nor a send needs
+/// it. Returns whether anybody answered, since a host that hangs takes as long for every list.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -73,7 +74,7 @@ pub(crate) async fn run(
     events: &dyn EventSink,
     gate: &mut Gate,
     has_own_send: bool,
-) {
+) -> bool {
     let mut walk = AddressWalk {
         inputs: *inputs,
         entry,
@@ -89,6 +90,7 @@ pub(crate) async fn run(
         finished_txids: Vec::new(),
         explained: Explained::default(),
     };
+    let mut is_reachable = true;
     for stream in Stream::ALL {
         let cursor = inputs.states.cursor(entry.address_id, stream);
         if !walk.gate.is_due(stream, &cursor, &walk.explained, has_own_send, inputs.clock) {
@@ -111,9 +113,14 @@ pub(crate) async fn run(
                 %error,
                 "this history stream was not walked this pass"
             );
+            if error.is_unreachable() {
+                is_reachable = false;
+                break;
+            }
         }
     }
     walk.gate.reconcile(&walk.explained);
+    is_reachable
 }
 
 struct AddressWalk<'a> {

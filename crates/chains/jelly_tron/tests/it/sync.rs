@@ -462,6 +462,32 @@ async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
     assert_eq!(harness.cursors.len(), 0, "no cursor moves over history nobody read");
 }
 
+/// A host that hangs takes fifteen seconds for each request, and an address has three lists.
+#[tokio::test]
+async fn an_indexer_that_is_out_of_reach_is_asked_once_a_pass_and_fails_none() {
+    for (answer, asked) in [(Answer::Lost, 1), (Answer::Transport, 1), (Answer::Status(429), 12)] {
+        let fake = quiet_history(&balances_only(TRX_OWNER)).on_matching(
+            Route::Account,
+            OWNER,
+            account(OWNER, 1),
+        );
+        let histories = [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory];
+        for route in histories {
+            fake.always(route, answer.clone());
+        }
+        let harness = Harness::new(&fake);
+        harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
+        let sink = FakeEventSink::new();
+        assert!(!pass(&harness, &sink).await.is_history_complete);
+        let reported = balances(&sink.drain());
+        let has_trx =
+            |id: i64| reported.iter().any(|(owner, asset, _)| (*owner, *asset) == (id, TRX));
+        assert!(has_trx(1) && has_trx(4), "{answer:?}");
+        let requests: usize = histories.iter().map(|route| fake.count(*route)).sum();
+        assert_eq!(requests, asked, "{answer:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_account_the_node_cannot_read_leaves_the_other_addresses_alone() {
     let fake = quiet_history(&balances_only(TRX_OWNER)).on_matching(
