@@ -1424,3 +1424,72 @@ async fn a_replaced_send_whose_rival_a_reorg_took_back_is_pending_again() {
     let (_, dropped) = sightings(&emitted, &rival);
     assert_eq!(dropped, 1, "the rival is in no block any more");
 }
+
+/// As Litecoin Core serves a peg-in that waits in the mempool.
+fn with_mweb_body(tx: &Transaction) -> String {
+    let mut bytes = serialize(tx);
+    let lock_time = bytes.split_off(bytes.len() - 4);
+    bytes[5] |= 0x08;
+    bytes.push(0x01);
+    bytes.extend_from_slice(&[0xab; 300]);
+    bytes.extend(lock_time);
+    quoted(&hex::encode(bytes))
+}
+
+/// The peg-in output is an ordinary one to a signature, whose digest leaves the MWEB body out.
+#[tokio::test]
+async fn bug_an_unconfirmed_mweb_peg_in_never_stops_a_litecoin_sync() {
+    let mut peg_in_script = vec![0x59, 0x20];
+    peg_in_script.extend_from_slice(&[0x22; 32]);
+    let peg_in_script = ScriptBuf::from(peg_in_script);
+    for is_own in [true, false] {
+        let harness = Harness::new(Setup::on(&LITECOIN));
+        let wallet = Wallet::new(&LITECOIN, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+        let [other, stranger] = [3, 9].map(|seed| harness.key(ScriptKind::P2wpkh, seed));
+        let foreign = tx_paying(&[(stranger.script_pubkey(), 200_000)]);
+        let spend = |payer: &TestKey, funding: &Transaction, change: &TestKey| {
+            let outputs = [(peg_in_script.clone(), 100_000), (change.script_pubkey(), 80_000)];
+            let unsigned = tx_spending(funding, 0, &outputs);
+            signed_by(&LITECOIN, &[payer], &[funding], unsigned)
+        };
+        let peg_in = if is_own {
+            spend(&wallet.ours, &wallet.payment, &wallet.ours)
+        } else {
+            spend(&stranger, &foreign, &other)
+        };
+        let keys = [&wallet.ours, &other];
+        let ledger = ScriptLedger::new().confirmed(&wallet.payment, MINED_AT, &[&wallet.ours]);
+        let ledger = if is_own {
+            ledger.pending(&peg_in, &[&wallet.ours])
+        } else {
+            ledger.unspent(&wallet.payment, 0, MINED_AT).pending(&peg_in, &[&other])
+        };
+        ledger.unspent(&peg_in, 1, 0).serve(&harness, &keys);
+        let served = [&wallet.funding, &wallet.payment, &foreign]
+            .map(|tx| (tx.compute_txid().to_string(), quoted(&hex::encode(serialize(tx)))));
+        let mut served = BTreeMap::from(served);
+        served.insert(peg_in.compute_txid().to_string(), with_mweb_body(&peg_in));
+        harness.chain.server.always(Method::GetTransaction, Answer::Keyed(served));
+        let addresses =
+            [watched(&LITECOIN, 7, wallet.ours.address()), watched(&LITECOIN, 8, other.address())];
+        harness.watch(&addresses).await.unwrap();
+        assert!(harness.sync().await.unwrap().is_history_complete, "{is_own}");
+
+        let emitted = harness.drain();
+        let litecoin = AssetId::Native(LITECOIN.chain);
+        let expected = if is_own { [80_000, 0] } else { [FUNDING_SAT, 80_000] };
+        assert_eq!(
+            balances(&emitted),
+            [(7, litecoin, units(expected[0])), (8, litecoin, units(expected[1]))]
+        );
+        let (seen, _) = sightings(&emitted, &peg_in);
+        let [record] = seen.as_slice() else { panic!("{is_own}: {seen:?}") };
+        let (direction, amount) =
+            if is_own { (TxDirection::Outgoing, 100_000) } else { (TxDirection::Incoming, 80_000) };
+        assert_eq!((record.direction, record.amount), (direction, units(amount)));
+        if is_own {
+            let send = harness.request(wallet.theirs.address(), 50_000, "2");
+            harness.adapter.build_tx(&send).await.expect("its change is the wallet's own");
+        }
+    }
+}

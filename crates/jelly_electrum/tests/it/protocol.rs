@@ -329,4 +329,36 @@ mod txs {
         assert_eq!((served.tx.input.len(), served.tx.output.len()), (2, 1));
         assert!(served.is_hogex, "the MWEB serialization marks a HogEx");
     }
+
+    /// Litecoin Core's `SerializeTransaction` puts the MWEB body of a transaction that waits in the
+    /// mempool before the lock time.
+    #[tokio::test]
+    async fn bug_an_unconfirmed_litecoin_peg_in_decodes_and_keeps_its_id() {
+        let head = "02000000";
+        let input = format!("01{}0000000000fdffffff", "11".repeat(32));
+        let peg_in = format!("00e1f50500000000225920{}", "22".repeat(32));
+        let change = format!("80f0fa0200000000160014{}", "33".repeat(20));
+        let witness = format!("0248{}2102{}", "44".repeat(72), "55".repeat(32));
+        let every_byte: String = (0..=u8::MAX).map(|byte| format!("{byte:02x}")).collect();
+        let served =
+            |body: &str| format!("{head}0009{input}02{peg_in}{change}{witness}{body}40ac2700");
+        let txid: Txid = "8592423a6a8849bd05e526d443bebdc4b433e1db0575d37c89ca282ba79ee3dc"
+            .parse()
+            .expect("a txid");
+        let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        for body in [format!("01{every_byte}"), "01".to_owned()] {
+            fake.always(Method::GetTransaction, Answer::Result(quoted(&served(&body))));
+            let fetched = client.txs(&[txid]).await.expect("a peg-in is a transaction");
+            let served = fetched.first().expect("one txid, one transaction");
+            assert_eq!(served.tx.compute_txid(), txid);
+            assert_eq!(served.tx.output.len(), 2);
+            assert_eq!(served.tx.input[0].witness.len(), 2);
+            assert_eq!(served.tx.lock_time.to_consensus_u32(), 2_600_000);
+            assert!(!served.is_hogex, "its change is no peg-out");
+        }
+
+        fake.always(Method::GetTransaction, Answer::Result(quoted(&served(""))));
+        client.txs(&[txid]).await.expect_err("the flag promises at least one byte");
+    }
 }
