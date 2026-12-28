@@ -86,6 +86,8 @@ pub struct TxRequest {
     /// XRP only. Every other chain refuses a request that carries one.
     pub destination_tag: Option<u32>,
     pub comment: Option<String>,
+    /// From a payment link that must not be paid later. A chain whose payments expire keeps to it.
+    pub expires_at_unix_secs: Option<i64>,
     /// Pays the recipient everything less the deletion fee. Needs spec support and
     /// [`SendAmount::Max`].
     pub should_delete_account: bool,

@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, phrase_words,
+    AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
+    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -8,7 +8,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::{self, TonDestination};
+use crate::address::{TonDestination, master_address};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -67,33 +67,12 @@ impl ChainEntry for TonEntry {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        // The codec reads the whole `ton://transfer/` request, whose comment often identifies
-        // the payment.
-        address::validate(value)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        TonDestination::parse(value).map(TonDestination::request)
     }
 
-    /// An exchange credits a deposit by its comment.
-    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
-        let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some() {
-            return Err(AddressError::HasComment);
-        }
-        address::validate(value)
-    }
-
-    /// In the bounceable form explorers and issuers print, whatever form was pasted.
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
-        let destination = TonDestination::parse(value)?;
-        if destination.comment.is_some() {
-            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-        }
-        Ok(destination.address.to_base64_url_flags(false, false))
-    }
-
-    fn payment_target(&self, value: &str) -> Result<String, AddressError> {
-        address::validate(value)?;
-        Ok(value.trim().to_owned())
+        master_address(value)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

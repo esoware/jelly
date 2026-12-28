@@ -70,6 +70,11 @@ pub enum AddressError {
     )]
     UnsupportedRequest { chain: ChainId },
     #[error(
+        "This {} payment request has an amount that Jelly cannot read. Ask the recipient for a plain address.",
+        chain.display_name()
+    )]
+    RequestedAmount { chain: ChainId },
+    #[error(
         "This payment request has a comment, and a contact holds only an address. Enter the \
          address alone and keep the comment in the note."
     )]

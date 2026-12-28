@@ -133,10 +133,16 @@ pub(crate) async fn resolve(
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
     let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
-    let valid_until = u32::try_from(now_unix_secs)
-        .ok()
-        .and_then(|seconds| seconds.checked_add(VALIDITY_SECONDS))
-        .ok_or(TonError::Clock(ClockError::OutOfRange))?;
+    let expiry = [request.expires_at_unix_secs, destination.expires_at_unix_secs];
+    let expiry = expiry.into_iter().flatten().min().unwrap_or(i64::MAX);
+    if expiry <= now_unix_secs {
+        return Err(TonError::Invalid(
+            "This payment link has expired. Ask the recipient for a new one.",
+        ));
+    }
+    let valid_until =
+        u32::try_from(now_unix_secs.saturating_add(i64::from(VALIDITY_SECONDS)).min(expiry))
+            .map_err(|_| TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
         source,
         balance_nanogram: account.balance_nanogram(),
@@ -176,7 +182,8 @@ async fn native_payment(
     if amount_nanogram == 0 || amount_nanogram > balance_nanogram {
         return Err(funds(amount_nanogram.max(1)));
     }
-    let TonDestination { address: recipient, is_bounceable: bounce_flag, comment } = destination;
+    let TonDestination { address: recipient, is_bounceable: bounce_flag, comment, .. } =
+        destination;
     // A raw address has no bounce flag, so bounce only to a deployed contract. An undeployed
     // account must keep the payment.
     let is_bounceable = if bounce_flag == Some(false) {

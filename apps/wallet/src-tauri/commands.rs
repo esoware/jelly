@@ -27,7 +27,7 @@ jelly_commands! {
         set_address_label,
         delete_address,
         delete_key,
-        validate_address,
+        read_payment_request,
         get_xpub,
         get_xpub_for_address,
         sign_message,

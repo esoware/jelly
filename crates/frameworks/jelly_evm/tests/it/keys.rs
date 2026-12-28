@@ -1,6 +1,7 @@
 use alloy::hex;
 use jelly_core::{
-    AddressError, ChainEntry, KeyError, KeyKind, SecretText,
+    AddressError, Amount, ChainEntry, ChainId, KeyError, KeyKind, PaymentRequest, RequestedAsset,
+    SecretText,
     test_util::{MARKER_PHRASE, assert_redacted, key_material},
 };
 use jelly_evm::test_util::PAYEE;
@@ -194,7 +195,6 @@ fn payment_uris_yield_the_address_they_pay() {
         (POLYGON, format!("ethereum:{PAYEE}")),
         (POLYGON, format!("ethereum:{PAYEE}@137")),
         (POLYGON, format!("ethereum:pay-{PAYEE}@0x89?value=1e18")),
-        (ETHEREUM, format!("ethereum:{USDT}@1/transfer?address={PAYEE}&uint256=1000000")),
     ];
     let mismatches: Vec<String> = cases
         .iter()
@@ -243,6 +243,12 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
             unsupported(ETHEREUM),
         ),
         (ETHEREUM, format!("ethereum:{USDT}/transfer?uint256=1"), unsupported(ETHEREUM)),
+        (
+            ETHEREUM,
+            format!("ethereum:{USDT}@1/transfer?address={PAYEE}&uint256=1000000"),
+            unsupported(ETHEREUM),
+        ),
+        (ETHEREUM, format!("ethereum:{PAYEE}?value=1&value=1"), unsupported(ETHEREUM)),
         (ETHEREUM, String::from("ethereum:"), unsupported(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@56"), network(ETHEREUM)),
         (ETHEREUM, format!("ethereum:{PAYEE}@polygon"), network(ETHEREUM)),
@@ -258,6 +264,57 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
         })
         .collect();
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// The requests of `components/eip681/src/request.rs` in librustzcash.
+#[test]
+fn a_payment_request_names_the_coin_or_the_token_it_asks_for() {
+    const RECIPIENT: &str = "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359";
+    const TOKEN: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+    let read = |uri: &str| ETHEREUM.payment_request(uri);
+    let units = |units| Some(Amount::from_base_units(units));
+    let coins = |amount| Ok(PaymentRequest::to(RECIPIENT).of_coin(amount));
+    let tokens = |amount| {
+        let asset = Some(RequestedAsset::Token { contract: TOKEN.to_owned() });
+        Ok(PaymentRequest { asset, amount, ..PaymentRequest::to(RECIPIENT) })
+    };
+
+    for (value, wei) in [
+        ("2.014e18", 2_014_000_000_000_000_000),
+        ("1e18", 1_000_000_000_000_000_000),
+        ("1E3", 1_000),
+        ("1.50e1", 15),
+        ("7", 7),
+    ] {
+        assert_eq!(read(&format!("ethereum:{RECIPIENT}?value={value}")), coins(units(wei)));
+    }
+    assert_eq!(read(&format!("ethereum:{RECIPIENT}")), coins(None));
+    let transfer = format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}");
+    assert_eq!(read(&transfer), tokens(None));
+    assert_eq!(read(&format!("{transfer}&uint256=1000000")), tokens(units(1_000_000)));
+
+    let ethereum = ChainId::Ethereum;
+    let unsupported = AddressError::UnsupportedRequest { chain: ethereum };
+    for uri in [
+        format!("ethereum:{TOKEN}/approve?address={RECIPIENT}&uint256=1000000"),
+        format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}&uint256=1&value=1"),
+    ] {
+        assert_eq!(read(&uri), Err(unsupported), "{uri}");
+    }
+    for value in ["0", "-1", "0e18", "1.5", "1e-1", "1e99", "e18", ".5e1", "", "0x10"] {
+        let uri = format!("ethereum:{RECIPIENT}?value={value}");
+        assert_eq!(read(&uri), Err(AddressError::RequestedAmount { chain: ethereum }), "{uri}");
+    }
+    for extra in 1..=24 {
+        let zeros = "0".repeat(extra);
+        for uri in [
+            format!("ethereum:{RECIPIENT}{zeros}?value=1"),
+            format!("ethereum:{TOKEN}/transfer?address={RECIPIENT}{zeros}&uint256=1000000"),
+            format!("ethereum:{TOKEN}{zeros}/transfer?address={RECIPIENT}&uint256=1000000"),
+        ] {
+            read(&uri).expect_err(&uri);
+        }
+    }
 }
 
 #[test]

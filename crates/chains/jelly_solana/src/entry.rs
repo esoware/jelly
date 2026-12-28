@@ -1,6 +1,6 @@
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -67,22 +67,10 @@ impl ChainEntry for SolanaEntry {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let Payment { recipient, .. } = Payment::parse(value)?;
-        Ok(Address::assume_canonical(CHAIN, recipient.to_string()))
-    }
-
-    fn payment_target(&self, value: &str) -> Result<String, AddressError> {
-        let Payment { recipient, memo } = Payment::parse(value)?;
-        Ok(memo.map_or_else(|| recipient.to_string(), |_| value.trim().to_owned()))
-    }
-
-    /// An exchange can credit a deposit by its memo.
-    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
-        if Payment::parse(value)?.memo.is_some() {
-            return Err(AddressError::HasComment);
-        }
-        self.validate_address(value)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        let Payment { recipient, amount, memo } = Payment::parse(value)?;
+        let request = PaymentRequest::to(recipient.to_string()).of_coin(amount);
+        Ok(PaymentRequest { comment: memo, ..request })
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

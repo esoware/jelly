@@ -20,6 +20,7 @@ mod pin;
 mod proxy;
 mod random;
 mod record;
+mod request;
 mod script;
 mod secret;
 mod send;
@@ -76,6 +77,7 @@ pub use crate::record::{
     TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
     confirmations,
 };
+pub use crate::request::{PaymentRequest, RequestedAsset};
 pub use crate::script::ScriptKind;
 pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
@@ -90,5 +92,5 @@ pub use crate::token::{
 };
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
-pub use crate::uri::{PaymentUri, payment_uri};
+pub use crate::uri::{PaymentUri, payment_uri, requested_units};
 pub use crate::wallet::{DatabasePart, PassphrasePolicy, WalletColor};

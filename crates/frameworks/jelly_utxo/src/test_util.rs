@@ -6,8 +6,8 @@ use bitcoin::hashes::{Hash as _, sha256};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
-    AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, ScriptKind,
-    UnsignedTx, test_util::key_material_of,
+    AddressError, Amount, ChainEntry, FeeRate, KeyError, KeyKind, KeyMaterial, PaymentRequest,
+    ScriptKind, UnsignedTx, test_util::key_material_of,
 };
 use jelly_electrum::{
     Method,
@@ -101,6 +101,7 @@ struct Uris {
 struct AcceptedUri {
     uri: String,
     address: String,
+    amount: Option<Amount>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +159,8 @@ pub fn assert_address_vectors(
     for row in &vectors.uris.accepted {
         let paid = entry.validate_address(&row.uri).expect("an accepted request validates");
         assert_eq!(paid.value(), row.address, "{}", row.uri);
+        let wanted = PaymentRequest::to(&row.address).of_coin(row.amount);
+        assert_eq!(entry.payment_request(&row.uri), Ok(wanted), "{}", row.uri);
     }
     for row in &vectors.uris.unsupported {
         assert_eq!(

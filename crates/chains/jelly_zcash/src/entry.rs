@@ -1,6 +1,7 @@
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, payment_uri,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey, KeyError,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
+    payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
@@ -10,6 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::address::{self, pubkey_address};
 use crate::config::CHAIN;
+use zcash_protocol::value::MAX_MONEY;
 
 /// zcashd kept Bitcoin's WIF version byte.
 const WIF_VERSION: u8 = 0x80;
@@ -70,28 +72,29 @@ impl ChainEntry for ZcashEntry {
 
     /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path, and numbers
     /// the parameters of any payment after the first. Only a shielded payee can receive a memo.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return address::validate(value.trim());
+            return Ok(PaymentRequest::to(address::validate(value.trim())?.into_value()));
         };
         let unsupported = AddressError::UnsupportedRequest { chain: CHAIN };
-        if uri
-            .params()
-            .any(|(name, _)| name.starts_with("req-") || name.contains('.') || name == "memo")
-        {
+        uri.check(CHAIN)?;
+        if uri.params().any(|(name, _)| name.contains('.')) || uri.param("memo").is_some() {
             return Err(unsupported);
         }
-        let mut addresses =
-            uri.params().filter_map(|(name, address)| (name == "address").then_some(address));
-        let target = match (uri.target.is_empty(), addresses.next(), addresses.next()) {
-            (true, Some(address), None) => address.trim(),
-            (false, None, None) => uri.target,
-            _ => return Err(unsupported),
+        let target = match (uri.target, uri.param("address")) {
+            ("", Some(address)) => address.trim(),
+            (target, None) => target,
+            (_, Some(_)) => return Err(unsupported),
         };
         if target.is_empty() {
             return Err(unsupported);
         }
-        address::validate(target)
+        let address = address::validate(target)?.into_value();
+        let amount = uri.coins("amount", CHAIN)?;
+        if amount.is_some_and(|amount| amount > Amount::from(MAX_MONEY)) {
+            return Err(AddressError::RequestedAmount { chain: CHAIN });
+        }
+        Ok(PaymentRequest::to(address).of_coin(amount))
     }
 
     fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {

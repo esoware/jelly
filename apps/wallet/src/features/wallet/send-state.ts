@@ -180,6 +180,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
             fromAddressIds: sources.map((row) => row.id),
             destinationTag,
             comment: chainFacts.hasComments && values.comment !== "" ? values.comment : null,
+            expiresAtUnixSecs: null,
             shouldDeleteAccount: values.shouldDeleteAccount,
             to,
             asset: values.asset,

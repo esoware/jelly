@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 use crate::address::{Address, AddressError};
 use crate::cursor::CursorBytes;
 use crate::error::KeyError;
+use crate::request::{PaymentRequest, RequestedAsset};
 use crate::script::ScriptKind;
 use crate::secret::{KeyMaterial, SecretText};
 use crate::spec::ChainSpec;
@@ -49,18 +50,22 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         scheme.eq_ignore_ascii_case(self.spec().uri_scheme)
     }
 
-    /// Accepts a bare address or a payment URI.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError>;
+    /// Accepts a bare address or a payment link, and refuses a link that asks for something Jelly
+    /// can't do.
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError>;
 
-    /// Override to keep the request as entered when the adapter must read it, such as a
-    /// comment the recipient credits the payment by.
-    fn payment_target(&self, value: &str) -> Result<String, AddressError> {
-        self.validate_address(value).map(Address::into_value)
+    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+        let chain = self.spec().chain;
+        let request = self.payment_request(value)?;
+        if matches!(request.asset, Some(RequestedAsset::Token { .. })) {
+            return Err(AddressError::UnsupportedRequest { chain });
+        }
+        Ok(Address::assume_canonical(chain, request.address))
     }
 
-    /// Override to refuse a request whose payment needs more than an address.
-    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
-        self.validate_address(value)
+    /// The form of `address` that carries `tag`, on a chain that has one.
+    fn tagged_address(&self, _address: &str, _tag: u32) -> Option<String> {
+        None
     }
 
     /// The output script that pays `address`, on a chain that has them.

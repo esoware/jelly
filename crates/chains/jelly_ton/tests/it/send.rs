@@ -2,8 +2,8 @@ use std::slice::from_ref;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
-    Token, TokenId, TxDetail, TxRequest, TxWarning, TxWarningKind,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, KeyKind, ScriptKind,
+    SendAmount, Token, TokenId, TxDetail, TxRequest, TxWarning, TxWarningKind,
     test_util::{assert_refused, key_material_of},
 };
 use jelly_ton::{Method, TonAdapter};
@@ -153,6 +153,38 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
         assert_refused(
             &error,
             "The payment request already includes a comment. Clear this field to use it.",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payment_ends_no_later_than_its_link() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let now_unix_secs = node.clock.now_secs().unwrap();
+    let link = |seconds: i64| format!("ton://transfer/{RECIPIENT}?exp={}", now_unix_secs + seconds);
+    let field = |seconds: i64| Some(now_unix_secs + seconds);
+    for (to, expires_at_unix_secs, seconds) in [
+        (RECIPIENT.to_owned(), None, 300),
+        (link(60), None, 60),
+        (link(1_000), None, 300),
+        (RECIPIENT.to_owned(), field(60), 60),
+        (link(90), field(120), 90),
+    ] {
+        let request = TxRequest { to, expires_at_unix_secs, ..request() };
+        let tx = adapter.build_tx(&request).await.unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
+        let body = WalletExtMsgBodyV5::from_cell(&message.body.value).unwrap();
+        assert_eq!(i64::from(body.valid_until), now_unix_secs + seconds);
+        let tracker = adapter.pending_tracker().expect("it tracks its sends");
+        tracker.discard(&tx).await.expect("nothing was sent");
+    }
+    for (to, expires_at_unix_secs) in [(link(0), None), (RECIPIENT.to_owned(), field(-1))] {
+        let request = TxRequest { to, expires_at_unix_secs, ..request() };
+        assert_refused(
+            &adapter.build_tx(&request).await.unwrap_err(),
+            "This payment link has expired. Ask the recipient for a new one.",
         );
     }
 }

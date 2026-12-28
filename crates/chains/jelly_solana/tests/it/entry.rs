@@ -1,5 +1,6 @@
 use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText,
+    AddressError, Amount, ChainId, KeyError, KeyKind, KeyMaterial, PaymentRequest, ScriptKind,
+    SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
@@ -164,42 +165,41 @@ fn payment_uris_refuse_a_reference_in_any_spelling() {
 /// `%6Demo` is `memo`, as the Solana Pay reference parser reads it through
 /// `URLSearchParams`.
 #[test]
-fn a_payment_uri_with_a_memo_is_kept_for_the_send_and_is_no_contact() {
-    for query in ["memo=order-7", "amount=1&%6Demo=deposit+7"] {
-        let uri = format!("solana:{ADDRESS}?{query}");
+fn a_payment_request_carries_its_amount_and_its_memo() {
+    let coin = |units| PaymentRequest::to(ADDRESS).of_coin(Some(Amount::from_base_units(units)));
+    let memo = |memo: &str, request| PaymentRequest { comment: Some(memo.to_owned()), ..request };
+    for (query, wanted) in [
+        ("memo=order-7", memo("order-7", PaymentRequest::to(ADDRESS))),
+        ("amount=1&%6Demo=deposit+7", memo("deposit 7", coin(1_000_000_000))),
+        ("amount=0.000000001", coin(1)),
+        ("memo=", PaymentRequest::to(ADDRESS)),
+    ] {
+        let uri = format!(" solana:{ADDRESS}?{query}\n");
+        assert_eq!(ENTRY.payment_request(&uri), Ok(wanted), "{uri}");
         assert_eq!(ENTRY.validate_address(&uri).expect("an address").value(), ADDRESS, "{uri}");
-        assert_eq!(ENTRY.payment_target(&format!(" {uri}\n")), Ok(uri.clone()));
-        assert_eq!(ENTRY.contact_address(&uri), Err(AddressError::HasComment), "{uri}");
-    }
-    for query in ["amount=1", "memo="] {
-        let uri = format!("solana:{ADDRESS}?{query}");
-        assert_eq!(ENTRY.payment_target(&uri).as_deref(), Ok(ADDRESS), "{uri}");
-        assert_eq!(ENTRY.contact_address(&uri).expect("a contact").value(), ADDRESS, "{uri}");
-    }
-    for query in ["memo=one&memo=two", "memo=%FF"] {
-        let uri = format!("solana:{ADDRESS}?{query}");
-        assert_eq!(
-            ENTRY.payment_target(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
-            "{uri}"
-        );
     }
 }
 
 #[test]
-fn token_payment_uris_are_refused_instead_of_becoming_native_payments() {
-    for name in ["spl-token", "%73pl-token"] {
-        let uri = format!("solana:{ADDRESS}?amount=1&{name}={USDC_MINT}");
-        assert_eq!(
-            ENTRY.validate_address(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
-            "{uri}"
-        );
-        assert_eq!(
-            ENTRY.payment_target(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
-            "{uri}"
-        );
+fn payment_requests_that_jelly_cannot_meet_are_refused() {
+    let unsupported = AddressError::UnsupportedRequest { chain: ChainId::Solana };
+    let amount = AddressError::RequestedAmount { chain: ChainId::Solana };
+    for (uri, refusal) in [
+        (format!("solana:{ADDRESS}?memo=one&memo=two"), unsupported),
+        (format!("solana:{ADDRESS}?memo=%FF"), unsupported),
+        (format!("solana:{ADDRESS}?amount=1&spl-token={USDC_MINT}"), unsupported),
+        (format!("solana:{ADDRESS}?amount=1&%73pl-token={USDC_MINT}"), unsupported),
+        (String::from("solana:https://example.com/solana-pay"), unsupported),
+        (
+            String::from("solana:https%3A%2F%2Fexample.com%2Fsolana-pay%3Forder%3D12345"),
+            unsupported,
+        ),
+        (format!("solana:{ADDRESS}?amount=1&amount=2"), unsupported),
+        (format!("solana:{ADDRESS}?amount=0"), amount),
+        (format!("solana:{ADDRESS}?amount=0.0000000001"), amount),
+    ] {
+        assert_eq!(ENTRY.payment_request(&uri), Err(refusal), "{uri}");
+        assert_eq!(ENTRY.validate_address(&uri), Err(refusal), "{uri}");
     }
 }
 

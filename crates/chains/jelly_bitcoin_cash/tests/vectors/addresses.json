@@ -158,7 +158,8 @@
         "accepted": [
             {
                 "uri": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6?amount=0.5&label=Shop",
-                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
+                "amount": "50000000"
             },
             {
                 "uri": "BITCOINCASH:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6",
@@ -170,7 +171,8 @@
             },
             {
                 "uri": "bitcoincash:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6?amount=0.5",
-                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
+                "amount": "50000000"
             },
             {
                 "uri": "pqx578nanz2h2estzmkr53zqdg6qt8xyqvwhn6qeyc",

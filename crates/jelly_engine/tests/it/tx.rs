@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
-    PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
-    TxRequest, TxWarningKind, WalletColor, WalletEvent, test_util::TxRequestBuilder,
+    PendingTxId, RejectionKind, RetryPolicy, SendAmount, Token, TokenId, TxDirection, TxId,
+    TxOutcome, TxRecord, TxRequest, TxWarningKind, WalletColor, WalletEvent,
+    test_util::TxRequestBuilder,
 };
 use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
@@ -137,6 +138,75 @@ async fn a_payment_uri_reaches_the_adapter_as_its_bare_address() {
     let to = format!("bitcoin:{}?amount=0.0001&label=Shop", RECIPIENT.to_uppercase());
     let prepared = harness.engine.prepare_tx(TxRequest { to, ..request(from) }).await.unwrap();
     assert_eq!(prepared.preview.to, RECIPIENT);
+}
+
+#[tokio::test]
+async fn a_link_is_paid_only_when_the_form_holds_all_that_it_asks_for() {
+    const RECIPIENT: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
+    let (harness, from) = ready_on(ChainId::Ton).await;
+    let tether = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
+    let link = |query: &str| format!("ton://transfer/{RECIPIENT}?{query}");
+    let request = |to: String| request_on(ChainId::Ton, from, &to);
+
+    let jetton = format!("amount=5&jetton={}", TokenId::UsdtJetton.contract());
+    let comment = Some(String::from("order 7"));
+    for (refused, wanted) in [
+        (
+            request(link("text=order%207")),
+            "The payment link includes a comment that the recipient may need. Enter it as the comment.",
+        ),
+        (
+            TxRequest { comment: Some(String::from("7")), ..request(link("text=order%207")) },
+            "The payment link includes a comment that the recipient may need. Enter it as the comment.",
+        ),
+        (request(link(&jetton)), "The payment link asks for another asset than the selected one."),
+        (
+            TxRequest { asset: tether, ..request(link("amount=5")) },
+            "The payment link asks for another asset than the selected one.",
+        ),
+        (
+            request(link("exp=946684800")),
+            "This payment link has expired. Ask the recipient for a new one.",
+        ),
+    ] {
+        for error in [
+            harness.engine.prepare_tx(refused.clone()).await.unwrap_err(),
+            harness.engine.quote_fees(refused).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, CoreError::InvalidInput { detail } if detail == wanted),
+                "{error:?}"
+            );
+        }
+    }
+    for accepted in [
+        TxRequest { comment, ..request(link("text=order%207&exp=4102444800")) },
+        TxRequest { asset: tether, ..request(link(&jetton)) },
+        // The amount in the form counts.
+        request(link("amount=5")),
+    ] {
+        let prepared = harness.engine.prepare_tx(accepted).await.unwrap();
+        assert_eq!(prepared.preview.to, RECIPIENT);
+    }
+}
+
+#[tokio::test]
+async fn a_tag_inside_the_address_has_to_be_in_its_field_too() {
+    const ACCOUNT: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
+    let (harness, from) = ready_on(ChainId::Xrp).await;
+    let to = format!("xrpl:{ACCOUNT}?dt=123");
+    let request = request_on(ChainId::Xrp, from, &to);
+    for destination_tag in [None, Some(124)] {
+        let refused = harness.engine.prepare_tx(TxRequest { destination_tag, ..request.clone() });
+        let refused = refused.await.unwrap_err();
+        let wanted = "The recipient's address includes destination tag 123. Enter it as the tag.";
+        assert!(
+            matches!(&refused, CoreError::InvalidInput { detail } if detail == wanted),
+            "{refused:?}"
+        );
+    }
+    let prepared = harness.engine.prepare_tx(TxRequest { destination_tag: Some(123), ..request });
+    assert_eq!(prepared.await.unwrap().preview.to, ACCOUNT);
 }
 
 #[tokio::test]

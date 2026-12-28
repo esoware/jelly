@@ -41,7 +41,7 @@
         "allow-set-address-label",
         "allow-delete-address",
         "allow-delete-key",
-        "allow-validate-address",
+        "allow-read-payment-request",
         "allow-get-xpub",
         "allow-get-xpub-for-address",
         "allow-sign-message",

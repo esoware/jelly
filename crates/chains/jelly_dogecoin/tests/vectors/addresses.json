@@ -75,7 +75,8 @@
         "accepted": [
             {
                 "uri": "dogecoin:DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC?amount=100",
-                "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"
+                "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC",
+                "amount": "10000000000"
             }
         ],
         "unsupported": [

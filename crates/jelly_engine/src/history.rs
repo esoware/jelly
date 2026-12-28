@@ -140,7 +140,7 @@ fn search_text(table: &ChainTable, chain: Option<ChainId>, text: &str) -> Option
         return None;
     }
     let listed = chain.and_then(|chain| {
-        let address = table.contact_address(chain, text).ok()?.into_value();
+        let address = table.payment_request(chain, text).ok()?.address;
         let entry = table.entry(chain);
         let listed = entry.script_pubkey(&address).and_then(|script| entry.address_of(&script));
         Some(listed.unwrap_or(address))

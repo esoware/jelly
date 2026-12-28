@@ -50,7 +50,7 @@ export const commands = {
 	/**  Refused for the last address on a standalone key, which only `delete_key` removes. */
 	deleteAddress: (addressId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId })),
 	deleteKey: (addressId: number, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_key", { addressId, password, confirmation })),
-	validateAddress: (chain: ChainId, value: string) => typedError<string, IpcError>(__TAURI_INVOKE("validate_address", { chain, value })),
+	readPaymentRequest: (chain: ChainId, value: string) => typedError<PaymentRequest, IpcError>(__TAURI_INVOKE("read_payment_request", { chain, value })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
 	/**
@@ -588,6 +588,21 @@ export type PassphrasePolicy = "none" |
 /**  Never persisted, so every unlock asks for it. */
 "prompt";
 
+/**  A bare address, or all that a payment link asks for. */
+export type PaymentRequest = {
+	/**  In its one spelling, without the tag that an XRP X-address carries. */
+	address: string,
+	/**  `None` when the link leaves it open, as a link without an amount does. */
+	asset: RequestedAsset | null,
+	/**  In base units of `asset`, and never zero. */
+	amount: Amount | null,
+	destinationTag: number | null,
+	/**  Never empty. Whoever is paid can need it to credit the payment. */
+	comment: string | null,
+	/**  The payment must not go through later. */
+	expiresAtUnixSecs: number | null,
+};
+
 /**  To a sent transaction that no block has taken yet. */
 export type PendingChange = "speed_up" | "cancel";
 
@@ -649,6 +664,11 @@ export type RateHistory = {
 export type RejectionKind = "already_known" | "below_relay_fee" | "below_incremental_relay_fee" | "missing_or_spent" | "insufficient_funds" | "double_spend" | "dust" | "too_long_mempool_chain" | "nonce_too_low" | "nonce_too_high" | "replacement_underpriced" | "gas_too_low" | "stale_reference" | 
 /**  It names a block the node hasn't seen yet. */
 "not_yet_final" | "reverted" | "unclassified";
+
+/**  What a payment link names, whether or not the wallet carries it. */
+export type RequestedAsset = { kind: "native" } | { kind: "token"; 
+/**  In its one spelling, as `ChainEntry::token_contract` gives it. */
+contract: string };
 
 export type RouteKind = "direct" | "proxy" | 
 /**  Names a proxy Jelly can't follow, so every connection fails. */
@@ -853,6 +873,8 @@ export type TxRequest = {
 	/**  XRP only. Every other chain refuses a request that carries one. */
 	destinationTag: number | null,
 	comment: string | null,
+	/**  From a payment link that must not be paid later. A chain whose payments expire keeps to it. */
+	expiresAtUnixSecs: number | null,
 	/**
 	 *  Pays the recipient everything less the deletion fee. Needs spec support and
 	 *  [`SendAmount::Max`].

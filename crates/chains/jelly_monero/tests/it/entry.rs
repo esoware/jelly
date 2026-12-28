@@ -1,5 +1,5 @@
 use jelly_core::{
-    Address, AddressError, ChainId, KeyError, KeyKind, KeyMaterial,
+    Address, AddressError, Amount, ChainId, KeyError, KeyKind, KeyMaterial, PaymentRequest,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{PathTemplate, Seed, wif_encode};
@@ -109,6 +109,19 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
     ] {
         assert_eq!(ENTRY.validate_address(&value), Err(unsupported), "{value}");
     }
+    // From monero's `tests/unit_tests/uri.cpp`.
+    let duplicate = format!("monero:{MONERO}?tx_amount=1&tx_amount=1");
+    assert_eq!(ENTRY.validate_address(&duplicate), Err(unsupported));
+    for query in ["tx_amount=", "tx_amount=-1", "tx_amount=alphanumeric", "tx_amount"] {
+        assert_eq!(
+            ENTRY.payment_request(&format!("monero:{MONERO}?{query}")),
+            Err(AddressError::RequestedAmount { chain: CHAIN }),
+            "{query}"
+        );
+    }
+    let unknown = format!("monero:{MONERO}?tx_amount=1&unknown=1&tx_description=desc&foo=bar");
+    let amount = Some(Amount::from_base_units(1_000_000_000_000));
+    assert_eq!(ENTRY.payment_request(&unknown), Ok(PaymentRequest::to(MONERO).of_coin(amount)));
     for value in [
         "",
         "   ",

@@ -1,8 +1,8 @@
 use std::fmt;
 
 use jelly_core::{
-    AccountKeyFormat, Address, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SecretText, payment_uri,
+    AccountKeyFormat, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, PaymentRequest, ScriptKind, SecretText, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
@@ -45,13 +45,29 @@ impl ChainEntry for UtxoEntry {
     }
 
     /// A legacy address has no prefix of its own, so it's read without the scheme.
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        let chain = self.spec.chain;
         let trimmed = value.trim();
-        let target = request_target(self.spec, trimmed)?;
-        if self.is_scheme_prefix && !is_legacy(target) {
-            return self.params.codec.validate(with_scheme(trimmed, target));
+        let uri = payment_uri(self.spec.uri_scheme, trimmed);
+        let mut amount = None;
+        if let Some(uri) = uri {
+            uri.check(chain)?;
+            // A request with only a lightning invoice has no address at all.
+            if uri.target.is_empty() {
+                return Err(AddressError::UnsupportedRequest { chain });
+            }
+            amount = uri.coins("amount", chain)?;
+            if amount.is_some_and(|amount| amount > self.params.max_money) {
+                return Err(AddressError::RequestedAmount { chain });
+            }
         }
-        self.params.codec.validate(target)
+        let target = uri.map_or(trimmed, |uri| uri.target);
+        let address = if self.is_scheme_prefix && !is_legacy(target) {
+            self.params.codec.validate(with_scheme(trimmed, target))?
+        } else {
+            self.params.codec.validate(target)?
+        };
+        Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
     }
 
     fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {
@@ -116,23 +132,6 @@ impl UtxoEntry {
         }
         Secp256k1Key::try_from(key)
     }
-}
-
-/// BIP-321 voids a request with a `req-` parameter the client doesn't understand, and ignores the
-/// case of parameter names, since a QR code often holds the whole request in upper case.
-fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, AddressError> {
-    let Some(uri) = payment_uri(spec.uri_scheme, value) else {
-        return Ok(value);
-    };
-    let chain = spec.chain;
-    if uri.params().any(|(name, _)| name.to_ascii_lowercase().starts_with("req-")) {
-        return Err(AddressError::UnsupportedRequest { chain });
-    }
-    // A request with only a lightning invoice has no address at all.
-    if uri.target.is_empty() {
-        return Err(AddressError::UnsupportedRequest { chain });
-    }
-    Ok(uri.target)
 }
 
 /// Keeps the scheme so an error position counts from where the user's text does.

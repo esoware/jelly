@@ -42,8 +42,7 @@ fn bug_an_mweb_address_is_refused_by_name_wherever_it_is_entered() {
         ] {
             for refused in [
                 ENTRY.validate_address(&spelling).unwrap_err(),
-                ENTRY.payment_target(&spelling).unwrap_err(),
-                ENTRY.contact_address(&spelling).unwrap_err(),
+                ENTRY.payment_request(&spelling).unwrap_err(),
             ] {
                 assert!(matches!(refused, AddressError::Refused { .. }), "{spelling}: {refused}");
                 assert!(refused.to_string().contains("MWEB"), "{spelling}: {refused}");

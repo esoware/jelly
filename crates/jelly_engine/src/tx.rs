@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeBump, FeeQuote,
-    FeeSelection, PendingTxId, SecretText, SignedTx, TxCancel, TxDirection, TxId, TxOutcome,
-    TxPreview, TxRecord, TxRequest, TxSource, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
-    wire_enum,
+    FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SecretText, SignedTx, TxCancel,
+    TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxSource, TxWarning,
+    TxWarningKind, UnsignedTx, random_bytes, wire_enum,
 };
 use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use tokio::sync::OwnedMutexGuard;
@@ -401,7 +401,10 @@ impl WalletEngine {
         if request.data.is_some() && !spec.can_carry_data {
             return Err(CoreError::invalid_input("Only an EVM send carries data."));
         }
-        request.to = self.inner.table.payment_target(chain, &request.to)?;
+        let asked = self.inner.table.payment_request(chain, &request.to)?;
+        check_request(&asked, &request, self.inner.clock.now_secs().ok())?;
+        request.expires_at_unix_secs = asked.expires_at_unix_secs.or(request.expires_at_unix_secs);
+        request.to = asked.address;
         Ok((request, rows))
     }
 
@@ -422,6 +425,46 @@ impl WalletEngine {
         }
         Err(CoreError::not_found("transaction", txid.value()))
     }
+}
+
+/// A payment link can ask for more than its address, and the form shows each part in a field of its
+/// own. One that the user can't see there, or that the field contradicts, is refused.
+fn check_request(
+    asked: &PaymentRequest,
+    request: &TxRequest,
+    now_unix_secs: Option<i64>,
+) -> Result<(), CoreError> {
+    if let Some(tag) = asked.destination_tag.filter(|tag| request.destination_tag != Some(*tag)) {
+        return Err(CoreError::invalid_input(format!(
+            "The recipient's address includes destination tag {tag}. Enter it as the tag."
+        )));
+    }
+    let is_missing = |comment: &String| request.comment.as_ref() != Some(comment);
+    if asked.comment.as_ref().is_some_and(is_missing) {
+        return Err(CoreError::invalid_input(
+            "The payment link includes a comment that the recipient may need. Enter it as the comment.",
+        ));
+    }
+    let is_asked_for = match (&asked.asset, request.asset) {
+        (None, _) | (Some(RequestedAsset::Native), AssetId::Native(_)) => true,
+        (Some(RequestedAsset::Token { contract }), AssetId::Token(token)) => {
+            token.contract() == contract
+        }
+        (Some(RequestedAsset::Native), AssetId::Token(_))
+        | (Some(RequestedAsset::Token { .. }), AssetId::Native(_)) => false,
+    };
+    if !is_asked_for {
+        return Err(CoreError::invalid_input(
+            "The payment link asks for another asset than the selected one.",
+        ));
+    }
+    let expiry = asked.expires_at_unix_secs.or(request.expires_at_unix_secs);
+    if expiry.zip(now_unix_secs).is_some_and(|(expiry, now)| expiry <= now) {
+        return Err(CoreError::invalid_input(
+            "This payment link has expired. Ask the recipient for a new one.",
+        ));
+    }
+    Ok(())
 }
 
 /// An adapter that names an address the request didn't offer is refused, so it can't

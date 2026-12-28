@@ -4,6 +4,7 @@ use crate::address::{Address, AddressError};
 use crate::chain::ChainId;
 use crate::entry::{ChainEntry, ImportedKey};
 use crate::error::KeyError;
+use crate::request::PaymentRequest;
 use crate::secret::SecretText;
 use crate::spec::ChainSpec;
 use crate::token::is_invisible;
@@ -53,17 +54,10 @@ impl ChainTable {
             .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
-    pub fn payment_target(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
+    pub fn payment_request(&self, chain: ChainId, value: &str) -> Result<PaymentRequest, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         self.entry(chain)
-            .payment_target(trimmed)
-            .map_err(|error| self.explain_address(chain, trimmed, error))
-    }
-
-    pub fn contact_address(&self, chain: ChainId, value: &str) -> Result<Address, KeyError> {
-        let trimmed = self.refuse_foreign_scheme(chain, value)?;
-        self.entry(chain)
-            .contact_address(trimmed)
+            .payment_request(trimmed)
             .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
@@ -98,6 +92,7 @@ impl ChainTable {
             | AddressError::Refused { .. }
             | AddressError::NoTokens { .. }
             | AddressError::UnsupportedRequest { .. }
+            | AddressError::RequestedAmount { .. }
             | AddressError::HasComment
             | AddressError::Shielded => return KeyError::Address(error),
         }

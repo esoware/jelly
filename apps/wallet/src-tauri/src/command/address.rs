@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
+use jelly_core::{ChainId, CoreError, DerivationPath, PaymentRequest, ScriptKind, SecretText};
 use jelly_engine::{AddressRecord, UnlistedKey};
 use tauri::State;
 
@@ -178,10 +178,11 @@ pub(crate) async fn delete_key(
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn validate_address(chain: ChainId, value: String) -> Result<String, IpcError> {
-    let address =
-        jelly_chains::chains().validate_address(chain, &value).map_err(CoreError::from)?;
-    Ok(address.into_value())
+pub(crate) async fn read_payment_request(
+    chain: ChainId,
+    value: String,
+) -> Result<PaymentRequest, IpcError> {
+    Ok(jelly_chains::chains().payment_request(chain, &value).map_err(CoreError::from)?)
 }
 
 #[tauri::command]

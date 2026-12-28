@@ -1,13 +1,13 @@
 use std::ops::RangeInclusive;
 
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
+    AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount, KeyError,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport,
 };
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
-use crate::address::{self, request_target};
+use crate::address;
 use crate::params::{self, CHAIN, FEE_RATE_UNIT};
 use crate::seed;
 
@@ -59,8 +59,8 @@ impl ChainEntry for MoneroEntry {
         include_str!("../endpoints.json")
     }
 
-    fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        address::validate(request_target(value)?)
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        address::request(value)
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

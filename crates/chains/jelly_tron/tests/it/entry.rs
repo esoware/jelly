@@ -160,11 +160,6 @@ fn payment_uris_refuse_parameters_that_could_change_a_native_payment() {
             Err(AddressError::UnsupportedRequest { chain: ChainId::Tron }),
             "{uri}"
         );
-        assert_eq!(
-            ENTRY.payment_target(&uri),
-            Err(AddressError::UnsupportedRequest { chain: ChainId::Tron }),
-            "{uri}"
-        );
     }
 }
 

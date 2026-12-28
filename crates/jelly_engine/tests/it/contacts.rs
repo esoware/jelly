@@ -147,6 +147,17 @@ async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
 }
 
 #[tokio::test]
+async fn a_contact_keeps_the_tag_of_its_payment_request() {
+    const ACCOUNT: &str = "rPEPPER7kfTD9w2To4CQk6UCfuHM9c6GDY";
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+    let request = format!("xrpl:{ACCOUNT}?dt=123&amount=5");
+    let saved = harness.engine.add_contact(ChainId::Xrp, &request, "Exchange", None).await.unwrap();
+    let read = jelly_chains::chains().payment_request(ChainId::Xrp, &saved.address).unwrap();
+    assert_eq!((read.address.as_str(), read.destination_tag), (ACCOUNT, Some(123)));
+}
+
+#[tokio::test]
 async fn contacts_and_labels_are_written_to_a_file_that_replaces_no_other() {
     let harness = harness().await;
     harness.seed_wallet("book").await;

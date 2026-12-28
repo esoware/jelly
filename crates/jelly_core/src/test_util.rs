@@ -570,6 +570,7 @@ impl TxRequestBuilder {
                 to: to.to_owned(),
                 destination_tag: None,
                 comment: None,
+                expires_at_unix_secs: None,
                 should_delete_account: false,
                 asset,
                 amount: SendAmount::Exact { value: amount },

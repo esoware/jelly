@@ -4,7 +4,7 @@
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46.",
         "scripts": "Litecoin's own derived addresses plus four of Bitcoin's witness programs re-encoded under Litecoin's human-readable part by the BIP-173 and BIP-350 reference implementations, so their scripts are the Bitcoin bytes by construction, and Electrum-LTC's copy of the BIPs' own valid addresses in lower case.",
         "canonical": "Spellings of the addresses of the all-abandon BIP-39 phrase at SLIP-44 coin type 2.",
-        "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
+        "uris": "Payment requests in the chain's own scheme, and bare addresses, with the Coffee row of librustzcash's components/payment_uri/tests/parse.rs. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
         "invalid": "Bitcoin addresses, a testnet one, and Electrum-LTC's copy of the invalid addresses of BIP-173 and BIP-350 under Litecoin's human-readable part."
     },
     "derived": [
@@ -268,9 +268,24 @@
         "accepted": [
             {
                 "uri": "litecoin:ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh?amount=2",
-                "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh"
+                "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+                "amount": "200000000"
+            },
+            {
+                "uri": "litecoin:LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA?amount=1.25&message=Coffee",
+                "address": "LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA",
+                "amount": "125000000"
             }
         ],
-        "unsupported": []
+        "unsupported": [
+            {
+                "uri": "litecoin:LT2KVaAy1ppRuxRgrS5RNU3vBsy7RibPeA?amount=1&amount=2",
+                "why": "two amounts"
+            },
+            {
+                "uri": "LITECOIN:LTC1QJMXNZ78NMC8NQ77WUXH25N2ES7RZM5C2RKK4WH?REQ-POP=1",
+                "why": "a required parameter Jelly does not know"
+            }
+        ]
     }
 }

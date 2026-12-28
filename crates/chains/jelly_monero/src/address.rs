@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressError, payment_uri};
+use jelly_core::{Address, AddressError, Amount, PaymentRequest, payment_uri};
 use monero_address::{MoneroAddress, Network};
 use monero_wallet::ed25519::Point;
 
@@ -52,18 +52,24 @@ pub(crate) fn has_prime_order(point: Point) -> bool {
 
 /// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't
 /// send one.
-pub(crate) fn request_target(value: &str) -> Result<&str, AddressError> {
+fn request_target(value: &str) -> Result<(&str, Option<Amount>), AddressError> {
     let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-        return Ok(value);
+        return Ok((value, None));
     };
-    if uri.target.is_empty() || uri.params().any(|(name, _)| name == "tx_payment_id") {
+    uri.check(CHAIN)?;
+    if uri.target.is_empty() || uri.param("tx_payment_id").is_some() {
         return Err(AddressError::UnsupportedRequest { chain: CHAIN });
     }
-    Ok(uri.target)
+    Ok((uri.target, uri.coins("tx_amount", CHAIN)?))
+}
+
+pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
+    let (target, amount) = request_target(value)?;
+    Ok(PaymentRequest::to(validate(target)?.into_value()).of_coin(amount))
 }
 
 pub(crate) fn parse_recipient(value: &str) -> Result<MoneroAddress, MoneroError> {
-    request_target(value).and_then(parse).map_err(MoneroError::Address)
+    request_target(value).and_then(|(target, _)| parse(target)).map_err(MoneroError::Address)
 }
 
 #[cfg(test)]

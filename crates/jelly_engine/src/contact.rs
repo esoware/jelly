@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError};
+use jelly_core::{AddressError, ChainId, CoreError, KeyError};
 use jelly_store::{ContactEdit, ContactRow, NewContact};
 use serde::Serialize;
 
@@ -75,7 +75,15 @@ impl WalletEngine {
     }
 
     fn contact_address(&self, chain: ChainId, value: &str) -> Result<String, CoreError> {
-        Ok(self.inner.table.contact_address(chain, value)?.into_value())
+        let table = self.inner.table;
+        let request = table.payment_request(chain, value)?;
+        if request.comment.is_some() {
+            return Err(KeyError::Address(AddressError::HasComment).into());
+        }
+        let tagged = request
+            .destination_tag
+            .and_then(|tag| table.entry(chain).tagged_address(&request.address, tag));
+        Ok(tagged.unwrap_or(request.address))
     }
 }
 

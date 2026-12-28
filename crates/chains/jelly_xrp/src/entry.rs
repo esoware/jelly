@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport,
+    KeyError, KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SearchPath, SecretText, Transport,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, encode_secret_hex, is_secret_hex,
@@ -61,12 +61,20 @@ impl ChainEntry for XrpEntry {
     }
 
     fn reads_scheme(&self, scheme: &str) -> bool {
-        // Wallets wrote `ripple:` before `xrpl:`.
-        [SPEC.uri_scheme, "ripple"].iter().any(|own| scheme.eq_ignore_ascii_case(own))
+        address::is_scheme(scheme)
     }
 
+    fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
+        address::request(value)
+    }
+
+    /// Keeps a tag, in an X-address.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         address::validate(value)
+    }
+
+    fn tagged_address(&self, address: &str, tag: u32) -> Option<String> {
+        address::classic_account(address).map(|account| address::x_address(&account, tag))
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

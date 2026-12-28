@@ -4,7 +4,7 @@
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46. The taproot row is the key of input 0 in BIP-341's wallet-test-vectors.json, whose output has no script tree.",
         "scripts": "The BIP-86 and BIP-84 first receive addresses, the m/49' and m/44' derived rows, the BIP-173 P2WSH example, the BIP-173 key hash under witness version two, and the valid mainnet addresses of BIP-173 and BIP-350 in lower case.",
         "canonical": "Spellings of the BIP-173 example address and of the P2PKH address of the same key, the secp256k1 generator point.",
-        "uris": "Payment requests in the chain's own scheme, and bare addresses. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
+        "uris": "Payment requests in the chain's own scheme, and bare addresses, with the rows of librustzcash's components/payment_uri/tests/parse.rs and of electrum's tests/test_util.py. A request in another chain's scheme is refused as the wrong network by the chain table, which these rows do not reach.",
         "invalid": "Every invalid address of BIP-173 and BIP-350, and a few that somebody could paste by mistake."
     },
     "derived": [
@@ -236,7 +236,8 @@
         "accepted": [
             {
                 "uri": "bitcoin:bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr?amount=0.01&label=Shop",
-                "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
+                "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+                "amount": "1000000"
             },
             {
                 "uri": "BITCOIN:BC1P5CYXNUXMEUWUVKWFEM96LQZSZD02N6XDCJRS20CAC6YQJJWUDPXQKEDRCR",
@@ -252,11 +253,31 @@
             },
             {
                 "uri": "bitcoin:bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr?amount=1&lightning=lnbc1",
-                "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
+                "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+                "amount": "100000000"
             },
             {
                 "uri": "  bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr\n",
                 "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?amount=20.3&label=Luke-Jr",
+                "address": "1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo",
+                "amount": "2030000000"
+            },
+            {
+                "uri": "bitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma?amount=0.0003",
+                "address": "15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma",
+                "amount": "30000"
+            },
+            {
+                "uri": "bitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma?amount=0.00004&label=electrum-test&message=electrum%20test&test=none&r=http://domain.tld/page",
+                "address": "15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma",
+                "amount": "4000"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?lightning=lnbc420bogusinvoice",
+                "address": "1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo"
             }
         ],
         "unsupported": [
@@ -271,6 +292,34 @@
             {
                 "uri": "bitcoin:?lightning=lnbc1",
                 "why": "a lightning invoice and no address"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?req-unknown=true",
+                "why": "a required parameter Jelly does not know"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?amount=1&AMOUNT=2",
+                "why": "two amounts, since the case of a name does not count"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?label=Luke-Jr&label=Matt",
+                "why": "two labels"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?amount=42&amount=42",
+                "why": "two amounts, though they agree"
+            },
+            {
+                "uri": "bitcoin:1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo?req-lno=lno1bogusoffer",
+                "why": "an offer that it requires"
+            },
+            {
+                "uri": "bitcoin:15mKKb2eos1hWa6tisdPwwDC1a5J1y9nma?amount=0.0003&label=test&amount=30.0",
+                "why": "two amounts around a label"
+            },
+            {
+                "uri": "bitcoin:?r=http://domain.tld/page?h%3D2a8628fc2fbe",
+                "why": "a page that names the address"
             }
         ]
     }

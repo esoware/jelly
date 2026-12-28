@@ -1,5 +1,5 @@
 use bs58::decode::Error as Base58Error;
-use jelly_core::{Address, AddressError, payment_uri};
+use jelly_core::{Address, AddressError, Amount, payment_uri};
 use solana_pubkey::Pubkey;
 use url::form_urlencoded;
 
@@ -19,14 +19,21 @@ pub(crate) fn validate(value: &str) -> Result<Address, AddressError> {
 #[derive(Debug)]
 pub(crate) struct Payment {
     pub(crate) recipient: Pubkey,
+    pub(crate) amount: Option<Amount>,
     pub(crate) memo: Option<String>,
 }
 
 impl Payment {
     pub(crate) fn parse(value: &str) -> Result<Self, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return Ok(Self { recipient: address_bytes(value)?.into(), memo: None });
+            return Ok(Self { recipient: address_bytes(value)?.into(), amount: None, memo: None });
         };
+        uri.check(CHAIN)?;
+        // A link to a server that builds the transaction, percent-encoded when it has a query.
+        let target = uri.target.to_ascii_lowercase();
+        if target.starts_with("https:") || target.starts_with("https%3a") {
+            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
+        }
         let mut memo = None;
         for (name, value) in form_urlencoded::parse(uri.query.as_bytes()) {
             match name.as_ref() {
@@ -41,7 +48,8 @@ impl Payment {
             }
         }
         let recipient = address_bytes(uri.target)?.into();
-        Ok(Self { recipient, memo: memo.filter(|memo| !memo.is_empty()) })
+        let amount = uri.coins("amount", CHAIN)?;
+        Ok(Self { recipient, amount, memo: memo.filter(|memo| !memo.is_empty()) })
     }
 }
 

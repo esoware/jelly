@@ -61,7 +61,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     let chosen_fee = chosen_priority_fee(&request.fee)?;
     let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
     let payer = sender(inputs, address_id)?;
-    let Payment { recipient, memo: requested_memo } = Payment::parse(&request.to)
+    let Payment { recipient, memo: requested_memo, .. } = Payment::parse(&request.to)
         .map_err(|reason| SolanaError::InvalidAddress { field: "recipient", reason })?;
     let comment = request.comment.clone().filter(|comment| !comment.is_empty());
     if requested_memo.is_some() && comment.is_some() {
