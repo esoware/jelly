@@ -4,7 +4,6 @@ use crate::config::CHAIN;
 use crate::fee::{BandwidthSource, EnergyCost, TxCost};
 use crate::params::ChainParams;
 use crate::payload::Facts;
-use crate::raw::Header;
 use crate::send::Plan;
 
 fn trx_text(sun: u64) -> String {
@@ -43,7 +42,7 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
                 hex::encode(facts.header.ref_block_hash)
             ),
         ),
-        TxDetail::new("Expires", expiry(&facts.header)),
+        TxDetail::new("Expires", format!("{} minutes after building", plan.window.as_secs() / 60)),
         TxDetail::new("Bandwidth", format!("{} points", cost.bandwidth.points)),
         TxDetail::new("Bandwidth charge", bandwidth_charge(cost, &plan.params)),
     ];
@@ -139,10 +138,6 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
         ));
     }
     warnings
-}
-
-fn expiry(header: &Header) -> String {
-    format!("{} minutes after building", header.window_secs() / 60)
 }
 
 fn bandwidth_charge(cost: &TxCost, params: &ChainParams) -> String {

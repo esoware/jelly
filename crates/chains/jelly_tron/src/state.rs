@@ -279,9 +279,9 @@ impl States {
     /// Two payments alike in everything but this would have one id, and the network would take the
     /// second for the first.
     ///
-    /// java-tron never judges the field. It is never past the head's, since the end of a send's
-    /// window is worked out from it.
-    pub(crate) fn claim_timestamp(&self, head_millis: i64) -> i64 {
+    /// java-tron never judges the field. It is never past the reference block's, since the end of a
+    /// send's window is counted from that block.
+    pub(crate) fn claim_timestamp(&self, reference_millis: i64) -> i64 {
         let stored: Vec<i64> = self
             .addresses
             .lock()
@@ -291,7 +291,7 @@ impl States {
             .collect();
         let mut claimed = self.claimed_millis.lock();
         claimed.extend(stored);
-        let mut timestamp_millis = head_millis;
+        let mut timestamp_millis = reference_millis;
         while !claimed.insert(timestamp_millis) {
             timestamp_millis -= 1;
         }

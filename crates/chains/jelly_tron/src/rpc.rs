@@ -1,5 +1,7 @@
 //! java-tron's JSON omits protobuf default values, so a missing number reads as zero.
 
+use std::time::Duration;
+
 use jelly_core::{EndpointLabel, confirmations, wire_enum};
 use serde::Deserialize;
 
@@ -18,6 +20,14 @@ pub(crate) struct BlockRef {
 impl BlockRef {
     pub(crate) fn has_settled(&self, height: u64) -> bool {
         confirmations(Some(height), self.number) >= SPEC.settled_confirmations
+    }
+
+    /// The block's time and not the local clock's, since the network judges an expiry by it.
+    pub(crate) fn millis_after(&self, window: Duration) -> Result<i64, TronError> {
+        let window_millis = i64::try_from(window.as_millis()).expect("a ten-minute window");
+        self.timestamp_millis
+            .checked_add(window_millis)
+            .ok_or(TronError::Overflow { what: "an expiration time" })
     }
 }
 

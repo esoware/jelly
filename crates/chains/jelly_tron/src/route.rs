@@ -4,6 +4,7 @@ use serde::Serialize;
 use crate::abi;
 use crate::address;
 use crate::cursor::{Position, Stream};
+use crate::rpc::Head;
 
 wire_enum! {
     /// A full-node route is spelled as its java-tron method, which ends its `/wallet` path.
@@ -61,6 +62,7 @@ pub struct Request {
     query: String,
     body: Option<String>,
     wanted: Wanted,
+    first: Option<EndpointLabel>,
     but: Option<EndpointLabel>,
     max_response_bytes: usize,
 }
@@ -84,6 +86,16 @@ impl Request {
 
     pub(crate) const fn wanted(&self) -> Wanted {
         self.wanted
+    }
+
+    pub(crate) const fn first(&self) -> Option<&EndpointLabel> {
+        self.first.as_ref()
+    }
+
+    /// Asks the endpoint that reported the head first, since any other can be behind it.
+    pub(crate) fn at(mut self, head: &Head) -> Self {
+        self.first = Some(head.endpoint.clone());
+        self
     }
 
     pub(crate) const fn left_out(&self) -> Option<&EndpointLabel> {
@@ -113,6 +125,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
+            first: None,
             but: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
@@ -146,6 +159,7 @@ impl Request {
             query,
             body: None,
             wanted: Wanted::Anything,
+            first: None,
             but: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
@@ -154,7 +168,12 @@ impl Request {
     /// `getnowblock` returns every transaction, about half a megabyte on mainnet. Without
     /// `id_or_num`, `getblock` answers the head block.
     pub(crate) fn now_block() -> Self {
-        Self::wallet_json(Route::NowBlock, &HeaderOnly { detail: false })
+        Self::wallet_json(Route::NowBlock, &HeaderOnly { id_or_num: None, detail: false })
+    }
+
+    pub(crate) fn block(number: u64) -> Self {
+        let body = HeaderOnly { id_or_num: Some(number.to_string()), detail: false };
+        Self::wallet_json(Route::NowBlock, &body)
     }
 
     pub(crate) fn chain_parameters() -> Self {
@@ -264,6 +283,8 @@ impl Request {
 
 #[derive(Debug, Serialize)]
 struct HeaderOnly {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_or_num: Option<String>,
     detail: bool,
 }
 
@@ -400,5 +421,7 @@ mod tests {
     fn the_head_block_is_read_without_its_transactions() {
         let request = Request::now_block();
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));
+        let request = Request::block(85_304_894);
+        assert_eq!(request.body(), Some(r#"{"id_or_num":"85304894","detail":false}"#));
     }
 }

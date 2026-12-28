@@ -133,6 +133,15 @@ impl Answered {
         Some(NetError::passed_over(&self.endpoint, detail))
     }
 
+    /// The newest of the heads that are too old. One ahead of the clock comes last, since its endpoint
+    /// can have made it up.
+    fn head_rank(&self, wanted: Wanted) -> Option<u64> {
+        let Wanted::Head { newest_millis, .. } = wanted else { return None };
+        let block: NowBlock = serde_json::from_str(&self.body).ok()?;
+        let millis = Some(block.timestamp_millis()).filter(|millis| *millis <= newest_millis);
+        Some(millis.and_then(|millis| u64::try_from(millis).ok()).unwrap_or_default())
+    }
+
     fn is_empty(&self) -> bool {
         self.body.trim() == "{}"
     }
@@ -231,8 +240,10 @@ impl TronNode for PooledNode {
         let is_unbounded = route.is_indexer() || matches!(route, Route::TransactionInfoById);
         let classify = if is_unbounded { classify_unbounded } else { classify };
         let left_out = request.left_out().filter(|first| self.has_another(first));
-        let standing = |endpoint: &Endpoint| {
-            if left_out == Some(endpoint.label()) { Standing::Excluded } else { standing(endpoint) }
+        let standing = |endpoint: &Endpoint| match Some(endpoint.label()) {
+            label if label == left_out => Standing::Excluded,
+            label if label == request.first() => Standing::First,
+            _ => standing(endpoint),
         };
         let best = BestAnswer::default();
         let called = self
@@ -248,7 +259,8 @@ impl TronNode for PooledNode {
                 if !can_settle_for || !matches!(shortfall, NetError::PassedOver { .. }) {
                     return Err(shortfall);
                 }
-                Err(best.set_aside(endpoint.label(), u64::from(is_empty), answer))
+                let rank = answer.head_rank(request.wanted()).unwrap_or(u64::from(is_empty));
+                Err(best.set_aside(endpoint.label(), rank, answer))
             })
             .await;
         best.settle(called).map_err(TronError::Net)

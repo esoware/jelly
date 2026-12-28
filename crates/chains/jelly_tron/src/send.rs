@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use jelly_core::{
     Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
 };
@@ -12,7 +14,8 @@ use crate::params::ChainParams;
 use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
-use crate::rpc::Resources;
+use crate::rpc::{Head, Resources};
+use crate::state::States;
 use crate::token::TokenTable;
 use crate::watched::Watched;
 
@@ -22,6 +25,8 @@ const TARGET: &str = "jelly::tron::send";
 /// [`crate::payload::Facts`].
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
+    /// How long after the head it was built at the send stays valid.
+    pub(crate) window: Duration,
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
     pub(crate) payload: TronPayload,
@@ -58,6 +63,14 @@ pub(crate) struct Inputs<'a> {
     pub(crate) params: ChainParams,
     pub(crate) tokens: &'a TokenTable,
     pub(crate) clock: &'a dyn Clock,
+    pub(crate) states: &'a States,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Never signed, so it saves the read of a reference block and claims no timestamp.
+    Quote,
+    Build,
 }
 
 /// The reads are sequential because the endpoint pacer admits only a small burst.
@@ -65,7 +78,7 @@ pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
     sender: &Watched,
-    stamp: impl FnOnce(i64) -> i64 + Send,
+    purpose: Purpose,
 ) -> Result<Plan, TronError> {
     let token = inputs.tokens.of_asset(request.asset)?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
@@ -81,17 +94,26 @@ pub(crate) async fn resolve(
 
     let client = inputs.client;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-    let tip = match now_millis {
+    let head = match now_millis {
         Some(now_millis) => client.head_near(now_millis).await?,
-        None => client.now_block().await?.block,
+        None => client.newest_head(None).await?,
     };
-    let resources = client.resources(&sender.address).await?;
-    let account = client.account(&sender.address).await?;
+    let resources = client.resources(&sender.address, &head).await?;
+    let account = client.account(&sender.address, &head).await?;
     if !account.can_sign_alone(&sender.body) {
         return Err(TronError::KeyCannotSignAlone);
     }
-    let mut header = Header::from_block(&tip, inputs.config.expiration)?;
-    header.timestamp_millis = stamp(header.timestamp_millis);
+    let window = inputs.config.expiration;
+    let expiration_millis = head.block.millis_after(window)?;
+    let header = match purpose {
+        Purpose::Quote => Header::naming(&head.block, expiration_millis),
+        Purpose::Build => {
+            let mut header =
+                Header::naming(&client.reference_block(&head).await, expiration_millis);
+            header.timestamp_millis = inputs.states.claim_timestamp(header.timestamp_millis);
+            header
+        }
+    };
 
     let common = Common {
         asset: request.asset,
@@ -101,6 +123,8 @@ pub(crate) async fn resolve(
         params: inputs.params,
         resources,
         trx_balance_sun: account.balance_sun(),
+        head,
+        window,
     };
     match token {
         None => native_transfer(client, &common, header).await,
@@ -117,6 +141,15 @@ struct Common {
     params: ChainParams,
     resources: Resources,
     trx_balance_sun: u64,
+    head: Head,
+    window: Duration,
+}
+
+impl Common {
+    fn plan(&self, cost: TxCost, raw_data: Vec<u8>) -> Plan {
+        let payload = TronPayload::new(raw_data);
+        Plan { window: self.window, params: self.params, cost, payload }
+    }
 }
 
 async fn native_transfer(
@@ -124,7 +157,7 @@ async fn native_transfer(
     common: &Common,
     header: Header,
 ) -> Result<Plan, TronError> {
-    let recipient = client.account(&common.to.to_string()).await?;
+    let recipient = client.account(&common.to.to_string(), &common.head).await?;
     let charge = Charge {
         is_activation: !recipient.is_activated(),
         energy: None,
@@ -154,7 +187,7 @@ async fn native_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(Plan { params: common.params, cost: built.cost, payload: TronPayload::new(built.raw) })
+    Ok(common.plan(built.cost, built.raw))
 }
 
 async fn token_transfer(
@@ -163,7 +196,7 @@ async fn token_transfer(
     header: Header,
     token: Token,
 ) -> Result<Plan, TronError> {
-    let held = client.token_balance(&common.from, token).await?;
+    let held = client.token_balance(&common.from, token, &common.head).await?;
     let amount = match common.amount {
         SendAmount::Max => held,
         SendAmount::Exact { value } => value,
@@ -181,9 +214,10 @@ async fn token_transfer(
 
     // A recipient that holds none of the token costs about twice the energy, for a fresh
     // storage slot.
-    let energy = client.measure_transfer(&common.from, token, &common.to, amount).await?;
+    let energy =
+        client.measure_transfer(&common.from, token, &common.to, amount, &common.head).await?;
     // The share only lowers the quoted burn and the balance check ignores it, so none is safe.
-    let origin = client.origin_share(&common.from, token).await.unwrap_or_else(|error| {
+    let origin = client.origin_share(&common.from, token, &common.head).await.unwrap_or_else(|error| {
         tracing::debug!(
             target: TARGET,
             %error,
@@ -220,7 +254,7 @@ async fn token_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(Plan { params: common.params, cost, payload: TronPayload::new(raw) })
+    Ok(common.plan(cost, raw))
 }
 
 #[derive(Debug)]
@@ -266,7 +300,7 @@ fn settle_send_max(common: &Common, header: &Header, charge: &Charge) -> Result<
 mod tests {
     use super::*;
     use crate::fee::BandwidthSource;
-    use crate::fixtures::{body, header, resources};
+    use crate::fixtures::{body, head, header, resources};
     use crate::test_util::{OWNER, RECIPIENT};
 
     fn common(balance: u64, resources: Resources) -> Common {
@@ -278,6 +312,8 @@ mod tests {
             params: ChainParams::FALLBACK,
             resources,
             trx_balance_sun: balance,
+            head: head(),
+            window: Duration::from_secs(600),
         }
     }
 

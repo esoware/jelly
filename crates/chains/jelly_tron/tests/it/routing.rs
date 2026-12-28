@@ -12,7 +12,7 @@ use jelly_core::{
 use jelly_net::{
     Connect, Endpoint, EndpointRegistry, HttpClient, HttpEndpoint, Identity, IdentityCheck as _,
     NetError, NetRuntime, PacerPolicy,
-    test_util::{LoopbackHttp, ServedRequest},
+    test_util::{LoopbackHttp, ServedRequest, http_pool},
 };
 use jelly_tron::{
     PooledNode, TronAdapter, TronIdentity,
@@ -21,8 +21,8 @@ use jelly_tron::{
 use tokio::time::timeout;
 
 use crate::common::{
-    HISTORY_SWEEP, TRX, body_of, clock_at_head, fixture, head_json, key_material, ready, request,
-    sender, transfer_row, watched,
+    HISTORY_SWEEP, TRX, USDT_ASSET, body_of, clock_at_head, fixture, head_json, key_material,
+    ready, request, sender, transfer_row, watched, word,
 };
 
 const TRONGRID: &str = "https://api.trongrid.io";
@@ -537,6 +537,75 @@ async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
         "the first node can still have it mined: {sent:?}"
     );
     assert_eq!(adapter.in_flight(), 1);
+}
+
+/// What a full node some time behind the clock answers. One that syncs from block zero has no account.
+async fn full_node(behind_secs: i64, balance_sun: Option<u64>, usdt: u128) -> LoopbackHttp {
+    LoopbackHttp::start(move |request| {
+        let body = match request.path() {
+            "/wallet/getblock" => head_json(-behind_secs),
+            "/wallet/getaccount" => balance_sun.map_or_else(
+                || String::from("{}"),
+                |sun| format!(r#"{{"address":"{OWNER}","balance":{sun},"create_time":1}}"#),
+            ),
+            "/wallet/triggerconstantcontract" => {
+                format!(r#"{{"result":{{"result":true}},"constant_result":["{}"]}}"#, word(usdt))
+            }
+            "/wallet/getchainparameters" => fixture!("chain_parameters").to_owned(),
+            "/wallet/getaccountresource" => account_resource(0, 0, 0),
+            _ => String::from("{}"),
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("a loopback server")
+}
+
+async fn over(servers: &[&LoopbackHttp], clock: &Arc<FakeClock>) -> TronAdapter {
+    let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
+    let clock = Arc::<FakeClock>::clone(clock);
+    let pool =
+        http_pool(ChainId::Tron, Transport::TronHttp, Arc::<FakeClock>::clone(&clock), &urls);
+    let node = PooledNode::new(pool, None);
+    let adapter = TronAdapter::new(Arc::new(node), Arc::new(MemoryCursorStore::new()), clock, &[]);
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+    adapter
+}
+
+#[tokio::test]
+async fn bug_a_node_that_has_stopped_is_passed_over_for_one_that_goes_on() {
+    const HOURS: i64 = 3_600;
+    let clock = Arc::new(clock_at_head());
+    for stopped in [
+        full_node(6 * HOURS, Some(9_000_000), 9).await,
+        full_node(6 * HOURS, None, 0).await,
+        full_node(-23 * HOURS, Some(9_000_000), 9).await,
+    ] {
+        let current = full_node(60, Some(7_000_000), 7).await;
+        let adapter = over(&[&stopped, &current], &clock).await;
+        let sink = FakeEventSink::new();
+        for _ in 0..2 {
+            adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+            let balances = balances(&sink.drain());
+            assert!(has_reported_trx(&balances), "{balances:?}");
+            assert!(balances.contains(&(1, USDT_ASSET, Amount::from_base_units(7))));
+        }
+
+        let too_much = adapter.build_tx(&request(TRX, RECIPIENT, 8_000_000)).await;
+        assert!(matches!(too_much, Err(ChainError::InsufficientFunds { .. })), "{too_much:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_newest_of_several_old_heads_still_has_balances_to_show() {
+    let clock = Arc::new(clock_at_head());
+    let older = full_node(9_000, Some(1), 0).await;
+    let newer = full_node(6_000, Some(7_000_000), 0).await;
+    let made_up = full_node(-80_000, Some(2), 0).await;
+    let adapter = over(&[&made_up, &older, &newer], &clock).await;
+    let sink = FakeEventSink::new();
+    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+    assert!(has_reported_trx(&balances(&sink.drain())));
 }
 
 #[tokio::test]

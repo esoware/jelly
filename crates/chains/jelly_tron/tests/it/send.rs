@@ -8,7 +8,7 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FRESH, FakeNode, Harness, TRX, USDT_ASSET, USDT_ORIGIN, account, base, detail, fixture,
-    funded, head_after, ready, request, send_max, warned,
+    funded, head_after, raw_data_hex, ready, request, send_max, warned,
 };
 
 #[tokio::test]
@@ -290,6 +290,54 @@ async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_i
         matches!(built, Err(ChainError::InvalidInput { .. })),
         "the network refuses a transfer only this key signs, so none is built: {built:?}"
     );
+}
+
+/// The block 19 back is `85304894`, whose low 16 bits are `a63e`.
+fn block_19_back(number: u64) -> Answer {
+    Answer::body(&format!(
+        r#"{{"blockID":"000000000515a63e1122334455667788{}",
+            "block_header":{{"raw_data":{{"number":{number},"timestamp":1786585749000}}}}}}"#,
+        "00".repeat(16)
+    ))
+}
+
+#[tokio::test]
+async fn bug_a_send_names_a_block_that_an_endpoint_a_little_behind_has_too() {
+    for (answer, reference, last_millis) in [
+        (block_19_back(85_304_894), "a63e 1122334455667788", 1_786_585_749_000_i64),
+        (block_19_back(85_304_000), "a651 af7c721ebc0c55d8", 1_786_585_806_000),
+        (Answer::body("{}"), "a651 af7c721ebc0c55d8", 1_786_585_806_000),
+        (Answer::Transport, "a651 af7c721ebc0c55d8", 1_786_585_806_000),
+    ] {
+        let fake = funded(100_000_000).on_matching(Route::NowBlock, "id_or_num", answer);
+        let harness = ready(&fake).await;
+        let payment = request(TRX, RECIPIENT, 1_000_000);
+        harness.adapter.quote_fee(&payment).await.unwrap();
+        assert_eq!(fake.count(Route::NowBlock), 1, "a quote is never signed");
+
+        let unsigned = harness.adapter.build_tx(&payment).await.unwrap();
+        let asked = fake.last_body(Route::NowBlock).unwrap();
+        assert!(asked.contains(r#""id_or_num":"85304894""#), "{asked}");
+        let rows = &unsigned.preview.details;
+        assert_eq!(detail(rows, "Reference block"), Some(reference));
+        assert_eq!(detail(rows, "Expires"), Some("10 minutes after building"));
+
+        // The expiration is field 8 of `raw_data` and the timestamp field 14, both varints.
+        let raw_data = hex::decode(raw_data_hex(&unsigned)).unwrap();
+        let varint = |mut value: u64| {
+            let mut bytes = Vec::new();
+            while value >= 0x80 {
+                bytes.push(u8::try_from(value & 0x7f).unwrap() | 0x80);
+                value >>= 7;
+            }
+            bytes.push(u8::try_from(value).unwrap());
+            bytes
+        };
+        let expiration = [vec![0x40], varint(1_786_586_406_000)].concat();
+        assert_eq!(raw_data[14..14 + expiration.len()], expiration, "ten minutes from the head");
+        let timestamp = [vec![0x70], varint(last_millis.unsigned_abs())].concat();
+        assert!(raw_data.ends_with(&timestamp), "dated like the block it names");
+    }
 }
 
 /// java-tron takes an expiration up to a day out, so such a head would keep a send alive as long.

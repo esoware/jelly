@@ -4,8 +4,6 @@
 //! Protobuf encoding isn't canonical across implementations, so the signed bytes are the
 //! transaction and nothing re-encodes them.
 
-use std::time::Duration;
-
 use jelly_core::wire_enum;
 use prost::Message;
 use sha2::{Digest as _, Sha256};
@@ -60,25 +58,16 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Uses the head block's time, not the local clock, since the network judges expiry by it.
-    pub(crate) fn from_block(tip: &BlockRef, window: Duration) -> Result<Self, TronError> {
-        let window_millis = i64::try_from(window.as_millis()).expect("a ten-minute window");
-        let expiration_millis = tip
-            .timestamp_millis
-            .checked_add(window_millis)
-            .ok_or(TronError::Overflow { what: "an expiration time" })?;
-        let [.., high, low] = tip.number.to_be_bytes();
-        Ok(Self {
+    /// Dated like the block it names, since the end of the window is counted from that block.
+    pub(crate) fn naming(block: &BlockRef, expiration_millis: i64) -> Self {
+        let [.., high, low] = block.number.to_be_bytes();
+        Self {
             ref_block_bytes: [high, low],
-            ref_block_hash: tip.block_id[8..16].try_into().expect("eight bytes"),
-            timestamp_millis: tip.timestamp_millis,
+            ref_block_hash: block.block_id[8..16].try_into().expect("eight bytes"),
+            timestamp_millis: block.timestamp_millis,
             expiration_millis,
             fee_limit_sun: 0,
-        })
-    }
-
-    pub(crate) const fn window_secs(&self) -> i64 {
-        (self.expiration_millis - self.timestamp_millis) / 1_000
+        }
     }
 }
 
@@ -347,11 +336,11 @@ mod tests {
                 .try_into()
                 .expect("thirty-two bytes");
         let tip = BlockRef { number: 85_304_913, block_id, timestamp_millis: 1_786_585_806_000 };
-        let header = Header::from_block(&tip, Duration::from_secs(600)).expect("a header");
+        let header = Header::naming(&tip, 1_786_586_406_000);
         assert_eq!(hex::encode(header.ref_block_bytes), "a651");
         assert_eq!(hex::encode(header.ref_block_hash), "af7c721ebc0c55d8");
+        assert_eq!(header.timestamp_millis, 1_786_585_806_000);
         assert_eq!(header.expiration_millis, 1_786_586_406_000);
-        assert_eq!(header.window_secs(), 600);
     }
 
     #[test]

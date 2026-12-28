@@ -35,7 +35,8 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TronError> {
-    let head = inputs.client.now_block().await?;
+    let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+    let head = inputs.client.newest_head(now_millis).await?;
     let tip = head.block;
     gates.retain(|address_id, _| watched.iter().any(|entry| entry.address_id == *address_id));
     if watched.is_empty() {
@@ -54,7 +55,7 @@ pub(crate) async fn run(
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        let balances = balances(inputs, entry, deadline, events).await;
+        let balances = balances(inputs, entry, &head, deadline, events).await;
         if deadline.is_expired(inputs.clock) {
             break;
         }
@@ -75,10 +76,11 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> Chai
 async fn balances(
     inputs: &PassInputs<'_>,
     entry: &Watched,
+    head: &Head,
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Vec<(AssetId, Amount)> {
-    let trx_balance = match inputs.client.account(&entry.address).await {
+    let trx_balance = match inputs.client.account(&entry.address, head).await {
         Ok(account) => Amount::from(account.balance_sun()),
         Err(error) => {
             tracing::warn!(
@@ -96,7 +98,7 @@ async fn balances(
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        match inputs.client.token_balance(&entry.body, token).await {
+        match inputs.client.token_balance(&entry.body, token, head).await {
             Ok(balance) => {
                 emit_balance(events, entry.address_id, AssetId::Token(token), balance);
                 balances.push((AssetId::Token(token), balance));

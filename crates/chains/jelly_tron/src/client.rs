@@ -24,6 +24,11 @@ use crate::rpc::{
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
 
+/// A node this far behind has stopped. A block comes every three seconds.
+const STALE_HEAD_MILLIS: i64 = 120_000;
+
+const REFERENCE_DEPTH: u64 = 19;
+
 /// A head this far behind the local clock leaves half the default window.
 const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
 const MAX_HEAD_LEAD_MILLIS: i64 = 300_000;
@@ -57,25 +62,44 @@ impl TronClient {
         Self { node, contracts: Mutex::new(HashMap::new()) }
     }
 
-    pub(crate) async fn now_block(&self) -> Result<Head, TronError> {
-        self.head(&Request::now_block()).await
+    /// The best head there is, since a wallet with a wrong clock still has balances to show.
+    pub(crate) async fn newest_head(&self, now_millis: Option<i64>) -> Result<Head, TronError> {
+        let request = Request::now_block();
+        self.head(&match now_millis {
+            None => request,
+            Some(now_millis) => request.wanting(Wanted::Head {
+                oldest_millis: now_millis.saturating_sub(STALE_HEAD_MILLIS),
+                newest_millis: now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS),
+            }),
+        })
+        .await
     }
 
     /// A head that isn't close to `now_millis` is one no send can be built on, or one that keeps a
     /// send alive for up to the day java-tron allows.
-    pub(crate) async fn head_near(&self, now_millis: i64) -> Result<BlockRef, TronError> {
-        let oldest_millis = now_millis.saturating_sub(MAX_HEAD_AGE_MILLIS);
-        let newest_millis = now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS);
-        let wanted = Wanted::Head { oldest_millis, newest_millis };
-        let head = self.head(&Request::now_block().wanting(wanted)).await?;
+    pub(crate) async fn head_near(&self, now_millis: i64) -> Result<Head, TronError> {
+        let head = self.newest_head(Some(now_millis)).await?;
         let head_millis = head.block.timestamp_millis;
-        if head_millis < oldest_millis {
+        if head_millis < now_millis.saturating_sub(MAX_HEAD_AGE_MILLIS) {
             return Err(TronError::HeadTooOld);
         }
-        if head_millis > newest_millis {
+        if head_millis > now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS) {
             return Err(TronError::HeadTooNew);
         }
-        Ok(head.block)
+        Ok(head)
+    }
+
+    /// Deep enough that an endpoint about a minute behind has it and no fork drops it. The head
+    /// itself, if its endpoint doesn't answer with that block.
+    pub(crate) async fn reference_block(&self, head: &Head) -> BlockRef {
+        let Some(number) = head.block.number.checked_sub(REFERENCE_DEPTH) else {
+            return head.block;
+        };
+        let read = self.head(&Request::block(number).at(head)).await;
+        read.ok()
+            .map(|read| read.block)
+            .filter(|block| block.number == number)
+            .unwrap_or(head.block)
     }
 
     async fn head(&self, request: &Request) -> Result<Head, TronError> {
@@ -90,20 +114,25 @@ impl TronClient {
         Ok(ChainParams::from(&reported))
     }
 
-    pub(crate) async fn account(&self, address: &str) -> Result<Account, TronError> {
-        self.node.call(&Request::account(address)).await?.decode()
+    pub(crate) async fn account(&self, address: &str, head: &Head) -> Result<Account, TronError> {
+        self.node.call(&Request::account(address).at(head)).await?.decode()
     }
 
-    pub(crate) async fn resources(&self, address: &str) -> Result<Resources, TronError> {
-        self.node.call(&Request::account_resource(address)).await?.decode()
+    pub(crate) async fn resources(
+        &self,
+        address: &str,
+        head: &Head,
+    ) -> Result<Resources, TronError> {
+        self.node.call(&Request::account_resource(address).at(head)).await?.decode()
     }
 
     pub(crate) async fn token_balance(
         &self,
         owner: &address::Body,
         token: Token,
+        head: &Head,
     ) -> Result<Amount, TronError> {
-        let request = Request::balance_of(owner, token.contract());
+        let request = Request::balance_of(owner, token.contract()).at(head);
         let (answer, call) = self.constant_call(&request).await?;
         let word = call.first_word().ok_or_else(|| answer.unusable("return word"))?;
         abi::decode_balance(word)
@@ -151,8 +180,10 @@ impl TronClient {
         token: Token,
         to: &address::Body,
         amount: Amount,
+        head: &Head,
     ) -> Result<EnergyReading, TronError> {
-        let request = Request::measure_transfer(owner, token.contract(), to, amount.base_units());
+        let request =
+            Request::measure_transfer(owner, token.contract(), to, amount.base_units()).at(head);
         let (_, call) = self.constant_call(&request).await?;
         Ok(EnergyReading { needed: call.energy_used(), penalty: call.energy_penalty() })
     }
@@ -173,6 +204,7 @@ impl TronClient {
         &self,
         caller: &address::Body,
         token: Token,
+        head: &Head,
     ) -> Result<OriginShare, TronError> {
         let contract = self.contract(token).await?;
         let percent = contract.origin_percent();
@@ -186,7 +218,7 @@ impl TronClient {
         Ok(OriginShare {
             percent,
             limit: contract.origin_energy_limit(),
-            available: self.resources(origin).await?.energy(),
+            available: self.resources(origin, head).await?.energy(),
         })
     }
 
@@ -269,7 +301,7 @@ impl TronClient {
     ) -> Result<Lookup<T>, TronError> {
         let is_kept = mined_millis.is_some_and(|mined| is_kept(mined, head));
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
-        let answer = self.node.call(&request.wanting(wanted)).await?;
+        let answer = self.node.call(&request.wanting(wanted).at(head)).await?;
         let is_conclusive = !is_kept || *answer.endpoint() == head.endpoint;
         let endpoint = answer.endpoint().clone();
         Ok(Lookup { row: answer.decode()?, is_conclusive, endpoint })
