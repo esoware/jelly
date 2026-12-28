@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CoreError, CursorBytes, CursorScope, HeldReservation,
-    ReservationSlot, ScanStream, WalletEvent,
+    ReservationSlot, ScanStream, TxOutcome, WalletEvent,
 };
 use jelly_engine::{
     EngineConfig, TxQuery,
@@ -418,4 +418,64 @@ async fn a_cursor_store_holds_the_engine_weakly() {
         cursors.advance(WALLET, PLAIN, CursorBytes::copied(b"x")).await,
         Err(CoreError::Locked)
     ));
+}
+
+fn failed(id: i64, txid: &str) -> WalletEvent {
+    let mut record = record(id, txid);
+    record.outcome = TxOutcome::Failed;
+    WalletEvent::TxDetected(record)
+}
+
+/// An adapter reports how a payment ended and then forgets it. A crash in between must not leave
+/// the payment pending for good.
+#[tokio::test]
+async fn bug_a_reservation_never_lands_before_the_rows_emitted_ahead_of_it() {
+    let harness = harness().await;
+    harness.seed_wallet("sending").await;
+    let id = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
+    let cursors = harness.builder.cursors();
+    let sink = test_util::event_sink(&harness.engine);
+
+    sink.emit(failed(id, "ended")).await;
+    cursors.reserve(CursorScope::Address(id), PLAIN_SLOT, CursorBytes::copied(b"")).await.unwrap();
+    let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+    assert_eq!(rows.iter().map(|row| row.outcome).collect::<Vec<_>>(), [TxOutcome::Failed]);
+}
+
+#[tokio::test]
+async fn bug_a_payment_is_not_forgotten_after_the_row_of_its_end_was_lost() {
+    let config = EngineConfig {
+        write_attempts: NonZeroU32::MIN,
+        event_flush: Duration::from_millis(10),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("sending").await;
+    let id = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
+    let other = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
+    let scope = CursorScope::Address(id);
+    let cursors = harness.builder.cursors();
+    let sink = test_util::event_sink(&harness.engine);
+    cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"sent")).await.unwrap();
+
+    // The database refuses a balance for an unknown address, and the row beside it.
+    let refused = BalanceUpdate {
+        address_id: 987_654,
+        asset: AssetId::Native(ChainId::Bitcoin),
+        balance: Amount::from_base_units(1),
+    };
+    sink.emit(WalletEvent::BalanceChanged(refused)).await;
+    sink.emit(failed(id, "ended")).await;
+    settled(&harness.engine).await;
+    cursors
+        .reserve(CursorScope::Address(other), PLAIN_SLOT, CursorBytes::copied(b"other"))
+        .await
+        .expect("no row of this address was lost");
+    let forgotten = cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"")).await;
+    assert!(matches!(forgotten, Err(CoreError::Storage { .. })), "{forgotten:?}");
+    assert!(is_holding(cursors.load_reservation(scope, PLAIN_SLOT).await.unwrap(), b"sent"));
+
+    sink.emit(failed(id, "ended")).await;
+    cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"")).await.unwrap();
+    assert_eq!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
 }

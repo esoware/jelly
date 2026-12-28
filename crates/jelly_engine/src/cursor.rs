@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -15,6 +16,9 @@ use crate::secret_cursor::{is_secret_scan, is_secret_slot, read_secrets, write_s
 /// `advance` queues progress behind the emitted rows, so `SQLite` progress commits with
 /// them and vault progress right after. `reserve` must be durable before the broadcast,
 /// so it's never buffered.
+///
+/// A write of a reservation waits for the rows emitted before it, since one of them can say how a
+/// payment ended that the new payload leaves out.
 ///
 /// A read waits for the advances queued before it, so a pass never starts from a cursor the
 /// pass before it replaced.
@@ -36,6 +40,21 @@ impl CursorRouter {
     }
 }
 
+/// Fails once after a row of one of `scopes` was dropped, so the adapter keeps what it was about to
+/// forget and reports it again.
+async fn rows_written(inner: &Inner, scopes: &[CursorScope]) -> Result<(), CoreError> {
+    inner.events.settled().await?;
+    let mut has_lost = false;
+    for address_id in scopes.iter().filter_map(|scope| scope.address_id()) {
+        has_lost |= inner.events.take_lost_rows(address_id);
+    }
+    if has_lost {
+        let dropped = io::Error::other("a transaction reported before it was dropped");
+        return Err(CoreError::storage("a reservation could not be written", dropped));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl CursorStore for CursorRouter {
     async fn load_scans(
@@ -47,7 +66,7 @@ impl CursorStore for CursorRouter {
             return Ok(Vec::new());
         }
         let inner = self.engine()?;
-        inner.events.settled().await;
+        inner.events.settled().await?;
         let losses = inner.events.losses();
         let (secret, plain): (Vec<ScanStream>, Vec<ScanStream>) =
             streams.iter().copied().partition(|&stream| is_secret_scan(stream));
@@ -82,6 +101,9 @@ impl CursorStore for CursorRouter {
             return Ok(Vec::new());
         }
         let inner = self.engine()?;
+        for address_id in scopes.iter().filter_map(|scope| scope.address_id()) {
+            inner.events.take_lost_rows(address_id);
+        }
         let (secret, plain): (Vec<ReservationSlot>, Vec<ReservationSlot>) =
             slots.iter().copied().partition(|&slot| is_secret_slot(slot));
 
@@ -131,6 +153,7 @@ impl CursorStore for CursorRouter {
         payload: CursorBytes,
     ) -> Result<(), CoreError> {
         let inner = self.engine()?;
+        rows_written(&inner, &[scope]).await?;
         if is_secret_slot(slot) {
             return write_secret(&inner, self.wallet_id, scope, slot.as_str(), &payload).await;
         }
@@ -146,6 +169,8 @@ impl CursorStore for CursorRouter {
                 "secret reservations can't be written together",
             ));
         }
+        let scopes: Vec<CursorScope> = reservations.iter().map(|row| row.scope).collect();
+        rows_written(&inner, &scopes).await?;
         Ok(inner.store.reserve_all(reservations).await?)
     }
 }

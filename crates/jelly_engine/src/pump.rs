@@ -54,12 +54,12 @@ impl Carry {
     /// cursors still queued behind it, so the next pass rescans from the last committed
     /// position.
     fn bounded(mut self, capacity: usize, events: &Events) -> Self {
-        let has_lost = drop_oldest(&mut self.events, capacity);
+        let lost = drop_oldest(&mut self.events, capacity);
         drop_oldest(&mut self.balances, capacity);
-        if has_lost {
+        if !lost.is_empty() {
             self.scans.clear();
             self.secrets.clear();
-            events.record_loss();
+            events.record_loss(lost.iter().filter_map(address_of));
         }
         self
     }
@@ -84,11 +84,11 @@ impl Carry {
             events = lost.len(),
             "giving up on a window of sync results the database refused"
         );
-        if !lost.is_empty() {
-            inner.events.record_loss();
-        }
         let address_ids: BTreeSet<i64> = lost.iter().filter_map(address_of).collect();
         let address_ids = Vec::from_iter(address_ids);
+        if !lost.is_empty() {
+            inner.events.record_loss(address_ids.iter().copied());
+        }
         if !address_ids.is_empty()
             && let Err(error) = inner.store.forget_reconstructible_scans(address_ids).await
         {
@@ -138,13 +138,9 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
     }
 }
 
-fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> bool {
+fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> Vec<T> {
     let over = values.len().saturating_sub(capacity);
-    if over == 0 {
-        return false;
-    }
-    values.drain(..over);
-    true
+    values.drain(..over).collect()
 }
 
 #[derive(Debug, Default)]
@@ -168,6 +164,23 @@ impl Flush {
         flush.secrets = carry.secrets;
         for emitted in carry.events {
             flush.absorb(Inbound::Event(emitted));
+        }
+        flush
+    }
+
+    fn next(inner: &Inner, carry: Carry, buffer: &mut Vec<Inbound>) -> Self {
+        let losses = inner.events.losses();
+        let mut flush = Self::carrying(carry);
+        for item in buffer.drain(..) {
+            if item.is_stale(losses) {
+                tracing::debug!(
+                    target: TARGET,
+                    "a scan cursor read before sync results were dropped was refused; that \
+                     window is scanned again"
+                );
+                continue;
+            }
+            flush.absorb(item);
         }
         flush
     }
@@ -519,20 +532,7 @@ async fn run(
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        let losses = inner.events.losses();
-        let mut flush = Flush::carrying(take(&mut carry));
-        #[expect(clippy::iter_with_drain, reason = "the buffer is reused across flush windows")]
-        for item in buffer.drain(..) {
-            if item.is_stale(losses) {
-                tracing::debug!(
-                    target: TARGET,
-                    "a scan cursor read before sync results were dropped was refused; that \
-                     window is scanned again"
-                );
-                continue;
-            }
-            flush.absorb(item);
-        }
+        let mut flush = Flush::next(&inner, take(&mut carry), &mut buffer);
         waiters.append(&mut flush.waiters);
         carry = flush.apply(&inner, capacity).await;
 
@@ -550,6 +550,24 @@ async fn run(
             for waiter in take(&mut waiters) {
                 let _ = waiter.send(());
             }
+        }
+    }
+
+    let Some(inner) = weak.upgrade() else { return };
+    receiver.close();
+    loop {
+        while buffer.len() < capacity
+            && let Ok(item) = receiver.try_recv()
+        {
+            buffer.push(item);
+        }
+        if buffer.is_empty() && carry.is_empty() {
+            break;
+        }
+        let is_last = buffer.is_empty();
+        carry = Flush::next(&inner, carry, &mut buffer).apply(&inner, capacity).await;
+        if is_last {
+            break;
         }
     }
 }
@@ -870,7 +888,7 @@ mod tests {
         let sink = engine.inner.events.sink(wallet.id);
         let cursors = engine.cursors(wallet.id);
         let mut published = engine.subscribe();
-        engine.inner.events.record_loss();
+        engine.inner.events.record_loss([]);
 
         cursors.advance(scope, stream, CursorBytes::copied(b"unread")).await.unwrap();
         let refused = progress_at(1);
