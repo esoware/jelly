@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::io;
 use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -381,7 +382,8 @@ impl MemoryCursorStore {
 
     fn refuse_if(flag: &AtomicBool) -> Result<(), CoreError> {
         if flag.load(Ordering::SeqCst) {
-            return Err(CoreError::internal_without_source("the store refused the write"));
+            let refused = io::Error::other("the store refused the write");
+            return Err(CoreError::storage("the fake store", refused));
         }
         Ok(())
     }

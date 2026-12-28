@@ -98,7 +98,7 @@ async fn retrying_after_reservation_persistence_fails_never_sends_untracked_byte
     harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("reservation storage failed");
-    assert_eq!(error.code(), ErrorCode::Internal, "{error:?}");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
     assert!(harness.node.broadcast_endpoints().is_empty());
     let raw = signed.raw.as_bytes();

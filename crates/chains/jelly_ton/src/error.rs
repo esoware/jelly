@@ -45,7 +45,7 @@ impl From<TonError> for ChainError {
                 Self::InsufficientFunds { asset, needed, available }
             }
             TonError::Key(source) => Self::internal("TON key operation failed", source),
-            TonError::Storage(source) => Self::internal("TON state storage failed", source),
+            TonError::Storage(source) => source.into(),
             TonError::Clock(source) => Self::internal("TON clock", source),
             TonError::Internal(context) => Self::internal_without_source(context),
         }

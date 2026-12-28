@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, RawTx,
-    RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, ErrorCode,
+    RawTx, RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_solana::{
@@ -215,7 +215,8 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
 
     store.reservation_refusal().store(true, Ordering::SeqCst);
-    adapter.broadcast(&signed).await.expect_err("the send could not be recorded");
+    let error = adapter.broadcast(&signed).await.expect_err("the send could not be recorded");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     assert_eq!(node.count(Method::SendTransaction), 0, "the bytes did not leave");
 
     node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));

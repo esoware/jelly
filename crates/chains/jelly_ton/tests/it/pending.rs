@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SendAmount, SignedTx,
-    Token, TokenId, TxOutcome,
+    CursorStore as _, Deadline, ErrorCode, ReservationSlot, ScanStream, ScriptKind, SendAmount,
+    SignedTx, Token, TokenId, TxOutcome,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -550,7 +550,7 @@ async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_address() {
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     let error = adapter.broadcast(&signed).await.unwrap_err();
     // The engine discards a payment only after a rejection.
-    assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     assert!(node.state.lock().submissions.is_empty());
     let rebuilt = adapter.build_tx(&request()).await;

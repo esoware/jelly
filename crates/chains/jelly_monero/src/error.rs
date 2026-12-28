@@ -230,7 +230,7 @@ impl From<MoneroError> for ChainError {
         match error {
             MoneroError::Net(inner) => inner.into(),
             MoneroError::Rejected(rejection) => Self::Rejected(rejection),
-            MoneroError::Cursor(source) => Self::internal("monero wallet state storage", source),
+            MoneroError::Cursor(source) => source.into(),
             MoneroError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }

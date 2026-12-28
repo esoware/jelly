@@ -144,7 +144,7 @@ impl From<TronError> for ChainError {
         match error {
             TronError::Net(inner) => inner.into(),
             TronError::Rejected(rejection) => Self::Rejected(rejection),
-            TronError::Cursor(source) => Self::internal("tron cursor storage", source),
+            TronError::Cursor(source) => source.into(),
             TronError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }

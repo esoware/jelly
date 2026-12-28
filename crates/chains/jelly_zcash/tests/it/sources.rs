@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
-    Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
-    SendAmount, TxOutcome, TxRecord, TxRequest,
+    Deadline, ErrorCode, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream,
+    ScriptKind, SendAmount, TxOutcome, TxRecord, TxRequest,
     test_util::{FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -133,7 +133,8 @@ async fn a_failed_send_write_releases_every_source() {
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    adapter.broadcast(&signed).await.unwrap_err();
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     assert!(node.state.lock().submissions.is_empty());
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     adapter.build_tx(&request).await.unwrap();

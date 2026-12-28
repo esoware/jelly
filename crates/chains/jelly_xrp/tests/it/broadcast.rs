@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, Deadline,
+    ChainAdapter as _, ChainError, Deadline, ErrorCode,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
@@ -82,6 +82,7 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     let refusal = adapter.broadcast(&signed).await.unwrap_err();
+    assert_eq!(refusal.code(), ErrorCode::Storage, "{refusal:?}");
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     assert!(node.state.lock().submissions.is_empty());
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, RawTx, RetryPolicy, SignedTx,
-    TxId, TxOutcome,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, ErrorCode, RawTx, RetryPolicy,
+    SignedTx, TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
@@ -29,7 +29,8 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
 
     store.reservation_refusal().store(true, Ordering::SeqCst);
-    assert!(adapter.broadcast(&signed).await.is_err(), "the write before sending failed");
+    let error = adapter.broadcast(&signed).await.expect_err("the write before sending failed");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     assert!(node.calls_to(Method::SendRawTransaction).is_empty(), "so the bytes never left");
 
     store.reservation_refusal().store(false, Ordering::SeqCst);
@@ -102,9 +103,7 @@ async fn signed() -> (Harness, SignedTx) {
 
 #[tokio::test]
 async fn delayed_signed_bytes_keep_their_nonce_through_later_quotes_and_builds() {
-    let mut setup = Setup::default();
-    setup.config.reservation_ttl = Duration::from_secs(1);
-    let harness = Harness::signer(setup, 7).await;
+    let harness = Harness::signer(Setup::default(), 7).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();

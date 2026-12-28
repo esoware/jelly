@@ -275,7 +275,7 @@ impl From<EvmError> for ChainError {
         match error {
             EvmError::Net(inner) => inner.into(),
             EvmError::Rejected(rejection) => Self::Rejected(rejection),
-            EvmError::Cursor(source) => Self::internal("evm cursor storage", source),
+            EvmError::Cursor(source) => source.into(),
             error @ EvmError::UnreadableState => Self::internal("evm stored state", error),
             EvmError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }

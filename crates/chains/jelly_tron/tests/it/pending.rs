@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ReservationSlot, SignedTx, TxDirection, TxOutcome,
+    Deadline, ErrorCode, ReservationSlot, SignedTx, TxDirection, TxOutcome,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
@@ -366,7 +366,7 @@ async fn a_send_whose_record_could_not_be_written_never_goes_out() {
 
     store.reservation_refusal().store(true, Ordering::SeqCst);
     let error = adapter.broadcast(&signed).await.expect_err("an unrecorded send never leaves");
-    assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
     assert_eq!(fake.count(Route::BroadcastHex), 0, "the failed write stopped the send");
 
     let sink = FakeEventSink::new();

@@ -70,7 +70,7 @@ impl From<XrpError> for ChainError {
                 available: Amount::from(available_drops),
             },
             XrpError::Key(source) => Self::internal("XRP signing failed", source),
-            XrpError::Storage(source) => Self::internal("XRP state storage failed", source),
+            XrpError::Storage(source) => source.into(),
             XrpError::Clock(source) => Self::internal("XRP clock", source),
             XrpError::Internal(context) => Self::internal_without_source(context),
         }

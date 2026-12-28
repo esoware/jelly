@@ -95,7 +95,7 @@ impl From<ZcashError> for ChainError {
                 available: Amount::from(available_zat),
             },
             ZcashError::Key(source) => Self::internal("Zcash key operation failed", source),
-            ZcashError::Storage(source) => Self::internal("Zcash state storage failed", source),
+            ZcashError::Storage(source) => source.into(),
             ZcashError::Clock(source) => Self::internal("Zcash clock", source),
             ZcashError::Internal(context) => Self::internal_without_source(context),
         }

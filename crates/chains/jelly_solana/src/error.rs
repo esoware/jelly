@@ -324,7 +324,7 @@ impl From<SolanaError> for ChainError {
         match error {
             SolanaError::Net(inner) => inner.into(),
             SolanaError::Rejected(rejection) => Self::Rejected(rejection),
-            SolanaError::Cursor(source) => Self::internal("solana cursor storage", source),
+            SolanaError::Cursor(source) => source.into(),
             SolanaError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
