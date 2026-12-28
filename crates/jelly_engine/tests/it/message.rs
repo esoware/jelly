@@ -19,6 +19,7 @@ async fn trezor() -> Harness {
             secret(PASSWORD),
             phrase,
             PassphraseInput::None,
+            None,
         )
         .await
         .expect("the wallet imports");
