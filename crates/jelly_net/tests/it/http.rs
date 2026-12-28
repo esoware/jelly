@@ -2,9 +2,11 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{FailureKind, ProxySetting};
+use jelly_core::{ChainId, FailureKind, ProxySetting, Transport, test_util::FakeClock};
 use jelly_net::{
-    HttpClient, HttpRequest, NetError, RetryAfter, UrlRejection, test_util::read_head,
+    HttpClient, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Outcome,
+    RetryAfter, UrlRejection,
+    test_util::{LoopbackHttp, http_pool, read_head},
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
@@ -156,4 +158,59 @@ async fn a_gzip_body_is_decoded_and_capped_at_its_decoded_size() {
     let body =
         fitting.expect("a body exactly at the cap is read").into_bytes().expect("a success status");
     assert_eq!(body, vec![b'a'; DECODED_BYTES]);
+}
+
+/// The statuses are the ones Pocket Network's API documents for each code.
+#[tokio::test]
+async fn a_json_rpc_error_keeps_its_code_and_message_under_any_http_status() {
+    let error = |code: i64, message: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{message}"}}}}"#)
+    };
+    for (status, code, message) in [
+        ("500 Internal Server Error", -32000, "nonce too low"),
+        ("500 Internal Server Error", -32000, "already known"),
+        ("400 Bad Request", 3, "execution reverted"),
+        ("404 Not Found", -32601, "the method does not exist"),
+    ] {
+        for (single, batched) in answers(status, &error(code, message)).await {
+            let is_kept = matches!(single, NetError::Rpc { code: found, message: ref text, .. }
+                if found == code && text == message);
+            assert!(is_kept, "{status}, batched {batched}: {single}");
+        }
+    }
+    for (refused, batched) in
+        answers("429 Too Many Requests", &error(-32097, "too many requests")).await
+    {
+        assert!(matches!(refused, NetError::RateLimited { .. }), "batched {batched}: {refused}");
+    }
+    for body in ["<html>bad gateway</html>", r#"{"error":"bad gateway"}"#, ""] {
+        for (refused, batched) in answers("502 Bad Gateway", body).await {
+            assert!(
+                matches!(refused, NetError::Status { status: 502, .. }),
+                "{body}, batched {batched}: {refused}"
+            );
+        }
+    }
+}
+
+/// Both to a single request and to a batch.
+async fn answers(status: &'static str, body: &str) -> [(NetError, bool); 2] {
+    let body = body.to_owned();
+    let service = LoopbackHttp::start(move |_| (status, body.clone())).await.expect("a loopback");
+    let pool = http_pool(
+        ChainId::Ethereum,
+        Transport::HttpJsonrpc,
+        Arc::new(FakeClock::default()),
+        &[service.url()],
+    );
+    let budget = Duration::from_secs(5);
+    let request = JsonRpcRequest::new(1, "eth_chainId", &[(); 0]).expect("a request");
+    let batch = JsonRpcBatch::new(std::slice::from_ref(&request));
+    let connection = pool
+        .call("connect", |_| Outcome::Rotate, async |connection: Arc<HttpEndpoint>| Ok(connection))
+        .await
+        .expect("a connection sends nothing yet");
+    let single = connection.rpc::<u64>(&request, budget).await.expect_err("a refusal");
+    let batched = connection.rpc_batch(&batch, budget).await.expect_err("a refusal");
+    [(single, false), (batched, true)]
 }

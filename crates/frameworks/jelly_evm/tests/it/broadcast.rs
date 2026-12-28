@@ -8,13 +8,14 @@ use jelly_core::{
     TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
-use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
+use jelly_net::test_util::LoopbackHttp;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
-    fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
+    fixture, http_pool, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
 };
 
 #[tokio::test]
@@ -209,6 +210,58 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
             0,
             "{message}: a transaction that can never confirm holds nothing"
         );
+    }
+}
+
+/// A gateway can send a node's refusal under an HTTP status of its own.
+#[tokio::test]
+async fn a_refusal_sent_under_an_http_error_status_still_decides_the_payment() {
+    for (message, is_released) in
+        [("insufficient funds for transfer", true), (NONCE_TOO_LOW, false)]
+    {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "error": { "code": -32_000, "message": message },
+        });
+        let service = LoopbackHttp::start(move |_| ("500 Internal Server Error", body.to_string()))
+            .await
+            .expect("a loopback service");
+        let pool = http_pool(ChainId::Ethereum, &[service.url()]);
+        let clock = Arc::new(FakeClock::default());
+        let sending = PooledNode::new(ETHEREUM, pool, Arc::<FakeClock>::clone(&clock))
+            .expect("a node over the service");
+        let node = FakeNode::new();
+        let asked = Arc::new(BroadcastsElsewhere { inner: Arc::clone(&node), sending });
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let (adapter, signed) = signed_payment(&node, asked, cursors, &clock).await;
+
+        let refused = adapter.broadcast(&signed).await;
+        assert_eq!(
+            matches!(refused, Err(ChainError::Rejected(_))),
+            is_released,
+            "{message}: {refused:?}"
+        );
+        assert_eq!(adapter.in_flight(), usize::from(!is_released), "{message}");
+    }
+}
+
+#[derive(Debug)]
+struct BroadcastsElsewhere {
+    inner: Arc<FakeNode>,
+    sending: PooledNode,
+}
+
+#[async_trait]
+impl EvmNode for BroadcastsElsewhere {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.sending.broadcast(call).await
     }
 }
 
