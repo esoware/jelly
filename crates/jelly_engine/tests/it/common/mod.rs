@@ -169,6 +169,7 @@ pub(crate) struct FakeState {
     pub(crate) used_addresses: Mutex<Vec<String>>,
     pub(crate) probes: Mutex<Vec<Vec<String>>>,
     pub(crate) should_fail_probe: AtomicBool,
+    pub(crate) should_probe_imports_only: AtomicBool,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
 }
 
@@ -544,6 +545,10 @@ impl ScriptProbe for FakeAdapter {
             .filter(|address| used.iter().any(|known| known == address.value()))
             .cloned()
             .collect())
+    }
+
+    fn should_check_derived_keys(&self) -> bool {
+        !self.state.should_probe_imports_only.load(Ordering::SeqCst)
     }
 }
 

@@ -468,7 +468,10 @@ impl WalletEngine {
         let Ok(adapter) = self.adapter(added.chain) else {
             return Ok(());
         };
-        let Some(probe) = adapter.script_probe() else {
+        let is_derived = matches!(added.source, KeySource::Derived { .. });
+        let Some(probe) =
+            adapter.script_probe().filter(|probe| !is_derived || probe.should_check_derived_keys())
+        else {
             return Ok(());
         };
         let chain = added.chain;

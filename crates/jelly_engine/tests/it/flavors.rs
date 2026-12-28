@@ -156,3 +156,41 @@ async fn an_imported_ton_seed_brings_in_its_used_versions_and_its_key_goes_with_
         "the key's last address goes only with the key: {refused:?}"
     );
 }
+
+/// Electrum's `test_public_key_from_private_key`, a compressed key without a script prefix.
+const BARE_WIF: &str = "KzMFjMC2MPadjvX5Cd7b8AKKjjpBSoRKUTpoAtN6B3J9ezWYyXS6";
+const BARE_WIF_P2PKH: &str = "17azqT8T16coRmWKYFj3UjzJuxiYrYFRBR";
+
+#[tokio::test]
+async fn a_bare_key_brings_in_its_used_legacy_address() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Bitcoin]);
+    harness.seed_wallet("keys").await;
+    let state = harness.builder.state(ChainId::Bitcoin);
+    state.should_probe_imports_only.store(true, Ordering::SeqCst);
+    state.used_addresses.lock().push(BARE_WIF_P2PKH.to_owned());
+
+    let key = SecretText::new(BARE_WIF.to_owned());
+    let imported =
+        harness.engine.import_private_key(ChainId::Bitcoin, key, None, None, None).await.unwrap();
+    assert_eq!(imported.script_kind, Some(ScriptKind::P2wpkh));
+    let rows = harness.engine.list_addresses(Some(ChainId::Bitcoin)).await.unwrap();
+    let legacy = rows.iter().find(|row| row.address == BARE_WIF_P2PKH).unwrap();
+    assert_eq!(legacy.script_kind, Some(ScriptKind::P2pkh));
+    assert_eq!(legacy.source, imported.source, "both addresses hold the one standalone key");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[tokio::test]
+async fn bug_a_new_address_of_a_chain_that_checks_only_imports_asks_no_server() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Bitcoin]);
+    harness.seed_wallet("keys").await;
+    let state = harness.builder.state(ChainId::Bitcoin);
+    state.should_probe_imports_only.store(true, Ordering::SeqCst);
+
+    harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    let path = DerivationPath::new("m/84'/0'/0'/0/7");
+    harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await.unwrap();
+    assert!(state.probes.lock().is_empty(), "it would show which addresses belong together");
+}
