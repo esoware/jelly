@@ -20,6 +20,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Rate),

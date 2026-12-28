@@ -18,6 +18,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     // Solidified once 19 of the 27 super representatives confirm it, about 57 seconds.
     settled_confirmations: 19,
     poll_secs: 12,
+    review_secs: 300,
     fee_rate_unit: None,
     fee_levels: &[],
     custom_fee: None,

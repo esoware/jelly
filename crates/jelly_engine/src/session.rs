@@ -58,18 +58,18 @@ impl LockState {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Moment {
+pub(crate) struct Moment {
     elapsed_millis: u64,
     unix_millis: Option<u64>,
 }
 
 impl Moment {
-    fn now(clock: &dyn Clock) -> Self {
+    pub(crate) fn now(clock: &dyn Clock) -> Self {
         Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
     }
 
     /// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
-    fn since(self, earlier: Self) -> Duration {
+    pub(crate) fn since(self, earlier: Self) -> Duration {
         let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
         let on_the_wall = self
             .unix_millis

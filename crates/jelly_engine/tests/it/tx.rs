@@ -20,7 +20,8 @@ const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 const CHAIN: ChainId = ChainId::Bitcoin;
 const EVM_RECIPIENT: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 
-const PAST_EXPIRY: Duration = test_util::PENDING_TTL.saturating_add(Duration::from_secs(1));
+/// Bitcoin's five minutes.
+const PAST_EXPIRY: Duration = Duration::from_secs(300);
 
 async fn ready() -> (Harness, i64) {
     ready_on(CHAIN).await
@@ -272,6 +273,39 @@ async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
     let state = harness.builder.state(CHAIN);
     assert_eq!(state.broadcast_count(), 0);
     assert_eq!(state.discards(), 1);
+}
+
+#[tokio::test]
+async fn bug_a_review_is_built_again_before_its_network_stops_taking_it() {
+    for (chain, to, secs) in [
+        (ChainId::Solana, "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9", 12),
+        (ChainId::Xrp, "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe", 40),
+        (ChainId::Ton, "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx", 120),
+        (CHAIN, RECIPIENT, 300),
+    ] {
+        let (harness, from) = ready_on(chain).await;
+        for (waited_secs, is_sent) in [(secs - 1, true), (secs, false)] {
+            let prepared = harness.engine.prepare_tx(request_on(chain, from, to)).await.unwrap();
+            harness.clock.advance(Duration::from_secs(waited_secs));
+            let digest = prepared.preview_digest;
+            let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+            let is_rebuild = matches!(sent, Err(CoreError::RebuildRequired));
+            assert_eq!((sent.is_ok(), is_rebuild), (is_sent, !is_sent), "{chain:?}: {sent:?}");
+        }
+        let state = harness.builder.state(chain);
+        assert_eq!((state.broadcast_count(), state.discards()), (1, 1), "{chain:?}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_review_does_not_outlive_a_computer_that_slept() {
+    let (harness, from) = ready().await;
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    harness.clock.suspend(PAST_EXPIRY);
+    let refused =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
+    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
 }
 
 #[tokio::test]

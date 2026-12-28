@@ -26,6 +26,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     // ZIP 315 waits ten blocks before trusting funds someone else sent.
     settled_confirmations: 10,
     poll_secs: 30,
+    review_secs: 300,
     fee_rate_unit: None,
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Total),

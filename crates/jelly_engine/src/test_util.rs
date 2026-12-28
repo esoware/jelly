@@ -12,7 +12,7 @@ use jelly_core::{
 use jelly_store::NewAddress;
 use jelly_vault::Argon2Params;
 
-use crate::pending::{self, PreparedTx};
+use crate::pending::PreparedTx;
 use crate::{EngineConfig, WalletEngine, wallet};
 
 /// [`Argon2Params::MINIMUM`] is the lowest profile the vault accepts, so a fixture can't
@@ -164,8 +164,6 @@ pub fn synced_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.tip_height
 }
-
-pub const PENDING_TTL: Duration = pending::PENDING_TTL;
 
 pub async fn list_pending_txs(engine: &WalletEngine) -> Result<Vec<PreparedTx>, CoreError> {
     engine.list_pending_txs().await

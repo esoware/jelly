@@ -33,6 +33,7 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         default_script: None,
         settled_confirmations,
         poll_secs,
+        review_secs: 300,
         fee_rate_unit: None,
         fee_levels: &FeeLevel::ALL,
         custom_fee: Some(custom_fee),

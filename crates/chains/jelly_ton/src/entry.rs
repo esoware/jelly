@@ -24,6 +24,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::TonV5r1),
     settled_confirmations: 1,
     poll_secs: 4,
+    review_secs: 120,
     fee_rate_unit: None,
     fee_levels: &[],
     custom_fee: None,

@@ -4,16 +4,13 @@ use std::time::Duration;
 
 use jelly_core::{
     AdapterSet, ChainAdapter, ChainId, CoreError, PendingTxId, TxPreview, TxWarning, UnsignedTx,
-    duration_millis,
 };
 use jelly_store::AddressRow;
 use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::digest::PreviewDigest;
-
-/// Expired reservations are released at the next prepare or submit, not by a timer.
-pub(crate) const PENDING_TTL: Duration = Duration::from_secs(300);
+use crate::session::Moment;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,7 +38,9 @@ pub(crate) struct PendingTx {
     /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
     /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
-    created_elapsed_millis: u64,
+    built_at: Moment,
+    /// Once it's over, the reservation is released at the next prepare or submit, not by a timer.
+    review: Duration,
 }
 
 impl PendingTx {
@@ -50,7 +49,8 @@ impl PendingTx {
         unsigned: UnsignedTx,
         engine_warnings: Vec<TxWarning>,
         adapter: &Arc<dyn ChainAdapter>,
-        created_elapsed_millis: u64,
+        built_at: Moment,
+        review: Duration,
     ) -> Self {
         let record_address_id = signers.first().expect("a preview names at least one source").id;
         let digest = PreviewDigest::of(&unsigned.preview, &engine_warnings);
@@ -61,7 +61,8 @@ impl PendingTx {
             engine_warnings,
             digest,
             adapter: Arc::downgrade(adapter),
-            created_elapsed_millis,
+            built_at,
+            review,
         }
     }
 
@@ -83,8 +84,8 @@ impl PendingTx {
         PreparedTx { id, preview, preview_digest: self.digest }
     }
 
-    fn is_expired(&self, now_millis: u64) -> bool {
-        now_millis.saturating_sub(self.created_elapsed_millis) >= duration_millis(PENDING_TTL)
+    fn is_expired(&self, now: Moment) -> bool {
+        now.since(self.built_at) >= self.review
     }
 }
 
@@ -134,7 +135,7 @@ impl PendingTxs {
     pub(crate) fn take_spendable(
         &self,
         id: PendingTxId,
-        now_millis: u64,
+        now: Moment,
         adapter: &Arc<dyn ChainAdapter>,
     ) -> Result<PendingTx, CoreError> {
         let mut held = self.held.lock();
@@ -145,16 +146,16 @@ impl PendingTxs {
             .tx
             .as_ref()
             .ok_or(CoreError::RebuildRequired)?;
-        if tx.is_expired(now_millis) || !tx.is_held_by(adapter) {
+        if tx.is_expired(now) || !tx.is_held_by(adapter) {
             return Err(CoreError::RebuildRequired);
         }
         Ok(held.take().and_then(|held| held.tx).expect("read above under the same lock"))
     }
 
-    pub(crate) fn stale(&self, now_millis: u64, adapters: &AdapterSet) -> Option<PendingTx> {
+    pub(crate) fn stale(&self, now: Moment, adapters: &AdapterSet) -> Option<PendingTx> {
         let mut held = self.held.lock();
         held.as_mut()?.tx.take_if(|tx| {
-            tx.is_expired(now_millis)
+            tx.is_expired(now)
                 || !adapters.adapter(tx.chain()).is_some_and(|adapter| tx.is_held_by(adapter))
         })
     }
@@ -181,7 +182,7 @@ mod tests {
     use jelly_core::{
         ChainError, ChainOutcome, ChainSyncProgress, Deadline, DerivationPath, EventSink, FeeQuote,
         KeyMaterial, KeySource, SignedTx, TxId, TxPayload, TxRequest, TxWarningKind,
-        WatchedAddress,
+        WatchedAddress, test_util::FakeClock,
     };
 
     use super::*;
@@ -238,14 +239,23 @@ mod tests {
         UnsignedTx { preview: preview(), payload: TxPayload::from_bytes(vec![1]) }
     }
 
-    fn built(adapter: &Arc<dyn ChainAdapter>, created_elapsed_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, created_elapsed_millis)
+    const REVIEW: Duration = Duration::from_secs(12);
+
+    fn at(elapsed_millis: u64) -> Moment {
+        let clock = FakeClock::default();
+        clock.advance(Duration::from_millis(elapsed_millis));
+        Moment::now(&clock)
+    }
+
+    fn built(adapter: &Arc<dyn ChainAdapter>, built_millis: u64) -> PendingTx {
+        PendingTx::new(vec![row()], unsigned(), Vec::new(), adapter, at(built_millis), REVIEW)
     }
 
     #[test]
     fn the_engines_warnings_are_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
-        let held = PendingTx::new(vec![row()], unsigned(), vec![warning.clone()], &adapter(), 0);
+        let warnings = vec![warning.clone()];
+        let held = PendingTx::new(vec![row()], unsigned(), warnings, &adapter(), at(0), REVIEW);
         assert_eq!(held.unsigned, unsigned());
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
@@ -257,14 +267,13 @@ mod tests {
     #[test]
     fn expiry_releases_only_what_has_run_out() {
         let pending = PendingTxs::default();
-        let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
         pending.hold(id, built(&adapter, 5_000));
 
-        assert!(pending.stale(ttl + 4_999, &published(&adapter)).is_none());
+        assert!(pending.stale(at(16_999), &published(&adapter)).is_none());
         assert!(pending.view().is_some());
-        assert!(pending.stale(ttl + 5_000, &published(&adapter)).is_some());
+        assert!(pending.stale(at(17_000), &published(&adapter)).is_some());
         assert!(pending.view().is_none());
         assert!(matches!(pending.get(id), Err(CoreError::RebuildRequired)));
     }
@@ -282,28 +291,30 @@ mod tests {
 
         assert!(matches!(pending.get(first), Err(CoreError::UnknownPendingTx(_))));
         assert!(matches!(pending.take(first), Err(CoreError::UnknownPendingTx(_))));
-        let spent = pending.take_spendable(first, 0, &adapter);
+        let spent = pending.take_spendable(first, at(0), &adapter);
         assert!(matches!(spent, Err(CoreError::UnknownPendingTx(_))));
-        pending.take_spendable(second, 0, &adapter).unwrap();
+        pending.take_spendable(second, at(0), &adapter).unwrap();
         assert!(pending.supersede().is_none());
     }
 
     #[test]
     fn an_expired_token_cannot_be_spent_and_waits_to_be_released() {
         let pending = PendingTxs::default();
-        let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
         pending.hold(id, built(&adapter, 0));
 
         assert!(matches!(
-            pending.take_spendable(id, ttl, &adapter),
+            pending.take_spendable(id, at(12_000), &adapter),
             Err(CoreError::RebuildRequired)
         ));
-        assert!(pending.stale(ttl, &published(&adapter)).is_some(), "it is still there to release");
+        assert!(
+            pending.stale(at(12_000), &published(&adapter)).is_some(),
+            "it is still there to release"
+        );
 
         pending.hold(id, built(&adapter, 0));
-        let last_moment = ttl - 1;
+        let last_moment = at(11_999);
         pending.take_spendable(id, last_moment, &adapter).unwrap();
         assert!(matches!(
             pending.take_spendable(id, last_moment, &adapter),
@@ -318,9 +329,12 @@ mod tests {
         let id = PendingTxId::from_bytes([1u8; PendingTxId::LEN]);
         pending.hold(id, built(&retired, 0));
 
-        assert!(matches!(pending.take_spendable(id, 0, &rebuilt), Err(CoreError::RebuildRequired)));
-        assert!(pending.stale(0, &published(&retired)).is_none());
-        assert!(pending.stale(0, &published(&rebuilt)).is_some());
+        assert!(matches!(
+            pending.take_spendable(id, at(0), &rebuilt),
+            Err(CoreError::RebuildRequired)
+        ));
+        assert!(pending.stale(at(0), &published(&retired)).is_none());
+        assert!(pending.stale(at(0), &published(&rebuilt)).is_some());
         assert!(pending.view().is_none());
     }
 

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
@@ -17,7 +18,7 @@ use crate::engine::Inner;
 use crate::error::task_error;
 use crate::events::announcement;
 use crate::pending::{PendingTx, PreparedTx};
-use crate::session::Session;
+use crate::session::{Moment, Session};
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
@@ -115,7 +116,7 @@ impl WalletEngine {
         self.authorized(id, digest).await?;
         session.verify_password(password).await?;
 
-        // Password checking and signing can each outlast the authorization's TTL.
+        // Password checking and signing can each outlast the review.
         let authorized = self.authorized(id, digest).await?;
         let adapter = self.adapter(authorized.chain())?;
         let _paused = self.pause_passes(authorized.chain());
@@ -139,8 +140,8 @@ impl WalletEngine {
             .now_secs()
             .map_err(|error| CoreError::internal("the system clock is unusable", error))?;
         // The guard still excludes publication, eviction, and other builds.
-        let now_millis = self.inner.clock.elapsed_millis();
-        let spent = match self.inner.pending.take_spendable(id, now_millis, &adapter) {
+        let now = Moment::now(self.inner.clock.as_ref());
+        let spent = match self.inner.pending.take_spendable(id, now, &adapter) {
             Ok(spent) => spent,
             Err(error) => {
                 self.evict_stale().await;
@@ -259,11 +260,13 @@ impl WalletEngine {
                 "the adapter built a transaction for another chain",
             ));
         }
-        let fee_warning = high_fee_warning(self.inner.table.spec(chain), unsigned.preview.fee);
-        let now_millis = self.inner.clock.elapsed_millis();
+        let spec = self.inner.table.spec(chain);
+        let fee_warning = high_fee_warning(spec, unsigned.preview.fee);
+        let now = Moment::now(self.inner.clock.as_ref());
+        let review = Duration::from_secs(spec.review_secs.into());
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
         let warnings = fee_warning.into_iter().chain(repeat_warning).collect();
-        let pending = PendingTx::new(signers, unsigned.clone(), warnings, adapter, now_millis);
+        let pending = PendingTx::new(signers, unsigned.clone(), warnings, adapter, now, review);
         let view = pending.view(id);
         self.inner.pending.hold(id, pending);
         Ok(view)
@@ -306,9 +309,9 @@ impl WalletEngine {
     /// or nonce to another send, so its predecessor's authorizations mustn't stay
     /// submittable.
     async fn evict_stale(&self) {
-        let now_millis = self.inner.clock.elapsed_millis();
+        let now = Moment::now(self.inner.clock.as_ref());
         let adapters = self.inner.chains.adapters();
-        if let Some(pending) = self.inner.pending.stale(now_millis, &adapters) {
+        if let Some(pending) = self.inner.pending.stale(now, &adapters) {
             self.release(&pending).await;
         }
     }

@@ -20,6 +20,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_script: None,
     settled_confirmations: 1,
     poll_secs: 4,
+    review_secs: 40,
     fee_rate_unit: None,
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Total),

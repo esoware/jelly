@@ -21,6 +21,9 @@ pub struct ChainSpec {
     /// A safety net on a chain with push notifications, and the update latency on one
     /// without.
     pub poll_secs: u32,
+    /// How long a review can be sent as it is. After that it's built again, so set it well short of
+    /// when the network stops taking the transaction.
+    pub review_secs: u32,
     /// `None` when the chain doesn't price fees by size.
     pub fee_rate_unit: Option<&'static str>,
     /// Slowest first. Empty when the protocol fixes the fee.

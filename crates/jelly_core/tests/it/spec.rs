@@ -14,6 +14,7 @@ const UTXO: ChainSpec = ChainSpec {
     default_script: Some(ScriptKind::P2wpkh),
     settled_confirmations: 6,
     poll_secs: 60,
+    review_secs: 300,
     fee_rate_unit: Some("sat/vB"),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
