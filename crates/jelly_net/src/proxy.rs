@@ -6,8 +6,9 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use hyper_util::client::proxy::matcher::Matcher;
-use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
+use jelly_core::{EndpointLabel, FailureKind, ProxySetting, wire_enum};
 use reqwest::ClientBuilder;
+use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::sleep;
@@ -16,7 +17,7 @@ use url::Url;
 
 use crate::credentials::Credentials;
 use crate::dialer::Socket;
-use crate::endpoint::{Endpoint, dns_host};
+use crate::endpoint::{Endpoint, dns_host, is_loopback};
 use crate::error::NetError;
 use crate::tls;
 
@@ -24,63 +25,141 @@ const UNUSABLE: &str = "the proxy address is not usable";
 
 const UNMATCHABLE: &str = "the endpoint can't be checked against the system proxy";
 
+/// Stands for a proxy that can't be read. RFC 6761 keeps the name from ever resolving.
+pub(crate) const NO_SUCH_PROXY: &str = "http://proxy.invalid";
+
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
 /// The Connection Attempt Delay of RFC 8305, section 5.
 const NEXT_ADDRESS_DELAY: Duration = Duration::from_millis(250);
 
-/// Fixed when the HTTP client is built, since the system proxy can change under it.
+wire_enum! {
+    #[cfg_attr(feature = "ipc", derive(specta::Type))]
+    pub enum RouteKind {
+        Direct => "direct",
+        Proxy => "proxy",
+        /// Names a proxy Jelly can't follow, so every connection fails.
+        Unreadable => "unreadable",
+    }
+}
+
+/// The system can name one proxy for TLS and another, or none, for plaintext.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SystemRoute {
+    pub tls: RouteKind,
+    pub plaintext: RouteKind,
+}
+
+impl SystemRoute {
+    pub fn read() -> Self {
+        Self::of(&Route::System(Arc::new(system_matcher())))
+    }
+
+    fn of(route: &Route) -> Self {
+        let kind = |target: &str| match route.proxy_for(&Url::parse(target).expect("a url")) {
+            Ok(None) => RouteKind::Direct,
+            Ok(Some(_)) => RouteKind::Proxy,
+            Err(_) => RouteKind::Unreadable,
+        };
+        Self { tls: kind("https://target.invalid"), plaintext: kind("http://target.invalid") }
+    }
+}
+
+fn system_matcher() -> Matcher {
+    #[cfg(windows)]
+    return crate::windows_proxy::matcher();
+    #[cfg(not(windows))]
+    Matcher::from_system()
+}
+
+/// Holds the system proxy as it was read, since a client that asks twice about one request has to
+/// get one answer.
 #[derive(Clone)]
-pub(crate) enum HttpRoute {
+pub(crate) enum Route {
     Direct,
     Named(Url),
     System(Arc<Matcher>),
 }
 
-impl HttpRoute {
+impl Route {
     pub(crate) fn of(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
         let Some(proxy) = proxy else {
             return Ok(Self::Direct);
         };
         Ok(match named_url(proxy)? {
             Some(url) => Self::Named(url),
-            None => Self::System(Arc::new(Matcher::from_system())),
+            None => Self::System(Arc::new(system_matcher())),
         })
     }
 
     /// `no_proxy` stops reqwest from using a proxy the environment names after the user chose
     /// direct.
-    pub(crate) fn apply(&self, builder: ClientBuilder) -> Result<ClientBuilder, NetError> {
-        let route = match self {
-            Self::Direct => return Ok(builder.no_proxy()),
-            Self::Named(url) => reqwest::Proxy::all(url.as_str())
-                .map_err(|source| NetError::config(UNUSABLE, source))?,
-            Self::System(matcher) => {
-                let matcher = Arc::clone(matcher);
-                reqwest::Proxy::custom(move |url| intercepted(&matcher, url))
-            }
-        };
-        Ok(builder.proxy(route))
+    pub(crate) fn apply(&self, builder: ClientBuilder) -> ClientBuilder {
+        if matches!(self, Self::Direct) {
+            return builder.no_proxy();
+        }
+        let route = self.clone();
+        // With no address, reqwest would connect directly past the proxy.
+        builder.proxy(reqwest::Proxy::custom(move |target| {
+            route
+                .proxy_for(target)
+                .unwrap_or_else(|_| Some(Url::parse(NO_SUCH_PROXY).expect("a url")))
+        }))
     }
 
-    /// Whether this machine connects to `url` itself, and so looks its host up.
-    pub(crate) fn is_direct(&self, url: &Url) -> bool {
-        match self {
-            Self::Direct => true,
-            Self::Named(_) => false,
-            Self::System(matcher) => intercepted(matcher, url).is_none(),
+    /// The proxy a connection to `target` goes through, with its credentials in the address.
+    /// `None` when this machine connects itself, and so looks the host up.
+    pub(crate) fn proxy_for(&self, target: &Url) -> Result<Option<Url>, NetError> {
+        let host = target.host_str().unwrap_or_default();
+        if is_loopback(host.trim_start_matches('[').trim_end_matches(']')) {
+            return Ok(None);
         }
+        match self {
+            Self::Direct => Ok(None),
+            Self::Named(url) => Ok(Some(url.clone())),
+            Self::System(matcher) => system_proxy(matcher, target),
+        }
+    }
+
+    pub(crate) fn is_direct(&self, target: &Url) -> bool {
+        matches!(self.proxy_for(target), Ok(None))
+    }
+
+    /// Asks about TLS as `https` and about plaintext as `http`.
+    pub(crate) fn socket_hop(&self, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
+        self.proxy_for(&socket_target(endpoint)?)?.map(|proxy| socket_route(&proxy)).transpose()
     }
 }
 
-/// The proxy `url` goes through, with its credentials in the address, where reqwest reads them.
-fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
-    let intercept = matcher.intercept(&url.as_str().parse().ok()?)?;
-    // With no address, reqwest would connect directly past the proxy. RFC 6761 keeps this name from
-    // ever resolving.
+fn socket_target(endpoint: &Endpoint) -> Result<Url, NetError> {
+    let (host, port) = endpoint.host_port();
+    let scheme = if endpoint.is_plaintext() { "http" } else { "https" };
+    Url::parse(&format!("{scheme}://{}/", authority(host, port)))
+        .map_err(|source| NetError::config(UNMATCHABLE, source))
+}
+
+/// A route this dialer can't speak is refused, because connecting directly would bypass the
+/// proxy.
+fn socket_route(proxy: &Url) -> Result<ProxyRoute, NetError> {
+    route_of(proxy).ok_or_else(unsupported)
+}
+
+fn unsupported() -> NetError {
+    NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported))
+}
+
+fn system_proxy(matcher: &Matcher, target: &Url) -> Result<Option<Url>, NetError> {
+    let destination =
+        target.as_str().parse().map_err(|source| NetError::config(UNMATCHABLE, source))?;
+    let Some(intercept) = matcher.intercept(&destination) else {
+        return Ok(None);
+    };
     let mut proxy = Url::parse(&intercept.uri().to_string())
-        .or_else(|_| Url::parse("http://proxy.invalid"))
-        .expect("the fallback is a url");
+        .map_err(|source| NetError::config(UNUSABLE, source))?;
+    if proxy == Url::parse(NO_SUCH_PROXY).expect("a url") {
+        return Err(unsupported());
+    }
     // reqwest looks the target up on this machine for `socks4` and `socks5`.
     let by_name = match proxy.scheme() {
         "socks4" => Some("socks4a"),
@@ -93,7 +172,7 @@ fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
     if let Some(credentials) = Credentials::intercepted(&intercept) {
         credentials.write_to(&mut proxy);
     }
-    Some(proxy)
+    Ok(Some(proxy))
 }
 
 /// reqwest resolves names locally for `socks5`, so every SOCKS address becomes `socks5h`.
@@ -102,7 +181,6 @@ fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
 /// address must be `http` or `https`.
 fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     let unusable = |source| NetError::config(UNUSABLE, source);
-    let unsupported = || NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported));
     let parsed = match proxy {
         ProxySetting::System => return Ok(None),
         ProxySetting::Socks5h { url } => {
@@ -142,16 +220,12 @@ fn is_read_by_reqwest(proxy: &Url) -> bool {
 }
 
 pub(crate) async fn route_socket(
-    proxy: Option<&ProxySetting>,
+    route: &Route,
     endpoint: &Endpoint,
 ) -> Result<Box<dyn Socket>, NetError> {
     let label = endpoint.label();
     let (host, port) = endpoint.host_port();
-    let route = match proxy {
-        Some(proxy) => proxy_route(proxy, endpoint)?,
-        None => None,
-    };
-    let Some(route) = route else {
+    let Some(route) = route.socket_hop(endpoint)? else {
         return Ok(Box::new(dial(label, host, port).await?));
     };
     let hop = dial(label, &route.host, route.port).await?;
@@ -182,38 +256,11 @@ enum ProxyProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ProxyRoute {
+pub(crate) struct ProxyRoute {
     host: String,
     port: u16,
     protocol: ProxyProtocol,
     credentials: Option<Credentials>,
-}
-
-fn proxy_route(proxy: &ProxySetting, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
-    let Some(url) = named_url(proxy)? else {
-        return system_route(&Matcher::from_system(), endpoint);
-    };
-    Ok(Some(route_of(&url).expect("named_url passes only a host and a scheme route_of speaks")))
-}
-
-/// Asks the matcher reqwest's system proxy uses, as `https` for TLS and `http` for plaintext.
-///
-/// A route this dialer can't speak is refused, because connecting directly would bypass the
-/// proxy.
-fn system_route(matcher: &Matcher, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
-    let (host, port) = endpoint.host_port();
-    let scheme = if endpoint.is_plaintext() { "http" } else { "https" };
-    let destination = format!("{scheme}://{}/", authority(host, port))
-        .parse()
-        .map_err(|source| NetError::config(UNMATCHABLE, source))?;
-    let Some(intercept) = matcher.intercept(&destination) else {
-        return Ok(None);
-    };
-    let url = Url::parse(&intercept.uri().to_string())
-        .map_err(|source| NetError::config(UNUSABLE, source))?;
-    let route = route_of(&url)
-        .ok_or_else(|| NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported)))?;
-    Ok(Some(ProxyRoute { credentials: Credentials::intercepted(&intercept), ..route }))
 }
 
 fn authority(host: &str, port: u16) -> String {
@@ -466,6 +513,21 @@ mod tests {
             .expect("a loopback websocket endpoint")
     }
 
+    fn system_route(
+        matcher: &Matcher,
+        endpoint: &Endpoint,
+    ) -> Result<Option<ProxyRoute>, NetError> {
+        let proxy = system_proxy(matcher, &socket_target(endpoint)?)?;
+        proxy.map(|proxy| socket_route(&proxy)).transpose()
+    }
+
+    fn proxy_route(
+        proxy: &ProxySetting,
+        endpoint: &Endpoint,
+    ) -> Result<Option<ProxyRoute>, NetError> {
+        Route::of(Some(proxy))?.socket_hop(endpoint)
+    }
+
     fn system(all_proxy: &str) -> Result<Option<ProxyRoute>, NetError> {
         system_route(&Matcher::builder().all(all_proxy).build(), &tls_endpoint())
     }
@@ -523,6 +585,15 @@ mod tests {
         assert_eq!(
             system_route(&matcher, &plaintext_endpoint()).expect("an http proxy"),
             Some(route("plain.example", 3128, ProxyProtocol::HttpConnect))
+        );
+    }
+
+    #[test]
+    fn a_system_route_is_reported_for_tls_and_for_plaintext() {
+        let matcher = Matcher::builder().http("http://plain.example:3128").build();
+        assert_eq!(
+            SystemRoute::of(&Route::System(Arc::new(matcher))),
+            SystemRoute { tls: RouteKind::Direct, plaintext: RouteKind::Proxy }
         );
     }
 
@@ -595,21 +666,25 @@ mod tests {
 
     #[test]
     fn a_system_proxy_whose_address_is_no_url_is_never_bypassed_by_the_http_client() {
-        let matcher = Matcher::builder().all("http://proxy.1").build();
+        let route = Route::System(Arc::new(Matcher::builder().all("http://proxy.1").build()));
         let destination = Url::parse("https://issuer.example/a.json").expect("a url");
-        let proxy = intercepted(&matcher, &destination).expect("a proxy that never answers");
-        assert_eq!(proxy.host_str(), Some("proxy.invalid"));
+        assert!(route.proxy_for(&destination).is_err());
+        assert!(!route.is_direct(&destination));
+        let unreadable =
+            SystemRoute { tls: RouteKind::Unreadable, plaintext: RouteKind::Unreadable };
+        assert_eq!(SystemRoute::of(&route), unreadable);
     }
 
     #[tokio::test]
     async fn a_socks_system_proxy_is_handed_the_target_as_a_name_by_the_http_client() {
+        const TARGET: &str = "node.example";
         let limit = Duration::from_secs(5);
-        let label = EndpointLabel::new("https", "localhost", None);
+        let label = EndpointLabel::new("https", TARGET, None);
         for scheme in ["socks4", "socks5"] {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
             let address = listener.local_addr().expect("a bound address");
             let matcher = Matcher::builder().all(format!("{scheme}://{address}")).build();
-            let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).expect(scheme);
+            let client = HttpClient::routed(Route::System(Arc::new(matcher))).expect(scheme);
             let asked = async {
                 let (mut stream, _) = listener.accept().await?;
                 if scheme == "socks5" {
@@ -621,13 +696,13 @@ mod tests {
                 Ok::<Vec<u8>, io::Error>(request[..read].to_vec())
             };
             let (sent, asked) = tokio::join!(
-                client.send_to(&label, "https://localhost", HttpRequest::get(limit)),
+                client.send_to(&label, "https://node.example", HttpRequest::get(limit)),
                 timeout(limit, asked),
             );
             sent.expect_err("the fake proxy hangs up");
             let request = asked.expect("the proxy is asked").expect("the proxy read the request");
             assert!(
-                request.windows(9).any(|name| name == b"localhost"),
+                request.windows(TARGET.len()).any(|name| name == TARGET.as_bytes()),
                 "{scheme} was handed an address this machine looked up: {request:?}"
             );
         }
@@ -647,7 +722,7 @@ mod tests {
                 ProxySetting::Socks5h { url: format!("socks5h://{host}:9050") },
                 ProxySetting::Http { url: format!("http://{host}:8080") },
             ] {
-                assert!(HttpRoute::of(Some(&named)).is_err(), "{named:?}");
+                assert!(Route::of(Some(&named)).is_err(), "{named:?}");
                 proxy_route(&named, &tls_endpoint()).expect_err(host);
             }
         }
@@ -698,7 +773,7 @@ mod tests {
         for url in ["htpp://proxy.example", "socks5://proxy.example:1080", "ftp://proxy.example"] {
             let named = ProxySetting::Http { url: url.to_owned() };
             proxy_route(&named, &tls_endpoint()).expect_err(url);
-            assert!(HttpRoute::of(Some(&named)).is_err(), "{url}");
+            assert!(Route::of(Some(&named)).is_err(), "{url}");
         }
     }
 }

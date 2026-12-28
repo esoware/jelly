@@ -17,6 +17,7 @@ use crate::ws::{WsClient, WsConnector};
 
 const TARGET: &str = "jelly::net::network";
 
+#[derive(Clone)]
 pub struct PreparedProxy {
     http: HttpClient,
     proxy: Option<ProxySetting>,
@@ -84,7 +85,8 @@ impl Network {
     /// Lets the caller persist the setting before any traffic uses it.
     pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
         let current = self.egress.load();
-        let http = if current.proxy == proxy {
+        // A client keeps the system proxy it was built with.
+        let http = if current.proxy == proxy && proxy != Some(ProxySetting::System) {
             current.http.clone()
         } else {
             HttpClient::new(proxy.as_ref())?
@@ -94,19 +96,25 @@ impl Network {
 
     /// Pools built before this keep the old route until rebuilt.
     pub fn apply_proxy(&self, prepared: PreparedProxy) {
-        if self.egress.load().proxy == prepared.proxy {
-            return;
-        }
+        let has_changed = self.egress.load().proxy != prepared.proxy;
         self.egress.store(Arc::new(prepared));
-        self.runtime.pacer().reset();
+        if has_changed {
+            self.runtime.pacer().reset();
+        }
     }
 
+    /// Under the same setting this network takes the new client too, so prices follow a system
+    /// proxy that changed as soon as a chain does.
     pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+        let egress = self.prepare_proxy(proxy)?;
+        if self.egress.load().proxy == egress.proxy {
+            self.egress.store(Arc::new(egress.clone()));
+        }
         Ok(Self {
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
             pins: Arc::clone(&self.pins),
-            egress: ArcSwap::from_pointee(self.prepare_proxy(proxy)?),
+            egress: ArcSwap::from_pointee(egress),
         })
     }
 
@@ -175,5 +183,45 @@ impl Network {
         }
         let connector = build_connector()?;
         Ok(Some(Arc::new(self.runtime.pool(chain, transport, Arc::new(connector), endpoints))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hyper_util::client::proxy::matcher::Matcher;
+    use jelly_core::ProxySetting;
+    use url::Url;
+
+    use super::PreparedProxy;
+    use crate::http::HttpClient;
+    use crate::proxy::Route;
+    use crate::test_util::direct_network;
+
+    #[test]
+    fn bug_the_system_proxy_is_read_again_for_every_rebuild_and_every_save() {
+        let network = direct_network(&[]);
+        let target = Url::parse("https://target.invalid").expect("a url");
+        let marker = Matcher::builder().all("http://marker.example").build();
+        let as_read_before = PreparedProxy {
+            http: HttpClient::routed(Route::System(Arc::new(marker))).expect("a client"),
+            proxy: Some(ProxySetting::System),
+        };
+        let is_as_before = |http: HttpClient| {
+            let proxy = http.route().proxy_for(&target);
+            matches!(proxy, Ok(Some(proxy)) if proxy.host_str() == Some("marker.example"))
+        };
+        network.apply_proxy(as_read_before.clone());
+        assert!(is_as_before(network.http()));
+
+        let saved = network.prepare_proxy(Some(ProxySetting::System)).expect("a route");
+        network.apply_proxy(saved);
+        assert!(!is_as_before(network.http()), "a save kept the old proxy");
+
+        network.apply_proxy(as_read_before);
+        let rebuilt = network.with_proxy(Some(ProxySetting::System)).expect("a route");
+        assert!(!is_as_before(rebuilt.http()), "a rebuild kept the old proxy");
+        assert!(!is_as_before(network.http()), "the prices kept the old proxy");
     }
 }

@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
@@ -212,7 +213,7 @@ async fn a_socks5h_route_spelled_socks5_leaves_name_resolution_to_the_proxy() {
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5://{address}") };
     let http = HttpClient::new(Some(&proxy)).expect("the client builds");
-    let endpoint = endpoint("https://localhost:8545").expect("a loopback endpoint");
+    let endpoint = endpoint("https://node.example:8545").expect("an endpoint");
     let sent = timeout(
         Duration::from_secs(10),
         http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))),
@@ -233,7 +234,7 @@ async fn a_socks5h_route_spelled_socks5_leaves_name_resolution_to_the_proxy() {
         .expect("the proxy read the whole request");
     assert_eq!(
         (address_type, target.as_slice()),
-        (0x03, b"localhost".as_slice()),
+        (0x03, b"node.example".as_slice()),
         "the target reached the proxy as an address resolved on this machine"
     );
 }
@@ -319,4 +320,44 @@ async fn bug_a_target_the_socks_proxy_cannot_reach_is_a_connect_failure() {
         FailureKind::Connect,
         "no connection was made, so nothing can have been sent: {error}"
     );
+}
+
+#[tokio::test]
+async fn bug_an_endpoint_on_this_machine_is_never_asked_through_the_proxy() {
+    let (address, listening) = listener().await.expect("a loopback port");
+    let has_been_asked = Arc::new(AtomicBool::new(false));
+    let proxy_task = tokio::spawn({
+        let has_been_asked = Arc::clone(&has_been_asked);
+        async move {
+            while listening.accept().await.is_ok() {
+                has_been_asked.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
+    let dialer = dialer(proxy.clone());
+    let http = HttpClient::new(Some(&proxy)).expect("the client builds");
+    let budget = Duration::from_millis(300);
+
+    for (host, is_through_the_proxy) in [
+        ("127.0.0.1", false),
+        ("127.5.6.7", false),
+        ("[::1]", false),
+        ("localhost", false),
+        ("localhost.", false),
+        ("8.8.8.8", true),
+        ("example.com", true),
+    ] {
+        // Nothing listens on port 9 here, and only the proxy is asked for the other hosts.
+        let socket =
+            Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, &format!("ssl://{host}:9"))
+                .expect(host);
+        let _ = timeout(budget, dialer.connect(&socket)).await;
+        assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
+
+        let web = endpoint(&format!("https://{host}:9")).expect(host);
+        let _ = http.send(&web, "", HttpRequest::get(budget)).await;
+        assert_eq!(has_been_asked.swap(false, Ordering::SeqCst), is_through_the_proxy, "{host}");
+    }
+    proxy_task.abort();
 }

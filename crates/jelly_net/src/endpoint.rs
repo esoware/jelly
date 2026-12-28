@@ -282,7 +282,8 @@ fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
     if Some(port) == default_port(scheme) { None } else { Some(port) }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 

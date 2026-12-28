@@ -4194,6 +4194,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+ "windows-registry",
 ]
 
 [[package]]

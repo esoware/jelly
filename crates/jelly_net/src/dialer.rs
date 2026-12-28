@@ -8,7 +8,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::error::{NetError, within};
-use crate::proxy;
+use crate::proxy::{self, Route};
 use crate::tls::{self, PinnedTls};
 
 pub trait Socket: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static {}
@@ -63,7 +63,7 @@ impl Dialer {
     async fn open(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         let label = endpoint.label();
         let (host, port) = endpoint.host_port();
-        let tunnel = proxy::route_socket(self.proxy.as_ref(), endpoint).await?;
+        let tunnel = proxy::route_socket(&Route::of(self.proxy.as_ref())?, endpoint).await?;
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
