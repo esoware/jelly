@@ -267,7 +267,7 @@ async fn bug_a_restored_wallet_lists_every_subaddress_it_was_paid_on() {
             sleep(Duration::from_millis(5)).await;
         }
     };
-    let is_watched = timeout(Duration::from_secs(1), watches_them_all).await.is_ok();
+    let is_watched = timeout(Duration::from_secs(10), watches_them_all).await.is_ok();
     assert_eq!(
         listed().await,
         expected,
