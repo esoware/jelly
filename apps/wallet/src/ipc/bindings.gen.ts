@@ -149,17 +149,18 @@ export const commands = {
 	/**
 	 *  Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 	 * 
-	 *  Plaintext outside loopback needs `should_allow_insecure`. Electrum refuses plaintext even
-	 *  then.
+	 *  Plaintext outside loopback needs `should_allow_insecure`, except to an onion host behind Tor.
 	 */
 	addEndpoint: (chain: ChainId, url: string, shouldAllowInsecure: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("add_endpoint", { chain, url, shouldAllowInsecure })),
 	/**  Removes a custom endpoint, or restores a shipped one's defaults. */
 	deleteEndpointOverride: (chain: ChainId, url: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_endpoint_override", { chain, url })),
 	setEndpointEnabled: (chain: ChainId, url: string, isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_endpoint_enabled", { chain, url, isEnabled })),
-	/**  A pinned endpoint is listed first and tried first among equally healthy ones. */
+	/**  A pinned endpoint is listed first, and a read tries it first unless it failed a moment ago. */
 	setEndpointPinned: (chain: ChainId, url: string, isPinned: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_endpoint_pinned", { chain, url, isPinned })),
 	/**  Checks which network the endpoint serves, or only that a REST service answers. */
 	probeEndpoint: (chain: ChainId, url: string) => typedError<ProbeReport, IpcError>(__TAURI_INVOKE("probe_endpoint", { chain, url })),
+	/**  Takes the key a [`ProbeReport::KeyChanged`] named, once the user confirmed it. */
+	trustEndpointKey: (chain: ChainId, url: string, spkiSha256: string) => typedError<null, IpcError>(__TAURI_INVOKE("trust_endpoint_key", { chain, url, spkiSha256 })),
 	getSettings: () => typedError<AppSettings, IpcError>(__TAURI_INVOKE("get_settings")),
 	/**  `None` removes the key. Only indexed EVM history uses it. */
 	setEtherscanApiKey: (key: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_etherscan_api_key", { key })),
@@ -176,7 +177,9 @@ export const commands = {
 	 *  Prices switch at once, even while locked. Chain connections follow after a debounced
 	 *  adapter rebuild.
 	 */
-	setProxy: (proxy: { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_proxy", { proxy })),
+	setProxy: (proxy: { kind: "system" } | 
+/**  A SOCKS5 proxy that gives streams with different credentials different circuits. */
+{ kind: "tor"; url: string } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_proxy", { proxy })),
 	/**  A window that can't blur behind itself stays solid whatever is saved. */
 	setBackdrop: (backdrop: BackdropSetting) => typedError<null, IpcError>(__TAURI_INVOKE("set_backdrop", { backdrop })),
 	setReducedMotionEnabled: (isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_reduced_motion_enabled", { isEnabled })),
@@ -188,7 +191,11 @@ export const commands = {
 	/**  Answers at once, unlike the commands that wait for startup. */
 	getStartupStatus: () => typedError<StartupStatus, IpcError>(__TAURI_INVOKE("get_startup_status")),
 	/**  Takes effect once Jelly is reopened. */
-	repairProxy: (proxy: { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("repair_proxy", { proxy })),
+	repairProxy: (proxy: { kind: "system" } | 
+/**  A SOCKS5 proxy that gives streams with different credentials different circuits. */
+{ kind: "tor"; url: string } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("repair_proxy", { proxy })),
+	/**  Answers during a proxy repair too. */
+	getSystemRoute: () => typedError<SystemRoute, IpcError>(__TAURI_INVOKE("get_system_route")),
 	getWindowBackdrop: () => typedError<WindowBackdrop, IpcError>(__TAURI_INVOKE("get_window_backdrop")),
 	getWindowControls: () => typedError<WindowControls, IpcError>(__TAURI_INVOKE("get_window_controls")),
 	listChainMetadata: () => typedError<ChainMeta[], IpcError>(__TAURI_INVOKE("list_chain_metadata")),
@@ -430,7 +437,11 @@ export type EndpointRecord = {
 export type ErrorCode = "locked" | "wrong_password" | "wrong_passphrase" | "passphrase_required" | "not_found" | "already_exists" | "invalid_input" | "invalid_address" | "insufficient_funds" | "endpoints_down" | "rpc" | "no_adapter" | "unsupported" | "confirmation_required" | "unknown_pending_tx" | "rebuild_required" | "rejected" | "unresolved" | "signing" | "protocol_too_new" | "address_mismatch" | "storage" | "keychain" | "vault_missing" | "vault_unreadable" | "vault_too_new" | "master_key_missing" | "internal";
 
 /**  Never reclassify from an error message. */
-export type FailureKind = "connect" | "tls" | "timeout" | "transport" | "protocol" | "missing_data" | "rate_limited" | "unavailable" | "server" | "client";
+export type FailureKind = "connect" | "tls" | 
+/**  A self-signed server presented another key than the one it was known by. */
+"key_changed" | 
+/**  The certificate has expired or isn't valid yet, by this computer's clock. */
+"certificate_dates" | "timeout" | "transport" | "protocol" | "missing_data" | "rate_limited" | "unavailable" | "server" | "client";
 
 /**
  *  A speed, never a price. The chain reads each level's price from its market at build
@@ -564,11 +575,15 @@ export type PriceSnapshot = {
 /**  Sent again when the currency changes. */
 export type PricesChanged = PriceSnapshot;
 
-export type ProbeFailure = "timed_out" | "no_connection" | "tls" | "dropped" | "http_status" | "rate_limited" | "bad_answer" | "not_probed";
+export type ProbeFailure = "timed_out" | "no_connection" | "tls" | "certificate_dates" | "login_required" | "dropped" | "http_status" | "rate_limited" | "bad_answer" | "not_probed";
 
-export type ProbeReport = { kind: "reachable"; latencyMs: number } | { kind: "wrong_network" } | { kind: "unreachable"; failure: ProbeFailure };
+export type ProbeReport = { kind: "reachable"; latencyMs: number } | { kind: "wrong_network" } | 
+/**  Only the user can say whether the new key is the operator's. */
+{ kind: "key_changed"; spkiSha256: string } | { kind: "unreachable"; failure: ProbeFailure };
 
-export type ProxySetting = { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string };
+export type ProxySetting = { kind: "system" } | 
+/**  A SOCKS5 proxy that gives streams with different credentials different circuits. */
+{ kind: "tor"; url: string } | { kind: "socks5h"; url: string } | { kind: "http"; url: string };
 
 /**  Units of `currency` per US dollar. */
 export type RateHistory = {
@@ -581,6 +596,10 @@ export type RejectionKind = "already_known" | "below_relay_fee" | "below_increme
 export type RetryPolicy = 
 /**  In no mempool. Rebuild and resend. */
 "did_not_land" | "final_everywhere" | "try_another_endpoint" | "already_landed";
+
+export type RouteKind = "direct" | "proxy" | 
+/**  Names a proxy Jelly can't follow, so every connection fails. */
+"unreadable";
 
 /**  A UTXO output script type, or the TON wallet contract that holds the key. */
 export type ScriptKind = "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2";
@@ -612,6 +631,12 @@ export type StartupChanged = StartupStatus;
 
 /**  `Failed` also reports `rebuilt`, since a start can replace the database and then fail. */
 export type StartupStatus = { kind: "starting" } | { kind: "ready"; rebuilt: DatabaseRebuilt | null } | { kind: "failed"; error: IpcError; canRepairProxy: boolean; rebuilt: DatabaseRebuilt | null };
+
+/**  The system can name one proxy for TLS and another, or none, for plaintext. */
+export type SystemRoute = {
+	tls: RouteKind,
+	plaintext: RouteKind,
+};
 
 export type Token = TokenId | CustomToken;
 
