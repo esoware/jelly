@@ -3,11 +3,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason,
-    WalletColor, test_util::TxRequestBuilder,
+    Amount, AssetId, ChainId, CoreError, CursorBytes, CursorScope, KeyService, ProxySetting,
+    ReservationSlot, ScanStream, SecretText, SkipReason, TxDirection, TxId, TxRecord, WalletColor,
+    WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PassphraseInput, test_util};
+use jelly_engine::{PassphraseInput, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
+use serde_json::Value;
 use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{Harness, PASSWORD, add_synced_address, harness, secret};
@@ -447,4 +449,97 @@ async fn a_new_poll_interval_wakes_a_chain_that_waits_out_the_old_one() {
     pause();
     let next = test_util::wait_for_pass(&harness.engine, CHAIN, passes);
     timeout(Duration::from_secs(5), next).await.expect("the day is over early");
+}
+
+const READ: &[u8] =
+    br#"{"version":1,"forwardTo":900,"backfillFrom":0,"nativeBalance":5,"nativeNonce":2,"settledThrough":800,"indexed":true}"#;
+
+#[tokio::test]
+async fn reading_the_history_again_forgets_how_far_it_got_and_keeps_every_row() {
+    let chains = [ChainId::Ethereum, ChainId::Solana, ChainId::Tron];
+    let harness = harness().await;
+    harness.builder.install(&chains);
+    harness.seed_wallet("again").await;
+    let engine = &harness.engine;
+    let mut scopes = Vec::new();
+    for chain in chains {
+        let address = add_synced_address(&harness, chain).await;
+        scopes.push(CursorScope::Address(address.id));
+    }
+    let [ethereum, solana, tron] = scopes.try_into().unwrap();
+    let cursors = harness.builder.cursors();
+    for (scope, stream, cursor) in [
+        (ethereum, ScanStream::EvmLogScan, READ),
+        (solana, ScanStream::SolanaSignatures, b"solana"),
+        (tron, ScanStream::TronTransfers, b"tron"),
+    ] {
+        cursors.advance(scope, stream, CursorBytes::copied(cursor)).await.unwrap();
+    }
+    let held = CursorBytes::copied(b"held");
+    cursors.reserve(solana, ReservationSlot::SolanaSends, held).await.unwrap();
+    let row = TxRecord::builder(
+        AssetId::Native(ChainId::Solana),
+        solana.address_id().unwrap(),
+        TxId::new(ChainId::Solana, "listed"),
+        TxDirection::Incoming,
+        Amount::from_base_units(1),
+    );
+    test_util::event_sink(engine).emit(WalletEvent::TxDetected(row.build())).await;
+    test_util::settled(engine).await;
+
+    let builds = harness.builder.builds();
+    let asked = engine.read_history_again(ChainId::Solana);
+    timeout(Duration::from_secs(1), asked).await.expect("no pass is running").unwrap();
+    assert_eq!(harness.builder.builds(), builds + 1, "an adapter can hold its scans in memory");
+    let stored = async |scope| {
+        let scans = test_util::stored_scans(engine, &[scope], &ScanStream::ALL).await;
+        scans.first().map(|scan| scan.cursor.with_bytes(<[u8]>::to_vec))
+    };
+    assert_eq!(stored(solana).await, None);
+    assert_eq!(stored(tron).await.as_deref(), Some(b"tron".as_slice()), "another chain's");
+    let slots = [ReservationSlot::SolanaSends];
+    assert_eq!(test_util::stored_reservations(engine, &[solana], &slots).await.len(), 1);
+    assert_eq!(engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
+
+    engine.read_history_again(ChainId::Ethereum).await.unwrap();
+    let kept: Value = serde_json::from_slice(&stored(ethereum).await.unwrap()).unwrap();
+    assert_eq!(kept["nativeBalance"], 5);
+    assert_eq!(kept["nativeNonce"], 2);
+    assert_eq!((&kept["forwardTo"], &kept["backfillFrom"]), (&Value::Null, &Value::Null));
+}
+
+#[tokio::test]
+async fn reading_the_history_again_ends_the_pass_that_is_running() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Solana]);
+    harness.seed_wallet("again").await;
+    let state = harness.builder.state(ChainId::Solana);
+    add_synced_address(&harness, ChainId::Solana).await;
+    state.should_park_sync.store(true, Ordering::SeqCst);
+    let started = state.sync_starts();
+    harness.engine.sync_now(Some(ChainId::Solana)).await.unwrap();
+    state.sync_starts_reach(started + 1).await;
+    state.should_park_sync.store(false, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, ChainId::Solana);
+
+    let asked = harness.engine.read_history_again(ChainId::Solana);
+    timeout(Duration::from_secs(10), asked).await.expect("it doesn't wait for the pass").unwrap();
+    test_util::wait_for_pass(&harness.engine, ChainId::Solana, passes).await;
+    assert_eq!(state.sync_starts(), started + 2);
+}
+
+#[tokio::test]
+async fn only_a_chain_that_reads_in_steps_and_is_on_reads_its_history_again() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Bitcoin, ChainId::Solana]);
+    harness.seed_wallet("again").await;
+    let engine = &harness.engine;
+    let refused = engine.read_history_again(ChainId::Bitcoin).await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
+    engine.set_chain_enabled(ChainId::Solana, false).await.unwrap();
+    let refused = engine.read_history_again(ChainId::Solana).await;
+    assert!(matches!(refused, Err(CoreError::NoAdapter { .. })), "{refused:?}");
+    engine.lock_wallet().await;
+    let refused = engine.read_history_again(ChainId::Solana).await;
+    assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }

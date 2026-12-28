@@ -59,7 +59,7 @@ async fn restored() -> Harness {
     let passphrase = PassphraseInput::None;
     harness
         .engine
-        .import_seed_wallet("restored", color, password, phrase, passphrase)
+        .import_seed_wallet("restored", color, password, phrase, passphrase, None)
         .await
         .expect("the wallet imports");
     harness

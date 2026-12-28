@@ -52,13 +52,22 @@ pub(super) fn level_fees(
     if !fee_context.is_market_read {
         return Vec::new();
     }
-    params
+    let mut levels: Vec<LevelFee> = params
         .fee_levels()
         .iter()
         .filter_map(|&level| {
-            fee_at(fee_context.level(level)).ok().map(|fee| LevelFee { level, fee })
+            let fee = fee_at(fee_context.level(level)).ok()?;
+            Some(LevelFee { level, fee, target_blocks: fee_context.target_blocks(level) })
         })
-        .collect()
+        .collect();
+    if let [slowest, .., fastest] = *levels.as_slice()
+        && slowest.fee == fastest.fee
+    {
+        for row in &mut levels {
+            row.target_blocks = None;
+        }
+    }
+    levels
 }
 
 pub(super) fn custom(rate: FeeRate) -> FeeSelection {

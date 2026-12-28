@@ -65,6 +65,11 @@ pub struct ChainSpec {
     /// Sync passes follow each send until they report how it ends, even one no node kept.
     #[serde(skip)]
     pub can_track_sends: bool,
+    /// A signed message proves control of an address. Never of a taproot one.
+    pub can_sign_messages: bool,
+    /// The user can have the history read again, which adds what was missed and deletes nothing.
+    /// False when passes check the whole history anyway or the scan has a restore height.
+    pub can_reread_history: bool,
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,

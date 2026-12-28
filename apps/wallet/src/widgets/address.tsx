@@ -10,10 +10,11 @@ import { notify } from "@/ui/toast.tsx"
 
 interface AddressOptionProps {
     row: AddressRecord
+    hasTooltip?: boolean | undefined
     className?: string | undefined
 }
 
-export function AddressOption({ row, className }: AddressOptionProps) {
+export function AddressOption({ row, hasTooltip = false, className }: AddressOptionProps) {
     return (
         <span className={appendClassName("flex min-w-0 gap-1", className)}>
             <span
@@ -21,7 +22,7 @@ export function AddressOption({ row, className }: AddressOptionProps) {
             >
                 {row.label ?? unlabeledName(row)}
             </span>
-            <MiddleTruncate value={row.address} hasTooltip={false} />
+            <MiddleTruncate value={row.address} hasTooltip={hasTooltip} />
         </span>
     )
 }

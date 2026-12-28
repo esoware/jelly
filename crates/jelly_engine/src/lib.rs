@@ -17,6 +17,8 @@ mod export;
 #[cfg(test)]
 mod fixtures;
 mod history;
+mod history_file;
+mod message;
 mod pending;
 mod pin;
 mod pump;

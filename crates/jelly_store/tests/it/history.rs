@@ -1051,6 +1051,49 @@ async fn a_transaction_several_addresses_share_lists_once_with_the_wallets_direc
 }
 
 #[tokio::test]
+async fn a_search_finds_part_of_a_txid_or_of_any_rows_counterparty_in_either_case() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "searched").await;
+    let first = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
+    let second = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
+    let nameless = TxRecord::builder(
+        AssetId::Native(ChainId::Bitcoin),
+        first.id,
+        TxId::new(ChainId::Bitcoin, "0099ff"),
+        TxDirection::Incoming,
+        Amount::from_base_units(1),
+    )
+    .confirmed_at(100, Some(5), 100)
+    .build();
+    let shares = vec![
+        share(first.id, "00aa11", TxDirection::Outgoing, 5, "bc1qsecond", Some(10)),
+        share(second.id, "00aa11", TxDirection::Outgoing, 7, "0xAbCdEf", Some(10)),
+        share(first.id, "00bb22", TxDirection::Incoming, 3, "50%_off", Some(20)),
+        nameless,
+    ];
+    write(store, shares).await.unwrap();
+
+    for (search, grouped, listed) in [
+        ("AA1", vec!["00aa11"], vec!["00aa11", "00aa11"]),
+        ("0xabcd", vec!["00aa11"], vec!["00aa11"]),
+        ("bc1qsecond", vec!["00aa11"], vec!["00aa11"]),
+        ("%_", vec!["00bb22"], vec!["00bb22"]),
+        ("00", vec!["00bb22", "00aa11", "0099ff"], vec!["00bb22", "00aa11", "00aa11", "0099ff"]),
+        ("bc1qfirst", vec![], vec![]),
+    ] {
+        let search = Some(search.to_owned());
+        let filter = TxGroupFilter { search: search.clone(), ..group_filter(wallet.id) };
+        let groups = store.list_tx_groups(filter).await.unwrap().groups;
+        let found: Vec<String> = groups.iter().map(summary).map(|(txid, ..)| txid).collect();
+        assert_eq!(found, grouped, "{search:?}");
+        let filter = TxFilter { search: search.clone(), ..TxFilter::new(wallet.id) };
+        let rows = store.list_txs(filter).await.unwrap().rows;
+        assert_eq!(txids(&rows), listed, "{search:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_group_pages_by_its_first_row_and_keeps_its_mined_position() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "paging").await;

@@ -88,4 +88,7 @@ pub struct FeeQuote {
 pub struct LevelFee {
     pub level: FeeLevel,
     pub fee: Amount,
+    /// How soon the source of the price expects it to confirm. `None` when it doesn't say, or when
+    /// the levels cost the same.
+    pub target_blocks: Option<u16>,
 }

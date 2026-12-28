@@ -89,3 +89,13 @@ pub(crate) async fn set_restore_date(
     })
     .await
 }
+
+/// Adds what earlier reads missed and deletes nothing.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn read_history_again(
+    state: State<'_, AppState>,
+    chain: ChainId,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.read_history_again(chain).await).await
+}

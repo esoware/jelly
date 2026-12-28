@@ -96,7 +96,11 @@ impl ChainAdapter for XrpAdapter {
             max_amount: (request.amount == SendAmount::Max)
                 .then(|| Amount::from(payment.amount_drops)),
             levels: normal_fee_drops
-                .map(|drops| LevelFee { level: FeeLevel::Normal, fee: Amount::from(drops) })
+                .map(|drops| LevelFee {
+                    level: FeeLevel::Normal,
+                    fee: Amount::from(drops),
+                    target_blocks: None,
+                })
                 .into_iter()
                 .collect(),
         })

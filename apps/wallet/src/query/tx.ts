@@ -14,7 +14,7 @@ const QUOTE_STALE_MS = 20_000
 const QUOTE_GC_MS = 60_000
 
 type TxPageFilters = Pick<TxQuery, "chain"> &
-    Partial<Pick<TxQuery, "asset" | "addressId" | "txid" | "direction">>
+    Partial<Pick<TxQuery, "asset" | "addressId" | "txid" | "direction" | "search">>
 
 export function txPageQuery(filters: TxPageFilters): TxQuery {
     return {
@@ -23,6 +23,7 @@ export function txPageQuery(filters: TxPageFilters): TxQuery {
         addressId: filters.addressId ?? null,
         txid: filters.txid ?? null,
         direction: filters.direction ?? null,
+        search: filters.search ?? null,
         cursor: null,
     }
 }

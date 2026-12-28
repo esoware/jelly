@@ -30,6 +30,7 @@ jelly_commands! {
         validate_address,
         get_xpub,
         get_xpub_for_address,
+        sign_message,
     ],
     contact: [
         list_contacts,
@@ -67,6 +68,7 @@ jelly_commands! {
         prepare_change,
         delete_pending_tx,
         list_txs,
+        save_history_file,
         open_tx_explorer,
     ],
     money: [
@@ -85,6 +87,7 @@ jelly_commands! {
         set_poll_interval,
         set_restore_height,
         set_restore_date,
+        read_history_again,
     ],
     endpoint: [
         list_endpoints,

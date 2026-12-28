@@ -39,6 +39,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_bump_fee: true,
     can_cancel: true,
     can_track_sends: false,
+    can_sign_messages: true,
+    can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -92,6 +94,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
+    message_magic: "Dogecoin Signed Message:\n",
     block_interval_seconds: 60,
     // `COINBASE_MATURITY` has been 240 since block 145000.
     coinbase_maturity: 240,

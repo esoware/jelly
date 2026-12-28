@@ -56,6 +56,8 @@ pub struct UtxoParams {
     pub has_cash_tokens: bool,
     /// An SLP message in output 0 assigns tokens to later outputs.
     pub has_slp_tokens: bool,
+    /// Core's `strMessageMagic`.
+    pub message_magic: &'static str,
     /// Core's `nPowTargetSpacing`. Too high a figure takes a server that is behind for a current
     /// one, so a chain about to shorten it uses the shorter.
     pub block_interval_seconds: u32,

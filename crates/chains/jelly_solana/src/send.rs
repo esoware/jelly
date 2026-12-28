@@ -264,9 +264,11 @@ impl Plan {
             .into_iter()
             .zip(self.market)
             .map(|(level, pricing)| {
-                pricing
-                    .fee(self.units)
-                    .map(|lamports| LevelFee { level, fee: Amount::from(lamports) })
+                pricing.fee(self.units).map(|lamports| LevelFee {
+                    level,
+                    fee: Amount::from(lamports),
+                    target_blocks: None,
+                })
             })
             .collect::<Result<_, _>>()?;
         Ok(FeeQuote {

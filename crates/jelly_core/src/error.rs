@@ -410,6 +410,10 @@ pub enum KeyError {
     NoSeedWords { chain: ChainId },
     #[error("{} has no view key.", chain.display_name())]
     NoViewKey { chain: ChainId },
+    #[error("Jelly cannot sign messages with {} addresses.", chain.display_name())]
+    NoMessages { chain: ChainId },
+    #[error("Jelly cannot sign messages with taproot addresses. Use an address of another type.")]
+    TaprootMessage,
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
@@ -499,6 +503,8 @@ impl From<KeyError> for CoreError {
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
             | KeyError::NoViewKey { .. }
+            | KeyError::NoMessages { .. }
+            | KeyError::TaprootMessage
             | KeyError::UnknownFormat
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
