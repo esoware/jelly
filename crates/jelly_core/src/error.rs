@@ -9,7 +9,7 @@ use crate::chain::ChainId;
 use crate::endpoint::EndpointAttempt;
 use crate::random::EntropyError;
 use crate::script::ScriptKind;
-use crate::txid::PendingTxId;
+use crate::txid::{PendingTxId, TxId};
 use crate::wire_enum;
 
 pub type BoxedSource = Box<dyn StdError + Send + Sync>;
@@ -131,6 +131,7 @@ impl From<CoreError> for ChainError {
     fn from(error: CoreError) -> Self {
         match error {
             CoreError::Chain(error) => error,
+            CoreError::Unresolved { source, .. } => Self::Unresolved(source),
             CoreError::Storage { context, source } => Self::Storage { context, source },
             CoreError::Internal { context, source } => Self::Internal { context, source },
             error @ (CoreError::Locked
@@ -247,6 +248,9 @@ pub enum CoreError {
     UnknownPendingTx(PendingTxId),
     #[error("the transaction is stale and must be rebuilt before it can be signed")]
     RebuildRequired,
+    /// The payment may have landed or may still land, so paying again could pay twice.
+    #[error("unresolved broadcast of {}: {source}", txid.value())]
+    Unresolved { txid: TxId, source: Box<ChainError> },
     #[error("address {address_id} does not match the key it was derived from")]
     AddressMismatch { address_id: i64 },
     #[error(transparent)]
@@ -320,6 +324,7 @@ impl CoreError {
             Self::ConfirmationRequired { .. } => ErrorCode::ConfirmationRequired,
             Self::UnknownPendingTx(_) => ErrorCode::UnknownPendingTx,
             Self::RebuildRequired => ErrorCode::RebuildRequired,
+            Self::Unresolved { .. } => ErrorCode::Unresolved,
             Self::AddressMismatch { .. } => ErrorCode::AddressMismatch,
             Self::Chain(error) => error.code(),
             Self::Storage { .. } => ErrorCode::Storage,

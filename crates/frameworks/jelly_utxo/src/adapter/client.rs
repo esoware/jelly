@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    Clock, Deadline, EndpointLabel, FailureKind, FeeRate, RejectionKind, is_too_young_to_lag,
+    Clock, Deadline, EndpointLabel, FailureKind, FeeRate, RejectionKind, RetryPolicy,
+    is_too_young_to_lag,
 };
 use jelly_electrum::{
     ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, HistoryEntry, MAX_BATCH,
@@ -15,6 +16,7 @@ use jelly_electrum::{
 use jelly_net::{Endpoint, EndpointOrigin, NetError, Pool, Standing};
 use parking_lot::Mutex;
 use tokio::join;
+use tokio::time::timeout;
 
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
@@ -32,6 +34,9 @@ const TIPS_APART_SECONDS: u32 = 2 * 3_600;
 
 /// Long enough for a node to catch up, short enough that a user's own server isn't left for good.
 const DEMOTED_FOR: Duration = Duration::from_mins(10);
+
+/// How long a broadcast that one server left unclear waits for another to be ready and answer.
+const NEXT_SERVER_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Horizon {
@@ -59,6 +64,14 @@ impl Horizon {
     fn is_stale(self, tip: Tip) -> bool {
         self.age_seconds(tip).is_some_and(|age_seconds| age_seconds > STALE_AFTER_SECONDS)
     }
+}
+
+/// Why no server took a transaction.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub(super) error: Box<UtxoError>,
+    /// One of them may have it all the same.
+    pub(super) can_be_kept: bool,
 }
 
 #[derive(Debug)]
@@ -175,36 +188,66 @@ impl UtxoClient {
         .await
     }
 
-    /// One attempt only, since a failed send leaves its outcome unknown. A server that hasn't seen
-    /// the newest block refuses its locktime and keeps nothing, so that doesn't count as one.
-    pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<(), UtxoError> {
-        let behind: Mutex<Vec<ElectrumError>> = Mutex::default();
-        let sent = self
-            .pool
-            .broadcast_once_ranked(
-                "broadcast",
-                classify_broadcast,
-                |endpoint| self.standing(endpoint),
-                async |client: Arc<ElectrumClient>| {
-                    let error = match client.broadcast(tx).await {
-                        Ok(_txid) => return Ok(()),
-                        Err(error) => error,
-                    };
-                    let kind = error.rejection().map(|rejection| rejection.kind);
-                    let mut behind = behind.lock();
-                    if kind != Some(RejectionKind::NotYetFinal) || behind.len() + 1 == MAX_REFUSALS
-                    {
-                        return Err(error.into());
-                    }
-                    behind.push(error);
-                    Err(NetError::set_aside(client.label(), "it has not seen the newest block"))
-                },
-            )
-            .await;
-        sent.map_err(|error| match behind.into_inner().pop() {
-            Some(refusal) if error.is_unsent() => UtxoError::Electrum(refusal),
-            _ => UtxoError::from_net(error),
-        })
+    /// Goes on to the next server until one has `tx` or refuses it for good, three at most.
+    ///
+    /// A server that never answers, or answers nothing clear, may have it. From then on no refusal
+    /// is the last word. Every chain's node uses Bitcoin Core's reasons.
+    pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<(), Refused> {
+        let asked: Mutex<Vec<EndpointLabel>> = Mutex::default();
+        let standing = |endpoint: &Endpoint| {
+            if asked.lock().contains(endpoint.label()) {
+                Standing::Excluded
+            } else {
+                self.standing(endpoint)
+            }
+        };
+        let offer = async |client: Arc<ElectrumClient>| {
+            asked.lock().push(client.label().clone());
+            client.broadcast(tx).await.map(drop).map_err(NetError::from)
+        };
+        let mut can_be_kept = false;
+        let mut failure = None;
+        while asked.lock().len() < MAX_REFUSALS {
+            let known = asked.lock().len();
+            let walk =
+                self.pool.broadcast_once_ranked("broadcast", classify_broadcast, standing, offer);
+            // With one answer at hand, a server that rests isn't worth waiting for.
+            let wait = if known == 0 { Duration::MAX } else { NEXT_SERVER_WITHIN };
+            let Ok(sent) = timeout(wait, walk).await else {
+                can_be_kept |= asked.lock().len() > known;
+                break;
+            };
+            let error = match sent {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let is_unsent = error.is_unsent();
+            let error = UtxoError::from_net(error);
+            let Some(rejection) = error.rejection() else {
+                if is_unsent {
+                    failure.get_or_insert(error);
+                    break;
+                }
+                can_be_kept = true;
+                failure = Some(error);
+                continue;
+            };
+            if rejection.retry == RetryPolicy::AlreadyLanded {
+                return Ok(());
+            }
+            if rejection.kind == RejectionKind::NotYetFinal {
+                // It lacks the newest block, which the locktime names.
+                failure.get_or_insert(error);
+            } else if rejection.retry.proves_absent() {
+                failure = Some(error);
+                break;
+            } else {
+                can_be_kept = true;
+                failure = Some(error);
+            }
+        }
+        let error = failure.expect("the first server failed, or this had returned");
+        Err(Refused { error: Box::new(error), can_be_kept })
     }
 
     /// The subscription waits outside the pool, so the per-attempt timeout can't cut it

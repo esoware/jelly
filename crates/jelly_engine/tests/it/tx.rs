@@ -342,16 +342,14 @@ async fn an_unresolved_broadcast_is_reported_and_listed_as_pending() {
         let mut events = harness.engine.subscribe();
 
         let outcome = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
-        assert!(
-            matches!(outcome, Err(CoreError::Chain(ChainError::Unresolved(_)))),
-            "{chain}: {outcome:?}"
-        );
+        let Err(CoreError::Unresolved { ref txid, .. }) = outcome else { panic!("{outcome:?}") };
         assert_eq!(state.discards(), 0, "{chain}: the transaction may have landed");
 
         let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
         assert_eq!(rows.len(), 1, "{chain}");
         assert_eq!(detected_so_far(&mut events).len(), 1, "{chain}");
         for row in rows {
+            assert_eq!(&TxId::new(chain, row.txid), txid, "the user can look it up");
             assert_eq!(row.outcome, TxOutcome::Unknown);
             assert_eq!(row.confirmations, 0);
             assert_eq!(row.counterparty.as_deref(), Some(recipient));
