@@ -50,6 +50,20 @@ async fn a_higher_birthday_keeps_the_scan_and_a_lower_one_restarts_it() {
     );
 }
 
+#[tokio::test]
+async fn bug_a_restore_height_past_the_tip_is_not_a_finished_restore() {
+    let harness = Harness::new().await;
+    let ahead = reopen(&harness, harness.account.clone(), harness.tip + 1_000, config()).await;
+    let events = FakeEventSink::new();
+    let progress =
+        ahead.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+    assert!(
+        !progress.is_history_complete,
+        "expected a wallet that starts a thousand blocks past the tip to say its history is \
+         unread, but it reads as synced and empty: {progress:?}"
+    );
+}
+
 /// Offsets follow the scan blob layout in `src/cursor.rs`, with an 82-byte header and
 /// 40 bytes per recent block.
 fn with_every_output_twice(blob: &[u8]) -> Vec<u8> {

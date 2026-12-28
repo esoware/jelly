@@ -19,7 +19,7 @@ use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::error::MoneroError;
 use crate::node::{BlockSource, MoneroNode};
-use crate::params::{ASSET, CHAIN, REORG_WINDOW};
+use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, REORG_WINDOW};
 use crate::pending::follow_up;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
 use crate::state::{BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, timelock_now_secs};
@@ -142,7 +142,7 @@ pub(crate) async fn run(
         carried.announced.insert(update.address_id, update.balance);
     }
     pass.blobs.write_scan(pass.state).await?;
-    Ok(progress_of(synced, tip))
+    Ok(progress_of(restore_height, synced, tip))
 }
 
 /// The first walk rereads nothing, because a block whose parent is the last block
@@ -266,7 +266,7 @@ async fn scan_forward(
 
         if frontier.saturating_sub(reported) >= PROGRESS_EVERY_BLOCKS || frontier > budget_end {
             reported = frontier;
-            pass.events.try_emit(WalletEvent::SyncProgress(progress_of(batch_end, tip)));
+            pass.events.try_emit(WalletEvent::SyncProgress(progress_of(restore, batch_end, tip)));
         }
 
         let now_millis = pass.clock.elapsed_millis();
@@ -461,12 +461,15 @@ fn links_of(blocks: &[ScannableBlock]) -> Vec<BlockLink> {
     links
 }
 
-fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {
+/// A wallet made at the tip starts a few blocks past the tip of a node that is behind. Any
+/// further, and the restore height is wrong and nothing is being read.
+fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncProgress {
+    let is_restore_reached = restore_height <= tip.saturating_add(BLOCKS_A_DAY);
     ChainSyncProgress {
         chain: CHAIN,
         synced_height: Some(synced.min(tip)),
         tip_height: Some(tip),
-        is_history_complete: synced >= tip,
+        is_history_complete: synced >= tip && is_restore_reached,
     }
 }
 
@@ -483,20 +486,24 @@ mod tests {
 
     #[test]
     fn progress_reports_the_synced_height_no_higher_than_the_tip() {
-        let full = progress_of(1_100, 1_100);
+        let full = progress_of(500, 1_100, 1_100);
         assert_eq!(full.synced_height, Some(1_100));
         assert_eq!(full.tip_height, Some(1_100));
         assert!(full.is_history_complete);
 
-        let partial = progress_of(600, 1_100);
+        let partial = progress_of(500, 600, 1_100);
         assert_eq!(partial.synced_height, Some(600));
         assert_eq!(partial.tip_height, Some(1_100));
         assert!(!partial.is_history_complete);
 
-        let ahead = progress_of(1_200, 1_100);
+        let ahead = progress_of(500, 1_200, 1_100);
         assert_eq!(ahead.synced_height, Some(1_100), "a node that's behind caps the claim");
         assert_eq!(ahead.tip_height, Some(1_100));
         assert!(ahead.is_history_complete);
+
+        let reached = |restore_height| progress_of(restore_height, restore_height, 1_100);
+        assert!(reached(1_100 + BLOCKS_A_DAY).is_history_complete);
+        assert!(!reached(1_101 + BLOCKS_A_DAY).is_history_complete);
     }
 
     fn block_at_hardfork(version: u8) -> ScannableBlock {

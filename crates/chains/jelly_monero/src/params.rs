@@ -38,6 +38,8 @@ pub(crate) const MEMPOOL_BLOCKS: u64 = 2_160;
 /// monerod's `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`, a week.
 pub(crate) const RETURNED_TX_BLOCKS: u64 = 5_040;
 
+pub(crate) const BLOCKS_A_DAY: u64 = 720;
+
 /// From June 2018. Trezor firmware 2.0.8 brought the derivation of a Monero account from a BIP-39
 /// phrase in October 2018, so nothing was paid to one before.
 pub(crate) const FIRST_DERIVED_BLOCK: u64 = 1_600_000;
