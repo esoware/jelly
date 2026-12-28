@@ -169,6 +169,10 @@ export function assetChain(asset: AssetId): ChainId {
     return customToken(asset)?.chain ?? assetMeta(asset).chain
 }
 
+export function canAssetCarryData(asset: AssetId): boolean {
+    return asset.kind === "native" && chainMeta(asset.value).canCarryData
+}
+
 export function assetContract(asset: AssetId): string | null {
     return customToken(asset)?.contract ?? assetMeta(asset).contract
 }

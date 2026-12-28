@@ -203,6 +203,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 onAssetChange={(next) => {
                                     setChosenAsset(next)
                                     setAmountInput({ entry, text: "" })
+                                    setData("")
                                     setFee(withEstimatedGas(fee))
                                 }}
                                 balanceFor={balanceFor}
@@ -275,7 +276,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                             />
 
                             <AdvancedFields
-                                chain={chain}
+                                asset={asset}
                                 nonce={nonce}
                                 data={data}
                                 nonceError={formErrors.nonce}

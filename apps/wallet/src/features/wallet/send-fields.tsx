@@ -3,7 +3,14 @@ import { useRef } from "react"
 import { ContactPicker } from "@/features/wallet/contacts.tsx"
 import type { AddressRecord, Amount, AmountEntry, AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, formatAmount } from "@/lib/amount.ts"
-import { assetDecimals, assetSymbol, chainMeta, nativeAsset } from "@/lib/chain.ts"
+import {
+    assetChain,
+    assetDecimals,
+    assetSymbol,
+    canAssetCarryData,
+    chainMeta,
+    nativeAsset,
+} from "@/lib/chain.ts"
 import { CURRENCIES, PRICE_DECIMALS } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
@@ -407,7 +414,7 @@ export function AmountField({
 }
 
 interface AdvancedFieldsProps {
-    chain: ChainId
+    asset: AssetId
     nonce: string
     data: string
     nonceError: string | undefined
@@ -417,7 +424,7 @@ interface AdvancedFieldsProps {
 }
 
 export function AdvancedFields({
-    chain,
+    asset,
     nonce,
     data,
     nonceError,
@@ -425,7 +432,8 @@ export function AdvancedFields({
     onNonceChange,
     onDataChange,
 }: AdvancedFieldsProps) {
-    const { canPinNonce, canCarryData } = chainMeta(chain)
+    const { canPinNonce } = chainMeta(assetChain(asset))
+    const canCarryData = canAssetCarryData(asset)
     if (!canPinNonce && !canCarryData) {
         return null
     }
@@ -454,7 +462,7 @@ export function AdvancedFields({
                     <Field
                         label="Data (hex)"
                         error={dataError}
-                        hint="Sent in place of the transfer, for a contract call."
+                        hint="Sent together with the amount, and calls the recipient's contract. The amount can be 0."
                     >
                         <Input
                             isMono

@@ -14,7 +14,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { attempt, hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, chainMeta, isSameAsset } from "@/lib/chain.ts"
+import { assetChain, canAssetCarryData, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
@@ -68,20 +68,18 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         errors.to = "Enter a recipient address."
     }
 
-    const data = parseData(values.data)
+    const data = parseData(canAssetCarryData(values.asset) ? values.data : "")
     if (!data.isOk) {
         errors.data = data.error
     }
-    const isCall = chainFacts.canCarryData && (!data.isOk || data.value !== null)
+    const canBeZero = !data.isOk || data.value !== null
 
     let amount: SendAmount = { kind: "max" }
     if (!values.shouldSendMax && !values.shouldDeleteAccount) {
         const parsed = values.amount
-        if (isCall) {
-            amount = { kind: "exact", value: "0" }
-        } else if (!parsed.isOk) {
+        if (!parsed.isOk) {
             errors.amount = parsed.error
-        } else if (isZeroAmount(parsed.value)) {
+        } else if (isZeroAmount(parsed.value) && !canBeZero) {
             errors.amount = "Enter an amount above zero."
         } else {
             amount = { kind: "exact", value: parsed.value }
@@ -123,7 +121,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
             amount,
             fee,
             nonce: chainFacts.canPinNonce ? nonce.value : null,
-            data: chainFacts.canCarryData ? data.value : null,
+            data: data.value,
         },
     }
 }
