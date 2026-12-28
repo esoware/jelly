@@ -32,7 +32,9 @@ import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
+const ELECTRUM_PHRASE_LENGTH = 13
+
+const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, ELECTRUM_PHRASE_LENGTH, 15, 18, 21, 24])
 
 type SetupFlow = "create" | "restore"
 
