@@ -171,13 +171,13 @@ async fn an_added_jetton_that_answers_nonsense_stops_only_its_own_reads() {
         hostile.position = json!({"lt":"7","hash":STANDARD.encode([7; 32])});
         node.state.lock().jettons.push(hostile);
         let adapter = node.adapter_carrying(&[custom()], watched()).await;
-        for _ in 0..2 {
+        for expected in [4, 2] {
             let (progress, events) = pass(&node, &adapter).await;
             assert!(progress.is_history_complete, "has wallets: {has_wallets}");
             let balances = balances(&events);
             let added = AssetId::Token(custom().into());
             assert!(balances.iter().all(|(_, asset, _)| *asset != added));
-            assert_eq!(balances.len(), 4, "Gram and the listed jettons");
+            assert_eq!(balances.len(), expected, "Gram, and the listed jettons or one in turn");
         }
     }
 }

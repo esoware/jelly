@@ -184,6 +184,10 @@ impl JettonCursor {
             .map_err(|_| TonError::Internal("a stored jetton wallet does not parse"))
     }
 
+    pub(crate) fn wallet(&self) -> &str {
+        &self.wallet
+    }
+
     pub(crate) fn jetton_wallet(&self) -> Result<JettonWallet, TonError> {
         Ok(JettonWallet { token: self.token, address: self.address()? })
     }

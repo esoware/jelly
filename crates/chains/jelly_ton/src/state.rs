@@ -9,6 +9,7 @@ use jelly_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use tonlib_core::types::TonAddress;
 
 use crate::config::CHAIN;
 use crate::cursor::Cursor;
@@ -71,6 +72,8 @@ pub(crate) struct States {
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
+    /// Jetton wallets this run found never deployed.
+    idle: Mutex<BTreeSet<(i64, String)>>,
     landed: Mutex<BTreeSet<String>>,
 }
 
@@ -84,6 +87,7 @@ impl States {
             passes: AtomicUsize::new(0),
             read: Mutex::default(),
             asked: Mutex::default(),
+            idle: Mutex::default(),
             landed: Mutex::default(),
         }
     }
@@ -108,6 +112,18 @@ impl States {
 
     pub(crate) fn ask_again(&self, address_id: i64, token: Token) {
         self.asked.lock().remove(&(address_id, token));
+    }
+
+    pub(crate) fn mark_idle(&self, address_id: i64, wallet: &TonAddress) {
+        self.idle.lock().insert((address_id, wallet.to_hex()));
+    }
+
+    pub(crate) fn is_idle(&self, address_id: i64, wallet: &str) -> bool {
+        self.idle.lock().contains(&(address_id, wallet.to_owned()))
+    }
+
+    pub(crate) fn wake(&self, address_id: i64, wallet: &TonAddress) {
+        self.idle.lock().remove(&(address_id, wallet.to_hex()));
     }
 
     pub(crate) fn tokens(&self) -> impl Iterator<Item = Token> {

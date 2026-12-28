@@ -214,7 +214,7 @@ impl State {
     }
 }
 
-fn address_param(params: &Value, field: &str) -> TonAddress {
+pub(crate) fn address_param(params: &Value, field: &str) -> TonAddress {
     let text = params[field].as_str().expect("the call names an address");
     TonAddress::from_base64_url(text)
         .or_else(|_| TonAddress::from_hex_str(text))

@@ -11,6 +11,7 @@ use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
 use crate::jetton::{LISTED, listed_wallet};
 use crate::state::States;
+use crate::tx::Inbound;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::ton::sync";
@@ -147,7 +148,7 @@ impl Pass<'_> {
             }
         }
         let wallet_head_lt = is_resolved.then_some(head.lt);
-        for index in turns(cursor.jettons.len(), self.number) {
+        for index in self.due_jettons(&cursor) {
             if self.deadline.is_expired(self.clock) {
                 is_read = false;
                 break;
@@ -172,6 +173,20 @@ impl Pass<'_> {
         cursor.drop_final_sends();
         self.states.advance(entry.address_id, &cursor).await?;
         failure.map_or(Ok(is_read), Err)
+    }
+
+    /// A wallet that was never deployed costs a request like any other, so a pass reads one of
+    /// those in turn. The first deposit wakes its wallet when it notifies the address.
+    fn due_jettons(&self, cursor: &Cursor) -> Vec<usize> {
+        let count = cursor.jettons.len();
+        let address_id = self.entry.address_id;
+        let is_idle =
+            |index: &usize| self.states.is_idle(address_id, cursor.jettons[*index].wallet());
+        let idle: Vec<usize> = (0..count).filter(is_idle).collect();
+        let in_turn = turns(idle.len(), self.number).next().map(|turn| idle[turn]);
+        turns(count, self.number)
+            .filter(|index| !is_idle(index) || Some(*index) == in_turn)
+            .collect()
     }
 
     async fn find_jettons(&self, cursor: &mut Cursor, tip: u64) -> Result<bool, TonError> {
@@ -356,6 +371,11 @@ impl Pass<'_> {
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
+        if account.state == AccountState::Uninitialized && head.lt == 0 {
+            self.states.mark_idle(self.entry.address_id, &wallet);
+        } else {
+            self.states.wake(self.entry.address_id, &wallet);
+        }
         match account.state {
             AccountState::Active if jetton.is_confirmed_at(head.lt) => {}
             AccountState::Active => {
@@ -454,6 +474,9 @@ impl Pass<'_> {
                 return Err(TonError::Protocol);
             }
             let tx = row.read(address)?;
+            if let Inbound::Internal { ref from, .. } = tx.inbound {
+                self.states.wake(address_id, from);
+            }
             let (mut reading, landed) = match jetton_wallet {
                 None => {
                     (reader.wallet_tx(&tx, returns)?, self.states.sent_as(address_id, &tx.txid))

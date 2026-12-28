@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_OWNER, USDT_SECRET, ZERO_HASH, history_watched,
-    jetton_request, replay_usdt, request, three_passes, watched, watched_as,
+    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_OWNER, USDT_SECRET, ZERO_HASH, address_param,
+    history_watched, jetton_request, jetton_wallet_of, replay_usdt, request, three_passes, watched,
+    watched_as,
 };
 
 fn balances_of(events: &FakeEventSink, token: impl Into<Token>) -> Vec<u128> {
@@ -108,11 +109,52 @@ async fn listed_jetton_wallets_are_never_asked_for_and_read_only_when_they_chang
         jetton.position = rows[0]["transaction_id"].clone();
         jetton.pages.push_back(json!(rows));
     }
-    adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+    for outcome in three_passes(&adapter, &events).await {
+        outcome.unwrap();
+    }
     assert_eq!(node.count(Method::RunGet), 1, "a changed jetton wallet is read once");
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert_eq!(node.count(Method::RunGet), 1, "an unchanged one is not read again");
     assert_eq!(usdt_balances(&events), [0, 42, 42]);
+}
+
+fn accounts_read(node: &Node) -> Vec<TonAddress> {
+    let calls = std::mem::take(&mut node.state.lock().calls);
+    assert!(calls.iter().all(|(method, _)| *method == Method::GetAddressInformation), "{calls:?}");
+    calls.iter().map(|(_, params)| address_param(params, "address")).collect()
+}
+
+#[tokio::test]
+async fn a_pass_with_nothing_new_reads_the_account_and_one_empty_jetton_wallet_in_turn() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let owner = TonAddress::from_base64_url(watched().address.value()).unwrap();
+    let wallets = [TokenId::UsdtJetton, TokenId::XautJetton, TokenId::EnaJetton]
+        .map(|token| jetton_wallet_of(token, &owner));
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let mut all = vec![owner.clone()];
+    all.extend(wallets.clone());
+    assert_eq!(accounts_read(&node), all, "each is read once after a start");
+    for wallet in [&wallets[1], &wallets[2], &wallets[0]] {
+        let progress = adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert!(progress.is_history_complete, "the wallets left out are not unread");
+        assert_eq!(accounts_read(&node), [owner.clone(), wallet.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn a_first_deposit_that_notifies_the_address_shows_in_the_same_pass() {
+    let node = Node::new();
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(usdt_balances(&events), [0]);
+    replay_usdt(&node, TokenId::UsdtJetton);
+    node.state.lock().jetton(TokenId::UsdtJetton).balance = 42;
+    // It is the turn of XAUT's wallet.
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(usdt_balances(&events), [42]);
 }
 
 #[tokio::test]
