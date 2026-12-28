@@ -245,7 +245,8 @@ impl Seen<'_> {
         )
         .outcome(parts.outcome)
         .detection(if parts.is_decoded { TxDetection::Full } else { TxDetection::BalanceDelta })
-        .confirmed_at(self.tx.slot, self.tx.block_time, self.tip_slot);
+        .confirmed_at(self.tx.slot, self.tx.block_time, self.tip_slot)
+        .reference(&memo(self.tx));
         if let Some(fee) = self.fee {
             builder = builder.fee(fee);
         }
@@ -263,6 +264,11 @@ struct Parts {
     counterparty: Option<String>,
     is_decoded: bool,
     outcome: TxOutcome,
+}
+
+fn memo(tx: &TransactionRow) -> String {
+    let instructions = tx.transaction.message.instructions.iter();
+    instructions.filter_map(ParsedInstruction::memo).collect::<Vec<_>>().join(" ")
 }
 
 fn native_delta(metadata: &TransactionMeta, index: usize, is_fee_payer: bool) -> i128 {
@@ -363,7 +369,7 @@ fn system_info(instruction: &ParsedInstruction) -> Option<&ParsedInfo> {
     if instruction.program.as_deref() != Some("system") {
         return None;
     }
-    instruction.parsed.as_ref()?.info.as_ref()
+    instruction.body()?.info.as_ref()
 }
 
 /// What the token programs ran, the instructions inside a batch included.
@@ -372,7 +378,7 @@ fn token_bodies(tx: &TransactionRow) -> impl Iterator<Item = &ParsedBody> {
         .filter(|instruction| {
             matches!(instruction.program.as_deref(), Some("spl-token" | "spl-token-2022"))
         })
-        .filter_map(|instruction| instruction.parsed.as_ref())
+        .filter_map(ParsedInstruction::body)
         .flat_map(|body| {
             let batched = body.info.iter().flat_map(|info| &info.instructions);
             iter::once(body).chain(batched)
@@ -419,6 +425,7 @@ mod tests {
     use super::*;
     use crate::fixtures::{listed_tokens, tracked};
     use crate::pending::Tracked;
+    use crate::rpc::Parsed;
     use crate::rpc::{
         InnerInstructions, ParsedMessage, ParsedTransaction, TransactionFailure, UiTokenAmount,
     };
@@ -550,7 +557,10 @@ mod tests {
     fn system(kind: &str, info: ParsedInfo) -> ParsedInstruction {
         ParsedInstruction {
             program: Some(String::from("system")),
-            parsed: Some(ParsedBody { kind: kind.to_owned(), info: Some(info) }),
+            parsed: Some(Parsed::Body(Box::new(ParsedBody {
+                kind: kind.to_owned(),
+                info: Some(info),
+            }))),
         }
     }
 

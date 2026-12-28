@@ -273,9 +273,33 @@ pub(crate) struct ParsedAccountKey {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedInstruction {
     pub(crate) program: Option<String>,
-    /// spl-memo's `parsed` is a bare string, so an unreadable shape counts as absent.
+    /// An unreadable shape counts as absent.
     #[serde(default, deserialize_with = "readable_or_absent")]
-    pub(crate) parsed: Option<ParsedBody>,
+    pub(crate) parsed: Option<Parsed>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Parsed {
+    Body(Box<ParsedBody>),
+    /// As spl-memo has it.
+    Text(String),
+}
+
+impl ParsedInstruction {
+    pub(crate) const fn body(&self) -> Option<&ParsedBody> {
+        match &self.parsed {
+            Some(Parsed::Body(body)) => Some(body),
+            Some(Parsed::Text(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn memo(&self) -> Option<&str> {
+        match &self.parsed {
+            Some(Parsed::Text(text)) if self.program.as_deref() == Some("spl-memo") => Some(text),
+            Some(Parsed::Body(_) | Parsed::Text(_)) | None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -541,16 +565,22 @@ mod tests {
     }
 
     #[test]
-    fn a_parsed_member_that_is_not_an_object_reads_as_absent() {
+    fn a_parsed_member_is_a_body_a_memo_or_absent() {
         let memo: ParsedInstruction = parse(r#"{"parsed":"invoice 42","program":"spl-memo"}"#);
-        assert!(memo.parsed.is_none());
-        assert_eq!(memo.program.as_deref(), Some("spl-memo"));
+        assert!(memo.body().is_none());
+        assert_eq!(memo.memo(), Some("invoice 42"));
+        for other in
+            [r#"{"parsed":"text","program":"vote"}"#, r#"{"parsed":7,"program":"spl-memo"}"#]
+        {
+            let other: ParsedInstruction = parse(other);
+            assert!(other.body().is_none() && other.memo().is_none(), "{other:?}");
+        }
 
         let transfer: ParsedInstruction =
             parse(r#"{"parsed":{"type":"transfer","info":{"lamports":5}},"program":"system"}"#);
-        let body = transfer.parsed.expect("a parsed body");
+        let body = transfer.body().expect("a parsed body");
         assert_eq!(body.kind, "transfer");
-        assert_eq!(body.info.and_then(|info| info.lamports), Some(5));
+        assert_eq!(body.info.as_ref().and_then(|info| info.lamports), Some(5));
     }
 
     #[test]

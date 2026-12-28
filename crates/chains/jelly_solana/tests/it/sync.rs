@@ -279,7 +279,7 @@ mod records {
     }
 
     #[tokio::test]
-    async fn a_transaction_carrying_a_memo_is_recorded() {
+    async fn a_transaction_carrying_a_memo_is_recorded_with_it() {
         let mut transaction: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
         transaction["transaction"]["message"]["instructions"].as_array_mut().unwrap().push(json!({
             "parsed": "invoice 42",
@@ -295,10 +295,8 @@ mod records {
 
         harness.sync().await.expect("a pass over a transaction with a memo");
         let records = harness.records();
-        assert!(
-            records.iter().any(|record| record.direction == TxDirection::Incoming),
-            "{records:?}"
-        );
+        let received = records.iter().find(|record| record.direction == TxDirection::Incoming);
+        assert_eq!(received.unwrap().reference.as_deref(), Some("invoice 42"), "{records:?}");
     }
 
     #[tokio::test]
@@ -316,7 +314,8 @@ mod records {
         harness.sync().await.expect("a pass over a transaction with null metadata lists");
         let records = harness.records();
         assert!(
-            records.iter().any(|record| record.direction == TxDirection::Incoming),
+            records.iter().any(|record| record.direction == TxDirection::Incoming
+                && record.reference.as_deref() == Some("")),
             "{records:?}"
         );
     }
