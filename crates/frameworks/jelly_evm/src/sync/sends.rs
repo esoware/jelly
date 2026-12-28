@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, Deadline, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
+use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
 use super::balances::Explained;
 use super::{Carried, PassInputs, TARGET, name_placeholder, store_cursor};
@@ -11,9 +11,10 @@ use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::ledger::{InFlight, Observation, Tracked};
 use crate::params::EvmParams;
+use crate::record;
 use crate::rpc::{Execution, Landing, Receipt};
+use crate::sent_set::{self, TakenNonce};
 use crate::watched::{Watched, address_of};
-use crate::{record, sent_set};
 
 /// Every node still finds a transaction this recent. Past it, silence may only mean that the
 /// node forgot, as 48 Club's does within ten days on BNB Smart Chain.
@@ -25,14 +26,9 @@ const UNMINED_STEP_SECS: u64 = 900;
 /// 45 seconds behind, so a node that counts a payment can sit beside others that don't have it yet.
 const REPLACED_AFTER: Duration = Duration::from_mins(5);
 
-/// A send whose nonce was read as taken by a transaction no answer shows to be the send itself.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct TakenNonce {
-    replaced_at: Deadline,
-    at_block: u64,
-    /// Judged only at first, because the send can outlive [`FOUND_FOR_SECS`] while it waits.
-    can_be_found: bool,
-}
+/// Geth finds a transaction for 2,350,000 blocks by default, which is five days on Base. A send first
+/// missed while it could be found counts as missing for this long after.
+const MISSED_FOR_SECS: u64 = 3 * 86_400;
 
 impl TakenNonce {
     /// A node that trails the first one still counts the nonce as free, which says nothing.
@@ -189,7 +185,7 @@ pub(super) async fn poll_sends(
         }
     }
     let in_flight = inputs.ledger.lock().watching();
-    carried.taken_nonces.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
+    carried.replaced_at.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
     let found = find(inputs, &in_flight, tip).await;
     let Verdicts {
         spends,
@@ -199,6 +195,7 @@ pub(super) async fn poll_sends(
         retractions,
         dropped,
         confirmed,
+        taken_nonces,
         landings,
         retired,
         mut resends,
@@ -239,6 +236,9 @@ pub(super) async fn poll_sends(
     }
     {
         let mut ledger = inputs.ledger.lock();
+        for (txid, taken) in taken_nonces {
+            ledger.note_taken_nonce(txid, taken);
+        }
         for (txid, landing) in landings {
             ledger.land(txid, landing);
         }
@@ -364,6 +364,7 @@ struct Verdicts {
     retractions: Vec<TxRetraction>,
     dropped: Vec<B256>,
     confirmed: Vec<TxId>,
+    taken_nonces: Vec<(B256, Option<TakenNonce>)>,
     landings: Vec<(B256, Option<Landing>)>,
     retired: Vec<(B256, Option<Receipt>)>,
     resends: Vec<B256>,
@@ -412,7 +413,7 @@ fn judge(
     carried: &mut Carried,
     tip: u64,
 ) -> Verdicts {
-    let Carried { taken_nonces, indexing_by_address, .. } = carried;
+    let Carried { replaced_at, indexing_by_address, .. } = carried;
     let chain = inputs.params.chain;
     let target = inputs.params.confirmations_target;
     let unix_secs = inputs.clock.now_secs().ok();
@@ -437,7 +438,10 @@ fn judge(
         };
         let observed = tracked.observe(receipt);
         if let Observation::Landed { receipt, landing, should_report } = observed {
-            taken_nonces.remove(&entry.txid);
+            replaced_at.remove(&entry.txid);
+            if tracked.taken_nonce.is_some() {
+                verdicts.taken_nonces.push((entry.txid, None));
+            }
             let depth = confirmations(Some(landing.height), tip);
             if should_report || depth >= target {
                 verdicts.records.push(record::of_receipt(tracked, address_id, receipt, tip));
@@ -466,14 +470,16 @@ fn judge(
         }
         let is_nonce_taken =
             found.nonce_of(tracked.intent().from).is_some_and(|nonce| nonce > tracked.nonce());
-        if let Some(taken) = taken_nonces.get(&entry.txid)
-            && taken.is_disproved(found.at_block, place, is_nonce_taken)
-        {
-            taken_nonces.remove(&entry.txid);
+        let mut taken_nonce = tracked
+            .taken_nonce
+            .filter(|taken| !taken.is_disproved(found.at_block, place, is_nonce_taken));
+        if taken_nonce.is_none() {
+            replaced_at.remove(&entry.txid);
         }
-        let can_be_found = taken_nonces.get(&entry.txid).map_or_else(
+        let missed_for = inputs.params.blocks_in(MISSED_FOR_SECS);
+        let can_be_found = taken_nonce.map_or_else(
             || would_be_found(tracked, inputs.params, unix_secs, tip),
-            |taken| taken.can_be_found,
+            |taken| taken.can_be_found && taken.at_block.abs_diff(found.at_block) <= missed_for,
         );
         let is_forgotten = is_nonce_taken && *place == Place::Nowhere && !can_be_found;
         let is_still_mined = is_forgotten || matches!(place, Place::Block(_));
@@ -489,12 +495,22 @@ fn judge(
         }
         let mut is_replaced = landed_deep.contains(&(tracked.intent().from, tracked.nonce()));
         if is_nonce_taken && !is_still_mined {
-            let taken = taken_nonces.entry(entry.txid).or_insert_with(|| TakenNonce {
-                replaced_at: inputs.clock.deadline_in(REPLACED_AFTER),
-                at_block: found.at_block,
-                can_be_found,
-            });
-            is_replaced |= taken.replaced_at.is_expired(inputs.clock);
+            let taken =
+                *taken_nonce.get_or_insert(TakenNonce { at_block: found.at_block, can_be_found });
+            let replaced_after = inputs.params.blocks_in(REPLACED_AFTER.as_secs());
+            // Across a restart only the chain says how long it has been, because a clock can jump.
+            let has_waited = replaced_at.get(&entry.txid).map_or_else(
+                || found.at_block.saturating_sub(taken.at_block) >= replaced_after,
+                |until| until.is_expired(inputs.clock),
+            );
+            replaced_at
+                .entry(entry.txid)
+                .or_insert_with(|| inputs.clock.deadline_in(REPLACED_AFTER));
+            is_replaced |= has_waited;
+        }
+        if taken_nonce != tracked.taken_nonce {
+            verdicts.taken_nonces.push((entry.txid, taken_nonce));
+            verdicts.touched.insert(entry.from);
         }
         if is_forgotten {
             let mined = indexing_by_address

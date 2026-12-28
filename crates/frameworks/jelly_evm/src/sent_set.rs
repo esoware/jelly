@@ -96,6 +96,16 @@ impl SentSet {
     }
 }
 
+/// The first sight of a send's nonce as taken by a transaction no answer shows to be the send
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TakenNonce {
+    pub(crate) at_block: u64,
+    /// Every node would still have found the send then.
+    pub(crate) can_be_found: bool,
+}
+
 /// `raw` says what was signed, and only the intent needs a copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +114,8 @@ struct StoredSend {
     intent: Intent,
     raw: Bytes,
     signed_unix_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taken_nonce: Option<TakenNonce>,
     unmined_height: Option<u64>,
     landing: Option<Landing>,
     #[serde(default)]
@@ -126,6 +138,7 @@ impl StoredSend {
             intent: entry.intent(),
             raw: envelope.raw.clone(),
             signed_unix_secs: entry.signed_unix_secs,
+            taken_nonce: entry.taken_nonce,
             unmined_height: entry.unmined_height,
             landing: entry.landing,
             txid: Some(envelope.txid),
@@ -151,6 +164,7 @@ impl TryFrom<StoredSend> for Tracked {
         Ok(Self {
             payload,
             signed_unix_secs: stored.signed_unix_secs,
+            taken_nonce: stored.taken_nonce,
             unmined_height: stored.unmined_height,
             state: State::Signed { envelope, attempts: 1 },
             landing: stored.landing,

@@ -654,7 +654,10 @@ async fn bug_a_host_that_refuses_receipts_keeps_its_rank_for_balances() {
     let adapter = following(ETHEREUM, &[&refusing, &other]).await;
     sent_through(&adapter, None).await;
 
-    pass(&adapter).await;
+    // One failed request doesn't move an endpoint down.
+    for _ in 0..6 {
+        pass(&adapter).await;
+    }
     let elsewhere = asked(&other);
     assert!(elsewhere.contains(&String::from("eth_getTransactionReceipt")), "{elsewhere:?}");
     assert!(
