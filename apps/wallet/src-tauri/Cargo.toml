@@ -59,6 +59,7 @@ jelly_engine = { workspace = true, features = ["test-util"] }
 jelly_net    = { workspace = true, features = ["test-util"] }
 jelly_vault  = { workspace = true, features = ["test-util"] }
 
+rusqlite   = { workspace = true }
 serde_json = { workspace = true }
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }

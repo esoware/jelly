@@ -1,5 +1,7 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jelly_core::{AdapterBuilder, ChainTable, Clock, CoreError, PinStore, WalletEvent};
@@ -19,6 +21,8 @@ use crate::pin::{self, PinCache};
 use crate::pump;
 use crate::session::{LockReason, SessionSlot};
 use crate::settings::{Settings, StoredSettings};
+
+const LOCK_FILE: &str = "jelly.lock";
 
 #[derive(Debug, Clone)]
 pub struct EngineDeps {
@@ -84,6 +88,8 @@ pub(crate) struct Inner {
     pub(crate) events: Events,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
+    /// Declared last, so it's released once the database is closed.
+    _data_dir_lock: File,
 }
 
 impl fmt::Debug for Inner {
@@ -95,6 +101,15 @@ impl fmt::Debug for Inner {
 impl WalletEngine {
     pub async fn start(config: EngineConfig, deps: EngineDeps) -> Result<Started, StartFailure> {
         let EngineDeps { data_dir, clock, keystore, builder, table } = deps;
+        let locked_dir = data_dir.clone();
+        let data_dir_lock = spawn_blocking(move || lock_data_dir(&locked_dir))
+            .await
+            .map_err(|source| StartupError::Failed {
+                context: "locking the data directory",
+                source: Box::new(source),
+            })
+            .flatten()
+            .map_err(|error| StartFailure { error, rebuilt: None })?;
         let (store, recovered) = Store::open(&data_dir, Arc::clone(&clock))
             .await
             .map_err(|error| StartFailure { error: error.into(), rebuilt: None })?;
@@ -140,6 +155,7 @@ impl WalletEngine {
             events,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
+            _data_dir_lock: data_dir_lock,
         });
 
         let engine = Self { inner };
@@ -187,6 +203,27 @@ impl WalletEngine {
         };
         Ok(inner.store.close().await?)
     }
+}
+
+/// Two processes would each rewrite a vault from memory, so one could erase a key the other just
+/// generated. The system releases the lock when a process ends, however it ends.
+fn lock_data_dir(data_dir: &Path) -> Result<File, StartupError> {
+    let open = || -> io::Result<File> {
+        fs::create_dir_all(data_dir)?;
+        File::options().create(true).truncate(false).write(true).open(data_dir.join(LOCK_FILE))
+    };
+    let lock = open().map_err(|source| StartupError::DataDirUnwritable { source })?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(StartupError::DatabaseLocked),
+        // Some network file systems have no locks, and a wallet there still has to open.
+        Err(TryLockError::Error(error)) => tracing::warn!(
+            target: "jelly::engine",
+            %error,
+            "the data directory couldn't be locked against a second copy"
+        ),
+    }
+    Ok(lock)
 }
 
 const fn assert_send_sync<T: Send + Sync>() {}

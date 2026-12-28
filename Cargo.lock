@@ -3861,6 +3861,7 @@ dependencies = [
  "jelly_vault",
  "jelly_win32",
  "parking_lot",
+ "rusqlite",
  "secrecy",
  "serde",
  "serde_json",
