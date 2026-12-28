@@ -103,7 +103,8 @@ impl Connect<HttpEndpoint> for Redirect {
                 io::Error::other("no stand-in"),
             )
         })?;
-        Ok(Arc::new(HttpEndpoint::new(self.client.clone(), local.clone())))
+        let served = endpoint.clone().served_by(local);
+        Ok(Arc::new(HttpEndpoint::new(self.client.clone(), served)))
     }
 
     async fn identify(

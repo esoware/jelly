@@ -115,6 +115,13 @@ impl Endpoint {
         self
     }
 
+    /// Sends its requests to `stand_in` and keeps its label.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn served_by(self, stand_in: &Self) -> Self {
+        Self { url: stand_in.url.clone(), is_plaintext: stand_in.is_plaintext, ..self }
+    }
+
     pub const fn chain(&self) -> ChainId {
         self.chain
     }
