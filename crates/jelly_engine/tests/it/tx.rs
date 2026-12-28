@@ -163,6 +163,19 @@ async fn a_guessed_or_spent_token_is_refused() {
 }
 
 #[tokio::test]
+async fn two_submits_of_one_authorization_at_once_broadcast_once() {
+    let (harness, from) = ready().await;
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submit =
+        || harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    let (first, second) = tokio::join!(submit(), submit());
+    let (sent, refused) = if first.is_ok() { (first, second) } else { (second, first) };
+    sent.expect("one of them is sent");
+    assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
+    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
+}
+
+#[tokio::test]
 async fn a_wrong_password_leaves_the_token_unspent() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();

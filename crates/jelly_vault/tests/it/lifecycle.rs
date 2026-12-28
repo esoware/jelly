@@ -59,6 +59,66 @@ fn an_entry_replaced_with_what_it_holds_leaves_the_file_alone() {
     assert_ne!(fs::read(fixture.path()).expect("read the vault"), written);
 }
 
+/// Fails every write to the vault while `work` runs, on every platform.
+fn without_a_writable_file<T>(fixture: &TempVault, work: impl FnOnce() -> T) -> T {
+    let aside = fixture.path().with_extension("aside");
+    fs::rename(fixture.path(), &aside).expect("move the vault aside");
+    fs::create_dir(fixture.path()).expect("take its place");
+    fs::write(fixture.path().join("blocker"), b"").expect("fill the directory");
+    let outcome = work();
+    fs::remove_dir_all(fixture.path()).expect("free its place");
+    fs::rename(&aside, fixture.path()).expect("move the vault back");
+    outcome
+}
+
+#[test]
+fn a_failed_write_leaves_the_open_vault_and_its_password_as_they_were() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.create().expect("create");
+    let seed_id = vault.insert(seed()).expect("insert seed");
+    let key_id = vault.insert(key()).expect("insert key");
+    let new_password = password("a new one");
+
+    without_a_writable_file(&fixture, || {
+        assert!(matches!(vault.insert(key()), Err(VaultError::Io { .. })));
+        let other = blob(BlobContent::SeedEntropy, 0x55, 32);
+        assert!(matches!(vault.replace(seed_id, other), Err(VaultError::Io { .. })));
+        assert!(matches!(vault.remove(key_id), Err(VaultError::Io { .. })));
+        assert!(matches!(
+            vault.change_password(&password(TEST_PASSWORD), &new_password),
+            Err(VaultError::Io { .. })
+        ));
+    });
+
+    assert_eq!(vault.entry_count(), 2);
+    vault.read(seed_id).expect("read seed").with_bytes(|bytes| assert_eq!(bytes, &[0x11; 32]));
+    vault.key_material(key_id).expect("the key is still there");
+    vault.verify_password(&password(TEST_PASSWORD)).expect("the old password verifies");
+    assert!(matches!(vault.verify_password(&new_password), Err(VaultError::WrongPassword)));
+
+    let scan_id = vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert");
+    drop(vault);
+    let reopened = fixture.unlock().expect("the next write reopens under the old password");
+    assert_eq!(reopened.entry_count(), 3);
+    for id in [seed_id, key_id, scan_id] {
+        reopened.read(id).expect("every entry survives");
+    }
+}
+
+#[test]
+fn a_file_deleted_while_the_vault_is_open_is_written_back_whole() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed(), key()]).unwrap();
+    fs::remove_file(fixture.path()).expect("delete the file");
+    vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert");
+    drop(vault);
+
+    let reopened = fixture.unlock().expect("unlock");
+    for kind in [BlobKind::SeedEntropy, BlobKind::PrivateKey, BlobKind::MoneroScanState] {
+        assert_eq!(ids_of_kind(&reopened, kind).len(), 1, "{kind}");
+    }
+}
+
 #[test]
 fn every_blob_content_survives_a_reopen() {
     let fixture = TempVault::new(WALLET_ID);

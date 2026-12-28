@@ -208,6 +208,41 @@ async fn a_failed_pass_records_its_failure() {
 }
 
 #[tokio::test]
+async fn a_failing_chain_keeps_its_last_balances_and_history() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    record_first_row(&harness).await;
+    test_util::settled(&harness.engine).await;
+    let state = harness.builder.state(CHAIN);
+    let shown = async || {
+        let engine = &harness.engine;
+        (
+            engine.list_balances().await.unwrap(),
+            engine.list_balance_totals().await.unwrap(),
+            engine.list_txs(TxQuery::default()).await.unwrap().rows,
+        )
+    };
+    let before = shown().await;
+    assert_eq!((before.0.len(), before.1.len(), before.2.len()), (1, 1, 1));
+
+    state.should_fail_sync.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(shown().await, before);
+    harness.engine.lock_wallet().await;
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+    run_pass(&harness, CHAIN).await;
+    assert_eq!(shown().await, before);
+
+    state.should_fail_sync.store(false, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    test_util::settled(&harness.engine).await;
+    let after = shown().await;
+    assert_ne!(after.0, before.0, "the next good pass reports a new balance");
+    assert_ne!(after.1, before.1);
+    assert_eq!(after.2.len(), 2);
+}
+
+#[tokio::test]
 async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
     let harness = harness().await;
     watching(&harness).await;
