@@ -8,8 +8,8 @@ use crate::params::{CHAIN, FEE_RATE_UNIT, MAX_HARDFORK_VERSION};
 
 /// `Debug` is safe to log.
 ///
-/// Endpoints are [`EndpointLabel`]s, a node's own words appear only in a [`Rejection`],
-/// and no variant carries a fragment of an address, a key, or a blob.
+/// A node's own words appear only in a [`Rejection`], and no variant carries a fragment of an
+/// address, a key, or a blob.
 #[derive(Debug, thiserror::Error)]
 pub enum MoneroError {
     #[error(transparent)]
