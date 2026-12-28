@@ -25,9 +25,10 @@ async fn ready() -> (Harness, i64) {
     ready_on(CHAIN).await
 }
 
-/// The fake resolves sources from the last watch set, so the new address has to have had its
-/// pass. One still running could hand over another set between two builds and change the sender
-/// its previews name.
+/// The fake resolves sources from the last watch set.
+///
+/// The new address has to have had its pass, or one still running could hand over another set
+/// between two builds and change the sender its previews name.
 async fn ready_on(chain: ChainId) -> (Harness, i64) {
     let harness = harness().await;
     harness.builder.install(&[chain]);

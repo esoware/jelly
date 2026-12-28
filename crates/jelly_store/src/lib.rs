@@ -10,6 +10,7 @@ mod error;
 mod history;
 mod patch;
 mod pin;
+mod salvage;
 mod schema;
 mod sql;
 mod store;

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, CustomToken, EndpointHealthRecord,
-    EndpointOverride, HeldReservation, ReservationSlot, ScanAdvance, ScanStream, Token,
-    WalletColor,
+    EndpointOverride, HeldReservation, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
+    Token, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
@@ -98,6 +98,8 @@ forward! { read =>
 
 forward! { transact =>
     fn insert_wallet(new: NewWallet) -> WalletRow = |writer| writer.insert_wallet(&new);
+    fn set_passphrase_policy(wallet_id: i64, policy: PassphrasePolicy) -> () =
+        |writer| writer.set_passphrase_policy(wallet_id, policy);
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
     fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
@@ -180,6 +182,25 @@ impl Store {
         // writer before the commit.
         blocking(move || {
             db::write(&mut writer, |connection| work(&Writer { connection, now_unix_secs }))
+        })
+        .await
+    }
+
+    /// Takes back a wallet whose vault file outlived its row, under the id the file is named after.
+    pub async fn adopt_wallet(
+        &self,
+        wallet_id: i64,
+        name: String,
+        passphrase_policy: PassphrasePolicy,
+    ) -> Result<(), StoreError> {
+        self.transact(move |writer| {
+            let wallet = WalletRow {
+                id: wallet_id,
+                name,
+                color: WalletColor::default(),
+                created_at_unix_secs: writer.now_unix_secs,
+            };
+            writer.adopt_wallet(&wallet, passphrase_policy)
         })
         .await
     }

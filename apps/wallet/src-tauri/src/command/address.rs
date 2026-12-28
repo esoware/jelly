@@ -1,5 +1,5 @@
 use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
-use jelly_engine::AddressRecord;
+use jelly_engine::{AddressRecord, UnlistedKey};
 use secrecy::SecretString;
 use tauri::State;
 
@@ -16,6 +16,55 @@ pub(crate) async fn list_addresses(
     chain: ChainId,
 ) -> Result<Vec<AddressRecord>, IpcError> {
     with_engine(&state, async move |engine| engine.list_addresses(Some(chain)).await).await
+}
+
+/// Those the wallet has no key for, on every chain. They're left out of `list_addresses`, and no
+/// money should be sent to one. `delete_address` removes one.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_mismatched_addresses(
+    state: State<'_, AppState>,
+) -> Result<Vec<AddressRecord>, IpcError> {
+    with_engine(&state, async move |engine| engine.list_mismatched_addresses().await).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_unlisted_keys(
+    state: State<'_, AppState>,
+) -> Result<Vec<UnlistedKey>, IpcError> {
+    with_engine(&state, async move |engine| engine.list_unlisted_keys().await).await
+}
+
+/// Lists an unlisted key's address on one of its chains.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn adopt_key(
+    state: State<'_, AppState>,
+    vault_entry: String,
+    chain: ChainId,
+    script: Option<ScriptKind>,
+    label: Option<String>,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.adopt_key(&vault_entry, chain, script, label).await.map(|_| ())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn delete_unlisted_key(
+    state: State<'_, AppState>,
+    vault_entry: String,
+    password: String,
+    confirmation: String,
+) -> Result<(), IpcError> {
+    let password = SecretString::from(password);
+    with_engine(&state, async move |engine| {
+        engine.delete_unlisted_key(&vault_entry, password, &confirmation).await
+    })
+    .await
 }
 
 #[tauri::command]

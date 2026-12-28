@@ -32,7 +32,7 @@ mod token;
 mod tx;
 mod wallet;
 
-pub use crate::address::AddressRecord;
+pub use crate::address::{AddressRecord, UnlistedKey};
 pub use crate::balance::{AssetTotal, BalanceRecord};
 pub use crate::config::EngineConfig;
 pub use crate::contact::ContactRecord;

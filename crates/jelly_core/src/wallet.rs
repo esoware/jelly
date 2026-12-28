@@ -45,3 +45,17 @@ impl<'de> Deserialize<'de> for WalletColor {
         Self::parse(&text).ok_or_else(|| D::Error::custom("Enter a six-digit hex color."))
     }
 }
+
+wire_enum! {
+    #[cfg_attr(feature = "ipc", derive(specta::Type))]
+    /// What a rebuilt database can lack. Balances and history sync again and aren't named.
+    pub enum DatabasePart {
+        Wallets => "wallets",
+        Addresses => "addresses",
+        Contacts => "contacts",
+        Tokens => "tokens",
+        Endpoints => "endpoints",
+        /// The record of payments in flight. They may still go through.
+        Sends => "sends",
+    }
+}

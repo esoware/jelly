@@ -107,45 +107,55 @@ pub(crate) async fn provision(
     .await
 }
 
+pub(crate) struct OpenedSeed {
+    pub(crate) vault: UnlockedVault,
+    pub(crate) keys: SeedKeys,
+    /// What the vault says, which the database can have lost.
+    pub(crate) policy: PassphrasePolicy,
+}
+
 pub(crate) async fn unlock_vault_and_keys(
     handle: Vault,
     password: VaultPassword,
     settings: WalletSettingsRow,
     supplied: Option<SecretText>,
     table: &'static ChainTable,
-) -> Result<(UnlockedVault, SeedKeys), CoreError> {
+) -> Result<OpenedSeed, CoreError> {
     let slot = derivation_slot().await;
     blocking(move || {
         let _slot = slot;
         let vault = handle.unlock(&password)?;
-        let seed = open_seed(&vault, settings.passphrase_policy, supplied)?;
+        let (seed, policy) = open_seed(&vault, settings.passphrase_policy, supplied)?;
         let keys = SeedKeys::derive(seed, table)?;
-        Ok::<_, CoreError>((vault, keys))
+        Ok::<_, CoreError>(OpenedSeed { vault, keys, policy })
     })
     .await
 }
 
+/// A stored passphrase or a verifier in the vault outranks `listed`, the policy in the database.
 fn open_seed(
     vault: &UnlockedVault,
-    policy: PassphrasePolicy,
+    listed: PassphrasePolicy,
     supplied: Option<SecretText>,
-) -> Result<Seed, CoreError> {
+) -> Result<(Seed, PassphrasePolicy), CoreError> {
     let entropy = vault.read_first(BlobKind::SeedEntropy).ok_or_else(|| {
         CoreError::internal_without_source("this wallet has no seed in its vault")
     })?;
-    let passphrase_text = match policy {
-        PassphrasePolicy::None => Zeroizing::new(String::new()),
-        PassphrasePolicy::Stored => vault
-            .read_first(BlobKind::SeedPassphrase)
-            .ok_or(CoreError::PassphraseRequired)?
-            .with_bytes(passphrase_text)?,
-        PassphrasePolicy::Prompt => {
-            let value = supplied.ok_or(CoreError::PassphraseRequired)?;
-            Zeroizing::new(value.with_str(str::to_owned))
-        }
-    };
     let mnemonic = entropy.with_bytes(Mnemonic::from_entropy)?;
-    Ok(mnemonic.to_seed(&passphrase_text))
+    if let Some(stored) = vault.read_first(BlobKind::SeedPassphrase) {
+        let passphrase = stored.with_bytes(passphrase_text)?;
+        return Ok((mnemonic.to_seed(&passphrase), PassphrasePolicy::Stored));
+    }
+    let bare = mnemonic.to_seed("");
+    let is_bare = match vault.read_first(BlobKind::PassphraseVerifier) {
+        Some(verifier) => verifier.with_bytes(|tag| is_verifier_match(&bare, tag)),
+        None => listed == PassphrasePolicy::None,
+    };
+    if is_bare {
+        return Ok((bare, PassphrasePolicy::None));
+    }
+    let passphrase = supplied.ok_or(CoreError::PassphraseRequired)?;
+    Ok((passphrase.with_str(|text| mnemonic.to_seed(text)), PassphrasePolicy::Prompt))
 }
 
 pub(crate) fn passphrase_text(bytes: &[u8]) -> Result<Zeroizing<String>, CoreError> {

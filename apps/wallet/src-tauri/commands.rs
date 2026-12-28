@@ -15,6 +15,10 @@ jelly_commands! {
     ],
     address: [
         list_addresses,
+        list_mismatched_addresses,
+        list_unlisted_keys,
+        adopt_key,
+        delete_unlisted_key,
         open_address_explorer,
         add_address,
         add_address_at,

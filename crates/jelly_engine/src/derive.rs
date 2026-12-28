@@ -28,7 +28,7 @@ pub(crate) fn expected_address(session: &Session, row: &AddressRow) -> Result<St
 }
 
 /// A row is only a claim. The address its key produces is the proof.
-fn verify_row(session: &Session, row: &AddressRow) -> Result<(), CoreError> {
+pub(crate) fn verify_row(session: &Session, row: &AddressRow) -> Result<(), CoreError> {
     if expected_address(session, row)? == row.address {
         Ok(())
     } else {
@@ -49,6 +49,19 @@ pub(crate) async fn verify_rows(
                 verify_row(session, row)?;
             }
             Ok::<_, CoreError>(rows)
+        })
+        .await
+}
+
+/// Splits off the rows that no key of the open vault accounts for, so one damaged row doesn't hide
+/// the others.
+pub(crate) async fn split_rows(
+    session: &Arc<Session>,
+    rows: Vec<AddressRow>,
+) -> Result<(Vec<AddressRow>, Vec<AddressRow>), CoreError> {
+    session
+        .derive(move |session| {
+            Ok::<_, CoreError>(rows.into_iter().partition(|row| verify_row(session, row).is_ok()))
         })
         .await
 }

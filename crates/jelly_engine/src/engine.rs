@@ -4,7 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jelly_core::{AdapterBuilder, ChainTable, Clock, CoreError, PinStore, WalletEvent};
+use jelly_core::{
+    AdapterBuilder, ChainTable, Clock, CoreError, DatabasePart, PinStore, WalletEvent,
+};
 use jelly_store::{Recovered, Store};
 use jelly_vault::MasterKeyStore;
 use serde::Serialize;
@@ -33,14 +35,16 @@ pub struct EngineDeps {
     pub table: &'static ChainTable,
 }
 
-/// The vault files survive, but their wallets are no longer listed, so the user has to be
-/// told.
+/// Most of the old file is copied, and a vault file without a row gets one, so the user has to be
+/// told what is still missing.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseRebuilt {
     /// Inside the data directory, which the app already shows.
     pub moved_to: String,
+    /// The parts of which something couldn't be copied.
+    pub lost: Vec<DatabasePart>,
 }
 
 #[derive(Debug)]
@@ -115,9 +119,10 @@ impl WalletEngine {
             .map_err(|error| StartFailure { error: error.into(), rebuilt: None })?;
         let rebuilt = match recovered {
             Recovered::No => None,
-            Recovered::Rebuilt { moved_to } => {
-                Some(DatabaseRebuilt { moved_to: moved_to.display().to_string() })
-            }
+            Recovered::Rebuilt { moved_to, lost } => Some(DatabaseRebuilt {
+                moved_to: moved_to.display().to_string(),
+                lost: lost.into_iter().collect(),
+            }),
         };
         let loaded = async {
             let settings_dir = data_dir.clone();
@@ -159,6 +164,7 @@ impl WalletEngine {
         });
 
         let engine = Self { inner };
+        engine.adopt_stray_vaults().await;
         engine.inner.tasks.spawn(pump::supervise(
             Arc::downgrade(&engine.inner),
             inbound,

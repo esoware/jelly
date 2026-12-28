@@ -136,7 +136,12 @@ impl ChainLoop {
         if accepted.as_ref() != Some(&rows) {
             // One the adapter refuses, or takes only in part, is handed over again.
             *accepted = None;
-            self.adapter.set_watch_set(&watch_set(&session, rows.clone()).await?).await?;
+            let watched = watch_set(&session, rows.clone()).await?;
+            if watched.is_empty() {
+                inner.chains.status.set_loading(chain, false);
+                return Ok(false);
+            }
+            self.adapter.set_watch_set(&watched).await?;
             *accepted = Some(rows);
         }
 
@@ -182,33 +187,46 @@ impl ChainLoop {
     }
 }
 
-/// Each ed25519 row's public key costs a SLIP-10 derivation or a vault read.
+/// Leaves out a row that no key accounts for, whose money the wallet couldn't move.
 async fn watch_set(
     session: &Arc<Session>,
     rows: Vec<AddressRow>,
 ) -> Result<Vec<WatchedAddress>, CoreError> {
     session
         .derive(move |session| {
-            rows.into_iter()
-                .map(|row| {
-                    let is_ed25519 =
-                        session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
-                    let pubkey = if is_ed25519 {
-                        let key = derive::resolve_key(session, &row)?;
-                        Some(Ed25519Key::try_from(&key)?.public_bytes())
-                    } else {
-                        None
-                    };
-                    Ok(WatchedAddress {
-                        id: row.id,
-                        address: Address::assume_canonical(row.chain, row.address),
-                        source: row.source,
-                        pubkey,
-                    })
-                })
-                .collect::<Result<_, CoreError>>()
+            let mut addresses = Vec::with_capacity(rows.len());
+            for row in rows {
+                let address_id = row.id;
+                match watched(session, row) {
+                    Ok(address) => addresses.push(address),
+                    Err(error) => tracing::warn!(
+                        target: TARGET,
+                        address_id,
+                        %error,
+                        "an address isn't synced, because the wallet has no key for it"
+                    ),
+                }
+            }
+            Ok::<_, CoreError>(addresses)
         })
         .await
+}
+
+fn watched(session: &Session, row: AddressRow) -> Result<WatchedAddress, CoreError> {
+    derive::verify_row(session, &row)?;
+    let is_ed25519 = session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
+    let pubkey = if is_ed25519 {
+        let key = derive::resolve_key(session, &row)?;
+        Some(Ed25519Key::try_from(&key)?.public_bytes())
+    } else {
+        None
+    };
+    Ok(WatchedAddress {
+        id: row.id,
+        address: Address::assume_canonical(row.chain, row.address),
+        source: row.source,
+        pubkey,
+    })
 }
 
 /// Unchanged history would otherwise leave the interface's counts stale.

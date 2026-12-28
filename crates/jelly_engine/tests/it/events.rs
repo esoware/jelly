@@ -118,7 +118,7 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
         "a sighting that says nothing new isn't announced"
     );
     test_util::settled(&harness.engine).await;
-    assert!(events.try_recv().is_err());
+    events.try_recv().unwrap_err();
 }
 
 #[tokio::test]
