@@ -281,6 +281,10 @@ impl HttpEndpoint {
         Self { client, endpoint }
     }
 
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
     pub const fn label(&self) -> &EndpointLabel {
         self.endpoint.label()
     }
