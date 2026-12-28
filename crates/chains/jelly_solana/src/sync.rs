@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink, TxId,
@@ -40,6 +40,10 @@ const STALLED_AFTER_MILLIS: u64 = 60_000;
 pub(crate) struct PassMemory {
     /// The last tip's slot, and when it was first read.
     tip_slot: Option<(u64, u64)>,
+    /// The address to start reading balances at.
+    next_balance_id: Option<i64>,
+    /// As last read, since a history is walked under the token accounts its owner holds.
+    holdings: HashMap<i64, Holdings>,
     /// Where to start listing.
     first_listed: Option<String>,
     read_through: BTreeSet<String>,
@@ -92,14 +96,18 @@ pub(crate) async fn run(
         }
     }
 
-    let holdings = emit_balances(inputs, watched, tip, events).await?;
+    // Before the balances, which can take several passes. Its failure still leaves them readable.
+    let followed_up = if deadline.is_expired(inputs.clock) {
+        Ok(())
+    } else {
+        follow_up(inputs, tip, events).await
+    };
+    emit_balances(inputs, memory, watched, tip, deadline, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
+    followed_up?;
 
-    if !deadline.is_expired(inputs.clock) {
-        follow_up(inputs, tip, events).await?;
-    }
     if deadline.is_expired(inputs.clock)
-        || !walk(inputs, memory, watched, &holdings, tip, deadline, events).await?
+        || !walk(inputs, memory, watched, tip, deadline, events).await?
     {
         return Ok(ChainSyncProgress::at_tip(CHAIN, tip.slot, false));
     }
@@ -113,15 +121,31 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
 }
 
 /// Reports each batch as it arrives, so one refused later doesn't cost the balances before it.
+///
+/// Stops at half of the pass, since an endpoint that refuses batches takes thirteen calls an address,
+/// and goes on from there in the next.
 async fn emit_balances(
     inputs: &PassInputs<'_>,
+    memory: &mut PassMemory,
     watched: &[Watched],
     tip: Tip,
+    deadline: Deadline,
     events: &dyn EventSink,
-) -> Result<Vec<Holdings>, SolanaError> {
+) -> Result<(), SolanaError> {
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
-    let mut holdings_by_owner = Vec::with_capacity(watched.len());
-    for entries in watched.chunks(inputs.client.owners_per_batch(inputs.tokens)) {
+    let until = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
+    memory.holdings.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
+    let start = watched.iter().position(|entry| Some(entry.address_id) == memory.next_balance_id);
+    let (left_out, reached) = watched.split_at(start.unwrap_or_default());
+    let order: Vec<&Watched> = reached.iter().chain(left_out).collect();
+    let batch_size = inputs.client.owners_per_batch(inputs.tokens);
+    for (index, entries) in order.chunks(batch_size).enumerate() {
+        if index > 0 && until.is_expired(inputs.clock) {
+            break;
+        }
+        // Before it reads, so a batch that fails on every pass can't hold up the ones after it.
+        let next = order.get((index + 1) * batch_size).unwrap_or(&order[0]);
+        memory.next_balance_id = Some(next.address_id);
         let owners: Vec<Pubkey> = entries.iter().map(|entry| entry.owner).collect();
         let mut read = inputs.client.holdings(&owners, inputs.tokens, least_slot).await?;
         for (entry, holdings) in entries.iter().zip(&mut read) {
@@ -129,7 +153,7 @@ async fn emit_balances(
             holdings.others =
                 inputs.client.other_holdings(&entry.owner, others, least_slot).await?;
         }
-        for (entry, holdings) in entries.iter().zip(&read) {
+        for (entry, holdings) in entries.iter().zip(read) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
                 asset: NATIVE,
@@ -142,10 +166,10 @@ async fn emit_balances(
                     balance: Amount::from(holdings.total(holding)),
                 }));
             }
+            memory.holdings.insert(entry.address_id, holdings);
         }
-        holdings_by_owner.extend(read);
     }
-    Ok(holdings_by_owner)
+    Ok(())
 }
 
 async fn follow_up(
@@ -370,10 +394,12 @@ impl Target<'_> {
 fn targets<'a>(
     inputs: &PassInputs<'_>,
     watched: &'a [Watched],
-    holdings: &[Holdings],
+    known: &HashMap<i64, Holdings>,
 ) -> Vec<Target<'a>> {
     let mut targets = Vec::new();
-    for (entry, holdings) in watched.iter().zip(holdings) {
+    for entry in watched {
+        // Not held and not read yet look alike, and an account that isn't held counts as closed.
+        let Some(holdings) = known.get(&entry.address_id) else { continue };
         for (token, account) in entry.accounts(inputs.tokens) {
             let is_held = token.is_none_or(|token| {
                 holdings
@@ -405,7 +431,6 @@ async fn walk(
     inputs: &PassInputs<'_>,
     memory: &mut PassMemory,
     watched: &[Watched],
-    holdings: &[Holdings],
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
@@ -413,7 +438,7 @@ async fn walk(
     for entry in watched {
         inputs.states.set_carried(entry.address_id, inputs.tokens);
     }
-    let mut targets = targets(inputs, watched, holdings);
+    let mut targets = targets(inputs, watched, &memory.holdings);
     let first = memory.first_listed.as_ref();
     let start = targets.iter().position(|target| Some(&target.account) == first);
     targets.rotate_left(start.unwrap_or_default());
@@ -473,7 +498,8 @@ async fn walk(
         }
         inputs.states.set_scan(address_id, target.walked(), cursor);
     }
-    let mut is_read_through = read_through.len() == targets.len();
+    let mut is_read_through =
+        read_through.len() == targets.len() && memory.holdings.len() == watched.len();
     memory.read_through = read_through;
     // An account the owner no longer holds shows only in what its transactions name.
     for Named { address_id, token, other } in named {
