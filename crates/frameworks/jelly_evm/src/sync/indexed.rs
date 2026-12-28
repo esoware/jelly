@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{
-    AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent, confirmations,
-};
+use jelly_core::{AssetId, Backoff, Clock, Deadline, TxRecord, WalletEvent, confirmations};
 
 use super::balances::{Explained, Sheet, Sheets};
+use super::news::News;
 use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, READ_BATCH, TARGET};
 use crate::cursor::{Frontier, Newest, ScanCursor, Window};
@@ -14,10 +13,6 @@ use crate::error::{EvmError, HistoryFailure};
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
 use crate::record::{self, NodeFacts};
 use crate::watched::Watched;
-
-/// Every pass reads the service for this long after a change, however many rows come back. A row
-/// listed late belongs to an earlier change and says nothing about this one.
-const NEWS_WINDOW: Duration = Duration::from_secs(120);
 
 /// The wait doubles from here up to the sweep, so a transfer listed after the news window shows up
 /// about as late as the service listed it.
@@ -32,9 +27,7 @@ const DELTA_DELAY: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
 pub(super) struct Indexing {
-    sheet: Sheet,
-    news_until: Option<Deadline>,
-    token_news: TokenNews,
+    news: News,
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
@@ -80,23 +73,8 @@ impl Indexing {
         self.has_read_all
     }
 
-    fn has_news(&self, clock: &dyn Clock) -> bool {
-        self.news_until.is_some_and(|until| !until.is_expired(clock))
-    }
-
-    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>, wait: Duration) -> bool {
-        let mut has_news = false;
-        let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
-        for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
-            if before != now && self.token_news.admit(token.asset(), wait, inputs.clock) {
-                has_news = true;
-            }
-        }
-        has_news
-    }
-
     fn is_due(&self, clock: &dyn Clock) -> bool {
-        self.has_news(clock) || self.reread.is_due(clock)
+        self.news.is_fresh(clock) || self.reread.is_due(clock)
     }
 
     fn is_deferring(&self, clock: &dyn Clock) -> bool {
@@ -141,22 +119,15 @@ pub(super) async fn indexed_history(
     for (entry, sheet) in entries {
         let address_id = entry.address_id;
         let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
-        let has_coin_news = match indexing_by_address.get(&address_id) {
-            Some(last) => (last.sheet.native, last.sheet.nonce) != (sheet.native, sheet.nonce),
-            // Across a restart only the judged native balance is remembered.
-            None => cursor
-                .native_balance
-                .zip(sheet.native)
-                .is_some_and(|(judged, balance)| balance != judged),
-        };
+        // Across a restart only the judged native balance is remembered.
+        let has_changed_since = cursor
+            .native_balance
+            .zip(sheet.native)
+            .is_some_and(|(judged, balance)| balance != judged);
         let state = indexing_by_address.entry(address_id).or_default();
-        let has_token_news = state.has_token_news(sheet, inputs, sweep);
-        state.sheet = sheet.clone();
+        let has_coin_news = state.news.note(inputs, sheet, has_changed_since, sweep);
         if state.emitted_to != cursor.frontiers.forward_to {
             state.emitted.clear();
-        }
-        if has_coin_news || has_token_news {
-            state.news_until = Some(inputs.clock.deadline_in(NEWS_WINDOW));
         }
         if has_coin_news {
             state.delta_at = Some(inputs.clock.deadline_in(DELTA_DELAY));
@@ -253,7 +224,7 @@ pub(super) async fn indexed_history(
             let mut remembered = record.clone();
             remembered.confirmations = 0;
             if !state.emitted.contains(&remembered) {
-                state.token_news.explain(record.asset);
+                state.news.explain(record.asset);
                 cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }
@@ -283,7 +254,7 @@ pub(super) async fn indexed_history(
         if is_truncated {
             state.reread.hurry();
         } else {
-            if state.has_news(inputs.clock) {
+            if state.news.is_fresh(inputs.clock) {
                 state.reread.restart();
             }
             state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);

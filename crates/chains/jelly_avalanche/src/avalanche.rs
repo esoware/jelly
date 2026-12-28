@@ -53,8 +53,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_rescan_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
-    // LINK.e's deployment, the oldest supported contract.
-    backfill_floor: 2_749_890,
+    backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,
     has_keyless_history: true,

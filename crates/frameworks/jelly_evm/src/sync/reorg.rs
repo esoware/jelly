@@ -49,7 +49,10 @@ pub(super) async fn drop_reorganized(
     newest.extend(missing.into_iter().filter(|known| !removed.contains(&known.txid)));
     newest.extend(listed);
     let overlap = inputs.params.rescan_overlap_blocks();
-    newest.retain(|known| known.height.saturating_add(overlap) > tip);
+    // The walk reads a gap later, and only then does it find what went missing there.
+    newest.retain(|known| {
+        known.height.saturating_add(overlap) > tip || cursor.frontiers.is_in_gap(known.height)
+    });
     newest.sort_unstable();
     newest.dedup();
     cursor.newest = newest;

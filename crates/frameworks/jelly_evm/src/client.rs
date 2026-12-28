@@ -127,13 +127,18 @@ impl EvmClient {
     /// the logs they have.
     pub(crate) async fn logs(
         &self,
-        filter: &LogFilter,
+        filters: &[LogFilter],
         least: u64,
     ) -> Result<(Vec<LogEntry>, u64), EvmError> {
-        let calls = [RpcCall::height(least), RpcCall::new(Method::GetLogs, &(filter,))];
+        let mut calls = vec![RpcCall::height(least)];
+        calls.extend(filters.iter().map(|filter| RpcCall::new(Method::GetLogs, &(filter,))));
         let answered = self.node.batch(&calls).await?;
         let height = height_at(&answered, 0)?;
-        Ok((answered.decode_at(1, Method::GetLogs)?, height))
+        let mut logs = Vec::new();
+        for index in 1..calls.len() {
+            logs.extend(answered.decode_at::<Vec<LogEntry>>(index, Method::GetLogs)?);
+        }
+        Ok((logs, height))
     }
 
     pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {

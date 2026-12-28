@@ -3,6 +3,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvmConfig {
     pub min_log_window_blocks: u64,
+    /// Per pass, for the blocks from while the wallet was closed. The newest ones are read besides.
     pub max_forward_windows: usize,
     pub max_backfill_windows: usize,
     /// Longest a quiet address goes between indexer reads, unless the wallet has more than ten.

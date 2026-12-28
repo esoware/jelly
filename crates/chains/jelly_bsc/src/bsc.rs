@@ -49,8 +49,7 @@ pub const PARAMS: EvmParams = EvmParams {
     confirmations_target: 15,
     max_rescan_blocks: None,
     log_window_blocks: 1_000,
-    // USDT's deployment, the oldest supported contract.
-    backfill_floor: 176_416,
+    backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,
     has_keyless_history: false,

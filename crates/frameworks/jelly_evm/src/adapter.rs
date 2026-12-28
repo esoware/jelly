@@ -55,6 +55,8 @@ pub struct EvmAdapter {
     is_blocked: AtomicBool,
     /// No endpoint had a recent block in the last pass.
     has_old_tip: AtomicBool,
+    /// The last pass left history it can read at once.
+    is_behind: AtomicBool,
 }
 
 impl fmt::Debug for EvmAdapter {
@@ -228,6 +230,7 @@ impl EvmAdapterBuilder {
             early_wakes_left: AtomicU8::new(0),
             is_blocked: AtomicBool::new(false),
             has_old_tip: AtomicBool::new(false),
+            is_behind: AtomicBool::new(false),
         }
     }
 }
@@ -278,10 +281,14 @@ impl ChainAdapter for EvmAdapter {
             ));
         };
         self.has_old_tip.store(carried.has_old_tip, Ordering::Release);
+        self.is_behind.store(carried.is_behind, Ordering::Release);
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
     }
 
     async fn wait_activity(&self) {
+        if self.is_behind.load(Ordering::Acquire) {
+            return;
+        }
         let new_head = async {
             let Some(pushes) = self.pushes.as_ref() else { return pending().await };
             pushes

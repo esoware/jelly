@@ -4,6 +4,7 @@
 mod balances;
 mod indexed;
 mod logs;
+mod news;
 mod reorg;
 mod sends;
 
@@ -20,7 +21,7 @@ use tokio::time::timeout;
 
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexed, Indexing, indexed_history};
-use self::logs::log_history;
+use self::logs::{LogWatch, Walked, log_history};
 use self::sends::{Polled, TakenNonce, poll_sends};
 use crate::client::{EvmClient, Tip};
 use crate::config::EvmConfig;
@@ -78,6 +79,7 @@ pub(crate) struct Carried {
     /// Passes read logs until then, because the history service won't serve this network.
     logs_until: Option<Deadline>,
     indexing_by_address: HashMap<i64, Indexing>,
+    log_watches: HashMap<i64, LogWatch>,
     /// The height each address's unstored balance delta was first recorded at, so a retried
     /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
@@ -87,6 +89,8 @@ pub(crate) struct Carried {
     reported_since: HashMap<i64, u64>,
     taken_nonces: HashMap<B256, TakenNonce>,
     pub(crate) has_old_tip: bool,
+    /// The log walk left blocks it can read at once.
+    pub(crate) is_behind: bool,
 }
 
 impl Carried {
@@ -95,12 +99,14 @@ impl Carried {
             window: WindowSize::new(params, config),
             logs_until: None,
             indexing_by_address: HashMap::new(),
+            log_watches: HashMap::new(),
             deltas: HashMap::new(),
             expected: HashMap::new(),
             outdated_until: HashMap::new(),
             reported_since: HashMap::new(),
             taken_nonces: HashMap::new(),
             has_old_tip: false,
+            is_behind: false,
         }
     }
 }
@@ -145,9 +151,6 @@ pub(crate) async fn run(
         poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
     let sheets = read_sheets(inputs, watched, tip).await?;
-    for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
-        cursors.entry(entry.address_id).or_default().has_been_unused = true;
-    }
     // Wide, because a node can trail the one an earlier pass asked.
     let highest = tip.max(sheets.height).saturating_add(inputs.params.indexer_lag_blocks());
     for cursor in cursors.values_mut() {
@@ -172,8 +175,13 @@ pub(crate) async fn run(
         carried.logs_until = indexed.outage.map(|outage| inputs.clock.deadline_in(outage));
     }
     let is_indexed = inputs.history.is_some() && carried.logs_until.is_none();
+    carried.is_behind = false;
     if !is_indexed {
-        carried.window = log_history(inputs, watched, &mut cursors, tip, carried.window).await;
+        let watches = &mut carried.log_watches;
+        let Walked { size, is_behind } =
+            log_history(inputs, watched, &sheets, &mut cursors, watches, tip, carried.window).await;
+        carried.window = size;
+        carried.is_behind = is_behind;
         // The log scan records every native transfer eventually, so a delta for a
         // change it hasn't reached yet would record the transfer twice.
         if inputs.params.has_native_transfer_logs {
@@ -214,13 +222,13 @@ pub(crate) async fn run(
     });
 
     let indexing_by_address = is_indexed.then_some(&carried.indexing_by_address);
-    Ok(progress(inputs.params, watched, &cursors, indexing_by_address, tip))
+    Ok(progress(inputs, watched, &cursors, indexing_by_address, tip))
 }
 
 /// An indexed cursor can trail the tip for a long time, because a quiet address is seldom reread.
 /// A log walk that trails by more than a window is still catching up.
 fn progress(
-    params: &EvmParams,
+    inputs: &PassInputs<'_>,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
     indexing_by_address: Option<&HashMap<i64, Indexing>>,
@@ -237,18 +245,17 @@ fn progress(
             cursor
                 .frontiers
                 .forward_to
-                .is_some_and(|here| tip.saturating_sub(here) <= params.log_window_blocks)
+                .is_some_and(|here| tip.saturating_sub(here) <= inputs.params.log_window_blocks)
         };
-        is_history_complete &= has_caught_up
-            && (cursor.has_been_unused
-                || cursor.frontiers.is_backfill_complete(params.backfill_floor));
+        is_history_complete &=
+            has_caught_up && cursor.frontiers.is_backfill_complete(inputs.tokens.first_block());
         match cursor.frontiers.forward_to {
             Some(here) => lowest = Some(lowest.map_or(here, |low| low.min(here))),
             None => every_address_scanned = false,
         }
     }
     ChainSyncProgress {
-        chain: params.chain,
+        chain: inputs.params.chain,
         synced_height: lowest.filter(|_| every_address_scanned),
         tip_height: Some(tip),
         is_history_complete,
