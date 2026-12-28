@@ -131,7 +131,7 @@ impl UtxoAdapter {
                 // Both at once, or a build could read a spent coin whose claim is already gone.
                 let mut published = self.state.write();
                 *published = state;
-                self.claims.retain_live(&live);
+                self.claims.retain_live(&live, |txid| snapshot.is_unsigned(txid));
             }
             if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up, Ordering::Release);

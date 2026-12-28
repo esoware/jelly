@@ -308,8 +308,12 @@ impl Snapshot {
         self.refused.insert(index);
     }
 
+    pub(crate) fn is_unsigned(&self, txid: &Txid) -> bool {
+        self.unsigned.contains_key(txid)
+    }
+
     fn has_failed(&self, txid: &Txid) -> bool {
-        self.unsigned.contains_key(txid) || self.damaged.contains(txid)
+        self.is_unsigned(txid) || self.damaged.contains(txid)
     }
 
     pub(crate) fn takes_back_settled(&self) -> bool {

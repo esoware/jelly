@@ -516,6 +516,32 @@ async fn bug_a_damaged_witness_never_makes_the_wallet_forget_a_pending_send() {
     }
 }
 
+/// No pass has read the send yet, so only its claim says that it is the wallet's.
+#[tokio::test]
+async fn bug_a_damaged_witness_never_frees_the_coin_of_a_send_just_made() {
+    for kind in [ScriptKind::P2tr, ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh] {
+        let sent = sent_from(&BITCOIN, kind).await;
+        let mut damaged = sent.original.clone();
+        damaged.input[0].witness = Witness::new();
+        sent.listing(&damaged).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        sent.wallet.ledger().serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, "4");
+        let next = sent.harness.adapter.build_tx(&request).await;
+        assert!(matches!(next, Err(ChainError::InsufficientFunds { .. })), "{kind:?}: {next:?}");
+
+        sent.listing(&sent.original).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        sent.harness.adapter.build_tx(&request).await.expect("the change is there");
+        assert!(
+            claimed(&sent.harness.adapter)
+                .iter()
+                .all(|coin| { coin.txid == sent.original.compute_txid() })
+        );
+    }
+}
+
 /// The first server to list the mined replacement damaged its witness.
 #[tokio::test]
 async fn bug_a_damaged_witness_of_a_mined_replacement_never_leaves_the_original_pending() {

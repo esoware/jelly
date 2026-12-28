@@ -25,7 +25,8 @@ struct Claim {
     owner: Txid,
     spends: Vec<Spend>,
     fee: Amount,
-    is_signed: bool,
+    /// Its txid once it is signed. The one of a nested segwit payment changes with that.
+    signed: Option<Txid>,
     /// The displaced send stands until the replacement broadcasts, so releasing that restores it.
     displaced_by: Option<Txid>,
 }
@@ -94,7 +95,7 @@ impl OutpointClaims {
             .map(|outpoint| Spend { outpoint: *outpoint, is_spent_at_claim: false })
             .collect();
         ledger.remove(owner);
-        ledger.claims.push(Claim { owner, spends, fee, is_signed: false, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, fee, signed: None, displaced_by: None });
         Ok(())
     }
 
@@ -121,7 +122,7 @@ impl OutpointClaims {
                 is_spent_at_claim: already_spent.contains(outpoint),
             })
             .collect();
-        ledger.claims.push(Claim { owner, spends, fee, is_signed: false, displaced_by: None });
+        ledger.claims.push(Claim { owner, spends, fee, signed: None, displaced_by: None });
     }
 
     /// Nothing may build on what `txids` pay until `owner` is released, or one of them confirms.
@@ -138,7 +139,7 @@ impl OutpointClaims {
             evicted.remove(&signed);
         }
         for claim in ledger.claims.iter_mut().filter(|claim| claim.owner == owner) {
-            claim.is_signed = true;
+            claim.signed = Some(signed);
         }
     }
 
@@ -154,7 +155,7 @@ impl OutpointClaims {
             .active()
             .filter(|claim| claim.spends.iter().any(|spend| txids.contains(&spend.outpoint.txid)))
             .collect();
-        let fee = sum(builds.iter().filter(|claim| claim.is_signed).map(|claim| claim.fee));
+        let fee = sum(builds.iter().filter(|claim| claim.signed.is_some()).map(|claim| claim.fee));
         (builds.len(), fee)
     }
 
@@ -188,13 +189,16 @@ impl OutpointClaims {
         coins.iter().filter(|coin| !held.contains(&coin.outpoint())).cloned().collect()
     }
 
-    pub(crate) fn retain_live(&self, live: &[OutPoint]) {
+    /// Keeps the claim of a send that the pass only saw a damaged copy of, since nothing else
+    /// remembers that one.
+    pub(crate) fn retain_live(&self, live: &[OutPoint], is_damaged: impl Fn(&Txid) -> bool) {
         let live: HashSet<OutPoint> = live.iter().copied().collect();
         let mut ledger = self.ledger.lock();
         let gone: Vec<Txid> = ledger
             .claims
             .iter()
             .filter(|claim| !claim.is_current(&live))
+            .filter(|claim| !claim.signed.as_ref().is_some_and(&is_damaged))
             .map(|claim| claim.owner)
             .collect();
         for owner in gone {
@@ -267,15 +271,24 @@ mod tests {
         let claims = OutpointClaims::default();
         claims.claim(owner, &outpoints, FEE).unwrap();
 
-        claims.retain_live(&outpoints);
+        claims.retain_live(&outpoints, |_| false);
         assert_eq!(claims.len(), 2, "nothing moved, so nothing is released");
 
-        claims.retain_live(&outpoints[..1]);
+        claims.retain_live(&outpoints[..1], |_| false);
         assert!(claims.is_empty(), "one input gone releases the whole claim");
 
         claims.claim(owner, &outpoints, FEE).unwrap();
-        claims.retain_live(&[]);
+        claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "a pass that sees none of them releases it too");
+
+        let signed = fixture_txid(4);
+        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.retain_live(&[], |txid| *txid == signed);
+        assert!(claims.is_empty(), "nothing was sent yet that a copy could be of");
+        claims.claim(owner, &outpoints, FEE).unwrap();
+        claims.sign(owner, signed);
+        claims.retain_live(&[], |txid| *txid == signed);
+        assert_eq!(claims.len(), 2, "the pass saw it only without its signature");
     }
 
     #[test]
@@ -307,13 +320,13 @@ mod tests {
         let claims = OutpointClaims::default();
         claims.take_over(fixture_txid(6), &outpoints, replaced, FEE);
 
-        claims.retain_live(added);
+        claims.retain_live(added, |_| false);
         assert_eq!(claims.len(), 2, "the coin it added is still unspent");
-        claims.retain_live(&[]);
+        claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "the coin it added is gone");
 
         claims.take_over(fixture_txid(6), replaced, replaced, FEE);
-        claims.retain_live(&[]);
+        claims.retain_live(&[], |_| false);
         assert!(claims.is_empty(), "a claim on nothing unspent protects nothing");
     }
 
@@ -337,7 +350,7 @@ mod tests {
         claims.release(first);
         assert_eq!(claims.claimed(), replaced.to_vec(), "only the original's own coin");
         assert_eq!(claims.owner(outpoints[0]), Some(original));
-        claims.retain_live(added);
+        claims.retain_live(added, |_| false);
         assert!(claims.is_empty(), "a pass that sees its coin spent releases it as before");
     }
 
@@ -527,12 +540,12 @@ mod tests {
                         model.spent.extend(coins.iter().copied());
                         model.seen.push(coins);
                         model.see();
-                        claims.retain_live(&live(&model));
+                        claims.retain_live(&live(&model), |_| false);
                     }
                     Step::SpendElsewhere(vout) => {
                         model.spent.insert(vout);
                         model.see();
-                        claims.retain_live(&live(&model));
+                        claims.retain_live(&live(&model), |_| false);
                     }
                 }
 
