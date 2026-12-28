@@ -124,6 +124,8 @@ export const commands = {
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
 	listTxs: (query: TxQuery) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query })),
+	/**  An empty note takes the stored one away. */
+	setTxNote: (txid: TxId, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_tx_note", { txid, note })),
 	/**
 	 *  Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
 	 *  file manager, and returns its name.
@@ -811,6 +813,13 @@ export type TxEntry = {
 	 *  confirmed, a list shows only this one.
 	 */
 	replacedTxid: string | null,
+	/**
+	 *  The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
+	 *  looked, and for a link from an address that this wallet never paid.
+	 */
+	reference: string | null,
+	/**  What the user wrote about it. */
+	note: string | null,
 	height: number | null,
 	/**  The block's time, or the first sighting's while unmined. */
 	timestampUnixSecs: number | null,

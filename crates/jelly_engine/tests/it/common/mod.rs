@@ -446,11 +446,13 @@ impl ChainAdapter for FakeAdapter {
         let from: Vec<String> =
             request.from_address_ids.iter().map(|id| self.watched_address(*id)).collect();
         self.state.last_from.lock().clone_from(&from);
-        Ok(UnsignedTx {
-            preview: self.preview(&request.to, from, amount),
-            payload: TxPayload::new("a fake plan"),
-            replaces: None,
-        })
+        let preview = TxPreview {
+            destination_tag: request.destination_tag,
+            comment: request.comment.clone(),
+            ..self.preview(&request.to, from, amount)
+        };
+        self.state.built_previews.lock().push(preview.clone());
+        Ok(UnsignedTx { preview, payload: TxPayload::new("a fake plan"), replaces: None })
     }
 
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {

@@ -75,7 +75,7 @@ pub use crate::proxy::ProxySetting;
 pub use crate::random::{EntropyError, full_jitter, random_bytes, random_fill};
 pub use crate::record::{
     TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
-    confirmations,
+    clean_reference, confirmations,
 };
 pub use crate::request::{PaymentRequest, RequestedAsset};
 pub use crate::script::ScriptKind;

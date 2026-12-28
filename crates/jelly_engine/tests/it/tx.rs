@@ -205,8 +205,22 @@ async fn a_tag_inside_the_address_has_to_be_in_its_field_too() {
             "{refused:?}"
         );
     }
-    let prepared = harness.engine.prepare_tx(TxRequest { destination_tag: Some(123), ..request });
-    assert_eq!(prepared.await.unwrap().preview.to, ACCOUNT);
+    let tagged = TxRequest { destination_tag: Some(123), ..request };
+    let sent = send(&harness, tagged.clone()).await;
+    let query = TxQuery { txid: Some(sent.value().to_owned()), ..TxQuery::default() };
+    let row = harness.engine.list_txs(query).await.unwrap().rows.remove(0);
+    assert_eq!(row.counterparty.as_deref(), Some(ACCOUNT));
+    assert_eq!(row.reference.as_deref(), Some("123"));
+
+    let is_repeat = async |to: &str, destination_tag| {
+        let request = TxRequest { to: to.to_owned(), destination_tag, ..tagged.clone() };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let mut warnings = prepared.preview.warnings.iter();
+        warnings.any(|warning| warning.kind == TxWarningKind::RepeatedPayment)
+    };
+    assert!(is_repeat(ACCOUNT, Some(123)).await);
+    assert!(!is_repeat(ACCOUNT, Some(124)).await, "another tag names another payee");
+    assert!(!is_repeat(ACCOUNT, None).await);
 }
 
 #[tokio::test]

@@ -68,6 +68,7 @@ jelly_commands! {
         prepare_change,
         delete_pending_tx,
         list_txs,
+        set_tx_note,
         save_history_file,
         open_tx_explorer,
     ],

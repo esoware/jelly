@@ -88,8 +88,10 @@ forward! { read =>
     fn list_mined_groups(wallet_id: i64) -> Vec<TxGroup> =
         |reader| reader.list_mined_groups(wallet_id);
 
-    fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount) -> bool =
-        |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount);
+    fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount, reference: String) -> bool =
+        |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount, &reference);
+    fn has_paid(wallet_id: i64, chain: ChainId, address: String) -> bool =
+        |reader| reader.has_paid(wallet_id, chain, &address);
 
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);

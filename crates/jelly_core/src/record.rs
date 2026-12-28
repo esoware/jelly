@@ -1,7 +1,15 @@
 use crate::amount::Amount;
 use crate::asset::AssetId;
+use crate::token::clean_label;
 use crate::txid::TxId;
 use crate::wire_enum;
+
+const MAX_REFERENCE_CHARS: usize = 1024;
+
+/// A comment or destination tag as history keeps it.
+pub fn clean_reference(text: &str) -> String {
+    clean_label(text, MAX_REFERENCE_CHARS).unwrap_or_default()
+}
 
 pub fn confirmations(height: Option<u64>, tip: u64) -> u32 {
     match height {
@@ -100,7 +108,8 @@ pub struct TxRecord {
     pub height: TxHeight,
     /// The transaction this one was sent to take the place of.
     pub replaced: Option<TxId>,
-    /// The comment or destination tag it carries, empty when it was read and carries none.
+    /// The comment or destination tag it carries, empty when it was read and carries none. A
+    /// stranger can write anything here.
     pub reference: Option<String>,
     /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
@@ -201,6 +210,12 @@ impl TxRecordBuilder {
 
     pub fn replaced(mut self, txid: Option<TxId>) -> Self {
         self.record.replaced = txid;
+        self
+    }
+
+    /// An empty `text` says that it carries none.
+    pub fn reference(mut self, text: &str) -> Self {
+        self.record.reference = Some(clean_reference(text));
         self
     }
 

@@ -6,7 +6,7 @@ use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeBump, FeeQuote,
     FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SecretText, SignedTx, TxCancel,
     TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxSource, TxWarning,
-    TxWarningKind, UnsignedTx, random_bytes, wire_enum,
+    TxWarningKind, UnsignedTx, clean_reference, random_bytes, wire_enum,
 };
 use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use tokio::sync::OwnedMutexGuard;
@@ -173,7 +173,8 @@ impl WalletEngine {
         let txid = signed.txid;
         let to = spent.preview().to.clone();
         let to = own_spelling(&self.inner, session.wallet_id(), spent.chain(), to).await;
-        let record = sent_record(&spent, to, &txid, seen_unix_secs);
+        let reference = reference_of(self.inner.table.spec(spent.chain()), spent.preview());
+        let record = sent_record(&spent, to, reference, &txid, seen_unix_secs);
         let batch = SyncBatch { txs: vec![record.clone()], ..SyncBatch::default() };
         match self.inner.store.apply_sync_batch(batch).await {
             Ok(writes) => {
@@ -285,17 +286,18 @@ impl WalletEngine {
         held
     }
 
-    /// Compared as [`sent_record`] files a send. A destination tag isn't stored, and it can name
-    /// another payee at the same address.
+    /// Compared as [`sent_record`] files a send. Another tag or comment can name another payee at
+    /// the same address.
     async fn repeat_warning(
         &self,
         wallet_id: i64,
         preview: &TxPreview,
     ) -> Result<Option<TxWarning>, CoreError> {
-        let &TxPreview { chain, asset, ref to, amount, destination_tag, .. } = preview;
+        let &TxPreview { chain, asset, ref to, amount, .. } = preview;
         let to = own_spelling(&self.inner, wallet_id, chain, to.clone()).await;
-        let is_repeat = destination_tag.is_none()
-            && self.inner.store.has_pending_send(wallet_id, asset, to, amount).await?;
+        let reference = reference_of(self.inner.table.spec(chain), preview).unwrap_or_default();
+        let store = &self.inner.store;
+        let is_repeat = store.has_pending_send(wallet_id, asset, to, amount, reference).await?;
         Ok(is_repeat.then(|| {
             TxWarning::new(
                 TxWarningKind::RepeatedPayment,
@@ -520,10 +522,23 @@ const fn fee_percent(preview: &TxPreview) -> Option<u128> {
     }
 }
 
+/// As a record keeps it, and `None` on a chain whose payments carry no reference.
+fn reference_of(spec: &ChainSpec, preview: &TxPreview) -> Option<String> {
+    let tag = preview.destination_tag.map(|tag| tag.to_string());
+    let carried = tag.or_else(|| preview.comment.as_deref().map(clean_reference));
+    carried.or_else(|| (spec.has_destination_tags || spec.has_comments).then(String::new))
+}
+
 /// Built from the approved preview, not the request. Filed under the first source, which
 /// the transaction always spends from, so the sync pass that sees it rewrites the row with
 /// that address's own share.
-fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64) -> TxRecord {
+fn sent_record(
+    pending: &PendingTx,
+    to: String,
+    reference: Option<String>,
+    txid: &TxId,
+    seen_unix_secs: i64,
+) -> TxRecord {
     let preview = pending.preview();
     let direction =
         if preview.from.contains(&to) { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
@@ -542,6 +557,9 @@ fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64
     .seen_at(seen_unix_secs);
     if let Some(rent) = preview.rent {
         record = record.rent(rent);
+    }
+    if let Some(reference) = reference {
+        record = record.reference(&reference);
     }
     record.build()
 }

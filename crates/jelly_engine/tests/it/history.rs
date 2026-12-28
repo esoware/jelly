@@ -139,3 +139,45 @@ async fn the_history_file_matches_its_golden_copy_and_replaces_no_other() {
     assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
     assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
 }
+
+#[tokio::test]
+async fn a_note_follows_the_payment_and_a_strangers_link_stays_hidden() {
+    const STRANGER: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
+    let chain = ChainId::Ton;
+    let harness = harness().await;
+    harness.builder.install(&[chain]);
+    harness.seed_wallet("noted").await;
+    let address = add_synced_address(&harness, chain).await;
+    let payment = |txid: &str, direction, amount, reference: &str| {
+        let id = TxId::new(chain, txid);
+        let amount = Amount::from_base_units(amount);
+        TxRecord::builder(AssetId::Native(chain), address.id, id, direction, amount)
+            .counterparty(STRANGER)
+            .seen_at(FIRST_UNIX_SECS)
+            .reference(reference)
+            .build()
+    };
+    let listed = async |txid: &str| {
+        let query = TxQuery { txid: Some(txid.to_owned()), ..TxQuery::default() };
+        let mut rows = harness.engine.list_txs(query).await.unwrap().rows;
+        rows.pop().map(|row| (row.reference, row.note)).unwrap()
+    };
+    let text = |text: &str| Some(text.to_owned());
+    for (txid, reference) in [("spam", "Claim at bonus.example"), ("rent", " May\u{202e} rent\n")] {
+        emit(&harness, payment(txid, TxDirection::Incoming, 5, reference)).await;
+    }
+    assert_eq!(listed("spam").await, (None, None));
+    assert_eq!(listed("rent").await, (text("May rent"), None));
+
+    let rent = TxId::new(chain, "rent");
+    harness.engine.set_tx_note(rent.clone(), Some(" From Bob ")).await.unwrap();
+    assert_eq!(listed("rent").await.1, text("From Bob"));
+    harness.engine.set_tx_note(rent, Some(" ")).await.unwrap();
+    assert_eq!(listed("rent").await.1, None);
+
+    emit(&harness, payment("nothing", TxDirection::Outgoing, 0, "")).await;
+    assert_eq!(listed("spam").await.0, None, "a transfer of nothing paid nobody");
+    emit(&harness, payment("paid", TxDirection::Outgoing, 5, "")).await;
+    assert_eq!(listed("spam").await.0, text("Claim at bonus.example"));
+    assert_eq!(listed("paid").await.0, text(""));
+}

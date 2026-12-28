@@ -141,11 +141,16 @@ statements! {
              ORDER BY t.id ASC",
         );
 
+    HAS_PAID =
+        "SELECT EXISTS (SELECT 1 FROM txs \
+           WHERE wallet_id = ?1 AND chain = ?2 AND counterparty = ?3 AND direction = 'outgoing' \
+             AND amount <> ?4)";
+
     HAS_PENDING_SEND =
         concat!(
             "SELECT EXISTS (SELECT 1 FROM txs t \
                WHERE t.wallet_id = ?1 AND t.asset = ?2 AND t.counterparty = ?3 AND t.amount = ?4 \
-                 AND ",
+                 AND COALESCE(t.reference, '') = ?5 AND ",
             is_pending_send!(),
             ")",
         );
@@ -386,11 +391,30 @@ impl Reader<'_> {
         asset: AssetId,
         recipient: &str,
         amount: Amount,
+        reference: &str,
     ) -> Result<bool, StoreError> {
+        let amount = codec::amount_to_blob(amount);
         sql::required(
             self.connection,
             HAS_PENDING_SEND,
-            params![wallet_id, asset.key(), recipient, codec::amount_to_blob(amount)],
+            params![wallet_id, asset.key(), recipient, amount, reference],
+            |row| row.get(0).map_err(StoreError::from),
+            "an existence check returned no row",
+        )
+    }
+
+    /// Whether the wallet ever sent anything of value to `address`.
+    pub(crate) fn has_paid(
+        &self,
+        wallet_id: i64,
+        chain: ChainId,
+        address: &str,
+    ) -> Result<bool, StoreError> {
+        let nothing = codec::amount_to_blob(Amount::ZERO);
+        sql::required(
+            self.connection,
+            HAS_PAID,
+            params![wallet_id, chain.as_str(), address, nothing],
             |row| row.get(0).map_err(StoreError::from),
             "an existence check returned no row",
         )

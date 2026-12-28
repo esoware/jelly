@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, ChainTable, CoreError, TxDetection, TxDirection, TxOutcome,
+    Amount, AssetId, ChainId, ChainTable, CoreError, TxDetection, TxDirection, TxId, TxOutcome,
     confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
+use crate::contact::trimmed_note;
 
 /// Naming an address lists its own share of each transaction. Naming none lists each
 /// transaction once, as the wallet's addresses together saw it.
@@ -53,6 +54,11 @@ pub struct TxEntry {
     /// The txid of the pending transaction it was sent to take the place of. While neither has
     /// confirmed, a list shows only this one.
     pub replaced_txid: Option<String>,
+    /// The comment or destination tag it carries, as plain text. Empty for none. `None` when nobody
+    /// looked, and for a link from an address that this wallet never paid.
+    pub reference: Option<String>,
+    /// What the user wrote about it.
+    pub note: Option<String>,
     pub height: Option<u64>,
     /// The block's time, or the first sighting's while unmined.
     pub timestamp_unix_secs: Option<i64>,
@@ -126,13 +132,30 @@ impl WalletEngine {
                 }
             }
         }
-        Ok(TxPage {
-            rows: entries
-                .into_iter()
-                .map(|entry| entry.into_entry(&tips))
-                .collect::<Result<_, _>>()?,
-            next_cursor: next_cursor.map(PageCursor::token),
-        })
+        let mut rows = entries
+            .into_iter()
+            .map(|entry| entry.into_entry(&tips))
+            .collect::<Result<Vec<_>, _>>()?;
+        for entry in &mut rows {
+            if entry.direction == TxDirection::Incoming
+                && entry.reference.as_deref().is_some_and(has_link)
+                && !self.has_paid(wallet_id, entry).await?
+            {
+                entry.reference = None;
+            }
+        }
+        Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
+    }
+
+    async fn has_paid(&self, wallet_id: i64, entry: &TxEntry) -> Result<bool, CoreError> {
+        let Some(sender) = entry.counterparty.clone() else { return Ok(false) };
+        Ok(self.inner.store.has_paid(wallet_id, entry.asset.chain(), sender).await?)
+    }
+
+    /// `None` or an empty text takes the note away.
+    pub async fn set_tx_note(&self, txid: TxId, note: Option<&str>) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        Ok(self.inner.store.set_tx_note(session.wallet_id(), txid, trimmed_note(note)).await?)
     }
 }
 
@@ -149,6 +172,17 @@ fn search_text(table: &ChainTable, chain: Option<ChainId>, text: &str) -> Option
         Some(listed.unwrap_or(address))
     });
     Some(listed.unwrap_or_else(|| text.to_owned()))
+}
+
+/// Spammers send dust with a link to a site that asks for the seed phrase.
+fn has_link(text: &str) -> bool {
+    let is_part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.');
+    text.contains("://")
+        || text.split(|c| !is_part_of_name(c)).any(|word| {
+            word.trim_matches('.').rsplit_once('.').is_some_and(|(_, ending)| {
+                ending.chars().count() > 1 && ending.chars().all(char::is_alphabetic)
+            })
+        })
 }
 
 enum Entry {
@@ -191,6 +225,8 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         counterparty: row.counterparty,
         pays_for: row.pays_for,
         replaced_txid: row.replaced_txid,
+        reference: row.reference,
+        note: row.note,
         height: row.height,
         timestamp_unix_secs: row.timestamp_unix_secs,
         confirmations,
@@ -269,6 +305,8 @@ pub(crate) fn entry_of_group(
         .ok_or_else(overflow)?;
     let rent = (!rent.is_zero()).then_some(rent);
     let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
+    // An empty one sorts before every other.
+    let reference = members.iter().filter_map(|member| member.row.reference.clone()).max();
     let replaced_txid = members.iter().find_map(|member| member.row.replaced_txid.clone());
     Ok(TxEntry {
         txid: lead.txid.clone(),
@@ -285,6 +323,8 @@ pub(crate) fn entry_of_group(
         counterparty,
         pays_for,
         replaced_txid,
+        reference,
+        note: lead.note.clone(),
         height,
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),
@@ -369,5 +409,22 @@ mod tests {
         let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
         let added = CustomToken::new(ChainId::Solana, mint, 5).unwrap();
         assert_eq!(entry_of(AssetId::Token(added.into())).unwrap().amount, Amount::MAX);
+    }
+
+    #[test]
+    fn a_link_is_found_with_or_without_a_scheme() {
+        for text in [
+            "https://claim.example",
+            "Claim at ton-bonus.org now",
+            "t.me/bonus_bot",
+            "(www.bonus.xyz)",
+            "Visit bonus.com.",
+            "\u{431}\u{43e}\u{43d}\u{443}\u{441}.\u{440}\u{444}",
+        ] {
+            assert!(has_link(text), "{text}");
+        }
+        for text in ["", "4711", "order 7.", "3.50 EUR", "v1.2.3", "rent, May...", "a.b"] {
+            assert!(!has_link(text), "{text}");
+        }
     }
 }

@@ -43,7 +43,7 @@ impl WalletEngine {
             address,
             reference,
             name: contact_name(name)?,
-            note: contact_note(note),
+            note: trimmed_note(note),
         };
         let row = self.inner.store.insert_contact(new).await?;
         Ok(self.contact_record(row))
@@ -62,7 +62,7 @@ impl WalletEngine {
         let current = self.inner.store.get_contact(wallet_id, contact_id).await?;
         let (address, reference) = self.contact_payee(current.chain, address, reference)?;
         let edit =
-            ContactEdit { address, reference, name: contact_name(name)?, note: contact_note(note) };
+            ContactEdit { address, reference, name: contact_name(name)?, note: trimmed_note(note) };
         let row = self.inner.store.update_contact(wallet_id, contact_id, edit).await?;
         Ok(self.contact_record(row))
     }
@@ -130,6 +130,6 @@ fn contact_name(name: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-fn contact_note(note: Option<&str>) -> Option<String> {
+pub(crate) fn trimmed_note(note: Option<&str>) -> Option<String> {
     note.map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
 }

@@ -86,6 +86,17 @@ pub(crate) async fn list_txs(
     with_engine(&state, async move |engine| engine.list_txs(query).await).await
 }
 
+/// An empty note takes the stored one away.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn set_tx_note(
+    state: State<'_, AppState>,
+    txid: TxId,
+    note: Option<String>,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.set_tx_note(txid, note.as_deref()).await).await
+}
+
 /// Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
 /// file manager, and returns its name.
 #[tauri::command]
