@@ -173,12 +173,19 @@ pub(crate) async fn request(
     // Unnamed, it is the server's choice, and version 2 lays rows out in another way.
     params["api_version"] = json!(1);
     let document = json!({"method": method.as_str(), "params": [params]}).to_string();
-    let body = endpoint
+    let (status, body) = endpoint
         .send("", HttpRequest::post_json(&document, timeout).with_max_bytes(MAX_RESPONSE_BYTES))
         .await?
-        .into_body()?;
-    let response: Value = serde_json::from_str(&body)
-        .map_err(|_| NetError::protocol(endpoint.label(), "invalid XRP response"))?;
+        .into_answer()?;
+    let label = endpoint.label();
+    let response: Option<Value> = serde_json::from_str(&body).ok();
+    let has_reason = response
+        .as_ref()
+        .is_some_and(|response| response.pointer("/result/error").is_some_and(Value::is_string));
+    if !(200..300).contains(&status) && !has_reason {
+        return Err(NetError::Status { endpoint: label.clone(), status });
+    }
+    let response = response.ok_or_else(|| NetError::protocol(label, "invalid XRP response"))?;
     if method == Method::Submit && is_turned_away(&response["result"]) {
         let result = &response["result"];
         let code = result["engine_result"].as_str().or_else(|| result["error"].as_str());
@@ -634,6 +641,28 @@ mod tests {
             }
             let asked = (first.requests().len(), second.requests().len());
             assert_eq!(asked, (1, 2), "{method}: the first loses its place, after {wrong}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_reason_sent_under_a_failed_http_status_is_kept() {
+        for (status, body, expected) in [
+            (
+                "400 Bad Request",
+                r#"{"result":{"error":"invalidParams","error_code":31}}"#,
+                "invalidParams",
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"result":{"error":"internal","error_code":73}}"#,
+                "internal",
+            ),
+            ("403 Forbidden", "Forbidden", "http 403"),
+        ] {
+            let server = LoopbackHttp::start(move |_| (status, String::from(body))).await.unwrap();
+            let node = node(&[&server], Arc::new(FakeClock::default()));
+            let error = node.call(Method::Fee, json!({})).await.unwrap_err();
+            assert!(format!("{error:?}").contains(expected), "{expected}: {error:?}");
         }
     }
 
