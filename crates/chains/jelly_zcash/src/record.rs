@@ -23,7 +23,7 @@ pub(crate) struct Record {
     amount_zat: u64,
     /// Only the address that paid it has one.
     pub(crate) fee_zat: Option<u64>,
-    counterparty: Option<String>,
+    pub(crate) counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
     /// The last block that can hold the transaction. `None` when it never expires, or was read
@@ -33,7 +33,8 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
-        let is_self = payment.sources.iter().any(|source| source.address == payment.to);
+        let recipient = script(&payment.to);
+        let is_self = payment.sources.iter().any(|source| script(&source.address) == recipient);
         Self {
             txid: txid.to_owned(),
             direction: if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
@@ -48,6 +49,17 @@ impl Record {
             timestamp: None,
             expiry_height: Some(payment.expiry_height),
         }
+    }
+
+    /// Names the counterparty as `spelling` does when both are the same account. A script says
+    /// nothing of the TEX address that was paid.
+    pub(crate) fn spelled(mut self, spelling: Option<String>) -> Self {
+        if let (Some(named), Some(spelling)) = (&mut self.counterparty, spelling)
+            && CODEC.script_pubkey(named) == CODEC.script_pubkey(&spelling)
+        {
+            *named = spelling;
+        }
+        self
     }
 
     pub(crate) fn is_settled(&self, tip_height: u32) -> bool {

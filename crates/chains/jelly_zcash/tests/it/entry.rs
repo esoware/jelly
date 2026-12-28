@@ -11,7 +11,7 @@ use jelly_zcash::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET};
+use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET, TEX};
 
 const P2PKH: Option<ScriptKind> = Some(ScriptKind::P2pkh);
 
@@ -76,11 +76,21 @@ fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
     let script = codec.script_pubkey(SCRIPT_HASH).unwrap();
     assert_eq!(script.len(), 23);
     assert_eq!(codec.address_of(&script).as_deref(), Some(SCRIPT_HASH));
-    let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
-    assert_eq!(ENTRY.validate_address(tex).unwrap().value(), RECIPIENT);
-    assert_eq!(ENTRY.validate_address(&tex.to_uppercase()).unwrap().value(), RECIPIENT);
-    assert_eq!(codec.script_pubkey(tex).unwrap(), codec.script_pubkey(RECIPIENT).unwrap());
+    assert_eq!(codec.script_pubkey(TEX).unwrap(), codec.script_pubkey(RECIPIENT).unwrap());
     assert_eq!(codec.address_of(&[0x6a, 0x01, 0x00]), None);
+}
+
+#[test]
+fn bug_a_tex_address_keeps_its_own_spelling() {
+    // The first is in wallet-core's `zcash_address.rs`.
+    let published = "tex1auz6gx89x2wcku6gswdvaz2nf9x3seex6px6v0";
+    let script = ENTRY.codec().script_pubkey(published).unwrap();
+    assert_eq!(hex::encode(script), "76a914ef05a418e5329d8b7348839ace8953494d18672688ac");
+    for tex in [published, TEX] {
+        for spelling in [tex, &tex.to_uppercase(), &format!("zcash:{tex}?amount=1")] {
+            assert_eq!(ENTRY.validate_address(spelling).unwrap().value(), tex, "{spelling}");
+        }
+    }
 }
 
 #[test]

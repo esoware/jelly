@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, ScanStream, SendAmount, TxOutcome, WalletEvent,
+    ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_zcash::ENTRY;
@@ -19,7 +19,7 @@ use zcash_transparent::{
     bundle::{self, Bundle, OutPoint, TxIn, TxOut},
 };
 
-use super::common::{Node, OWNER, RECIPIENT, document, key, request, watched};
+use super::common::{HEIGHT, Node, OWNER, RECIPIENT, TEX, document, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(
@@ -299,6 +299,59 @@ async fn bug_a_stored_send_built_under_other_rules_is_followed_to_its_end() {
         assert_eq!(outcomes, [TxOutcome::Unknown, TxOutcome::Failed]);
         adapter.build_tx(&request()).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review_and_in_activity() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let request = TxRequest { to: TEX.to_owned(), ..request() };
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(unsigned.preview.to, TEX);
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    let paid = &tx.transparent_bundle().unwrap().vout()[0];
+    assert_eq!(paid.script_pubkey().0.0, ENTRY.codec().script_pubkey(RECIPIENT).unwrap());
+    adapter.broadcast(&signed).await.unwrap();
+
+    let sink = FakeEventSink::new();
+    let counterparties = |sink: &FakeEventSink| -> Vec<Option<String>> {
+        let records = sink.records().into_iter().filter(|record| record.txid == signed.txid);
+        records.map(|record| record.counterparty).collect()
+    };
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert_eq!(counterparties(&sink), [Some(TEX.to_owned())], "before a server lists it");
+    // Listed, then settled, then read again by a pass that finds the chain reorganized.
+    for (blocks, hash) in [(1, "ab"), (20, "ab"), (0, "cd")] {
+        {
+            let mut state = node.state.lock();
+            state.height += blocks;
+            state.hash = hash.repeat(32);
+            let txid = signed.txid.value().to_owned();
+            state.transactions.insert(txid.clone(), document(&tx, Some(HEIGHT + 1)));
+            state.history.retain(|listed| *listed != txid);
+            state.history.insert(0, txid);
+        }
+        let adapter = node.adapter().await;
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_eq!(counterparties(&sink), [Some(TEX.to_owned())], "{blocks} blocks later");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_to_the_tex_spelling_of_its_own_address_is_a_transfer_to_oneself() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let own_tex = "tex133h52v2h397w9ek7gyln98vetlsd37gzcddkaa";
+    assert_eq!(ENTRY.codec().script_pubkey(own_tex), ENTRY.codec().script_pubkey(OWNER));
+    let request = TxRequest { to: own_tex.to_owned(), ..request() };
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    let sent = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
+    assert_eq!((sent.direction, sent.counterparty), (TxDirection::SelfTransfer, None));
 }
 
 #[tokio::test]

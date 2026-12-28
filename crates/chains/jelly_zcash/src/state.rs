@@ -149,6 +149,15 @@ impl States {
         })
     }
 
+    pub(crate) fn sent_to(&self, address_id: i64, txid: &str) -> Option<String> {
+        self.pending
+            .read()
+            .get(&address_id)?
+            .iter()
+            .find(|send| send.signed().is_some_and(|signed| signed.txid.value() == txid))
+            .map(|send| send.payment.to.clone())
+    }
+
     pub(crate) fn is_own_send(&self, txid: &str) -> bool {
         self.pending.read().values().flatten().any(|send| {
             send.is_sent() && send.signed().is_some_and(|signed| signed.txid.value() == txid)

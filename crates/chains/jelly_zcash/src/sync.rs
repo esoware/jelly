@@ -260,8 +260,13 @@ impl Pass<'_> {
             };
             match read {
                 Ok(Some(record)) => {
-                    draft.unverified.remove(txid);
-                    draft.records.insert(txid.clone(), record);
+                    let known =
+                        draft.unverified.remove(txid).or_else(|| draft.records.remove(txid));
+                    let spelling = self
+                        .states
+                        .sent_to(entry.address_id, txid)
+                        .or_else(|| known.and_then(|known| known.counterparty));
+                    draft.records.insert(txid.clone(), record.spelled(spelling));
                     draft.has_new = true;
                 }
                 Ok(None) => return Ok(false),
