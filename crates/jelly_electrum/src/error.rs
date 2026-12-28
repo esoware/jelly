@@ -13,6 +13,9 @@ pub enum ElectrumError {
     /// Nothing in flight on the socket was answered.
     #[error("{endpoint}: the connection is closed")]
     Closed { endpoint: EndpointLabel },
+    /// Nothing says which of the batches in flight it refused.
+    #[error("{endpoint}: the server refused one of several batches at once")]
+    Crowded { endpoint: EndpointLabel },
     #[error("{endpoint}: {method} timed out after {elapsed_millis} ms")]
     Timeout { endpoint: EndpointLabel, method: Method, elapsed_millis: u64 },
     #[error("{endpoint}: {method}: {detail}")]
@@ -56,6 +59,7 @@ impl ElectrumError {
         match self {
             Self::Net(net) => net.label(),
             Self::Closed { endpoint }
+            | Self::Crowded { endpoint }
             | Self::Timeout { endpoint, .. }
             | Self::Protocol { endpoint, .. }
             | Self::Rpc { endpoint, .. }
@@ -69,7 +73,7 @@ impl ElectrumError {
     pub const fn kind(&self) -> FailureKind {
         match *self {
             Self::Net(ref net) => net.kind(),
-            Self::Closed { .. } => FailureKind::Transport,
+            Self::Closed { .. } | Self::Crowded { .. } => FailureKind::Transport,
             Self::Timeout { .. } => FailureKind::Timeout,
             Self::Protocol { .. }
             | Self::Rpc { .. }
@@ -85,6 +89,7 @@ impl ElectrumError {
             Self::Rejected { .. } => Outcome::Fail,
             Self::Net(_)
             | Self::Closed { .. }
+            | Self::Crowded { .. }
             | Self::Timeout { .. }
             | Self::Protocol { .. }
             | Self::Rpc { .. }
@@ -103,6 +108,7 @@ impl ElectrumError {
             Self::Net(net) => ChainError::from(net),
             Self::Rejected { rejection, .. } => ChainError::Rejected(rejection),
             other @ (Self::Closed { .. }
+            | Self::Crowded { .. }
             | Self::Timeout { .. }
             | Self::Protocol { .. }
             | Self::Rpc { .. }

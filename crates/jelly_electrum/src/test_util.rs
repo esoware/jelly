@@ -66,8 +66,18 @@ pub enum Answer {
     Result(String),
     Each(Vec<String>),
     Keyed(BTreeMap<String, String>),
-    Error { code: i64, message: String },
+    Error {
+        code: i64,
+        message: String,
+    },
+    /// One error with a null id for the whole line, as Fulcrum sends to a batch past its limits.
+    Unnamed {
+        code: i64,
+        message: String,
+    },
+    /// Held back until the next request comes in.
     Deferred(String),
+    DeferredEach(Vec<String>),
     Silence,
     HangUp,
 }
@@ -247,7 +257,10 @@ impl FakeElectrum {
         if answer == Answer::HangUp {
             return Reply::HangUp;
         }
-        let is_deferred = matches!(answer, Answer::Deferred(_));
+        if let Answer::Unnamed { code, ref message } = answer {
+            return Reply::Now(failure(None, code, message));
+        }
+        let is_deferred = matches!(answer, Answer::Deferred(_) | Answer::DeferredEach(_));
         let Some(elements) = elements(&ids, &keys, &answer) else {
             return Reply::Nothing;
         };
@@ -313,11 +326,11 @@ enum Reply {
 
 fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec<(u64, String)>> {
     match *answer {
-        Answer::Silence | Answer::HangUp => None,
+        Answer::Silence | Answer::HangUp | Answer::Unnamed { .. } => None,
         Answer::Result(ref json) | Answer::Deferred(ref json) => {
             Some(ids.iter().map(|id| (*id, success(*id, json))).collect())
         }
-        Answer::Each(ref list) => {
+        Answer::Each(ref list) | Answer::DeferredEach(ref list) => {
             Some(ids.iter().zip(list.iter()).map(|(id, json)| (*id, success(*id, json))).collect())
         }
         Answer::Keyed(ref by_key) => Some(
@@ -330,7 +343,7 @@ fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec
                 .collect(),
         ),
         Answer::Error { code, ref message } => {
-            Some(ids.iter().map(|id| (*id, failure(*id, code, message))).collect())
+            Some(ids.iter().map(|id| (*id, failure(Some(*id), code, message))).collect())
         }
     }
 }
@@ -344,7 +357,7 @@ fn within_max_send(elements: Vec<(u64, String)>, max_send_bytes: usize) -> Vec<S
             if sent_bytes <= max_send_bytes {
                 return text;
             }
-            failure(id, -32600, &format!("response too large (over {max_send_bytes} bytes"))
+            failure(Some(id), -32600, &format!("response too large (over {max_send_bytes} bytes"))
         })
         .collect()
 }
@@ -353,7 +366,8 @@ fn success(id: u64, json: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{json}}}"#)
 }
 
-fn failure(id: u64, code: i64, message: &str) -> String {
+fn failure(id: Option<u64>, code: i64, message: &str) -> String {
+    let id = id.map_or_else(|| "null".to_owned(), |id| id.to_string());
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{}}}}}"#,
         serde_json::to_string(message).expect("a string serializes")

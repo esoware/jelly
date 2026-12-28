@@ -12,6 +12,7 @@ use jelly_electrum::{
 };
 use jelly_net::{Endpoint, NetError, Pool, Standing};
 use parking_lot::Mutex;
+use tokio::join;
 
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
@@ -238,7 +239,7 @@ impl UtxoClient {
         Ok(used)
     }
 
-    /// `fetched` fills a batch at a time, so a server too slow for all of it still brings the next
+    /// `fetched` fills a batch at a time, two of them at once, so a server too slow for all of it still brings the next
     /// attempt closer. Leaves out what none of [`MAX_REFUSALS`] servers has.
     pub(super) async fn fetch_txs(
         &self,
@@ -250,9 +251,15 @@ impl UtxoClient {
         let outcome = self
             .call("transactions", async |client| {
                 let missing = fetched.lock().lacking(txids);
-                for batch in missing.chunks(MAX_BATCH) {
+                let fetch = async |batch: &[Txid]| -> Result<(), ElectrumError> {
                     let served = client.txs(batch).await?;
                     fetched.lock().add(served.into_iter().flatten());
+                    Ok(())
+                };
+                for pair in missing.chunks(2 * MAX_BATCH) {
+                    let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
+                    let (first, second) = join!(Box::pin(fetch(first)), Box::pin(fetch(second)));
+                    first.and(second)?;
                 }
                 if fetched.lock().lacking(txids).is_empty()
                     || refusals.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS
@@ -277,9 +284,15 @@ impl UtxoClient {
                 let headers = headers.lock();
                 heights.iter().filter(|height| !headers.contains_key(*height)).copied().collect()
             };
-            for batch in missing.chunks(MAX_BATCH) {
+            let fetch = async |batch: &[u32]| -> Result<(), ElectrumError> {
                 let served = client.block_headers(batch).await?;
                 headers.lock().extend(batch.iter().copied().zip(served));
+                Ok(())
+            };
+            for pair in missing.chunks(2 * MAX_BATCH) {
+                let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
+                let (first, second) = join!(Box::pin(fetch(first)), Box::pin(fetch(second)));
+                first.and(second)?;
             }
             Ok(())
         })

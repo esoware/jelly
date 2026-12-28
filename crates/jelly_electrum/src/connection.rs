@@ -51,8 +51,10 @@ impl Connection {
     pub(crate) async fn open(
         sockets: &dyn Sockets,
         chain: ElectrumChain,
+        batches_in_flight: usize,
     ) -> Result<Self, ElectrumError> {
-        let socket = RpcSocket::open(sockets.open().await?, sockets.label().clone());
+        let endpoint = sockets.label().clone();
+        let socket = RpcSocket::open(sockets.open().await?, endpoint, batches_in_flight);
         let version = ServerVersion::negotiate(&socket).await?;
         Ok(Self {
             socket,

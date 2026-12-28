@@ -2373,3 +2373,23 @@ async fn a_conflict_whose_hidden_parent_paid_the_wallet_is_still_checked_for_its
         }
     }
 }
+
+/// The fake holds a deferred answer back until the next request comes in.
+#[tokio::test(start_paused = true)]
+async fn a_long_history_downloads_two_batches_at_a_time() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, theirs] = [1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 2_000); 40]);
+    let mut payments: Vec<Transaction> =
+        (0..40).map(|vout| tx_spending(&funding, vout, &[(ours.script_pubkey(), 1_000)])).collect();
+    payments.sort_by_key(Transaction::compute_txid);
+    let ledger = Ledger::new().known(&funding);
+    let ledger = payments.iter().fold(ledger, |ledger, tx| ledger.confirmed(tx, MINED_AT));
+    ledger.serve(&harness);
+    let answers: Vec<String> =
+        payments.iter().map(|tx| quoted(&hex::encode(serialize(tx)))).collect();
+    harness.chain.server.on(Method::GetTransaction, Answer::DeferredEach(answers[..20].to_vec()));
+    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete);
+    assert_eq!(harness.records().len(), 40);
+}

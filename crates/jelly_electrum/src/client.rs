@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
@@ -15,6 +15,7 @@ use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::header::Tip;
 use crate::history::HistoryEntry;
+use crate::rpc_socket::MAX_BATCHES_IN_FLIGHT;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
 use crate::version::ProtocolVersion;
@@ -39,6 +40,8 @@ pub struct ElectrumClient {
     chain: ElectrumChain,
     cached: AsyncMutex<Option<Cached>>,
     sockets_opened: AtomicU64,
+    /// One, once the server refused more.
+    batches_in_flight: AtomicUsize,
     /// Outlives a socket, or a server that keeps hanging up would set the pace.
     wakes: AsyncMutex<Interval>,
 }
@@ -64,7 +67,8 @@ impl ElectrumClient {
         sockets: Box<dyn Sockets>,
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
-        let connection = Arc::new(Connection::open(sockets.as_ref(), chain).await?);
+        let connection =
+            Arc::new(Connection::open(sockets.as_ref(), chain, MAX_BATCHES_IN_FLIGHT).await?);
         let mut wakes = interval(WATCH_FLOOR);
         wakes.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Self {
@@ -72,6 +76,7 @@ impl ElectrumClient {
             chain,
             cached: AsyncMutex::new(Some(Cached { connection, is_proved: false })),
             sockets_opened: AtomicU64::new(1),
+            batches_in_flight: AtomicUsize::new(MAX_BATCHES_IN_FLIGHT),
             wakes: AsyncMutex::new(wakes),
         })
     }
@@ -215,7 +220,9 @@ impl ElectrumClient {
     }
 
     async fn dial(&self) -> Result<Connection, ElectrumError> {
-        let connection = Connection::open(self.sockets.as_ref(), self.chain).await?;
+        let batches_in_flight = self.batches_in_flight.load(Ordering::Relaxed);
+        let connection =
+            Connection::open(self.sockets.as_ref(), self.chain, batches_in_flight).await?;
         self.sockets_opened.fetch_add(1, Ordering::Relaxed);
 
         connection.prove().await?;
@@ -237,7 +244,11 @@ impl ElectrumClient {
     {
         let connection = self.connection().await?;
         let outcome = call(Arc::clone(&connection)).await;
-        if matches!(outcome, Err(ElectrumError::Closed { .. })) {
+        let is_crowded = matches!(outcome, Err(ElectrumError::Crowded { .. }));
+        if is_crowded {
+            self.batches_in_flight.store(1, Ordering::Relaxed);
+        }
+        if is_crowded || matches!(outcome, Err(ElectrumError::Closed { .. })) {
             self.discard(&connection).await;
             let fresh = self.connection().await?;
             return call(fresh).await;

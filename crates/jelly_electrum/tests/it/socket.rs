@@ -274,6 +274,42 @@ mod batching {
         assert_eq!(fake.calls_to(Method::BlockHeader).len(), 45);
     }
 
+    fn many_scripts() -> Vec<ScriptBuf> {
+        (0..40).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect()
+    }
+
+    /// The fake holds a deferred answer back until the next request comes in.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_batch_does_not_wait_for_the_answer_to_the_first() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
+        fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        let unspents = client.unspents(&many_scripts()).await.expect("both batches are answered");
+        assert_eq!(unspents.len(), 40);
+        assert_eq!(fake.sockets_opened(), 1);
+    }
+
+    /// Nothing says which of the two batches it means.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_refuses_two_batches_at_once_is_asked_for_one_at_a_time() {
+        let fake = FakeElectrum::new();
+        fake.on(Method::ListUnspent, Answer::Silence);
+        let message = "Batch limit exceeded".to_owned();
+        fake.on(Method::ListUnspent, Answer::Unnamed { code: 4, message });
+        fake.always(Method::ListUnspent, Answer::Result("[]".to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        let unspents = client.unspents(&many_scripts()).await.expect("one after the other");
+        assert!(unspents.len() == 40 && unspents.iter().all(Result::is_ok), "{unspents:?}");
+        assert_eq!(fake.sockets_opened(), 2);
+
+        // A held answer never comes when nothing follows, so this shows that the second one waits.
+        fake.on(Method::ListUnspent, Answer::Deferred("[]".to_owned()));
+        let error =
+            client.unspents(&many_scripts()).await.expect_err("the first is never answered");
+        assert!(matches!(error, ElectrumError::Timeout { .. }), "{error}");
+    }
+
     fn bulky_tx(seed: u8) -> Transaction {
         Transaction {
             version: Version::TWO,
