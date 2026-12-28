@@ -1,9 +1,11 @@
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use jelly_core::{
     ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText, WalletColor,
 };
 use jelly_engine::{PassphraseInput, test_util};
+use tokio::time::{sleep, timeout};
 
 use crate::common::{Harness, PASSWORD, ProbeEnding, harness, secret};
 
@@ -208,4 +210,30 @@ async fn bug_a_version_found_before_the_check_fails_or_hangs_is_still_added() {
         let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
         assert!(rows.iter().any(|row| row.address == TRUST_V4R2), "{ending:?}: {rows:?}");
     }
+}
+
+#[tokio::test]
+async fn bug_a_version_is_added_as_it_is_found_and_not_once_the_check_ends() {
+    let harness = harness().await;
+    ton_wallet(&harness).await;
+    let state = harness.builder.state(ChainId::Ton);
+    state.used_addresses.lock().push(TRUST_V4R2.to_owned());
+    *state.probe_ending.lock() = ProbeEnding::Hung;
+
+    let adding = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move { engine.add_address(ChainId::Ton, None, None).await })
+    };
+    let is_listed = async || {
+        let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
+        rows.iter().any(|row| row.address == TRUST_V4R2)
+    };
+    timeout(Duration::from_secs(5), async {
+        while !is_listed().await {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the check goes on for 30 seconds");
+    adding.abort();
 }

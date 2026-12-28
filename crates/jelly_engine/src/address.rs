@@ -13,8 +13,9 @@ use jelly_keypair::{
 use jelly_mnemonic::Mnemonic;
 use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, BlobKind, EntryId, SecretBlob, VaultError};
-use parking_lot::Mutex;
 use serde::Serialize;
+use tokio::join;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -506,30 +507,37 @@ impl WalletEngine {
         if unheld.is_empty() {
             return Ok(());
         }
-        let (scripts, addresses): (Vec<ScriptKind>, Vec<Address>) = unheld.into_iter().unzip();
-        // A check that fails or hangs partway has still found these.
-        let found = Mutex::new(Vec::new());
-        let note = |address| found.lock().push(address);
-        let looked = timeout(SCRIPT_PROBE_TIMEOUT, probe.find_used(&addresses, &note)).await;
-        let used = found.into_inner();
-        for (script, address) in scripts.into_iter().zip(addresses) {
-            if !used.contains(&address) {
-                continue;
-            }
-            let new = NewAddress {
-                wallet_id: session.wallet_id(),
-                chain,
-                address: address.into_value(),
-                source: source.clone(),
-                script_kind: Some(script),
-                derivation_index,
-                label: None,
+        let addresses: Vec<Address> = unheld.iter().map(|(_, address)| address.clone()).collect();
+        let (sender, mut receiver) = unbounded_channel();
+        let looking = async move {
+            let hand_over = |address: Address| {
+                let _ = sender.send(address);
             };
-            match self.insert_address(new).await {
-                Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
-                Err(error) => return Err(error),
+            timeout(SCRIPT_PROBE_TIMEOUT, probe.find_used(&addresses, &hand_over)).await
+        };
+        // One at a time as they are found, since the wallet can lock while the rest are looked up.
+        let adopting = async {
+            while let Some(found) = receiver.recv().await {
+                let asked = unheld.iter().find(|(_, address)| *address == found);
+                let Some(&(script, _)) = asked else { continue };
+                let new = NewAddress {
+                    wallet_id: session.wallet_id(),
+                    chain,
+                    address: found.into_value(),
+                    source: source.clone(),
+                    script_kind: Some(script),
+                    derivation_index,
+                    label: None,
+                };
+                match self.insert_address(new).await {
+                    Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
+            Ok(())
+        };
+        let (looked, adopted) = join!(looking, adopting);
+        adopted?;
         let Ok(outcome) = looked else {
             tracing::warn!(
                 target: TARGET,
