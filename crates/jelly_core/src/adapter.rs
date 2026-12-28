@@ -122,6 +122,16 @@ pub trait PendingTracker: Send + Sync + fmt::Debug {
 pub trait ScriptProbe: Send + Sync + fmt::Debug {
     /// Returns those with a balance, a deployed contract, or any history.
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError>;
+
+    /// Hands out each one as it is found, so a caller that stops waiting keeps those.
+    async fn find_used(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        self.used(addresses).await?.into_iter().for_each(found);
+        Ok(())
+    }
 }
 
 #[async_trait]
