@@ -64,13 +64,14 @@ async fn bug_a_restore_height_past_the_tip_is_not_a_finished_restore() {
     );
 }
 
-/// Offsets follow the scan blob layout in `src/cursor.rs`, with an 82-byte header and
-/// 40 bytes per recent block.
+/// Offsets follow the scan blob layout in `src/cursor.rs`, with a 91-byte header, 8 bytes per
+/// account with a row, and 40 bytes per recent block.
 fn with_every_output_twice(blob: &[u8]) -> Vec<u8> {
     let u32_at = |offset: usize| {
         u32::from_le_bytes(blob[offset..offset + 4].try_into().expect("four bytes"))
     };
-    let count_at = 86 + u32_at(82) as usize * 40;
+    let blocks_at = 95 + u32_at(91) as usize * 8;
+    let count_at = blocks_at + 4 + u32_at(blocks_at) as usize * 40;
     let outputs = u32_at(count_at);
     assert_ne!(outputs, 0, "the fixture wallet owns no outputs");
 
@@ -105,25 +106,23 @@ async fn a_blob_that_names_the_same_output_twice_is_discarded() {
 }
 
 #[tokio::test]
-async fn a_wider_subaddress_window_forces_a_rescan_at_the_next_unlock() {
+async fn a_wider_window_at_the_next_unlock_reads_the_blocks_again_and_keeps_the_balance() {
     let harness = Harness::new().await;
     let held = account_balance(&harness.adapter, 0).total();
 
     let wider = MoneroConfig { lookahead_major: 20, lookahead_minor: 500, ..config() };
     let reopened = reopen(&harness, harness.account.clone(), harness.height, wider).await;
-    assert_eq!(
-        account_balance(&reopened, 0).total(),
-        Amount::ZERO,
-        "blocks scanned without the wider window have to be scanned again"
-    );
+    assert_eq!(account_balance(&reopened, 0).total(), held);
 
+    let read = harness.node.blocks_served() as u64;
     let events = FakeEventSink::new();
-    reopened.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert_eq!(
-        account_balance(&reopened, 0).total(),
-        held,
-        "and the rescan finds exactly what the narrower window did"
-    );
+    let sync = || reopened.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events);
+    sync().await.unwrap();
+    let read_again = harness.node.blocks_served() as u64 - read;
+    assert_eq!(read_again, harness.tip - harness.height + 1, "every block is read again");
+    assert_eq!(account_balance(&reopened, 0).total(), held, "and nothing counts twice");
+    sync().await.unwrap();
+    assert_eq!(harness.node.blocks_served() as u64, read + read_again, "once");
 }
 
 #[tokio::test]

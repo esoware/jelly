@@ -51,7 +51,6 @@ pub(crate) fn record_block(
     let mut receipts = record_receipts(watched, state, &mut block);
     let mut records = record_spends(watched, state, &block, tip, &mut receipts);
     records.extend(payment_records(watched, &block, tip, &receipts));
-    state.note_block(block.block);
     records
 }
 
@@ -115,6 +114,8 @@ fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned
         let received = match state.record_output(owned) {
             Recorded::Fresh => amount,
             Recorded::Raised { by } => by,
+            Recorded::Known { amount: 0 } => continue,
+            Recorded::Known { amount } => amount,
             Recorded::Burnt => {
                 tracing::warn!(
                     target: TARGET,

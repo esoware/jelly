@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +39,6 @@ const MAX_RING_LAG_BLOCKS: u64 = 10;
 
 const FEE_TTL: Duration = Duration::from_secs(120);
 const DISTRIBUTION_TTL: Duration = Duration::from_secs(600);
-const LOOKAHEAD_STEP: u32 = 50;
 
 /// Has no `PendingTracker`. Builds reserve nothing, so two builds can share inputs, and a
 /// broadcast reserves its inputs before it sends.
@@ -147,10 +147,7 @@ impl MoneroAdapter {
         let mut guard = self.state.lock();
         let mut has_widened = false;
         for subaddress in wanted {
-            has_widened |= guard.widen(subaddress, LOOKAHEAD_STEP);
-        }
-        if has_widened {
-            guard.reset_scan();
+            has_widened |= guard.widen(subaddress, self.config.lookahead());
         }
         has_widened
     }
@@ -318,11 +315,17 @@ impl ChainAdapter for MoneroAdapter {
         let watched = Watched::from(addresses);
         // Lock order is state, then watched.
         let has_widened = self.widen_to(watched.subaddresses());
+        {
+            let mut guard = self.state.lock();
+            for subaddress in watched.subaddresses() {
+                guard.note_listed(subaddress);
+            }
+        }
         *self.watched.write() = Arc::new(watched);
         if has_widened {
             tracing::info!(
                 target: TARGET,
-                "a monero subaddress fell outside the scanned window; rescanning"
+                "a monero subaddress fell outside the scanned window; reading the blocks again"
             );
             self.blobs.write_scan(&self.state).await?;
         }
@@ -489,6 +492,10 @@ impl Subaddresses for MoneroAdapter {
             self.blobs.write_scan(&self.state).await?;
         }
         Ok(())
+    }
+
+    fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
+        self.state.lock().unlisted().into_iter().collect()
     }
 }
 

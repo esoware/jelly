@@ -16,9 +16,12 @@ use crate::subaddress::Subaddress;
 const TARGET: &str = "jelly::monero::cursor";
 
 const SCAN_MAGIC: &[u8; 8] = b"JLYXMRSC";
-const SCAN_VERSION: u16 = 3;
+const SCAN_VERSION: u16 = 4;
 
-/// Version 2 has no flag but `IS_SPENT`, and otherwise the same layout.
+/// Without the rescan height and the subaddresses that had a row.
+const SCAN_VERSION_WITHOUT_ROWS: u16 = 3;
+
+/// Version 2 has no flag but `IS_SPENT`, and otherwise the layout of version 3.
 const OLDEST_SCAN_VERSION: u16 = 2;
 
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
@@ -41,7 +44,8 @@ const IS_REPORTED: u8 = 1 << 2;
 //
 //   account public spend key (32), restore height (8), next height (8),
 //   tip height (8), lookahead major (4), lookahead minor (4),
-//   settled-through checkpoint (8),
+//   settled-through checkpoint (8), rescan flag (1), rescan height (8), or zeros,
+//   account count (4), then per account that had a row: major (4), its last minor (4),
 //   recent block count (4), then per block: height (8), block id (32),
 //   output count (4), then per output: length-prefixed (4) WalletOutput bytes,
 //     height (8), on-chain timestamp (8), key image (32), flags (1), then when
@@ -64,7 +68,8 @@ const IS_REPORTED: u8 = 1 << 2;
 //   ring count (4), then per ring: the spent output's key image (32), member
 //     count (1), and each member's position on the blockchain (8), ascending.
 
-const SCAN_HEADER_BYTES: usize = 82;
+const SCAN_HEADER_BYTES: usize = 91;
+const LISTED_BYTES: usize = 8;
 const BLOCK_REF_BYTES: usize = 40;
 const OUTPUT_BOOKKEEPING_BYTES: usize = 49;
 const SENDS_HEADER_BYTES: usize = 46;
@@ -75,7 +80,12 @@ const RING_FIXED_BYTES: usize = 33;
 
 /// Carries every output's key offset, so it's sized up front.
 pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
-    let mut size = SCAN_HEADER_BYTES + 4 + state.recent_blocks().count() * BLOCK_REF_BYTES + 4;
+    let mut size = SCAN_HEADER_BYTES
+        + 4
+        + state.listed().len() * LISTED_BYTES
+        + 4
+        + state.recent_blocks().count() * BLOCK_REF_BYTES
+        + 4;
     for owned in state.outputs() {
         let mut counted = ByteCount::default();
         owned.output().write(&mut counted).expect("counting bytes cannot fail");
@@ -95,6 +105,15 @@ pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     encoded.extend_from_slice(&major.to_le_bytes());
     encoded.extend_from_slice(&minor.to_le_bytes());
     encoded.extend_from_slice(&state.settled_through().to_le_bytes());
+    encoded.push(u8::from(state.rescan_height().is_some()));
+    encoded.extend_from_slice(&state.rescan_height().unwrap_or_default().to_le_bytes());
+
+    let listed_count = persisted_count(state.listed().len(), "too many accounts")?;
+    encoded.extend_from_slice(&listed_count.to_le_bytes());
+    for (major, minor) in state.listed() {
+        encoded.extend_from_slice(&major.to_le_bytes());
+        encoded.extend_from_slice(&minor.to_le_bytes());
+    }
 
     let recent_count = persisted_count(state.recent_blocks().count(), "too many block ids")?;
     encoded.extend_from_slice(&recent_count.to_le_bytes());
@@ -233,7 +252,8 @@ pub(crate) fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanSta
     if reader.take(SCAN_MAGIC.len())? != SCAN_MAGIC.as_slice() {
         return Err(MoneroError::Blob { what: "it is not monero scan state" });
     }
-    if !(OLDEST_SCAN_VERSION..=SCAN_VERSION).contains(&reader.u16()?) {
+    let version = reader.u16()?;
+    if !(OLDEST_SCAN_VERSION..=SCAN_VERSION).contains(&version) {
         return Err(MoneroError::Blob { what: "it was written by another version" });
     }
     if reader.array32()? != public_spend {
@@ -249,6 +269,16 @@ pub(crate) fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanSta
     state.settle_through(settled_through);
     state.advance_to(next_height);
     state.set_tip_height(tip_height);
+    if version > SCAN_VERSION_WITHOUT_ROWS {
+        let is_rescanning = reader.u8()? != 0;
+        let rescan_height = reader.u64()?;
+        if is_rescanning {
+            state.rescan_from(rescan_height);
+        }
+        for _ in 0..reader.u32()? {
+            state.note_listed(Subaddress::new(reader.u32()?, reader.u32()?));
+        }
+    }
 
     let recent_count = reader.u32()?;
     let mut recent_blocks = VecDeque::new();
@@ -489,12 +519,7 @@ impl Blobs {
             }
         };
         state.set_restore_height(restore_height);
-        let (major, minor) = lookahead;
-        let last_in_window = Subaddress::new(major.saturating_sub(1), minor.saturating_sub(1));
-        if state.widen(last_in_window, 1) {
-            state.reset_scan();
-        }
-
+        state.cover(lookahead);
         Ok(state)
     }
 
@@ -536,6 +561,9 @@ mod tests {
         state.advance_to(2_400_500);
         state.set_tip_height(2_400_499);
         state.settle_through(5);
+        state.rescan_from(2_400_100);
+        state.note_listed(Subaddress::new(0, 4));
+        state.note_listed(Subaddress::new(2, 1));
         state.sends_mut().track(InFlight {
             txid: [0xde; 32],
             key_images: Vec::new(),
@@ -640,6 +668,7 @@ mod tests {
             (2, 301, 300)
         );
         assert_eq!((state.lookahead(), state.settled_through()), ((10, 200), 4));
+        assert_eq!((state.rescan_height(), state.listed().len()), (None, 0));
         assert_eq!(
             state.recent_blocks().copied().collect::<Vec<_>>(),
             [(299, 0xa1), (300, 0xa2)].map(|(height, byte)| BlockRef { height, hash: [byte; 32] })
@@ -729,6 +758,8 @@ mod tests {
         assert_eq!(restored.tip_height(), state.tip_height());
         assert_eq!(restored.settled_through(), state.settled_through());
         assert_eq!(restored.lookahead(), (3, 7));
+        assert_eq!(restored.rescan_height(), Some(2_400_100));
+        assert_eq!(*restored.listed(), BTreeMap::from([(0, 4), (2, 1)]));
         assert_eq!(restored.recent_blocks().count(), 2);
         assert_eq!(encode_scan(&restored).expect("it serializes"), blob);
 
@@ -793,6 +824,8 @@ mod tests {
         }
         let mut scan = encode_scan(&state).expect("it serializes");
         scan[8..10].copy_from_slice(&2u16.to_le_bytes());
+        let rows_at = 82;
+        scan.drain(rows_at..rows_at + 9 + 4 + state.listed().len() * LISTED_BYTES);
         let restored = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), state.outputs().len());
 

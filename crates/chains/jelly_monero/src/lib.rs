@@ -34,6 +34,7 @@ mod sync;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod watched;
+mod window;
 mod wiring;
 
 pub use crate::account::MoneroAccount;
