@@ -32,7 +32,7 @@ pub(crate) async fn list_loading_chains(
     state: State<'_, AppState>,
 ) -> Result<Vec<ChainId>, IpcError> {
     with_engine(&state, async move |engine| {
-        Ok(engine.loading_chains().borrow().iter().copied().collect())
+        Ok(engine.loading_chains().borrow().keys().copied().collect())
     })
     .await
 }

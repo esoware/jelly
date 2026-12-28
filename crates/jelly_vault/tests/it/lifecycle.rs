@@ -112,11 +112,11 @@ fn a_file_deleted_while_the_vault_is_open_is_written_back_whole() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed(), key()]).unwrap();
     fs::remove_file(fixture.path()).expect("delete the file");
-    vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert");
+    vault.insert(blob(BlobContent::SeedPassphrase, 0x33, 8)).expect("insert");
     drop(vault);
 
     let reopened = fixture.unlock().expect("unlock");
-    for kind in [BlobKind::SeedEntropy, BlobKind::PrivateKey, BlobKind::MoneroScanState] {
+    for kind in [BlobKind::SeedEntropy, BlobKind::PrivateKey, BlobKind::SeedPassphrase] {
         assert_eq!(ids_of_kind(&reopened, kind).len(), 1, "{kind}");
     }
 }
@@ -545,7 +545,10 @@ fn changing_the_password_never_weakens_the_file() {
 #[test]
 fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.create().expect("create");
+    let mut vault = fixture.vault().create(&password(TEST_PASSWORD), [seed()]).expect("create");
+    vault.insert(blob(BlobContent::MoneroScanState, 0x33, 8)).expect("insert scan state");
+    drop(vault);
+    let state = fixture.read_state();
     let directory = fixture.path().parent().expect("the vault is in a directory");
     let written_at = fs::metadata(fixture.path()).unwrap().modified().unwrap();
     let minute = Duration::from_secs(60);
@@ -566,6 +569,7 @@ fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
     remove_leftovers(directory, |_| path.clone()).unwrap();
     let left = [&older, &newer, &cut, &settings, &other].map(|path| path.exists());
     assert_eq!(left, [false, true, false, false, true]);
+    assert_eq!(fixture.read_state(), state, "the state beside the vault is no leftover");
     fixture.unlock().expect("the vault itself is untouched");
 
     remove_leftovers(directory, |_| directory.join("missing.vault")).unwrap();

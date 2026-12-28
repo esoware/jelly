@@ -125,6 +125,7 @@ pub(crate) async fn forget_scans(session: &Session) -> Result<(), CoreError> {
 /// Every frame must decode and route to its own `(scope, label)` before any secret state
 /// is read or replaced.
 fn check_frames(vault: &UnlockedVault) -> Result<(), VaultError> {
+    vault.check_state()?;
     let mut routes = BTreeSet::new();
     for (_, blob) in vault.entries_of_kind(BlobKind::MoneroScanState) {
         let route = blob.with_bytes(|bytes| {

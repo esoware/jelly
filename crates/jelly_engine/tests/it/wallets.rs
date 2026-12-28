@@ -993,8 +993,13 @@ async fn a_lost_database_resets_a_scan_in_the_vault_and_keeps_its_sends() {
     let keystore = Arc::clone(&harness.keystore);
     let scratch = harness.shut_down().await;
     fs::remove_file(scratch.path().join("jelly.sqlite")).unwrap();
+    let state = test_util::vault_path(scratch.path(), id).with_added_extension("state");
+    assert!(state.exists());
 
     let harness = harness_in(test_util::config(), scratch, keystore).await;
+    let listed = harness.engine.list_wallets().await.unwrap();
+    assert_eq!(listed.iter().map(|wallet| wallet.id).collect::<Vec<_>>(), [id], "one vault");
+    assert!(state.exists(), "it stays with its vault");
     harness.engine.unlock_wallet(id, secret(PASSWORD), None).await.unwrap();
     let cursors = test_util::cursors(&harness.engine, id);
     assert_eq!(cursors.load_scan(scan.0, scan.1).await.unwrap(), None);

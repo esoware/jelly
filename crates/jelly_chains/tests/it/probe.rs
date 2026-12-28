@@ -130,8 +130,7 @@ async fn a_tron_node_is_held_to_mainnets_block_zero() {
 /// The Monero connector negotiates with the daemon before it asks for the network.
 #[tokio::test]
 async fn a_monero_daemon_is_held_to_mainnet() {
-    let stagenet =
-        r#"{"jsonrpc":"2.0","id":1,"result":{"status":"OK","nettype":"stagenet","height":1}}"#;
+    let stagenet = r#"{"jsonrpc":"2.0","id":1,"result":{"status":"OK","nettype":"stagenet","height":1,"synchronized":true}}"#;
     let server = serve(vec![("200 OK", "[]"), ("200 OK", stagenet)]).await;
     let network = direct_network();
     let endpoint = Endpoint::parse(ChainId::Monero, Transport::MoneroRpc, server.url()).unwrap();
@@ -139,7 +138,7 @@ async fn a_monero_daemon_is_held_to_mainnet() {
     assert_eq!(probe(&network, &endpoint).await, ProbeReport::WrongNetwork);
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests.last().unwrap().body.contains(r#""method":"get_info""#), "{requests:?}");
+    assert!(requests.last().unwrap().body.contains(r#""get_info""#), "{requests:?}");
 }
 
 #[tokio::test]

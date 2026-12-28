@@ -4152,7 +4152,7 @@ name = "jelly_monero"
 version = "0.5.0"
 dependencies = [
  "async-trait",
- "curve25519-dalek 5.1.0",
+ "futures-util",
  "hex",
  "jelly_core",
  "jelly_keypair",
@@ -4160,7 +4160,7 @@ dependencies = [
  "jelly_net",
  "monero-address",
  "monero-daemon-rpc",
- "monero-ed25519",
+ "monero-epee",
  "monero-interface",
  "monero-seed",
  "monero-wallet",

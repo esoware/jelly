@@ -1,6 +1,6 @@
 {
     "chain": "monero",
-    "note": "Public Monero nodes on their restricted RPC, each checked with a get_info that reports mainnet and status OK, get_fee_estimate, get_block_headers_range, a pruned get_blocks.bin read of one scan batch, and the full get_output_distribution.bin that a send picks its decoys from. The later rows come from the monero.fail, Feather, and Cake Wallet lists. Over TLS the client only accepts a CA-valid certificate, so the MoneroDevs, StormyCloud, HashVault, and xmr.support nodes (self-signed) and xmr-tw (expired) were left out. A plaintext node has to be added by the user, who also has to allow insecure access unless it's on loopback. Scanning runs locally with the view key, so the node never sees a secret, only which block ranges were requested. A user who minds that should point Jelly at their own node.",
+    "note": "Public Monero nodes on their restricted RPC, each checked with a get_info that reports mainnet and status OK, get_fee_estimate, get_block_headers_range, a pruned get_blocks.bin read of one scan batch, and the compressed get_output_distribution.bin that a send picks its decoys from. The later rows come from the monero.fail, Feather, and Cake Wallet lists. Over TLS the client only accepts a CA-valid certificate, so the MoneroDevs, StormyCloud, HashVault, and xmr.support nodes (self-signed) and xmr-tw (expired) were left out. A plaintext node has to be added by the user, who also has to allow insecure access unless it's on loopback. Scanning runs locally with the view key, so the node never sees a secret, only which block ranges were requested. A user who minds that should point Jelly at their own node.",
     "endpoints": [
         {
             "url": "https://xmr-node.cakewallet.com:18081",
@@ -31,16 +31,6 @@
             "url": "https://xmr.surveillance.monster",
             "transport": "monero_rpc",
             "note": "Surveillance Monster public node on the standard TLS port"
-        },
-        {
-            "url": "https://xmr-lim.tari.com",
-            "transport": "monero_rpc",
-            "note": "Tari Labs public node"
-        },
-        {
-            "url": "https://xmr-bhs.tari.com",
-            "transport": "monero_rpc",
-            "note": "Tari Labs public node, second site"
         },
         {
             "url": "https://kowalski.fiatfaucet.com",

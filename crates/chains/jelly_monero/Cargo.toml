@@ -15,10 +15,10 @@ test-util = []
 
 [dependencies]
 jelly_core    = { workspace = true }
-jelly_keypair = { workspace = true }
 jelly_net     = { workspace = true }
 
 async-trait      = { workspace = true }
+futures-util     = { workspace = true }
 hex              = { workspace = true }
 parking_lot      = { workspace = true }
 serde            = { workspace = true }
@@ -32,12 +32,8 @@ monero-address    = { workspace = true }
 monero-interface  = { workspace = true }
 monero-wallet     = { workspace = true }
 monero-daemon-rpc = { workspace = true }
+monero-epee       = { workspace = true }
 monero-seed       = { workspace = true }
-
-# Key math runs on curve25519-dalek 5, but monero-address takes monero-ed25519 points
-# on dalek 4, so keys cross between them as compressed 32-byte encodings.
-curve25519-dalek = { workspace = true }
-monero-ed25519   = { workspace = true }
 
 # monero-wallet's RNG bounds are rand_core 0.6 traits.
 rand_core_06 = { workspace = true }

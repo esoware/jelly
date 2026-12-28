@@ -10,6 +10,7 @@ mod kdf;
 mod keychain;
 mod keys;
 mod payload;
+mod state_file;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod vault;

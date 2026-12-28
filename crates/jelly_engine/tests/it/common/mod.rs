@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::pending;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -128,6 +129,7 @@ pub(crate) struct FakeState {
     pub(crate) signs: AtomicU64,
     pub(crate) signed_key_counts: Mutex<Vec<usize>>,
     pub(crate) windows: Mutex<Vec<(u32, u32)>>,
+    pub(crate) unlisted: Mutex<Vec<(u32, RangeInclusive<u32>)>>,
     pass_number: AtomicU64,
     pub(crate) last_watch_set: Mutex<Vec<WatchedAddress>>,
     last_from: Mutex<Vec<String>>,
@@ -645,6 +647,10 @@ impl Subaddresses for FakeAdapter {
     async fn register_window(&self, major: u32, minor: u32) -> Result<(), ChainError> {
         self.state.windows.lock().push((major, minor));
         Ok(())
+    }
+
+    fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
+        self.state.unlisted.lock().clone()
     }
 }
 

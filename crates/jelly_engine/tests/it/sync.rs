@@ -471,7 +471,7 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     let is_loading_after_a_pass = async |is_behind: bool| {
         harness.builder.state(CHAIN).is_behind.store(is_behind, Ordering::SeqCst);
         run_pass(&harness, CHAIN).await;
-        loading.borrow().contains(&CHAIN)
+        loading.borrow().contains_key(&CHAIN)
     };
 
     assert!(is_loading_after_a_pass(true).await);
@@ -504,7 +504,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     state.is_behind.store(true, Ordering::SeqCst);
     run_pass(&harness, CHAIN).await;
     let loading = harness.engine.loading_chains();
-    assert!(loading.borrow().contains(&CHAIN), "the pass left history unread");
+    assert!(loading.borrow().contains_key(&CHAIN), "the pass left history unread");
 
     harness.engine.lock_wallet().await;
     state.should_hang_sync.store(true, Ordering::SeqCst);
@@ -512,7 +512,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
     state.watch_sets_reach(handed + 1).await;
     assert!(
-        loading.borrow().contains(&CHAIN),
+        loading.borrow().contains_key(&CHAIN),
         "no pass has read all of the history yet, so the chain must count as loading"
     );
 }
@@ -533,7 +533,7 @@ async fn bug_progress_left_over_from_a_locked_wallet_hides_no_first_sync_of_the_
     harness.engine.add_address(CHAIN, None, None).await.unwrap();
     run_pass(&harness, CHAIN).await;
     assert!(
-        harness.engine.loading_chains().borrow().contains(&CHAIN),
+        harness.engine.loading_chains().borrow().contains_key(&CHAIN),
         "the second wallet never finished a pass, so the chain must count as loading"
     );
 }
@@ -550,7 +550,7 @@ async fn bug_a_new_address_is_synced_at_once() {
     harness.engine.add_address(CHAIN, None, None).await.unwrap();
     pause();
     timeout(Duration::from_secs(1), state.sync_starts_reach(1)).await.expect("no timer is due");
-    assert!(harness.engine.loading_chains().borrow().contains(&CHAIN));
+    assert!(harness.engine.loading_chains().borrow().contains_key(&CHAIN));
 }
 
 #[tokio::test]
