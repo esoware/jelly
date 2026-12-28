@@ -263,6 +263,7 @@ export const commands = {
 
 /** Events */
 export const events = {
+	addressControlsChanged: makeEvent<AddressControlsChanged>("address-controls-changed"),
 	balanceChanged: makeEvent<BalanceChanged>("balance-changed"),
 	loadingChainsChanged: makeEvent<LoadingChainsChanged>("loading-chains-changed"),
 	lockChanged: makeEvent<LockChanged>("lock-changed"),
@@ -294,6 +295,17 @@ export type AccountPreview = {
 	birthdayUnixSecs: number | null,
 };
 
+/**  Whose keys move the coins of an address. */
+export type AddressControl = 
+/**  The wallet's own, as far as anybody looked. */
+"sole" | 
+/**  Another key or a contract can move them too. The user may have set that up. */
+"shared" | 
+/**  The wallet's own can't, because the rights to the account went elsewhere. */
+"lost";
+
+export type AddressControlsChanged = null;
+
 export type AddressRecord = {
 	id: number,
 	chain: ChainId,
@@ -302,6 +314,7 @@ export type AddressRecord = {
 	scriptKind: ScriptKind | null,
 	label: string | null,
 	derivationIndex: number | null,
+	control: AddressControl,
 };
 
 /**  No `Add` or `Sub`, so every arithmetic method names its overflow behavior. */
