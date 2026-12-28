@@ -457,8 +457,8 @@ mod tests {
 
     const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
 
-    async fn daemon_at(
-        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    async fn daemon_at<B: Into<Vec<u8>>>(
+        answer: impl Fn(&str) -> B + Send + Sync + 'static,
     ) -> (LoopbackHttp, DaemonEndpoint) {
         let server = LoopbackHttp::start(move |request| ("200 OK", answer(request.path())))
             .await
@@ -494,6 +494,93 @@ mod tests {
         assert!(is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 15)));
         assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 16)));
         assert!(!is_past_its_fork(&block(LAST_HARDFORK_BLOCK, 17)), "the scan halts at that one");
+    }
+
+    #[tokio::test]
+    async fn the_binary_answers_of_a_mainnet_node_are_read_and_a_cut_one_is_refused() {
+        const FIRST_BLOCK: u64 = 3_837_116;
+        const FIRST_OUTPUT: u64 = 171_038_365;
+        const LOCKED_OUTPUT: u64 = 171_078_259;
+        const COUNTED_HEIGHT: u64 = 1_220_516 + 19;
+        #[derive(Deserialize)]
+        struct Recorded {
+            blocks: String,
+            outputs: String,
+            distribution: String,
+        }
+        let recorded: Recorded =
+            serde_json::from_str(include_str!("../tests/fixtures/mainnet_binary_answers.json"))
+                .expect("the fixture parses");
+        let Recorded { blocks, outputs, distribution } = recorded;
+        let [blocks, outputs, distribution] =
+            [blocks, outputs, distribution].map(|answer| hex::decode(answer).expect("hex"));
+        // Within the blocks, the outputs, and the counts. An answer that only loses its last
+        // bytes still reads.
+        let cut_at = |answer: &[u8], within: &[u8]| {
+            answer.windows(within.len()).position(|bytes| bytes == within).unwrap() + 40
+        };
+        let cuts = [
+            cut_at(&blocks, b"blocks"),
+            cut_at(&outputs, b"outs"),
+            cut_at(&distribution, b"distributions"),
+        ];
+        let is_cut = Arc::new(AtomicBool::new(false));
+        let cuts_answers = Arc::clone(&is_cut);
+        let (_server, daemon) = daemon_at(move |route| {
+            let (answer, cut) = match route {
+                "/get_blocks.bin" => (&blocks, cuts[0]),
+                "/get_outs.bin" => (&outputs, cuts[1]),
+                "/get_output_distribution.bin" => (&distribution, cuts[2]),
+                _ => {
+                    let info = json!({"status": "OK", "height": 3_837_552, "synchronized": true});
+                    return json!({"jsonrpc": "2.0", "id": 0, "result": info})
+                        .to_string()
+                        .into_bytes();
+                }
+            };
+            let end = if cuts_answers.load(Ordering::Relaxed) { cut } else { answer.len() };
+            answer[..end].to_vec()
+        })
+        .await;
+        let first = usize::try_from(FIRST_BLOCK).unwrap();
+        let mut indexes: Vec<u64> = (FIRST_OUTPUT..FIRST_OUTPUT + 15).collect();
+        indexes.push(LOCKED_OUTPUT);
+
+        let blocks = daemon.scannable_blocks(first..=first + 1).await.unwrap();
+        let read: Vec<_> = blocks
+            .iter()
+            .map(|block| {
+                let first_output = block.output_index_for_first_ringct_output;
+                (hex::encode(block.block.hash()), block.transactions.len(), first_output)
+            })
+            .collect();
+        let ids = [
+            "a0d2b0ab171683e6cd28af63c22571266a278386e8ba09ac446e7fbc68be6584",
+            "a9bb3f0aaf218783059b1c3fa0bd62ec2f9b4a2f0dde2f9d66a1704b075543de",
+        ];
+        assert_eq!(
+            read,
+            [
+                (ids[0].to_owned(), 5, Some(FIRST_OUTPUT)),
+                (ids[1].to_owned(), 0, Some(FIRST_OUTPUT + 11)),
+            ]
+        );
+        let members = daemon.ring_members(&indexes).await.unwrap();
+        let locked: Vec<bool> = members.iter().map(Option::is_none).collect();
+        assert_eq!(locked, [[false; 15].as_slice(), &[true]].concat(), "only the last is locked");
+        let counts = daemon.output_distribution(COUNTED_HEIGHT).await.unwrap();
+        assert_eq!((counts.len(), counts[..5].to_vec()), (20, vec![1, 12, 12, 23, 23]));
+        assert_eq!(counts.last(), Some(&148));
+
+        is_cut.store(true, Ordering::Relaxed);
+        let refusals = [
+            daemon.scannable_blocks(first..=first + 1).await.map(drop),
+            daemon.ring_members(&indexes).await.map(drop),
+            daemon.output_distribution(COUNTED_HEIGHT).await.map(drop),
+        ];
+        for (route, refused) in ["blocks", "outputs", "distribution"].iter().zip(refusals) {
+            assert!(matches!(refused, Err(NetError::Protocol { .. })), "{route}: {refused:?}");
+        }
     }
 
     /// What a restricted mainnet node answered on 2026-12-28.
