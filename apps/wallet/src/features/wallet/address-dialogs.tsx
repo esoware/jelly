@@ -567,7 +567,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             isPasswordRequired
             isBusy={deleteKey.isPending}
             errorTitle="Could not delete the key"
-            error={deleteKey.error}
+            errorMessage={deleteKey.error === null ? null : describeFailure(deleteKey.error)}
             onConfirm={(confirmation, password) => {
                 deleteKey.mutate({ addressId, password, confirmation })
             }}

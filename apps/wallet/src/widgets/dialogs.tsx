@@ -23,8 +23,7 @@ interface TypedConfirmDialogProps extends DialogStateProps {
     isPasswordRequired?: boolean | undefined
     isBusy: boolean
     errorTitle: string
-    error: IpcError | null
-    errorAdvice?: string | undefined
+    errorMessage: string | null
     onConfirm: (confirmation: string, password: string) => void
 }
 
@@ -43,8 +42,7 @@ export function TypedConfirmDialog({
     isPasswordRequired = false,
     isBusy,
     errorTitle,
-    error,
-    errorAdvice = "",
+    errorMessage,
     onConfirm,
     ...dialog
 }: TypedConfirmDialogProps) {
@@ -62,11 +60,7 @@ export function TypedConfirmDialog({
             isSubmitDisabled={!isReady}
             isDestructive
             isBusy={isBusy}
-            failure={
-                error === null
-                    ? null
-                    : { title: errorTitle, message: `${describeFailure(error)}${errorAdvice}` }
-            }
+            failure={errorMessage === null ? null : { title: errorTitle, message: errorMessage }}
             onSubmit={() => {
                 onConfirm(confirmation, password)
             }}
@@ -116,6 +110,12 @@ interface DeleteWallet {
     confirmation: string
 }
 
+function forgetFailure(error: IpcError): string {
+    return hasCode(error, "unsupported")
+        ? "The key file is there again, so nothing was removed. Close this and unlock the wallet."
+        : describeFailure(error)
+}
+
 interface ForgetWalletDialogProps extends DialogStateProps {
     wallet: WalletRecord
     isFileDamaged: boolean
@@ -158,7 +158,7 @@ export function ForgetWalletDialog({
             confirmLabel="Remove from the list"
             isBusy={forget.isPending}
             errorTitle="Could not remove the wallet from the list"
-            error={forget.error}
+            errorMessage={forget.error === null ? null : forgetFailure(forget.error)}
             onConfirm={(confirmation) => {
                 forget.mutate({ id: wallet.id, confirmation })
             }}
@@ -173,6 +173,11 @@ interface DeleteWalletDialogProps extends DialogStateProps {
 
 const OPEN_WALLET_ADVICE =
     "The wallet is still open, so its keys are not lost yet. Export its seed phrase and standalone keys now. Changing the password writes the file again."
+
+function deleteFailure(error: IpcError): string {
+    const failure = describeFailure(error)
+    return hasLostVault(error) ? `${failure} ${OPEN_WALLET_ADVICE}` : failure
+}
 
 export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalletDialogProps) {
     const { walletId } = useActiveWallet()
@@ -209,8 +214,7 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
             confirmLabel="Delete wallet"
             isBusy={destroy.isPending}
             errorTitle="Could not delete the wallet"
-            error={destroy.error}
-            errorAdvice={hasLostVault(destroy.error) ? ` ${OPEN_WALLET_ADVICE}` : ""}
+            errorMessage={destroy.error === null ? null : deleteFailure(destroy.error)}
             onConfirm={(confirmation) => {
                 destroy.mutate({ id: wallet.id, confirmation })
             }}
