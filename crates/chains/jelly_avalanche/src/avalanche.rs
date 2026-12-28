@@ -43,6 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
     min_priority_fee_wei: 0,
     // The most the node's fee oracle suggests.
     max_priority_fee_wei: Some(150),
+    new_slot_gas: 20_000,
     // Only the block's own limit applies.
     max_tx_gas: None,
     // Execution settles at least five seconds after a block runs. The rest covers a

@@ -69,8 +69,7 @@ async fn a_quoted_custom_fee_sent_straight_back_builds_at_its_price() {
     assert_eq!(replacement.chain(), ChainId::Ethereum);
 }
 
-/// The recorded normal level tips 1.94 gwei under a 16.34 gwei cap, so only the cap
-/// rises to the floor.
+/// The recorded normal level tips 2 gwei under a 26 gwei cap, so only the cap rises to the floor.
 #[tokio::test]
 async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
     let sent = sent().await;
@@ -84,7 +83,7 @@ async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
     );
     assert_eq!(
         detail(details, "Max priority fee per gas"),
-        "1.94 gwei (1940000000 wei)",
+        "2 gwei (2000000000 wei)",
         "the market tip, above a tenth over the original's one gwei"
     );
 }
@@ -106,7 +105,7 @@ async fn a_replacement_at_a_level_takes_that_levels_tip_and_quotes_every_level_r
     let fast = sent.bump(&FeeSelection::Level { level: FeeLevel::Fast }).await.unwrap();
     assert_eq!(
         detail(&fast.preview.details, "Max priority fee per gas"),
-        "2.94 gwei (2940000000 wei)"
+        "3 gwei (3000000000 wei)"
     );
 }
 
@@ -273,6 +272,15 @@ async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
     let cancel = harness.adapter.tx_cancel().expect("arbitrum can cancel");
     let quote = cancel.quote_cancel(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 144_000, "the estimate and a fifth again");
+}
+
+/// EIP-2780 prices a transfer to oneself at 12,000 gas.
+#[tokio::test]
+async fn a_cancel_estimated_under_a_plain_transfer_gets_the_gas_it_needs() {
+    let sent = sent().await;
+    sent.harness.node.always(Method::EstimateGas, Answer::ok(&quantity(12_000)));
+    let quote = sent.quote_cancel(&FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(custom_fee(&quote).0, 14_400, "the estimate and a fifth again");
 }
 
 #[tokio::test]

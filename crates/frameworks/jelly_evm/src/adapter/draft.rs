@@ -133,7 +133,7 @@ impl EvmAdapter {
             send::check_token_funding(draft.asset, provisional, holding)?;
         }
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
-        let gas = self.gas_limit(overrides, from, &shape, native_wei).await?;
+        let gas = self.gas_limit(overrides, from, &shape, token.is_some(), native_wei).await?;
         // The provisional amount is never below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
         let data_fee_wei = if self.params.has_l1_data_fee {
@@ -229,6 +229,7 @@ impl EvmAdapter {
         overrides: &Overrides,
         from: Address,
         shape: &Shape,
+        is_token_transfer: bool,
         native_balance_wei: u128,
     ) -> Result<GasLimit, EvmError> {
         if let Some(limit) = overrides.gas_limit {
@@ -243,7 +244,7 @@ impl EvmAdapter {
         let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
             if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
         })?;
-        GasLimit::estimated(estimate, self.params)
+        GasLimit::estimated(estimate, is_token_transfer, self.params)
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {

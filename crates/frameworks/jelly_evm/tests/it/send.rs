@@ -80,16 +80,16 @@ async fn a_level_build_shows_the_expected_cost_beside_the_worst_case() {
     let unsigned = build(&harness, &request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
     let details = &unsigned.preview.details;
     assert_eq!(detail(details, "Base fee"), "10 gwei");
-    // Normal is 120 percent of the base fee plus 97 percent of the sampled tip.
-    assert_eq!(detail(details, "Max fee per gas"), "12.97 gwei (12970000000 wei)");
-    assert_eq!(detail(details, "Max priority fee per gas"), "0.97 gwei (970000000 wei)");
+    // Twice the base fee and the sampled tip.
+    assert_eq!(detail(details, "Max fee per gas"), "21 gwei (21000000000 wei)");
+    assert_eq!(detail(details, "Max priority fee per gas"), "1 gwei (1000000000 wei)");
     assert!(
-        detail(details, "Estimated fee").starts_with("0.00023037 ETH"),
+        detail(details, "Estimated fee").starts_with("0.000231 ETH"),
         "{}",
         detail(details, "Estimated fee")
     );
-    assert_eq!(unsigned.preview.fee.base_units(), 10_970_000_000 * 21_000);
-    assert!(detail(details, "Max total fee").starts_with("0.00027237 ETH"));
+    assert_eq!(unsigned.preview.fee.base_units(), 11 * GWEI * 21_000);
+    assert!(detail(details, "Max total fee").starts_with("0.000441 ETH"));
 }
 
 #[tokio::test]

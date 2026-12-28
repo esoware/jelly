@@ -45,6 +45,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // The sequencer ignores tips.
     min_priority_fee_wei: 0,
     max_priority_fee_wei: None,
+    new_slot_gas: 20_000,
     // ArbOS caps the gas a transaction can use and refunds a limit above that.
     max_tx_gas: None,
     // Covers a public node lagging the one that reported the tip.

@@ -50,6 +50,9 @@ pub const PARAMS: EvmParams = EvmParams {
     // Builders skip a transaction tipping under about 0.1 gwei.
     min_priority_fee_wei: 100_000_000,
     max_priority_fee_wei: None,
+    // EIP-8037's 64 bytes at 1,530 gas each, from Glamsterdam on, which mainnet activates on
+    // 26 January 2027. It is 20,000 until then.
+    new_slot_gas: 97_920,
     max_tx_gas: Some(16_777_216),
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,

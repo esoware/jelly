@@ -42,6 +42,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
+    new_slot_gas: 20_000,
     max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
