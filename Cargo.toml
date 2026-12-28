@@ -148,6 +148,7 @@ monero-wallet     = "=0.2.0"
 monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
 monero-daemon-rpc = "=0.2.0"
+monero-epee       = "=0.2.1"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
 curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
 monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }

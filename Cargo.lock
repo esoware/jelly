@@ -4159,6 +4159,7 @@ dependencies = [
  "monero-address",
  "monero-daemon-rpc",
  "monero-ed25519",
+ "monero-epee",
  "monero-interface",
  "monero-seed",
  "monero-wallet",

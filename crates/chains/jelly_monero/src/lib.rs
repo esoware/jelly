@@ -10,6 +10,7 @@ mod config;
 mod cursor;
 mod daemon;
 mod decoys;
+mod distribution;
 mod entry;
 mod error;
 mod fee;

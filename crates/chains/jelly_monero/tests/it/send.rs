@@ -147,7 +147,7 @@ async fn one_output_distribution_serves_every_build_inside_its_window() {
     assert_eq!(
         harness.node.distribution_calls() - before,
         1,
-        "the distribution is tens of megabytes; it is fetched once per window"
+        "the distribution is megabytes; it is fetched once per window"
     );
 
     harness.clock.advance(Duration::from_secs(601));

@@ -140,11 +140,10 @@ impl MoneroNode for PooledNode {
     }
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
-        let index = height_index(height)?;
         Ok(self
             .pool
             .call("monero.distribution", classify, async |node: Arc<DaemonEndpoint>| {
-                let cumulative_outputs = node.output_distribution(index).await?;
+                let cumulative_outputs = node.output_distribution(height).await?;
                 Ok(Distribution::new(cumulative_outputs, height, node.url()))
             })
             .await?)

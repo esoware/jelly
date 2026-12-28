@@ -21,11 +21,11 @@ use tokio::join;
 use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
-use crate::identity;
 use crate::rpc::{
     FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer, TipAnswer,
     TransactionsAnswer,
 };
+use crate::{distribution, identity};
 
 const TARGET: &str = "jelly::monero::daemon";
 
@@ -158,21 +158,27 @@ impl DaemonEndpoint {
         &self,
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
-        let end = *range.end();
+        let end = *range.end() as u64;
         let answer =
             ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await;
         self.checked_at(end, answer).await
     }
 
-    pub(crate) async fn output_distribution(&self, height: usize) -> Result<Vec<u64>, NetError> {
-        let answer = ProvidesDecoys::ringct_output_distribution(&self.daemon, ..=height).await;
+    pub(crate) async fn output_distribution(&self, height: u64) -> Result<Vec<u64>, NetError> {
+        let request = distribution::request(height);
+        let limit = distribution::answer_limit(height);
+        let answer = self
+            .daemon
+            .bin_call(distribution::ROUTE, request, limit)
+            .await
+            .and_then(|answer| distribution::read(&answer, height));
         self.checked_at(height, answer).await
     }
 
     /// monerod refuses a height past its tip like a bad request, so only the tip tells them apart.
     async fn checked_at<T: Send>(
         &self,
-        height: usize,
+        height: u64,
         answer: Result<T, InterfaceError>,
     ) -> Result<T, NetError> {
         let error = match answer {
@@ -180,7 +186,7 @@ impl DaemonEndpoint {
             Err(error) => self.transport.recover(&error),
         };
         let is_behind = matches!(error, NetError::Protocol { .. })
-            && self.tip().await.is_ok_and(|tip| tip.height < height as u64);
+            && self.tip().await.is_ok_and(|tip| tip.height < height);
         Err(if is_behind {
             NetError::passed_over(self.label(), "it has not reached the block this request needs")
         } else {

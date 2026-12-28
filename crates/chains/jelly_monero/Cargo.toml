@@ -32,6 +32,7 @@ monero-address    = { workspace = true }
 monero-interface  = { workspace = true }
 monero-wallet     = { workspace = true }
 monero-daemon-rpc = { workspace = true }
+monero-epee       = { workspace = true }
 monero-seed       = { workspace = true }
 
 # Key math runs on curve25519-dalek 5, but monero-address takes monero-ed25519 points
