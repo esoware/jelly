@@ -105,6 +105,76 @@ fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
     }
 }
 
+/// `ripple-keypairs`' `test/fixtures/api.json`.
+const SEED: &str = "sp5fghtJtpUorTwvof1NpDXAzNwf5";
+const SEED_KEY: &str = "00D78B9735C3F26501C7337B8A5727FD53A6EFDBC6AA55984F098488561F985E23";
+const SEED_ADDRESS: &str = "rU6K7V3Po4snVhBBaU29sesqs2qTQJWDw1";
+const ED25519_SEED: &str = "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2r";
+const ED25519_KEY: &str = "EDB4C4E046826BD26190D09715FC31F4E6A728204EADD112905B08B14B7F15C4F3";
+/// `secret-numbers`' `test/api.test.ts`, with the family seed it gives for them.
+const NUMBERS: &str = "084677 005323 580272 282388 626800 105300 560913 071783";
+const NUMBERS_SEED: &str = "sswpWwri7Y11dNCSmXdphgcoPZk3y";
+const NUMBERS_KEY: &str = "005122B2127B4635FEE7D242FA6EC9B02B611C04494D0D7D49764374D90C8BC8D3";
+const NUMBERS_ADDRESS: &str = "rfqJsRLLmr7wdWnEzW1mP6AVaPSdzmso9Z";
+
+#[test]
+fn bug_the_secrets_xrp_wallets_give_out_open_the_accounts_they_publish() {
+    let grouped = NUMBERS.replace(' ', "-");
+    let run_together = NUMBERS.replace(' ', "");
+    for (input, format, key, address) in [
+        (SEED, "XRP family seed", SEED_KEY, SEED_ADDRESS),
+        (SEED_KEY, "XRP private key", SEED_KEY, SEED_ADDRESS),
+        (NUMBERS_SEED, "XRP family seed", NUMBERS_KEY, NUMBERS_ADDRESS),
+        (NUMBERS, "set of XRP secret numbers", NUMBERS_KEY, NUMBERS_ADDRESS),
+        (&grouped, "set of XRP secret numbers", NUMBERS_KEY, NUMBERS_ADDRESS),
+        (&run_together, "set of XRP secret numbers", NUMBERS_KEY, NUMBERS_ADDRESS),
+        (NUMBERS_KEY, "XRP private key", NUMBERS_KEY, NUMBERS_ADDRESS),
+    ] {
+        let input = format!(" {input}\n");
+        assert_eq!(ENTRY.recognize_key(&input), Some(format));
+        let imported = ENTRY.import_key(&input, None).unwrap().material;
+        assert_eq!(imported.kind(), KeyKind::Secp256k1);
+        assert_eq!(ENTRY.address(&imported, None).unwrap(), address, "{input}");
+        let exported = ENTRY.export_key(&imported).unwrap();
+        assert_eq!(exported.to_uppercase(), key[2..], "an export is an ordinary key");
+    }
+}
+
+#[test]
+fn an_ed25519_secret_is_refused_by_name_and_never_read_as_another_account() {
+    for (input, format) in
+        [(ED25519_SEED, "XRP family seed"), (ED25519_KEY, "XRP Ed25519 private key")]
+    {
+        assert_eq!(ENTRY.recognize_key(input), Some(format));
+        let refused = ENTRY.import_key(input, None).unwrap_err();
+        assert!(
+            matches!(refused, KeyError::Ed25519Unsupported { chain: ChainId::Xrp }),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mistyped_secret_is_refused_without_quoting_it() {
+    // The last is out of range, though its check digit fits.
+    for input in [
+        "sp5fghtJtpUorTwvof1NpDXAzNwf6",
+        "sEdSKaCy2JT7JaM7v95H9SxkhP9wS2s",
+        "084677 005324 580272 282388 626800 105300 560913 071783",
+        "084677 005323 580272 626800 282388 105300 560913 071783",
+        "999990 005323 580272 282388 626800 105300 560913 071783",
+    ] {
+        let refused = ENTRY.import_key(input, None).unwrap_err();
+        assert!(matches!(refused, KeyError::SecretChecksum), "{input}: {refused:?}");
+        assert_redacted("import_key", input, &refused);
+    }
+    // One digit short, another prefix of 33 bytes, and an address.
+    for input in [&NUMBERS[1..], &SEED_KEY.replacen("00", "03", 1), SEED_ADDRESS] {
+        assert_eq!(ENTRY.recognize_key(input), None);
+        assert!(matches!(ENTRY.import_key(input, None), Err(KeyError::UnknownFormat)), "{input}");
+    }
+}
+
 #[test]
 fn text_in_no_accepted_encoding_is_an_unknown_format_and_is_not_claimed() {
     for input in ["", BIP84_WIF, &"ab".repeat(31), &"ab".repeat(64), MARKER_PHRASE] {
