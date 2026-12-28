@@ -235,12 +235,14 @@ fn progress(
             indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
         } else {
             cursor
+                .frontiers
                 .forward_to
                 .is_some_and(|here| tip.saturating_sub(here) <= params.log_window_blocks)
         };
         is_history_complete &= has_caught_up
-            && (cursor.has_been_unused || cursor.is_backfill_complete(params.backfill_floor));
-        match cursor.forward_to {
+            && (cursor.has_been_unused
+                || cursor.frontiers.is_backfill_complete(params.backfill_floor));
+        match cursor.frontiers.forward_to {
             Some(here) => lowest = Some(lowest.map_or(here, |low| low.min(here))),
             None => every_address_scanned = false,
         }

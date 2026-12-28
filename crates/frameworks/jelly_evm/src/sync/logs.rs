@@ -6,7 +6,7 @@ use jelly_core::{TxRecord, WalletEvent};
 use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, READ_BATCH, TARGET, name_placeholder};
 use crate::abi;
-use crate::cursor::{Frontier, ScanCursor, Window, WindowSize};
+use crate::cursor::{Frontier, Frontiers, ScanCursor, Window, WindowSize};
 use crate::error::EvmError;
 use crate::params::EvmParams;
 use crate::record;
@@ -19,22 +19,22 @@ const MAX_SHRINKS: u8 = 5;
 
 #[derive(Debug, Clone)]
 struct Group {
-    cursor: ScanCursor,
+    frontiers: Frontiers,
     members: Vec<Watched>,
 }
 
 fn groups(watched: &[Watched], cursors: &BTreeMap<i64, ScanCursor>) -> Vec<Group> {
     let mut by_frontier: BTreeMap<(Option<u64>, Option<u64>), Vec<Watched>> = BTreeMap::new();
     for entry in watched {
-        let frontiers = cursors
-            .get(&entry.address_id)
-            .map_or((None, None), |cursor| (cursor.forward_to, cursor.backfill_from));
+        let frontiers = cursors.get(&entry.address_id).map_or((None, None), |cursor| {
+            (cursor.frontiers.forward_to, cursor.frontiers.backfill_from)
+        });
         by_frontier.entry(frontiers).or_default().push(*entry);
     }
     by_frontier
         .into_iter()
         .map(|((forward_to, backfill_from), members)| Group {
-            cursor: ScanCursor { forward_to, backfill_from, ..ScanCursor::default() },
+            frontiers: Frontiers { forward_to, backfill_from },
             members,
         })
         .collect()
@@ -79,7 +79,7 @@ pub(super) async fn log_history(
     let params = inputs.params;
     let floor = params.backfill_floor;
     for group in groups(watched, cursors) {
-        let mut cursor = group.cursor;
+        let mut frontiers = group.frontiers;
         let mut forward_left = inputs.config.max_forward_windows;
         let mut backfill_left = inputs.config.max_backfill_windows;
         let mut shrinks_left = MAX_SHRINKS;
@@ -94,8 +94,9 @@ pub(super) async fn log_history(
                 break;
             }
             let forward =
-                cursor.next_forward(tip, size.blocks(), overlap).filter(|_| forward_left > 0);
-            let backfill = cursor.next_backfill(floor, size.blocks()).filter(|_| backfill_left > 0);
+                frontiers.next_forward(tip, size.blocks(), overlap).filter(|_| forward_left > 0);
+            let backfill =
+                frontiers.next_backfill(floor, size.blocks()).filter(|_| backfill_left > 0);
             let Some(window) = forward.or(backfill) else {
                 break;
             };
@@ -133,12 +134,12 @@ pub(super) async fn log_history(
                             // A node short of the window's end leaves the rest to the next pass.
                             forward_left = if reached < window.to { 0 } else { forward_left - 1 };
                             overlap = 0;
-                            let to = cursor.forward_to.map_or(reached, |done| done.max(reached));
-                            cursor.apply(Window { to, ..window });
+                            let to = frontiers.forward_to.map_or(reached, |done| done.max(reached));
+                            frontiers.apply(Window { to, ..window });
                         }
                         Frontier::Backfill => {
                             backfill_left -= 1;
-                            cursor.apply(window);
+                            frontiers.apply(window);
                         }
                     }
                     for mut record in records {
@@ -176,7 +177,7 @@ pub(super) async fn log_history(
         }
 
         for entry in &group.members {
-            cursors.entry(entry.address_id).or_default().take_frontiers(&cursor);
+            cursors.entry(entry.address_id).or_default().take_frontiers(&frontiers);
         }
         if is_clean {
             size = size.grow();
@@ -295,20 +296,20 @@ mod tests {
     fn addresses_that_share_a_frontier_share_a_window() {
         let members = vec![watched(1, 1), watched(2, 2), watched(3, 3)];
         let mut cursors = BTreeMap::new();
-        let caught_up =
-            ScanCursor { forward_to: Some(100), backfill_from: Some(50), ..ScanCursor::default() };
+        let mut caught_up = ScanCursor::default();
+        caught_up.frontiers = Frontiers { forward_to: Some(100), backfill_from: Some(50) };
         cursors.insert(1, caught_up.clone());
         cursors.insert(2, caught_up);
         let grouped = groups(&members, &cursors);
         assert_eq!(grouped.len(), 2, "the fresh address forms its own group");
         let shared = grouped
             .iter()
-            .find(|group| group.cursor.forward_to == Some(100))
+            .find(|group| group.frontiers.forward_to == Some(100))
             .expect("the caught-up group");
         assert_eq!(shared.members.len(), 2);
         let fresh = grouped
             .iter()
-            .find(|group| group.cursor.forward_to.is_none())
+            .find(|group| group.frontiers.forward_to.is_none())
             .expect("the fresh group");
         assert_eq!(fresh.members.len(), 1);
         assert_eq!(fresh.members[0].address_id, 3);

@@ -152,7 +152,7 @@ pub(super) async fn indexed_history(
         let state = indexing_by_address.entry(address_id).or_default();
         let has_token_news = state.has_token_news(sheet, inputs, sweep);
         state.sheet = sheet.clone();
-        if state.emitted_to != cursor.forward_to {
+        if state.emitted_to != cursor.frontiers.forward_to {
             state.emitted.clear();
         }
         if has_coin_news || has_token_news {
@@ -265,16 +265,18 @@ pub(super) async fn indexed_history(
             .min(covered_to(&tokens, start, indexed))
             .min(unpriced_from.map_or(u64::MAX, |block| block.saturating_sub(1).max(start)));
         let covered = indexed_to.map_or(covered, |to| covered.max(to));
-        let stored_to = cursor.forward_to;
-        cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
+        let stored_to = cursor.frontiers.forward_to;
+        cursor.frontiers.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
         let next_start = cursor.history_from(overlap);
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
-        if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {
+        if cursor.frontiers.forward_to != stored_to
+            && cursor.frontiers.forward_to != state.emitted_to
+        {
             read_records.retain(|record| record.height.is_none_or(|height| height >= next_start));
             state.emitted = read_records;
-            state.emitted_to = cursor.forward_to;
+            state.emitted_to = cursor.frontiers.forward_to;
         }
 
         state.has_read_all = !is_truncated;
