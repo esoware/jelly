@@ -7,17 +7,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, KeyKind, ScanStream, WalletEvent, WatchedAddress,
+    Deadline, EndpointAttempt, FailureKind, KeyKind, ScanStream, SignedTx, TxId, TxOutcome,
+    WalletEvent, WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances,
-        key_material_of,
+        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
+        key_material_of, records,
     },
 };
 use jelly_xrp::{ENTRY, Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
-use super::common::{Node, OWNER, RECIPIENT, request, transaction, watched};
+use super::common::{Node, OWNER, RECIPIENT, all_failed, key, request, transaction, watched};
 
 #[tokio::test]
 async fn history_pages_resume_across_adapter_restarts() {
@@ -240,10 +242,12 @@ fn balance_ids(sink: &FakeEventSink) -> Vec<i64> {
     balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect()
 }
 
-/// Twenty accounts a transaction changed once, on a server that takes a second for every request.
+/// Twenty accounts a transaction changed once, on a server that takes a second for every request
+/// but those for a history.
 #[derive(Debug)]
 struct Crowd {
     clock: Arc<FakeClock>,
+    history_secs: u64,
     calls: Mutex<Vec<(Method, Value)>>,
 }
 
@@ -256,12 +260,19 @@ impl Crowd {
         };
         (1..=20).map(one).collect()
     }
+
+    fn new(history_secs: u64) -> Arc<Self> {
+        let clock = Arc::new(FakeClock::default());
+        Arc::new(Self { clock, history_secs, calls: Mutex::default() })
+    }
 }
 
 #[async_trait]
 impl XrpNode for Crowd {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
-        self.clock.advance(Duration::from_secs(1));
+        let is_history = method == Method::AccountTx;
+        let pace_secs = if is_history { self.history_secs } else { 1 };
+        self.clock.advance(Duration::from_secs(pace_secs));
         self.calls.lock().push((method, params["account"].clone()));
         match method {
             Method::ServerState => Ok(json!({"state":{"validated_ledger":{"seq":90_000_000,
@@ -290,7 +301,7 @@ impl XrpNode for Crowd {
 
 #[tokio::test]
 async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() {
-    let crowd = Arc::new(Crowd { clock: Arc::new(FakeClock::default()), calls: Mutex::default() });
+    let crowd = Crowd::new(4);
     let adapter = XrpAdapter::new(
         Arc::<Crowd>::clone(&crowd),
         Arc::new(MemoryCursorStore::new()),
@@ -300,8 +311,8 @@ async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() 
     let mut histories = Vec::new();
     for pass in 1..=5 {
         let sink = FakeEventSink::new();
-        // The ledger, the twenty accounts, and five histories.
-        let deadline = crowd.clock.deadline_in(Duration::from_secs(26));
+        // The ledger, the twenty accounts in half of the rest, and five histories.
+        let deadline = crowd.clock.deadline_in(Duration::from_secs(41));
         let progress = adapter.sync(deadline, &sink).await.unwrap();
         assert_eq!(progress.is_history_complete, pass >= 5, "pass {pass}");
         let mut shown = balance_ids(&sink);
@@ -314,6 +325,139 @@ async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() 
     let every: Vec<Value> =
         Crowd::watched().iter().map(|entry| json!(entry.address.value())).collect();
     assert_eq!(histories, every, "each history is read once, from where the last pass stopped");
+}
+
+#[tokio::test]
+async fn bug_a_pass_too_short_for_every_balance_still_reads_them_all_and_every_history() {
+    for budget_secs in [4, 7, 19, 21, 60] {
+        let crowd = Crowd::new(1);
+        let adapter = XrpAdapter::new(
+            Arc::<Crowd>::clone(&crowd),
+            Arc::new(MemoryCursorStore::new()),
+            Arc::<FakeClock>::clone(&crowd.clock),
+        );
+        adapter.set_watch_set(&Crowd::watched()).await.unwrap();
+        let sink = FakeEventSink::new();
+        for _ in 0..40 {
+            let deadline = crowd.clock.deadline_in(Duration::from_secs(budget_secs));
+            let progress = adapter.sync(deadline, &sink).await.unwrap();
+            let read = read_histories(&crowd.calls.lock()).len();
+            assert!(!progress.is_history_complete || read == 20, "{budget_secs} s: {read} read");
+        }
+        let shown: HashSet<i64> = balance_ids(&sink).into_iter().collect();
+        let read = read_histories(&crowd.calls.lock()).len();
+        assert_eq!((shown.len(), read), (20, 20), "balances and histories in {budget_secs} s");
+    }
+}
+
+fn read_histories(calls: &[(Method, Value)]) -> HashSet<String> {
+    let read = calls.iter().filter(|(method, _)| *method == Method::AccountTx);
+    read.filter_map(|(_, address)| address.as_str().map(str::to_owned)).collect()
+}
+
+/// Takes a second for every request, and most of a minute for those about one account, which can
+/// also go without an answer.
+#[derive(Debug)]
+struct Uneven {
+    node: Arc<Node>,
+    slow: String,
+    is_silent: bool,
+}
+
+#[async_trait]
+impl XrpNode for Uneven {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+        let is_slow =
+            params["account"] == self.slow || (method == Method::Tx && self.slow == OWNER);
+        // In steps, so a request that is cut off still moves the clock.
+        for _ in 0..if is_slow { 45 } else { 1 } {
+            sleep(Duration::from_secs(1)).await;
+            self.node.clock.advance(Duration::from_secs(1));
+        }
+        if is_slow && self.is_silent {
+            let attempt = EndpointAttempt::new(endpoint(), FailureKind::Timeout, "");
+            return Err(all_failed(method, attempt));
+        }
+        self.node.call(method, params).await
+    }
+
+    async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError> {
+        self.node.broadcast(blob, should_fail_hard).await
+    }
+}
+
+/// Watches the owner last of twenty, with a payment of its own in flight.
+async fn paying_crowd(node: &Arc<Node>, slow: &str, is_silent: bool) -> (XrpAdapter, SignedTx) {
+    let signed = {
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.expect("the payment builds");
+        let signed = adapter.sign_tx(&unsigned, &[key()]).expect("the payment signs");
+        adapter.broadcast(&signed).await.expect("the server accepts it");
+        signed
+    };
+    let uneven = Uneven { node: Arc::clone(node), slow: slow.to_owned(), is_silent };
+    let adapter = XrpAdapter::new(
+        Arc::new(uneven),
+        Arc::<MemoryCursorStore>::clone(&node.cursors),
+        Arc::<FakeClock>::clone(&node.clock),
+    );
+    let mut addresses = Crowd::watched().split_off(1);
+    addresses.push(watched());
+    adapter.set_watch_set(&addresses).await.expect("the addresses are watchable");
+    (adapter, signed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_payment_in_flight_is_followed_up_before_the_other_addresses_are_read() {
+    let node = Node::new();
+    let (adapter, signed) = paying_crowd(&node, "", false).await;
+    node.state.lock().ledger = 90_000_600;
+    let sink = FakeEventSink::new();
+    let deadline = node.clock.deadline_in(Duration::from_secs(12));
+    adapter.sync(deadline, &sink).await.unwrap();
+    let outcomes: Vec<(TxId, TxOutcome)> =
+        sink.records().into_iter().map(|record| (record.txid, record.outcome)).collect();
+    assert_eq!(outcomes, [(signed.txid, TxOutcome::Failed)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_one_slow_or_silent_address_starves_no_other() {
+    let other = Crowd::watched()[9].address.value().to_owned();
+    for slow in [OWNER, &other] {
+        for is_silent in [false, true] {
+            let node = Node::new();
+            let (adapter, signed) = paying_crowd(&node, slow, is_silent).await;
+            node.state.lock().ledger = 90_000_600;
+            node.state.lock().calls.clear();
+            let sink = FakeEventSink::new();
+            let mut pass_millis = 0;
+            for _ in 0..12 {
+                let started_millis = node.clock.elapsed_millis();
+                let deadline = node.clock.deadline_in(Duration::from_secs(120));
+                let _ = adapter.sync(deadline, &sink).await;
+                pass_millis = node.clock.elapsed_millis() - started_millis;
+            }
+            assert!(!is_silent || pass_millis < 90_000, "{slow} is asked twice in a pass");
+            let drained = sink.drain();
+            let is_settled = records(&drained)
+                .iter()
+                .any(|record| record.txid == signed.txid && record.outcome == TxOutcome::Failed);
+            assert!(is_settled || slow == OWNER, "the payment beside {slow}, {is_silent}");
+            let shown: HashSet<i64> =
+                balances(&drained).into_iter().map(|(address_id, ..)| address_id).collect();
+            let calls = node.state.lock().calls.clone();
+            let calls: Vec<(Method, Value)> = calls
+                .into_iter()
+                .map(|(method, params)| (method, params["account"].clone()))
+                .collect();
+            let read = read_histories(&calls);
+            for entry in Crowd::watched().split_off(1) {
+                let address = entry.address.value();
+                let is_read = shown.contains(&entry.id) && read.contains(address);
+                assert!(is_read || address == slow, "{address} beside {slow}, silent: {is_silent}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

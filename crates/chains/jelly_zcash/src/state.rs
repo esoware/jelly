@@ -160,6 +160,10 @@ impl States {
         self.pending.read().get(&address_id).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn is_held(&self, address_id: i64) -> bool {
+        self.pending.read().get(&address_id).is_some_and(|sends| !sends.is_empty())
+    }
+
     pub(crate) fn is_reserved(&self, txid: &str, index: u32) -> bool {
         self.pending.read().values().flatten().any(|send| {
             send.payment.inputs.iter().any(|coin| coin.txid == txid && coin.index == index)
