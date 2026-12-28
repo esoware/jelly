@@ -1,27 +1,12 @@
-use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, ScriptKind, test_util::key_material_of,
-};
+use jelly_core::{AddressError, ChainId};
 use jelly_litecoin::ENTRY;
-use jelly_utxo::test_util::{address_at, assert_address_vectors};
+use jelly_utxo::test_util::assert_address_vectors;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
 #[test]
 fn each_address_vector_gives_its_recorded_result() {
-    assert_address_vectors(ENTRY, VECTORS_JSON, 5, 12);
-}
-
-#[test]
-fn litecoin_pays_taproot_without_deriving_it() {
-    let refused = |result: Result<String, KeyError>| {
-        matches!(
-            result,
-            Err(KeyError::ScriptUnsupported { chain: ChainId::Litecoin, script: ScriptKind::P2tr })
-        )
-    };
-    assert!(refused(address_at(ENTRY, "m/86'/2'/0'/0/0", None)));
-    let key = key_material_of(KeyKind::Secp256k1, vec![0x46; 32]);
-    assert!(refused(ENTRY.address(&key, Some(ScriptKind::P2tr))));
+    assert_address_vectors(ENTRY, VECTORS_JSON, 7, 12);
 }
 
 #[test]

@@ -137,7 +137,7 @@ async fn a_form_litecoin_derives_no_key_for_is_still_paid() {
 #[test]
 fn the_only_script_kinds_each_chain_derives_are_the_ones_it_declares() {
     let pubkey = *test_key(&LITECOIN, ScriptKind::P2wpkh, 1).pubkey();
-    LITECOIN.key_address(ScriptKind::P2tr, &pubkey).unwrap_err();
+    DOGECOIN.key_address(ScriptKind::P2wpkh, &pubkey).unwrap_err();
     for params in CHAINS {
         for &kind in params.script_kinds {
             let derived = params.key_address(kind, &pubkey).unwrap();

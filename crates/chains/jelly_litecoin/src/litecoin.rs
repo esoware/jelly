@@ -13,13 +13,18 @@ use jelly_utxo::{
 /// Abbreviates the litoshi as litecoinspace.org does.
 const FEE_RATE_UNIT: &str = "lit/vB";
 
-/// Pays to taproot but doesn't derive it, since no other Litecoin wallet does.
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Litecoin,
     slip44: 2,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/84'/2'/0'/0/{index}",
-    script_kinds: &[ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh],
+    script_kinds: &[
+        ScriptKind::P2wpkh,
+        ScriptKind::P2tr,
+        ScriptKind::P2shP2wpkh,
+        ScriptKind::P2pkh,
+    ],
+    // Of the other Litecoin wallets, only MyTonWallet derives taproot.
     default_script: Some(ScriptKind::P2wpkh),
     settled_confirmations: 6,
     poll_secs: 30,
