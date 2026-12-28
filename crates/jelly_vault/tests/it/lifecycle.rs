@@ -2,10 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, EntryId, MasterKey, MasterKeyStore, Vault, VaultError,
+    remove_leftovers,
     test_util::{FailingKeyStore, MemoryKeyStore, password},
 };
 
@@ -538,4 +540,35 @@ fn changing_the_password_never_weakens_the_file() {
 
     let reopened = fixture.vault().unlock(&password("a new one")).expect("reopen");
     assert_eq!(reopened.kdf_params(), strong);
+}
+
+#[test]
+fn a_leftover_goes_unless_it_may_be_the_newest_copy_of_a_vault() {
+    let fixture = TempVault::new(WALLET_ID);
+    fixture.create().expect("create");
+    let directory = fixture.path().parent().expect("the vault is in a directory");
+    let written_at = fs::metadata(fixture.path()).unwrap().modified().unwrap();
+    let minute = Duration::from_secs(60);
+    let leave = |name: &str, bytes: &[u8], at: SystemTime| {
+        let path = directory.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        path
+    };
+    let whole = fixture.read_file();
+    let older = leave(".jelly-older.tmp", &whole, written_at - minute);
+    let newer = leave(".jelly-newer.tmp", &whole, written_at + minute);
+    let cut = leave(".jelly-cut.tmp", &whole[..whole.len() / 2], written_at + minute);
+    let settings = leave(".jelly-settings.tmp", b"{\"etherscanApiKey\":\"key\"}", written_at);
+    let other = leave("notes.tmp", b"mine", written_at - minute);
+
+    let path = fixture.path().to_path_buf();
+    remove_leftovers(directory, |_| path.clone()).unwrap();
+    let left = [&older, &newer, &cut, &settings, &other].map(|path| path.exists());
+    assert_eq!(left, [false, true, false, false, true]);
+    fixture.unlock().expect("the vault itself is untouched");
+
+    remove_leftovers(directory, |_| directory.join("missing.vault")).unwrap();
+    assert!(newer.exists(), "without a vault beside it, it's the only copy");
+    remove_leftovers(&directory.join("missing"), |_| path.clone()).unwrap();
 }

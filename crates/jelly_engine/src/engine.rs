@@ -164,6 +164,7 @@ impl WalletEngine {
         });
 
         let engine = Self { inner };
+        engine.sweep_leftovers().await;
         engine.adopt_stray_vaults().await;
         engine.inner.tasks.spawn(pump::supervise(
             Arc::downgrade(&engine.inner),

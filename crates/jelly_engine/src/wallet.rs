@@ -10,7 +10,7 @@ use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
 use jelly_store::{AddressRow, ChainStateRow, NewWallet, WalletRow};
-use jelly_vault::{BlobKind, Vault, VaultPassword};
+use jelly_vault::{BlobKind, Vault, VaultPassword, remove_leftovers};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
@@ -84,6 +84,10 @@ impl PassphraseInput {
 }
 
 pub(crate) fn vault_path(data_dir: &Path, wallet_id: i64) -> PathBuf {
+    vault_file(data_dir, &wallet_id.to_string())
+}
+
+fn vault_file(data_dir: &Path, wallet_id: &str) -> PathBuf {
     data_dir.join(VAULT_DIR).join(format!("wallet-{wallet_id}.vault"))
 }
 
@@ -113,6 +117,21 @@ impl WalletEngine {
             wallets.push(self.wallet_record(row).await?);
         }
         Ok(wallets)
+    }
+
+    pub(crate) async fn sweep_leftovers(&self) {
+        let data_dir = self.inner.data_dir.clone();
+        let swept = blocking(move || {
+            // The settings hold API keys, and their leftovers are in the directory itself.
+            for directory in [data_dir.join(VAULT_DIR), data_dir.clone()] {
+                remove_leftovers(&directory, |wallet_id| vault_file(&data_dir, wallet_id))
+                    .map_err(|error| CoreError::storage("the data directory", error))?;
+            }
+            Ok::<_, CoreError>(())
+        });
+        if let Err(error) = swept.await {
+            tracing::warn!(target: TARGET, %error, "could not remove what a crash left behind");
+        }
     }
 
     /// A vault can outlive its row, as when the database is lost, and it holds the only copy of

@@ -97,3 +97,20 @@ async fn bug_a_second_copy_cannot_open_the_same_data_directory() {
     fs::write(&settings, saved).unwrap();
     harness_in(test_util::config(), scratch, keystore).await.shut_down().await;
 }
+
+#[tokio::test]
+async fn bug_a_start_removes_what_a_crash_left_of_a_settings_or_vault_write() {
+    let harness = harness().await;
+    let id = harness.seed_wallet("kept").await.wallet.id;
+    let keystore = Arc::clone(&harness.keystore);
+    let scratch = harness.shut_down().await;
+    let vaults = test_util::vault_path(scratch.path(), id).with_file_name("");
+    let leftovers = [scratch.path().join(".jelly-a.tmp"), vaults.join(".jelly-b.tmp")];
+    for leftover in &leftovers {
+        fs::write(leftover, b"{\"etherscanApiKey\":\"key\"").unwrap();
+    }
+
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    assert!(leftovers.iter().all(|leftover| !leftover.exists()));
+    harness.engine.unlock_wallet(id, secret(PASSWORD), None).await.unwrap();
+}
