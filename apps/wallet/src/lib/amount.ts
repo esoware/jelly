@@ -6,7 +6,7 @@ export const ZERO_AMOUNT = 0n
 
 export const U128_MAX = (1n << 128n) - 1n
 
-const DECIMAL_SHAPE = /^(?<whole>[0-9_]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.(?<fraction>[0-9]*))?$/u
+const DECIMAL_SHAPE = /^(?<whole>[0-9_]*)(?:\.(?<fraction>[0-9]*))?$/u
 
 const TRAILING_ZEROS = /0+$/u
 
@@ -40,13 +40,16 @@ export function toBaseUnits(input: string, decimals: number): Parsed<Amount> {
     if (text.includes("e") || text.includes("E")) {
         return invalid("Enter the full number without exponent notation.")
     }
+    if (text.includes(",")) {
+        return invalid("Use a period for decimals and no commas.")
+    }
 
     const match = DECIMAL_SHAPE.exec(text)
     if (match === null) {
         return invalid("Enter a valid number.")
     }
 
-    const whole = (match.groups?.["whole"] ?? "").replaceAll("_", "").replaceAll(",", "")
+    const whole = (match.groups?.["whole"] ?? "").replaceAll("_", "")
     const fraction = match.groups?.["fraction"] ?? ""
     if (whole === "" && fraction === "") {
         return invalid("Enter a valid number.")
