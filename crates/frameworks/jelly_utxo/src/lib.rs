@@ -45,5 +45,6 @@ pub use crate::legacy::{Base58Versions, Legacy, is_legacy};
 pub use crate::params::{
     AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
+pub use crate::select::HeldCoins;
 pub use crate::wif::WifFormat;
 pub use crate::wiring::{build, probe};

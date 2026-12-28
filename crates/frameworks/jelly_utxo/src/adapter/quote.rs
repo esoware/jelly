@@ -19,7 +19,7 @@ fn price(
             let paid = value_of(&built.payload.unsigned_tx().output[0]);
             Ok((built.payload.fee(), plan.is_send_max().then_some(paid)))
         }
-        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Unconfirmed { .. })
+        Err(UtxoError::InsufficientFunds { .. } | UtxoError::Held { .. })
             if !plan.is_send_max() =>
         {
             let change = plan.change_script();

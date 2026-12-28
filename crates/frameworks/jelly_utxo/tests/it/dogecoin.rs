@@ -2,8 +2,8 @@ use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, CursorScope, CursorStore as _, FeeSelection,
-    ScriptKind, TxWarningKind,
+    Amount, AssetId, ChainAdapter as _, CursorScope, CursorStore as _, FeeSelection, ScriptKind,
+    TxWarningKind,
     test_util::{TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
@@ -241,7 +241,7 @@ async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
             Ok(_) => assert!(is_spendable, "{confirmations}"),
             Err(error) => {
                 assert!(!is_spendable, "{confirmations}: {error}");
-                assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+                assert!(error.to_string().contains("more block"), "{error}");
             }
         }
     }

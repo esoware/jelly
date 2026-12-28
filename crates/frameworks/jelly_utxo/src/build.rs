@@ -65,12 +65,6 @@ pub(crate) fn build_tx(
         }
     }
 
-    let selectable: Vec<Utxo> = request
-        .coins
-        .iter()
-        .filter(|coin| coin.is_selectable(params, request.tip_height))
-        .cloned()
-        .collect();
     let selection = select_coins(
         params,
         &SelectionRequest {
@@ -79,8 +73,9 @@ pub(crate) fn build_tx(
             long_term_fee_rate: params.long_term_fee_rate,
             recipient_script_pubkey: request.to_script,
             change_script: change.script,
+            tip_height: request.tip_height,
         },
-        &selectable,
+        request.coins,
     )?;
 
     let mut outputs = vec![tx_out(selection.recipient_value, request.to_script.to_owned())?];

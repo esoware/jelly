@@ -11,7 +11,7 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, units},
+    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, tx_spending, units},
 };
 
 use crate::common::{
@@ -336,12 +336,84 @@ async fn an_immature_coinbase_output_is_never_selected() {
             .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
             .await
             .expect_err("the only coin is immature");
-        assert!(
-            matches!(error, ChainError::InsufficientFunds { available, .. } if available == Amount::ZERO),
-            "{}: {error}",
-            params.chain
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The network locks {} of the balance for {} more blocks.",
+                params.chain.format_amount(units(FUNDING_SAT)),
+                params.coinbase_maturity - 11
+            )
         );
+        let quote = harness
+            .adapter
+            .quote_fee(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
+            .await
+            .expect("a fee to show beside the refusal");
+        assert!(!quote.fee.is_zero());
     }
+}
+
+#[tokio::test]
+async fn bug_a_send_names_the_coins_the_network_still_locks() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let ours = harness.key(ScriptKind::P2wpkh, 1);
+    let theirs = harness.key(ScriptKind::P2wpkh, 2);
+    let old = coinbase_paying(ours.script_pubkey(), 900_000, Version::TWO);
+    let new = coinbase_paying(ours.script_pubkey(), 800_000, Version::TWO);
+    let funding = tx_paying(&[(theirs.script_pubkey(), 60_000)]);
+    let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), 50_000)]);
+    Ledger::new()
+        .known(&funding)
+        .confirmed(&payment, MINED_AT)
+        .unspent(&payment, 0, 50_000, MINED_AT)
+        .confirmed(&old, TIP - 90)
+        .unspent(&old, 0, 900_000, TIP - 90)
+        .confirmed(&new, TIP - 98)
+        .unspent(&new, 0, 800_000, TIP - 98)
+        .serve(&harness);
+    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+    harness.sync().await.unwrap();
+
+    let refused = async |amount: u64| {
+        let request = harness.request(theirs.address(), amount, "2");
+        harness.adapter.build_tx(&request).await.expect_err("50,000 can be spent")
+    };
+    let locked = "The network locks 0.017 BTC of the balance for 9 more blocks.";
+    assert_eq!(refused(1_000_000).await.to_string(), locked);
+    assert!(matches!(refused(9_000_000).await, ChainError::InsufficientFunds { .. }));
+
+    let request = drain(&BITCOIN, theirs.address(), FeeSelection::NORMAL);
+    let everything = harness.adapter.build_tx(&request).await.unwrap();
+    let warnings: Vec<&str> =
+        everything.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
+    assert_eq!(warnings, ["This leaves out 0.017 BTC that the network locks for 9 more blocks."]);
+}
+
+#[tokio::test]
+async fn bug_a_send_max_says_that_it_leaves_dust_behind() {
+    let coins = [1_000_000, 600, 600, 600, 600, 600];
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &coins).await;
+    let to = wallet.theirs.address();
+    let rate = || FeeSelection::Rate { rate: "10".to_owned() };
+    let everything = harness.adapter.build_tx(&drain(&BITCOIN, to, rate())).await.unwrap();
+    assert_eq!(everything.preview.amount, units(998_900));
+    let warnings: Vec<&str> =
+        everything.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
+    assert_eq!(
+        warnings,
+        ["This leaves out 0.00003 BTC in coins worth less than the fee to spend them."]
+    );
+    harness.adapter.pending_tracker().unwrap().discard(&everything).await.unwrap();
+
+    let exact = harness.adapter.build_tx(&harness.request(to, 998_500, "10")).await.unwrap();
+    assert_eq!(exact.preview.fee, units(1_500));
+    harness.adapter.pending_tracker().unwrap().discard(&exact).await.unwrap();
+
+    let refused = harness.adapter.build_tx(&harness.request(to, 999_500, "10")).await;
+    assert_eq!(
+        refused.expect_err("the dust costs more than it adds").to_string(),
+        "0.00003 BTC of the balance is in coins worth less than the fee to spend them."
+    );
 }
 
 #[tokio::test]
@@ -409,10 +481,7 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
         .build_tx(&harness.request(theirs.address(), PAYMENT_SAT, "2"))
         .await
         .expect_err("the only coin is immature");
-    assert!(
-        matches!(error, ChainError::InsufficientFunds { available, .. } if available == Amount::ZERO),
-        "{error}"
-    );
+    assert_eq!(error.to_string(), "The network locks 0.005 LTC of the balance for 3 more blocks.");
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use crate::params::{
     AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
-use crate::select::{LeftOut, Selection, SelectionRequest, select_coins};
+use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
 use crate::utxo::{Origin, Utxo};
@@ -36,7 +36,17 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     slow_market: ONE_PER_VB,
     is_market_read: true,
     evicted: 0,
-    left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
+    left_out: LeftOut {
+        held: HeldCoins {
+            unconfirmed: Amount::ZERO,
+            maturing: Amount::ZERO,
+            blocks_left: 0,
+            with_tokens: Amount::ZERO,
+            below_fee: Amount::ZERO,
+        },
+        overflow_count: 0,
+        overflow: Amount::ZERO,
+    },
 };
 
 /// The chain crates link this crate's library build, whose `UtxoParams` is a different
@@ -262,6 +272,7 @@ impl Scene {
             long_term_fee_rate: ONE_PER_VB,
             recipient_script_pubkey: self.theirs.script().script_pubkey(),
             change_script: self.ours.script(),
+            tip_height: TIP,
         }
     }
 

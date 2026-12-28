@@ -132,12 +132,32 @@ fn warnings(
         ));
     }
 
-    if !quote.left_out.unconfirmed.is_zero() {
+    let held = quote.left_out.held;
+    if !held.unconfirmed.is_zero() {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
                 "This leaves out {} from payments that are not confirmed yet. Send it once they confirm.",
-                params.chain.format_amount(quote.left_out.unconfirmed)
+                params.chain.format_amount(held.unconfirmed)
+            ),
+        ));
+    }
+    if !held.maturing.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "This leaves out {} that the network locks for {}.",
+                params.chain.format_amount(held.maturing),
+                held.wait()
+            ),
+        ));
+    }
+    if !held.below_fee.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "This leaves out {} in coins worth less than the fee to spend them.",
+                params.chain.format_amount(held.below_fee)
             ),
         ));
     }

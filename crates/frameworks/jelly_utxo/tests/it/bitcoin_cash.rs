@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bitcoin::{ScriptBuf, Transaction};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeRate, FeeSelection, ScriptKind,
-    TxDirection, TxWarningKind, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeRate, FeeSelection,
+    ScriptKind, TxDirection, TxWarningKind, WalletEvent,
     test_util::{MemoryCursorStore, TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
@@ -87,12 +87,24 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     assert_eq!(decoded.tx.input.len(), 1);
     assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
     assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(units(FUNDING_SAT)));
+    assert_eq!(unsigned.preview.warnings, [], "nearly every holder has a little on token coins");
+    harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
 
     let error = harness
         .adapter
         .build_tx(&harness.request(theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} of the balance is on coins that also hold tokens. Jelly never spends them, since \
+             that would destroy the tokens.",
+            ChainId::BitcoinCash.format_amount(units(TOKEN_DUST_SAT))
+        )
+    );
+    let more = harness.request(theirs.address(), FUNDING_SAT * 2, "1");
+    let error = harness.adapter.build_tx(&more).await.expect_err("not even both cover it");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
@@ -196,7 +208,7 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
         .build_tx(&holding.harness.request(holding.theirs.address(), FUNDING_SAT, "1"))
         .await
         .expect_err("the plain coin cannot cover it and the token coin is held");
-    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+    assert!(error.to_string().contains("coins that also hold tokens"), "{error}");
 }
 
 #[tokio::test]

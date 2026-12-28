@@ -105,7 +105,7 @@ pub(super) fn build(
     match build_from(free) {
         Err(
             UtxoError::InsufficientFunds { .. }
-            | UtxoError::Unconfirmed { .. }
+            | UtxoError::Held { .. }
             | UtxoError::TooManyInputs { .. }
             | UtxoError::Dust { .. },
         ) if !contested.is_empty() => build_from(&[free.as_slice(), contested].concat()),
