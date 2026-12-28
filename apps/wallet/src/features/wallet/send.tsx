@@ -32,7 +32,6 @@ import {
 } from "@/features/wallet/send-state.ts"
 import type { AmountInput, SendFormErrors } from "@/features/wallet/send-state.ts"
 import type {
-    Amount,
     AmountEntry,
     AssetId,
     ChainId,
@@ -44,7 +43,7 @@ import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, formatAmount } from "@/lib/amount.ts"
 import { assetDecimals, assetLabel, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { addressBalance, holdsAsset } from "@/lib/portfolio.ts"
+import { addressBalance, canSpendAsset, spendableAmount } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
@@ -121,7 +120,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
 
     function sourceIdsFor(wanted: AssetId): number[] {
         const holder =
-            sourceAddresses.find((row) => holdsAsset(balanceRows, row.id, wanted)) ??
+            sourceAddresses.find((row) => canSpendAsset(balanceRows, row.id, wanted)) ??
             sourceAddresses.at(0)
         return holder === undefined ? [] : [holder.id]
     }
@@ -132,8 +131,9 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const fromIds = chosenFromIds ?? sourceIdsFor(asset)
     const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
 
-    function balanceFor(addressId: number, wanted: AssetId): Amount | null {
-        return addressBalance(balanceRows, addressId, wanted)?.amount ?? null
+    function balanceFor(addressId: number, wanted: AssetId): bigint | null {
+        const balance = addressBalance(balanceRows, addressId, wanted)
+        return balance === undefined ? null : spendableAmount(balance)
     }
 
     function totalFor(wanted: AssetId): bigint | null {
@@ -168,7 +168,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
         trimmedTo !== "" && (deferredTo !== trimmedTo || validation.isFetching)
 
     function pickSources(wanted: AssetId): readonly number[] | null {
-        return fromIds.some((id) => holdsAsset(balanceRows, id, wanted))
+        return fromIds.some((id) => canSpendAsset(balanceRows, id, wanted))
             ? chosenFromIds
             : sourceIdsFor(wanted)
     }
@@ -444,6 +444,10 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 }}
                                 isLocked={shouldDeleteAccount}
                                 balance={totalFor(asset)}
+                                isPartHeld={sources.some((row) => {
+                                    const balance = addressBalance(balanceRows, row.id, asset)
+                                    return balance !== undefined && balance.held.length > 0
+                                })}
                                 isFeeUncovered={asset.kind === "native" && isUnderfunded(feeQuote)}
                                 linkAmount={link?.amount ?? null}
                                 error={formErrors.amount}

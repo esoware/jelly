@@ -45,7 +45,7 @@ interface SourceOptionsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
     canChooseAll: boolean
-    balanceFor: (addressId: number, asset: AssetId) => Amount | null
+    balanceFor: (addressId: number, asset: AssetId) => bigint | null
 }
 
 function SourceOptions({ chain, addresses, canChooseAll, balanceFor }: SourceOptionsProps) {
@@ -101,7 +101,7 @@ interface SourceFieldsProps {
     onSourcesChange: (addressIds: number[]) => void
     asset: AssetId
     onAssetChange: (asset: AssetId) => void
-    balanceFor: (addressId: number, asset: AssetId) => Amount | null
+    balanceFor: (addressId: number, asset: AssetId) => bigint | null
     totalFor: (asset: AssetId) => bigint | null
 }
 
@@ -355,6 +355,7 @@ interface AmountFieldProps {
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    isPartHeld: boolean
     isFeeUncovered: boolean
     linkAmount: Amount | null
     error: string | undefined
@@ -372,6 +373,7 @@ export function AmountField({
     onSendMax,
     isLocked,
     balance,
+    isPartHeld,
     isFeeUncovered,
     linkAmount,
     error,
@@ -399,7 +401,9 @@ export function AmountField({
     const typedUnits = amountToBigInt(typedAmount)
     let balanceNote: string | null = null
     if (typedUnits !== null && balance !== null && typedUnits > balance) {
-        balanceNote = "This is more than your balance."
+        balanceNote = isPartHeld
+            ? "This is more than you can spend now."
+            : "This is more than your balance."
     } else if (isFeeUncovered && typedAmount !== null && !isZeroAmount(typedAmount)) {
         balanceNote = "Use Max to send what is left after the fee."
     }
@@ -423,7 +427,7 @@ export function AmountField({
                     <span className="flex items-baseline justify-between gap-2">
                         <span>{converted}</span>
                         <span className="inline-flex items-baseline gap-1">
-                            Balance
+                            {isPartHeld ? "Can be spent" : "Balance"}
                             {balance === null ? (
                                 NONE
                             ) : (
