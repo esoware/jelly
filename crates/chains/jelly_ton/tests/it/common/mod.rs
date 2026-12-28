@@ -76,6 +76,9 @@ pub(crate) struct State {
     pub(crate) is_signature_allowed: bool,
     pub(crate) has_submission_error: bool,
     pub(crate) is_stale: bool,
+    /// TON Center's open-source server writes the balance of an account that never existed as the
+    /// number 0.
+    pub(crate) has_number_for_zero: bool,
     pub(crate) fees: Value,
     pub(crate) position: Value,
     pub(crate) pages: VecDeque<Value>,
@@ -105,6 +108,7 @@ impl Default for State {
             is_signature_allowed: true,
             has_submission_error: false,
             is_stale: false,
+            has_number_for_zero: false,
             fees: json!({"in_fwd_fee":100_000,"storage_fee":"10","gas_fee":200_000,"fwd_fee":100_000}),
             position: json!({"lt":"0","hash":ZERO_HASH}),
             pages: VecDeque::new(),
@@ -141,6 +145,14 @@ impl State {
         self.jettons.iter_mut().find(|jetton| jetton.token == token).expect("the node serves it")
     }
 
+    fn balance(&self, nanogram: u64) -> Value {
+        if nanogram == 0 && self.has_number_for_zero {
+            json!(0)
+        } else {
+            json!(nanogram.to_string())
+        }
+    }
+
     fn sender_account(&self, sync_utime: i64) -> Value {
         let pubkey = Ed25519Key::try_from(&key()).expect("the key is ed25519").public_bytes();
         let wallet_of = |version| {
@@ -172,7 +184,7 @@ impl State {
             }
         };
         let code = VersionHelper::get_code(wallet.version).expect("every wallet version has code");
-        json!({"balance":self.balance_nanogram.to_string(), "state":self.account_status,
+        json!({"balance":self.balance(self.balance_nanogram), "state":self.account_status,
             "code":STANDARD.encode(code.to_boc(true).expect("the code serializes")),
             "data":STANDARD.encode(data.expect("the data serializes")),"block_id":{"seqno":self.tip},
             "sync_utime":sync_utime,"last_transaction_id":self.position})
@@ -436,22 +448,21 @@ impl TonNode for Node {
                     return Ok(state.sender_account(sync_utime));
                 }
                 if let Some(jetton) = state.jettons.iter().find(|jetton| jetton.wallet == address) {
-                    return Ok(
-                        json!({"balance":"50000000","state":jetton.status,"code":"","data":"",
-                        "block_id":{"seqno":state.tip},"sync_utime":sync_utime,
-                        "last_transaction_id":jetton.position}),
-                    );
+                    let nanogram = if jetton.status == "active" { 50_000_000 } else { 0 };
+                    return Ok(json!({"balance":state.balance(nanogram),"state":jetton.status,
+                        "code":"","data":"","block_id":{"seqno":state.tip},
+                        "sync_utime":sync_utime,"last_transaction_id":jetton.position}));
                 }
                 let recipient =
                     TonAddress::from_base64_url(RECIPIENT).expect("the recipient is user-friendly");
-                let (status, balance, lt) = if state.used.contains(&address) {
-                    ("active", "1", "5")
+                let (status, nanogram, lt) = if state.used.contains(&address) {
+                    ("active", 1, "5")
                 } else if address == recipient {
-                    (state.recipient_status.as_str(), "0", "0")
+                    (state.recipient_status.as_str(), 0, "0")
                 } else {
-                    ("uninitialized", "0", "0")
+                    ("uninitialized", 0, "0")
                 };
-                Ok(json!({"balance":balance,"state":status,"code":"","data":"",
+                Ok(json!({"balance":state.balance(nanogram),"state":status,"code":"","data":"",
                     "block_id":{"seqno":state.tip},"sync_utime":sync_utime,
                     "last_transaction_id":{"lt":lt,"hash":ZERO_HASH}}))
             }

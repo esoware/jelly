@@ -82,9 +82,27 @@ jelly_core::wire_enum! {
     }
 }
 
+/// TON Center's own servers disagree on whether an amount is a string or a number.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Nanogram {
+    Text(String),
+    Number(u64),
+}
+
+fn deserialize_nanogram<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    match Nanogram::deserialize(deserializer)? {
+        Nanogram::Text(text) => {
+            decimal_u64(&text).map_err(|_| D::Error::custom("an amount is not a decimal u64"))
+        }
+        Nanogram::Number(nanogram) => Ok(nanogram),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct Account {
-    balance: String,
+    #[serde(rename = "balance", deserialize_with = "deserialize_nanogram")]
+    pub(crate) balance_nanogram: u64,
     code: String,
     data: String,
     pub(crate) state: AccountState,
@@ -105,10 +123,6 @@ impl Account {
             u32::try_from(now_unix_secs.saturating_add(MAX_NODE_LEAD_SECONDS)).ok()
         });
         latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
-    }
-
-    pub(crate) fn balance_nanogram(&self) -> Result<u64, TonError> {
-        decimal_u64(&self.balance)
     }
 
     /// The next seqno, and whether the payment deploys the wallet.
@@ -155,6 +169,19 @@ impl Account {
             }
         }
     }
+}
+
+/// tonlib's `fees`, for the account that sends the message.
+#[derive(Debug, Deserialize)]
+struct SourceFees {
+    #[serde(rename = "in_fwd_fee", deserialize_with = "deserialize_nanogram")]
+    delivery_nanogram: u64,
+    #[serde(rename = "storage_fee", deserialize_with = "deserialize_nanogram")]
+    storage_nanogram: u64,
+    #[serde(rename = "gas_fee", deserialize_with = "deserialize_nanogram")]
+    gas_nanogram: u64,
+    #[serde(rename = "fwd_fee", deserialize_with = "deserialize_nanogram")]
+    forward_nanogram: u64,
 }
 
 pub(crate) fn base64_bytes(text: &str) -> Result<Vec<u8>, TonError> {
@@ -251,7 +278,7 @@ impl TonClient {
         let params = json!({"address": non_bounceable(address)});
         let account: Account =
             decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(account.balance_nanogram()? > 0
+        Ok(account.balance_nanogram > 0
             || account.state != AccountState::Uninitialized
             || account.last_transaction_id.lt > 0)
     }
@@ -391,17 +418,14 @@ impl TonClient {
             "init_data": init_data,
             "ignore_chksig": true,
         });
-        let result = self.node.call(Method::EstimateFee, params).await?;
-        let mut total_nanogram = 0u64;
-        for field in ["in_fwd_fee", "storage_fee", "gas_fee", "fwd_fee"] {
-            let value = &result["source_fees"][field];
-            let fee_nanogram = match value.as_str() {
-                Some(text) => decimal_u64(text)?,
-                None => value.as_u64().ok_or(TonError::Protocol)?,
-            };
-            total_nanogram = total_nanogram.checked_add(fee_nanogram).ok_or(TonError::Protocol)?;
-        }
-        Ok(total_nanogram)
+        let mut result = self.node.call(Method::EstimateFee, params).await?;
+        let fees: SourceFees = decode(result["source_fees"].take())?;
+        let SourceFees { delivery_nanogram, storage_nanogram, gas_nanogram, forward_nanogram } =
+            fees;
+        [delivery_nanogram, storage_nanogram, gas_nanogram, forward_nanogram]
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or(TonError::Protocol)
     }
 
     /// Newest first, from `position` down. The node named `position`, so an empty page is

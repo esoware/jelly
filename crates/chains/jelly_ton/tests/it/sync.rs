@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    FakeJetton, Node, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched,
-    replay_usdt, three_passes, watched, watched_as,
+    FakeJetton, Node, RECIPIENT, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched,
+    replay_usdt, request, three_passes, watched, watched_as,
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
@@ -53,6 +53,31 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
         );
     }
     assert_eq!(node.count(Method::GetTransactions), 0);
+}
+
+#[tokio::test]
+async fn bug_an_account_the_server_reports_with_the_number_0_is_an_empty_account() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.has_number_for_zero = true;
+        state.recipient_status = String::from("uninitialized");
+    }
+    let adapter = node.adapter().await;
+    let mut unused = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    unused.id = 2;
+    adapter.set_watch_set(&[watched(), unused]).await.unwrap();
+    let events = FakeEventSink::new();
+    assert!(adapter.sync(Deadline::NEVER, &events).await.unwrap().is_history_complete);
+    let read = balances(&events.drain());
+    assert_eq!(read.len(), 8, "Gram and three jettons for each address: {read:?}");
+    assert!(read.iter().filter(|(id, ..)| *id == 2).all(|(_, _, balance)| balance.is_zero()));
+
+    let mut request = request();
+    request.to = TonAddress::from_base64_url(RECIPIENT).unwrap().to_hex();
+    let tx = adapter.build_tx(&request).await.unwrap();
+    let friendly = TonAddress::from_base64_url(RECIPIENT).unwrap().to_base64_url_flags(true, false);
+    assert_eq!(tx.preview.to, friendly, "the raw address belongs to no contract yet");
 }
 
 #[tokio::test]

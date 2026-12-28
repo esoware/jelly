@@ -120,7 +120,7 @@ impl Pass<'_> {
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: entry.address_id,
             asset: AssetId::Native(CHAIN),
-            balance: Amount::from(account.balance_nanogram()?),
+            balance: Amount::from(account.balance_nanogram),
         }));
         cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;

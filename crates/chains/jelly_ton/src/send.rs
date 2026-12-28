@@ -115,14 +115,13 @@ pub(crate) async fn resolve(
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
     let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
-    let balance_nanogram = account.balance_nanogram()?;
     let valid_until = u32::try_from(now_unix_secs)
         .ok()
         .and_then(|seconds| seconds.checked_add(VALIDITY_SECONDS))
         .ok_or(TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
         source,
-        balance_nanogram,
+        balance_nanogram: account.balance_nanogram,
         before_lt: account.last_transaction_id.lt,
         seqno,
         is_deploy,
