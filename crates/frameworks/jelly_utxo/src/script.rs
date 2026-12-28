@@ -27,7 +27,8 @@ impl UtxoScript {
             ScriptKind::TonV5r1
             | ScriptKind::TonV4r2
             | ScriptKind::TonTelegram
-            | ScriptKind::TonV3r2 => None,
+            | ScriptKind::TonV3r2
+            | ScriptKind::TonV3r1 => None,
         }
     }
 

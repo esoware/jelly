@@ -319,6 +319,8 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         (ScriptKind::TonV4r2, true),
         (ScriptKind::TonV3r2, false),
         (ScriptKind::TonV3r2, true),
+        (ScriptKind::TonV3r1, false),
+        (ScriptKind::TonV3r1, true),
     ] {
         let watched = watched_as(SECRET, script);
         let node = Node::new();
@@ -333,8 +335,9 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         let adapter = node.adapter_watching(watched.clone()).await;
         let tx = adapter.build_tx(&request()).await.unwrap();
         assert_eq!(tx.preview.from, [watched.address.value().to_owned()]);
-        assert!(tx.preview.details.iter().any(|detail| detail.label == "Wallet contract"
-            && detail.value == if script == ScriptKind::TonV4r2 { "V4R2" } else { "V3R2" }));
+        let name = script.as_str().trim_start_matches("ton_").to_uppercase();
+        let contract = tx.preview.details.iter().find(|detail| detail.label == "Wallet contract");
+        assert_eq!(contract.unwrap().value, name);
         let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
         let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
         assert_eq!(message.init.is_some(), is_deploy, "{script}");

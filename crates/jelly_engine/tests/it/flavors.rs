@@ -63,7 +63,7 @@ async fn a_ton_address_brings_in_the_wallet_versions_its_key_was_used_under() {
     {
         let probes = state.probes.lock();
         assert_eq!(probes.len(), 1, "the key is checked once");
-        assert_eq!(probes[0].len(), 3, "for the versions the wallet does not hold yet");
+        assert_eq!(probes[0].len(), 4, "for the versions the wallet does not hold yet");
         assert_eq!(probes[0][0], TRUST_V4R2, "the likeliest first");
         assert!(probes[0].iter().any(|address| address == TRUST_V4R2));
     }
@@ -104,7 +104,7 @@ async fn a_version_added_by_hand_takes_its_own_first_index_and_a_present_one_is_
     assert_eq!((by_hand.address.as_str(), by_hand.derivation_index), (TRUST_V4R2, Some(0)));
     let probes = state.probes.lock();
     assert_eq!(probes.len(), 2);
-    assert_eq!(probes[1].len(), 2, "the Telegram and V3R2 wallets are still missing");
+    assert_eq!(probes[1].len(), 3, "the Telegram and V3 wallets are still missing");
 }
 
 #[tokio::test]

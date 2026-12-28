@@ -220,8 +220,12 @@ impl State {
                     .expect("a key fits");
                 return self.account(TELEGRAM_CODE, &encoded(&mut data), sync_utime);
             }
-            ScriptKind::TonV3r2 => {
-                let wallet = wallet_of(WalletVersion::V3R2);
+            ScriptKind::TonV3r2 | ScriptKind::TonV3r1 => {
+                let wallet = wallet_of(if self.version == ScriptKind::TonV3r2 {
+                    WalletVersion::V3R2
+                } else {
+                    WalletVersion::V3R1
+                });
                 let mut data = WalletDataV3::new(wallet.wallet_id, pubkey.into());
                 data.seqno = self.seqno;
                 (wallet, data.to_boc(true))

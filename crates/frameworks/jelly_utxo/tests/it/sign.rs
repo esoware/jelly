@@ -46,7 +46,8 @@ async fn every_spendable_kind_signs_into_the_witness_or_script_the_network_expec
                 other @ (ScriptKind::TonV5r1
                 | ScriptKind::TonV4r2
                 | ScriptKind::TonTelegram
-                | ScriptKind::TonV3r2) => {
+                | ScriptKind::TonV3r2
+                | ScriptKind::TonV3r1) => {
                     panic!("{other} is no output script of {}", params.chain)
                 }
             }

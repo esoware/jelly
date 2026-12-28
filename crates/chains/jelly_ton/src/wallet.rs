@@ -32,6 +32,7 @@ jelly_core::wire_enum! {
         V4r2 => "v4r2",
         Telegram => "telegram",
         V3r2 => "v3r2",
+        V3r1 => "v3r1",
     }
 }
 
@@ -44,6 +45,7 @@ impl TryFrom<ScriptKind> for Version {
             ScriptKind::TonV4r2 => Ok(Self::V4r2),
             ScriptKind::TonTelegram => Ok(Self::Telegram),
             ScriptKind::TonV3r2 => Ok(Self::V3r2),
+            ScriptKind::TonV3r1 => Ok(Self::V3r1),
             ScriptKind::P2tr | ScriptKind::P2wpkh | ScriptKind::P2shP2wpkh | ScriptKind::P2pkh => {
                 Err(KeyError::ScriptUnsupported { chain: CHAIN, script })
             }
@@ -58,6 +60,7 @@ impl Version {
             Self::V4r2 => "V4R2",
             Self::Telegram => "Telegram",
             Self::V3r2 => "V3R2",
+            Self::V3r1 => "V3R1",
         }
     }
 }
@@ -87,6 +90,7 @@ impl Wallet {
                 (TELEGRAM_WALLET_ID, code, telegram_data(pubkey)?)
             }
             Version::V3r2 => known(WalletVersion::V3R2, DEFAULT_WALLET_ID)?,
+            Version::V3r1 => known(WalletVersion::V3R1, DEFAULT_WALLET_ID)?,
         };
         let data = data.to_arc();
         let address = TonAddress::derive(0, Arc::clone(&code), Arc::clone(&data))?;
@@ -153,6 +157,7 @@ mod tests {
             (Version::V4r2, "feb5ff6820e2ff0d9483e7e0d62c817d846789fb4ae580c878866d959dabd5c0"),
             (Version::Telegram, "9149ae51c1e4689710cebf7830297b16acfbadb363a920a537893e7ffeeca768"),
             (Version::V3r2, "84dafa449f98a6987789ba232358072bc0f76dc4524002a5d0918b9a75d2d599"),
+            (Version::V3r1, "b61041a58a7980b946e8fb9e198e3c904d24799ffa36574ea4251c41a566f581"),
         ] {
             let wallet = ton_wallet(&[7; 32], version);
             assert_eq!(hex::encode(wallet.code.as_ref().cell_hash().as_slice()), code_hash);
@@ -166,7 +171,8 @@ mod tests {
                 ScriptKind::TonV5r1,
                 ScriptKind::TonV4r2,
                 ScriptKind::TonTelegram,
-                ScriptKind::TonV3r2
+                ScriptKind::TonV3r2,
+                ScriptKind::TonV3r1,
             ]
             .map(|script| Version::try_from(script).unwrap()),
             Version::ALL

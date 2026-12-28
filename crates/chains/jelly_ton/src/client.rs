@@ -193,6 +193,7 @@ impl Account {
                     Version::V4r2 => "This TON account does not match a V4R2 wallet.",
                     Version::Telegram => "This TON account does not match a Telegram wallet.",
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
+                    Version::V3r1 => "This TON account does not match a V3R1 wallet.",
                 });
                 let wallet = ton_wallet(pubkey, version);
                 let code = boc::root(&base64_bytes(&self.code)?)?;
@@ -208,7 +209,7 @@ impl Account {
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
                     Version::Telegram => telegram_data(&data)
                         .map(|(seqno, wallet_id, public_key)| (seqno, wallet_id, public_key, true)),
-                    Version::V3r2 => WalletDataV3::from_cell(&data)
+                    Version::V3r2 | Version::V3r1 => WalletDataV3::from_cell(&data)
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
                 };
                 let Ok((seqno, wallet_id, public_key, is_enabled)) = read else {

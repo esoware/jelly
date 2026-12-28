@@ -85,6 +85,21 @@ fn a_ton_phrase_gives_the_key_address_and_signature_another_wallet_publishes() {
     );
 }
 
+/// tonlib-core's `test_ton_wallet_create`, whose V3R1 address `@ton/ton` gives as well.
+#[test]
+fn a_ton_phrase_gives_the_v3_wallets_another_library_publishes() {
+    let phrase = "fancy carpet hello mandate penalty trial consider property top vicious exit \
+        rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
+    let imported = ENTRY.import_key(phrase, None).unwrap().material;
+    for (script, published) in [
+        (ScriptKind::TonV3r1, "EQBiMfDMivebQb052Z6yR3jHrmwNhw1kQ5bcAUOBYsK_VPuK"),
+        (ScriptKind::TonV3r2, "EQA-RswW9QONn88ziVm4UKnwXDEot5km7GEEXsfie_0TFOCO"),
+    ] {
+        let address = ENTRY.address(&imported, Some(script)).unwrap();
+        assert_eq!(ENTRY.token_contract(&address).unwrap(), published, "the bounceable form");
+    }
+}
+
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
     for row in suites().into_iter().flat_map(|suite| suite.derived) {

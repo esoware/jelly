@@ -109,7 +109,13 @@ fn script_flavors_and_defaults_match_what_each_chain_supports() {
     let ton = chains().spec(ChainId::Ton);
     assert_eq!(
         ton.script_kinds,
-        [ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonTelegram, ScriptKind::TonV3r2,]
+        [
+            ScriptKind::TonV5r1,
+            ScriptKind::TonV4r2,
+            ScriptKind::TonTelegram,
+            ScriptKind::TonV3r2,
+            ScriptKind::TonV3r1
+        ]
     );
 }
 

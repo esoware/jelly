@@ -90,7 +90,7 @@ pub(crate) fn with_signature(
     let mut signed = CellBuilder::new();
     match version {
         Version::V5r1 => signed.store_cell(body)?.store_slice(signature)?,
-        Version::V4r2 | Version::Telegram | Version::V3r2 => {
+        Version::V4r2 | Version::Telegram | Version::V3r2 | Version::V3r1 => {
             signed.store_slice(signature)?.store_cell(body)?
         }
     };
@@ -103,7 +103,7 @@ fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
         Version::V5r1 => {
             parser.load_bits(signed.bit_len().checked_sub(512)?).ok()?;
         }
-        Version::V4r2 | Version::Telegram | Version::V3r2 => {}
+        Version::V4r2 | Version::Telegram | Version::V3r2 | Version::V3r1 => {}
     }
     parser.load_bytes(64).ok()
 }
@@ -247,7 +247,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert_eq!(signed_count, 35, "the vectors that pay from the wallet of their key");
+        assert_eq!(signed_count, 40, "the vectors that pay from the wallet of their key");
     }
 
     #[test]

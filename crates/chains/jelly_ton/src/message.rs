@@ -70,7 +70,7 @@ fn body_naming(
                 .store_reference(&message)?;
             body.build()?
         }
-        Version::V3r2 => WalletExtMsgBodyV3 {
+        Version::V3r2 | Version::V3r1 => WalletExtMsgBodyV3 {
             subwallet_id: wallet.id,
             valid_until: payment.valid_until,
             msg_seqno: payment.seqno,

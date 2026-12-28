@@ -237,6 +237,7 @@ export const SCRIPT_LABELS: Record<ScriptKind, string> = {
     ton_v4r2: "V4R2",
     ton_telegram: "Telegram",
     ton_v3r2: "V3R2",
+    ton_v3r1: "V3R1",
 }
 
 export const MONERO_SEED_NOTE =
