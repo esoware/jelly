@@ -289,6 +289,14 @@ const IMPORT_KEY_DESCRIPTION =
 const TON_DESCRIPTION =
     "Import a 32-byte Ed25519 seed or a native 24-word TON phrase as a V5R1 wallet. For a BIP-39 seed phrase, restore a wallet instead."
 
+const XRP_DESCRIPTION =
+    "Import a family seed that starts with s, eight secret numbers, or a 32-byte hex key. Check the address after the import. Some apps make another account from the same secret, and Jelly then opens an empty one."
+
+const IMPORT_DESCRIPTIONS: Partial<Record<ChainId, string>> = {
+    ton: TON_DESCRIPTION,
+    xrp: XRP_DESCRIPTION,
+}
+
 const KEY_ROWS = 4
 
 interface ImportKeyDialogProps extends DialogStateProps {
@@ -329,7 +337,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
         <FormDialog
             {...dialog}
             title="Import a private key"
-            description={chain === "ton" ? TON_DESCRIPTION : IMPORT_KEY_DESCRIPTION}
+            description={IMPORT_DESCRIPTIONS[chain] ?? IMPORT_KEY_DESCRIPTION}
             submitLabel="Import"
             canCloseOnOutsideClick={false}
             isSubmitDisabled={trimmedMaterial === ""}
@@ -346,7 +354,10 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 importKey.mutate()
             }}
         >
-            <Field label="Private key" hint="Close any screen sharing first.">
+            <Field
+                label="Private key"
+                hint="Close any screen sharing first. Anyone else who has this key can still spend from its address."
+            >
                 <Textarea
                     rows={KEY_ROWS}
                     autoComplete="off"
