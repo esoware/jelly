@@ -34,12 +34,8 @@ impl Address {
 pub enum AddressError {
     #[error("Enter an address for {}.", chain.display_name())]
     Empty { chain: ChainId },
-    #[error(
-        "The {} address has an invalid character at position {}.",
-        chain.display_name(),
-        position + 1
-    )]
-    Malformed { chain: ChainId, position: usize },
+    #[error("The {} address has an invalid character. Check the address.", chain.display_name())]
+    Malformed { chain: ChainId },
     /// Decodes, but the payload is unusable.
     #[error("The {} address is not valid. Check the address.", chain.display_name())]
     Invalid { chain: ChainId },

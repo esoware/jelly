@@ -199,6 +199,12 @@ pub(crate) fn aggregate_rows(rows: &[(bool, Vec<u8>)]) -> String {
     format!("\"0x{}\"", hex::encode(encode_call3_results(rows)))
 }
 
+/// How the contract of a token the user added answers a send.
+pub(crate) fn added_token(balance: u128, decimals: u8) -> Answer {
+    let word = |value: U256| (true, pad(value));
+    Answer::ok(&aggregate_rows(&[word(U256::from(balance)), word(U256::from(decimals))]))
+}
+
 /// Encoded by hand because the crate's decoder is under test.
 fn encode_call3_results(rows: &[(bool, Vec<u8>)]) -> Vec<u8> {
     let mut encoded = pad(U256::from(32u64));
@@ -511,8 +517,9 @@ impl Harness {
 
     /// The adapter the engine builds after the user changes their tokens, over the same cursors.
     pub(crate) fn carrying(self, tokens: &[CustomToken]) -> Self {
+        let params = NETWORKS.into_iter().find(|params| params.chain == self.chain);
         let mut builder = EvmAdapter::builder(
-            ETHEREUM,
+            params.expect("a served network"),
             Arc::<FakeNode>::clone(&self.node),
             Arc::<MemoryCursorStore>::clone(&self.cursors),
             Arc::<FakeClock>::clone(&self.clock),

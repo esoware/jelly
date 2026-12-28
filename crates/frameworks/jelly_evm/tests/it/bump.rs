@@ -8,8 +8,8 @@ use jelly_evm::Method;
 
 use crate::common::{
     ARBITRUM, AVALANCHE, Answer, BSC, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SECOND, SIGNER,
-    Setup, TEST_KEY, TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned,
-    quantity, receipt_for, sheet, watched, word,
+    Setup, TEST_KEY, TIP, added_token, custom_fee, detail, evm_fee, fixture, key_material, payment,
+    pinned, quantity, receipt_for, sheet, watched,
 };
 
 const NONCE: u64 = 7;
@@ -145,12 +145,14 @@ async fn a_send_of_a_token_removed_since_can_still_be_sped_up_and_canceled() {
     let harness = Harness::signer(Setup::default(), NONCE).await.carrying(&[added]);
     harness.watch(&signer).await.unwrap();
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(65_000)));
-    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    harness.node.always(Method::Call, added_token(3 * ETH, 18));
     let asset = AssetId::Token(added.into());
     let signed = harness.send(&pinned(PEER, asset, ETH, CAP_WEI, TIP_WEI, 65_000)).await;
 
     let harness = harness.carrying(&[]);
     harness.watch(&signer).await.unwrap();
+    // No later answer about the scale changes what a transaction already sends.
+    harness.node.always(Method::Call, added_token(3 * ETH, 6));
     let sent = Sent { harness, signed };
     let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap().preview;
     assert_eq!((replacement.asset, replacement.amount.base_units()), (asset, ETH));

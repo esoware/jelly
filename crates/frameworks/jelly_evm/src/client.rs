@@ -93,8 +93,16 @@ pub(crate) struct Preflight {
     pub(crate) counts: Counts,
     pub(crate) native_balance_wei: u128,
     pub(crate) token: Option<TokenHolding>,
+    /// The contract of a token the user added answers other decimals than it was added with.
+    pub(crate) is_rescaled: bool,
     pub(crate) operator_fee: OperatorFee,
     pub(crate) fees: Option<FeeHistory>,
+}
+
+struct ContractAnswer {
+    holding: Option<TokenHolding>,
+    is_rescaled: bool,
+    operator_fee: OperatorFee,
 }
 
 #[derive(Debug)]
@@ -495,7 +503,8 @@ impl EvmClient {
         let answered = self.node.batch(&calls).await?;
         let pending: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
         let native = native_read.decode(&answered, 1)?;
-        let (holding, operator_fee) = self.contract_answer(&answered, 2, owner, token)?;
+        let ContractAnswer { holding, is_rescaled, operator_fee } =
+            self.contract_answer(&answered, 2, owner, token)?;
         let after = 2 + usize::from(has_contract_read);
         let history = fee_history_blocks
             .map(|_| answered.decode_at(after, Method::FeeHistory))
@@ -508,21 +517,28 @@ impl EvmClient {
             },
             native_balance_wei: units::to_u128("native balance", native)?,
             token: holding,
+            is_rescaled,
             operator_fee,
             fees: history,
         })
     }
 
-    /// On the OP Stack the token's balance shares a call with the operator fee, because Sentio
-    /// refuses a batch of more than five.
+    /// Reads that share a call do so because Sentio refuses a batch of more than five.
     fn contract_read(&self, owner: Address, token: Option<TokenMeta>) -> Option<RpcCall> {
-        if !self.params.has_l1_data_fee {
+        if !self.params.has_l1_data_fee && !token.is_some_and(TokenMeta::is_custom) {
             return token
                 .map(|token| BalanceRead::Token { owner, token }.call(BlockNumberOrTag::Latest));
         }
-        let balance =
-            token.map(|token| abi::call3(token.address(), &IERC20::balanceOfCall { owner }));
-        let calls = balance.into_iter().chain(abi::operator_fee_calls()).collect();
+        let mut calls = Vec::with_capacity(4);
+        if let Some(token) = token {
+            calls.push(abi::call3(token.address(), &IERC20::balanceOfCall { owner }));
+            if token.is_custom() {
+                calls.push(abi::call3(token.address(), &IERC20::decimalsCall {}));
+            }
+        }
+        if self.params.has_l1_data_fee {
+            calls.extend(abi::operator_fee_calls());
+        }
         Some(aggregate_call(calls, BlockNumberOrTag::Latest))
     }
 
@@ -532,26 +548,38 @@ impl EvmClient {
         index: usize,
         owner: Address,
         token: Option<TokenMeta>,
-    ) -> Result<(Option<TokenHolding>, OperatorFee), EvmError> {
-        let holding = |token, balance| -> Result<_, EvmError> {
+    ) -> Result<ContractAnswer, EvmError> {
+        let has_operator_fee = self.params.has_l1_data_fee;
+        let Some(token) = token else {
+            let rows =
+                if has_operator_fee { self.aggregated(answered, index, 2) } else { Ok(Vec::new()) };
+            let operator_fee = abi::decode_operator_fee(&rows.unwrap_or_default());
+            return Ok(ContractAnswer { holding: None, is_rescaled: false, operator_fee });
+        };
+        let holding = |balance| -> Result<_, EvmError> {
             Ok(Some(TokenHolding { token, balance: units::to_u128("token balance", balance)? }))
         };
-        match token {
-            None if self.params.has_l1_data_fee => {
-                let rows = self.aggregated(answered, index, 2).unwrap_or_default();
-                Ok((None, abi::decode_operator_fee(&rows)))
-            }
-            None => Ok((None, OperatorFee::default())),
-            Some(token) if self.params.has_l1_data_fee => {
-                let rows = self.aggregated(answered, index, 3)?;
-                let balance = abi::decode::<IERC20::balanceOfCall>(rows[0].returnData.as_ref())?;
-                Ok((holding(token, balance)?, abi::decode_operator_fee(&rows[1..])))
-            }
-            Some(token) => {
-                let balance = BalanceRead::Token { owner, token }.decode(answered, index)?;
-                Ok((holding(token, balance)?, OperatorFee::default()))
-            }
+        if !has_operator_fee && !token.is_custom() {
+            let balance = BalanceRead::Token { owner, token }.decode(answered, index)?;
+            return Ok(ContractAnswer {
+                holding: holding(balance)?,
+                is_rescaled: false,
+                operator_fee: OperatorFee::default(),
+            });
         }
+        let after = 1 + usize::from(token.is_custom());
+        let asked = after + if has_operator_fee { 2 } else { 0 };
+        let rows = self.aggregated(answered, index, asked)?;
+        let balance = abi::decode::<IERC20::balanceOfCall>(rows[0].returnData.as_ref())?;
+        let is_as_added = |row: &Call3Result| {
+            row.success && abi::decode_decimals(row.returnData.as_ref()) == Some(token.decimals())
+        };
+        let is_rescaled = token.is_custom() && !is_as_added(&rows[1]);
+        Ok(ContractAnswer {
+            holding: holding(balance)?,
+            is_rescaled,
+            operator_fee: abi::decode_operator_fee(&rows[after..]),
+        })
     }
 
     /// The gas of a call, and what an OP Stack chain charges to post a transaction of that size.

@@ -150,6 +150,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jelly_core::test_util::{assert_reads_any, changed_bytes};
 
     fn blob(content: BlobContent, byte: u8, length: usize) -> SecretBlob {
         SecretBlob::new(content, Zeroizing::new(vec![byte; length]))
@@ -286,5 +287,11 @@ mod tests {
         encoded.push(0);
         encoded.extend_from_slice(&secret);
         assert!(matches!(decode(&encoded), Err(VaultError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn a_changed_payload_is_read_or_refused_but_never_panics() {
+        let encoded = encode(&sample()).unwrap().to_vec();
+        assert_reads_any(2_048, changed_bytes(vec![encoded]), |bytes| drop(decode(&bytes)));
     }
 }

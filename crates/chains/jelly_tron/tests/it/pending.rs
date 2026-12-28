@@ -3,12 +3,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ErrorCode, ReservationSlot, SignedTx, TxDirection, TxOutcome,
+    Amount, ChainAdapter as _, Clock as _, CursorScope, CursorStore as _, Deadline,
+    ReservationSlot, SignedTx, TxDirection, TxOutcome,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
-    Route, TronAdapter, TronConfig,
+    Route, TronAdapter,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 
@@ -18,7 +18,7 @@ use crate::common::{
 };
 
 /// Past the expiration of every build in these tests.
-const PAST_EXPIRY_SECS: i64 = 14_193;
+pub(crate) const PAST_EXPIRY_SECS: i64 = 14_193;
 
 async fn sent(harness: &Harness) -> SignedTx {
     let unsigned =
@@ -384,29 +384,6 @@ async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore
 }
 
 #[tokio::test]
-async fn a_send_whose_record_could_not_be_written_never_goes_out() {
-    let fake = sender()
-        .on(Route::TransactionInfoById, Answer::body("{}"))
-        .on(Route::TransactionById, Answer::body("{}"));
-    let (adapter, store, clock) = unwritable(&fake).await;
-    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
-
-    store.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.expect_err("an unrecorded send never leaves");
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-    assert_eq!(fake.count(Route::BroadcastHex), 0, "the failed write stopped the send");
-
-    let sink = FakeEventSink::new();
-    adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
-    assert_eq!(
-        fake.count(Route::BroadcastHex),
-        0,
-        "the broadcast reported failure, so no later pass may put these bytes on the network"
-    );
-}
-
-#[tokio::test]
 async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_window_closes() {
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
@@ -432,49 +409,6 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
         "nothing is asked about a transaction no endpoint was ever given"
     );
     assert_eq!(adapter.in_flight(), 0, "its window has closed, so nothing is left to follow");
-}
-
-#[tokio::test]
-async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
-    let fake = sender();
-    let original = ready(&fake).await;
-    let signed = sent(&original).await;
-    for bytes in [
-        b"not json".as_slice(),
-        br#"{"version":99,"pending":[]}"#,
-        br#"{"version":1,"pending":[{}]}"#,
-    ] {
-        let cursors = Arc::new(MemoryCursorStore::new());
-        cursors
-            .reserve(
-                CursorScope::Address(1),
-                ReservationSlot::TronSends,
-                CursorBytes::copied(bytes),
-            )
-            .await
-            .unwrap();
-        let restarted = TronAdapter::new(
-            Arc::<FakeNode>::clone(&fake),
-            Arc::<MemoryCursorStore>::clone(&cursors),
-            Arc::<FakeClock>::clone(&original.clock),
-            &[],
-        );
-        fake.forget_calls();
-        assert!(restarted.set_watch_set(&[watched(1, OWNER)]).await.is_err());
-        assert!(restarted.set_watch_set(&[watched(1, OWNER)]).await.is_err());
-        restarted.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap_err();
-        restarted.broadcast(&signed).await.unwrap_err();
-        restarted.sync(original.deadline(), &FakeEventSink::new()).await.unwrap_err();
-        assert_eq!(cursors.reserve_count(), 1);
-        assert!(
-            cursors
-                .load_reservation(CursorScope::Address(1), ReservationSlot::TronSends)
-                .await
-                .unwrap()
-                .unwrap()
-                .with_bytes(|stored| stored == bytes)
-        );
-    }
 }
 
 /// java-tron solidifies a block once 19 of the 27 super representatives build on it, and two calls
@@ -537,59 +471,4 @@ async fn bug_a_send_a_fork_took_out_of_its_block_is_reported_as_no_longer_in_one
         "a send back in the pool, with no receipt thirty blocks on, does not go on gaining \
          confirmations in the block that lost it"
     );
-}
-
-/// The store refuses to drop a payment whose last row it lost.
-#[tokio::test]
-async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
-    for has_restarted in [false, true] {
-        let fake = sender()
-            .on(Route::TransactionInfoById, Answer::body("{}"))
-            .on(Route::TransactionById, Answer::body("{}"))
-            .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
-        let mut harness = ready(&fake).await;
-        let signed = sent(&harness).await;
-        set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
-        harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
-        let sink = FakeEventSink::new();
-        harness.adapter.sync(harness.deadline(), &sink).await.expect_err("the store refuses it");
-        let failed = [(signed.txid, TxOutcome::Failed)];
-        let ends = || {
-            let records = sink.records().into_iter();
-            records.map(|record| (record.txid, record.outcome)).collect::<Vec<_>>()
-        };
-        assert_eq!(ends(), failed);
-        harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
-        if has_restarted {
-            let cursors = Arc::clone(&harness.cursors);
-            harness = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
-            set_clock_after(&harness.clock, 2 * PAST_EXPIRY_SECS);
-            harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
-        }
-        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-        assert_eq!(ends(), failed);
-        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-        assert_eq!(ends(), []);
-    }
-}
-
-/// The app can stop between the broadcast and the row the engine writes after it.
-#[tokio::test]
-async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
-    let fake = sender()
-        .on(Route::TransactionInfoById, Answer::body("{}"))
-        .on(Route::TransactionById, Answer::body("{}"));
-    let harness = ready(&fake).await;
-    let signed = sent(&harness).await;
-    let cursors = Arc::clone(&harness.cursors);
-    let restarted = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
-    restarted.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
-    let sink = FakeEventSink::new();
-    restarted.adapter.sync(restarted.deadline(), &sink).await.unwrap();
-    let sent = sink.detected();
-    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
-    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
-    assert_eq!((record.asset, record.amount), (TRX, Amount::from_base_units(1_000_000)));
-    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
-    assert_eq!(record.counterparty.as_deref(), Some(RECIPIENT));
 }

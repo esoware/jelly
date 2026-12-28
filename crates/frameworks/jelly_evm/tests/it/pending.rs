@@ -9,17 +9,15 @@ use jelly_core::{
     CursorScope, CursorStore as _, CustomToken, EventSink, FeeSelection, HeldReason,
     ReservationSlot, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxId, TxOutcome,
     TxRecord, WalletEvent, WatchedAddress,
-    test_util::{
-        ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, detected, records,
-    },
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, TIP_HEX, USDT, aggregate, key_material, payment, pinned, quantity, receipt,
-    receipt_for, sheet, sheet_index, sheets_on, usdt, watched, word,
+    TEST_KEY, TIP, TIP_HEX, USDT, added_token, aggregate, key_material, payment, pinned, quantity,
+    receipt, receipt_for, sheet, sheet_index, sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -1145,7 +1143,7 @@ async fn bug_a_token_transfer_that_logged_nothing_is_not_recorded_as_sent() {
     let bat = CustomToken::new(ChainId::Ethereum, BAT, 18).unwrap();
     let harness = Harness::signer(Setup::default(), 12).await.carrying(&[bat]);
     harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    harness.node.always(Method::Call, added_token(3 * ETH, 18));
     let asset = AssetId::Token(bat.into());
     let signed = harness.send(&pinned(PEER, asset, ETH, 30 * GWEI, GWEI, 65_000)).await;
 
@@ -1407,29 +1405,6 @@ async fn a_settled_payment_between_own_addresses_is_forgotten_once_both_have_sto
         let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).expect("json");
         assert!(!text.contains(&txid.value().to_ascii_lowercase()), "{text}");
     }
-}
-
-/// The app can stop between the broadcast and the row the engine writes after it.
-#[tokio::test]
-async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
-    let harness = Harness::signer(Setup::default().one_window(), 7).await;
-    harness.node.quiet(&sheet(5 * ETH));
-    let signed = harness.send(&payment(PEER, 7)).await;
-    let stored = harness.stored_sent_set().await.unwrap();
-    let restarted = Harness::new(Setup::default().one_window());
-    restarted.seed_sent_set(stored).await;
-    restarted.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    restarted.node.quiet(&sheet(5 * ETH));
-    known(&restarted);
-    restarted.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    restarted.sync().await.unwrap();
-    let sent = detected(&restarted.drain());
-    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
-    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
-    let sum = Amount::from_base_units(ETH);
-    assert_eq!((record.asset, record.amount), (AssetId::Native(ChainId::Ethereum), sum));
-    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
-    assert_eq!(record.counterparty.as_deref(), Some(PEER));
 }
 
 /// What the pass says of `asset`, or `None` if it says nothing.

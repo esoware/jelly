@@ -15,16 +15,14 @@ pub async fn build(
     let pool = network.primary_pool(&SPEC, rpc_connector(network))?;
     let node = PooledNode::new(pool, Arc::clone(network.clock()));
 
-    let mut builder = SolanaAdapter::builder(
+    let pushes = network.ws_pool(SPEC.chain, || ws_connector(network))?;
+    let adapter = SolanaAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),
         Arc::clone(network.clock()),
-    )
-    .tokens(request.custom_tokens(SPEC.chain));
-    if let Some(pushes) = network.ws_pool(SPEC.chain, || ws_connector(network))? {
-        builder = builder.pushes(pushes);
-    }
-    Ok(Arc::new(builder.build()))
+        request.custom_tokens(SPEC.chain),
+    );
+    Ok(Arc::new(adapter.pushes(pushes)))
 }
 
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {

@@ -1229,7 +1229,8 @@ mod budget {
         Clock as _, CursorScope, CursorStore as _, ScanStream, WatchedAddress,
         test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
     };
-    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaAdapter, SolanaError, SolanaNode};
+    use jelly_net::NetError;
+    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaAdapter, SolanaNode};
     use solana_pubkey::Pubkey;
     use tokio::sync::Notify;
     use tokio::task::yield_now;
@@ -1257,22 +1258,22 @@ mod budget {
 
     #[async_trait]
     impl SolanaNode for SlowNode {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.wait_for(from_ref(call)).await;
             self.inner.call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.wait_for(calls).await;
             self.inner.batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.wait_for(calls).await;
             self.inner.archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             self.inner.broadcast(call).await
         }
     }
@@ -1295,13 +1296,13 @@ mod budget {
         let clock = Arc::new(FakeClock::default());
         let cursors = Arc::new(MemoryCursorStore::new());
         let slow = Arc::new(SlowNode { inner, clock: Arc::clone(&clock), delay, is_slow });
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             slow,
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
+            Vec::new(),
         )
-        .config(config)
-        .build();
+        .config(config);
         (adapter, clock, cursors)
     }
 
@@ -1393,7 +1394,7 @@ mod budget {
         let slow = SlowNode { inner: node, clock: Arc::clone(&clock), delay, is_slow: |_| true };
         let store = Arc::<MemoryCursorStore>::clone(&cursors);
         let adapter =
-            SolanaAdapter::builder(Arc::new(slow), store, Arc::<FakeClock>::clone(&clock)).build();
+            SolanaAdapter::new(Arc::new(slow), store, Arc::<FakeClock>::clone(&clock), Vec::new());
         let mut wallet = crowd(20);
         wallet.push(watched(7, OWNER));
         adapter.set_watch_set(&wallet).await.unwrap();
@@ -1605,11 +1606,11 @@ mod budget {
 
     #[async_trait]
     impl SolanaNode for HeldBalances {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.inner.call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             let is_balance_read =
                 calls.first().is_some_and(|call| call.method() == Method::GetAccountInfo);
             if is_balance_read && self.is_armed.swap(false, Ordering::SeqCst) {
@@ -1619,11 +1620,11 @@ mod budget {
             self.inner.batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             self.inner.broadcast(call).await
         }
     }
@@ -1639,12 +1640,12 @@ mod budget {
             release: Notify::new(),
         });
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<HeldBalances>::clone(&held),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let events = FakeEventSink::new();
         let deadline = clock.deadline_in(Duration::from_secs(60));

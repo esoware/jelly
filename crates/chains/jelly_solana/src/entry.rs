@@ -90,9 +90,6 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if key.kind() != KeyKind::Ed25519Seed {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         Ok(Pubkey::from(Ed25519Key::try_from(key)?.public_bytes()).to_string())
     }
 
@@ -109,9 +106,6 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        if key.kind() != KeyKind::Ed25519Seed {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         keypair::export(key)
     }
 }

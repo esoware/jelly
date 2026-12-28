@@ -91,6 +91,9 @@ impl EvmAdapter {
         }
 
         let (read, market) = self.preflight(from, draft).await?;
+        if read.is_rescaled && draft.purpose == Purpose::Send {
+            return Err(EvmError::Rescaled);
+        }
 
         let (nonce, next_nonce, position, replaces, outgoing) = {
             let ledger = self.ledger.lock();

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::convert::identity;
 
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
+use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData, TxVersion,
@@ -80,9 +80,7 @@ struct Signer {
 }
 
 fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, ZcashError> {
-    if keys.len() != payment.sources.len()
-        || keys.iter().any(|key| key.kind() != KeyKind::Secp256k1)
-    {
+    if keys.len() != payment.sources.len() {
         return Err(ZcashError::Invalid(FOREIGN_KEY));
     }
     let mut signers = Vec::with_capacity(keys.len());

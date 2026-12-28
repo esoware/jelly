@@ -31,9 +31,13 @@ fn watched_accounts(owner: &str) -> Vec<String> {
 
 fn adapter(fake: &FakeWs) -> SolanaAdapter {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    SolanaAdapter::builder(FakeNode::new(), Arc::new(MemoryCursorStore::new()), Arc::clone(&clock))
-        .pushes(fake.pool(ChainId::Solana, Arc::clone(&clock), Arc::new(SolanaIdentity)))
-        .build()
+    SolanaAdapter::new(
+        FakeNode::new(),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::clone(&clock),
+        Vec::new(),
+    )
+    .pushes(Some(fake.pool(ChainId::Solana, Arc::clone(&clock), Arc::new(SolanaIdentity))))
 }
 
 #[tokio::test(start_paused = true)]

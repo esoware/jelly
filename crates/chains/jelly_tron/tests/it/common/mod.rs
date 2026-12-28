@@ -1,6 +1,7 @@
 //! A script matches a `Route` and an optional needle in the request. The longest needle wins,
 //! and queued answers go out in order, then the last one repeats.
 
+use jelly_core::test_util::JsonChange;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -143,6 +144,8 @@ pub(crate) enum Answer {
     Body(String),
     Status(u16),
     Transport,
+    /// No endpoint is up.
+    Unreachable,
     /// The bytes left, and no answer came back.
     Lost,
 }
@@ -163,6 +166,9 @@ impl Answer {
                 FailureKind::Connect,
                 io::Error::other("refused"),
             ))),
+            Self::Unreachable => {
+                Err(TronError::Net(NetError::NoEndpoints { chain: ChainId::Tron }))
+            }
             Self::Lost => Err(TronError::Net(NetError::Timeout {
                 endpoint: endpoint(),
                 elapsed_millis: 15_000,
@@ -190,6 +196,7 @@ struct Script {
 struct State {
     scripts: Vec<Script>,
     calls: Vec<Call>,
+    change: Option<JsonChange>,
 }
 
 #[derive(Debug, Default)]
@@ -232,6 +239,10 @@ impl FakeNode {
         }
         drop(state);
         Arc::clone(self)
+    }
+
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        self.state.lock().change = Some(change);
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
@@ -278,7 +289,14 @@ impl FakeNode {
         } else {
             script.queue.front().cloned()
         };
-        answer.expect("every script holds an answer")
+        let answer = answer.expect("every script holds an answer");
+        if let Answer::Body(text) = &answer
+            && state.change.is_some()
+        {
+            let answer = serde_json::from_str(text).expect("a scripted answer is json");
+            return Answer::Body(JsonChange::answer(&mut state.change, answer).to_string());
+        }
+        answer
     }
 }
 

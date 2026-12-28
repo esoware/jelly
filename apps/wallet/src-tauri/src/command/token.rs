@@ -265,6 +265,7 @@ mod tests {
             symbol: symbol.map(str::to_owned),
             resembles: None,
             has_permanent_delegate: false,
+            is_mintless: false,
         }
     }
 

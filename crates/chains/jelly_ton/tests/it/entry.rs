@@ -191,8 +191,8 @@ fn a_generated_key_produces_an_address_the_codec_accepts() {
 #[test]
 fn a_key_of_another_curve_has_no_address_or_export() {
     let material = generate_key(KeyKind::Secp256k1).unwrap();
-    assert!(matches!(ENTRY.address(&material, DEFAULT), Err(KeyError::InvalidSecretKey)));
-    assert!(matches!(ENTRY.export_key(&material), Err(KeyError::InvalidSecretKey)));
+    assert!(matches!(ENTRY.address(&material, DEFAULT), Err(KeyError::WrongKeyKind { .. })));
+    assert!(matches!(ENTRY.export_key(&material), Err(KeyError::WrongKeyKind { .. })));
 }
 
 #[test]

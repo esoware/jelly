@@ -34,6 +34,26 @@ use crate::record::{TxRecord, TxSource};
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
 
+mod changed;
+mod send_rules;
+
+pub use self::changed::{JsonChange, assert_reads_any, changed_bytes, changed_json, json_change};
+pub use self::send_rules::{
+    ExpiringRig, Offer, SendRig, a_discarded_build_leaves_nothing_behind,
+    a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing,
+    a_pass_offers_an_unclear_payment_again_as_the_same_bytes,
+    a_payment_no_endpoint_was_offered_is_dropped_and_never_sent,
+    a_payment_stored_by_a_write_that_reported_a_failure_is_never_sent,
+    a_payment_that_could_not_be_stored_is_never_sent,
+    a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up,
+    a_payment_that_was_never_recorded_is_listed_after_a_restart,
+    a_payment_whose_end_was_lost_is_reported_again,
+    a_second_attempt_that_cannot_be_stored_is_unresolved,
+    an_unclear_broadcast_survives_a_discard_and_a_restart,
+    an_unreadable_stored_send_blocks_everything_and_is_left_as_it_was,
+    watching_the_same_address_again_brings_no_settled_send_back,
+};
+
 pub const MARKER: &str = "zzzzmarker";
 pub const MARKER_PHRASE: &str = "zzzzmarker qqqqsecret abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 

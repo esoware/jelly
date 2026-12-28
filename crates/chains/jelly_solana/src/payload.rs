@@ -12,6 +12,7 @@ use crate::error::SolanaError;
 pub(crate) struct SolanaPayload {
     expiry_height: u64,
     amount: u64,
+    charge_lamports: u64,
     asset: AssetId,
     recipient: String,
     payer: Pubkey,
@@ -27,10 +28,20 @@ impl SolanaPayload {
         expiry_height: u64,
         asset: AssetId,
         amount: u64,
+        charge_lamports: u64,
         recipient: String,
     ) -> Self {
         let message_bytes = message.serialize();
-        Self { expiry_height, amount, asset, recipient, payer, message, message_bytes }
+        Self {
+            expiry_height,
+            amount,
+            charge_lamports,
+            asset,
+            recipient,
+            payer,
+            message,
+            message_bytes,
+        }
     }
 
     /// The one that `build_tx` made.
@@ -44,6 +55,11 @@ impl SolanaPayload {
 
     pub(crate) const fn amount(&self) -> u64 {
         self.amount
+    }
+
+    /// The fee, and the rent of an account it opens.
+    pub(crate) const fn charge_lamports(&self) -> u64 {
+        self.charge_lamports
     }
 
     pub(crate) const fn asset(&self) -> AssetId {

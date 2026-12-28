@@ -24,7 +24,6 @@ use tokio::join;
 
 use crate::blocks::{self, ReadBlock};
 use crate::broadcast::BroadcastReply;
-use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::params::{LAST_HARDFORK_BLOCK, MAX_ASKED_TRANSACTIONS, MAX_HARDFORK_VERSION};
 use crate::rpc::{
@@ -159,7 +158,7 @@ impl DaemonEndpoint {
         let answer: TipAnswer = self.json_rpc("get_info", &json!({}), SMALL_ANSWER_BYTES).await?;
         let height =
             answer.height.checked_sub(1).filter(|_| answer.status == "OK").ok_or_else(|| {
-                MoneroError::answer(self.label(), "the node reported no chain tip")
+                NetError::protocol(self.label(), "the node reported no chain tip")
             })?;
         Ok(NodeTip { height, is_synchronized: answer.synchronized })
     }
@@ -174,7 +173,7 @@ impl DaemonEndpoint {
         let blocks = self.checked_at(end, answer).await?;
         if blocks.iter().any(|block| is_past_its_fork(&block.block)) {
             // A node that missed the fork can go on extending a chain the network left.
-            return Err(MoneroError::answer(self.label(), "its chain missed a hard fork").into());
+            return Err(NetError::protocol(self.label(), "its chain missed a hard fork"));
         }
         Ok(blocks)
     }
@@ -220,15 +219,15 @@ impl DaemonEndpoint {
         range: RangeInclusive<u64>,
     ) -> Result<Vec<[u8; 32]>, NetError> {
         let headers = self.headers(range.clone()).await?;
-        let unusable = || MoneroError::answer(self.label(), "the block headers cannot be used");
+        let unusable = || NetError::protocol(self.label(), "the block headers cannot be used");
         if !headers.iter().map(|header| header.height).eq(range) {
-            return Err(unusable().into());
+            return Err(unusable());
         }
         headers
             .iter()
             .map(|header| {
                 let hash = hex::decode(&header.hash).ok().and_then(|hash| hash.try_into().ok());
-                hash.ok_or_else(|| unusable().into())
+                hash.ok_or_else(unusable)
             })
             .collect()
     }
@@ -241,9 +240,7 @@ impl DaemonEndpoint {
         let answer: HeadersAnswer =
             self.json_rpc("get_block_headers_range", &params, limit).await?;
         if answer.status != "OK" {
-            return Err(
-                MoneroError::answer(self.label(), "the node reported no block headers").into()
-            );
+            return Err(NetError::protocol(self.label(), "the node reported no block headers"));
         }
         Ok(answer.headers)
     }
@@ -294,7 +291,7 @@ impl DaemonEndpoint {
         let answer: TransactionsAnswer =
             self.rpc("get_transactions", &params, TRANSACTION_ANSWER_BYTES).await?;
         answer.holds(&txid).ok_or_else(|| {
-            MoneroError::answer(self.label(), "the node did not say whether it holds it").into()
+            NetError::protocol(self.label(), "the node did not say whether it holds it")
         })
     }
 
@@ -302,9 +299,9 @@ impl DaemonEndpoint {
     pub(crate) async fn pool_txids(&self) -> Result<Vec<[u8; 32]>, NetError> {
         let answer: PoolHashesAnswer =
             self.rpc("get_transaction_pool_hashes", &json!({}), POOL_HASHES_ANSWER_BYTES).await?;
-        answer.txids().ok_or_else(|| {
-            MoneroError::answer(self.label(), "the node did not list its pool").into()
-        })
+        answer
+            .txids()
+            .ok_or_else(|| NetError::protocol(self.label(), "the node did not list its pool"))
     }
 
     pub(crate) async fn pool_transactions(
@@ -313,8 +310,7 @@ impl DaemonEndpoint {
     ) -> Result<Vec<([u8; 32], Transaction<Pruned>)>, NetError> {
         let answer = self.transactions(txids).await?;
         answer.pooled().ok_or_else(|| {
-            MoneroError::answer(self.label(), "the node did not send transactions of its pool")
-                .into()
+            NetError::protocol(self.label(), "the node did not send transactions of its pool")
         })
     }
 
@@ -359,13 +355,11 @@ impl DaemonEndpoint {
         );
         let info = info?;
         if info.status != "OK" {
-            return Err(MoneroError::answer(self.label(), "the node reported no chain info").into());
+            return Err(NetError::protocol(self.label(), "the node reported no chain info"));
         }
         let pool = pool?;
         if pool.status != "OK" {
-            return Err(
-                MoneroError::answer(self.label(), "the node reported no pool statistics").into()
-            );
+            return Err(NetError::protocol(self.label(), "the node reported no pool statistics"));
         }
         let recent = u64::from(fee::RECENT_BLOCKS);
         let Some(end) = info.height.checked_sub(1) else {

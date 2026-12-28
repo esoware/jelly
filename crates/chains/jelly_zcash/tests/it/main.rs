@@ -3,6 +3,7 @@ mod entry;
 mod pending;
 mod search;
 mod send;
+mod send_rules;
 mod sources;
 mod stored;
 mod sync;

@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
-    CursorStore, CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx,
-    TokenFacts, TokenReader, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
+    Address, AddressSearch, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
+    CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts,
+    TokenReader, TxRequest, Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -55,19 +55,40 @@ impl fmt::Debug for SolanaAdapter {
 }
 
 impl SolanaAdapter {
-    pub fn builder(
+    pub fn new(
         node: Arc<dyn SolanaNode>,
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
-    ) -> SolanaAdapterBuilder {
-        SolanaAdapterBuilder {
-            node,
-            cursors,
-            clock,
-            config: SolanaConfig::default(),
+        tokens: Vec<CustomToken>,
+    ) -> Self {
+        let config = SolanaConfig::default();
+        let client = SolanaClient::new(node, &config);
+        let table = TokenTable::new(&tokens);
+        Self {
+            config,
+            client,
+            states: States::new(cursors, tokens),
             pushes: None,
-            tokens: Vec::new(),
+            clock,
+            watch: RwLock::new(Arc::from([])),
+            tokens: table,
+            rent: RentCache::default(),
+            pass: AsyncMutex::default(),
         }
+    }
+
+    #[must_use]
+    pub fn pushes(mut self, pushes: Option<Arc<Pool<WsClient>>>) -> Self {
+        self.pushes = pushes;
+        self
+    }
+
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn config(mut self, config: SolanaConfig) -> Self {
+        self.client = self.client.sized(&config);
+        self.config = config;
+        self
     }
 
     #[cfg(feature = "test-util")]
@@ -110,52 +131,6 @@ impl SolanaAdapter {
                 is_absent: matches!(error, SolanaError::Rejected(_)) || error.is_unsent(),
                 error: error.into(),
             }),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct SolanaAdapterBuilder {
-    node: Arc<dyn SolanaNode>,
-    cursors: Arc<dyn CursorStore>,
-    clock: Arc<dyn Clock>,
-    config: SolanaConfig,
-    pushes: Option<Arc<Pool<WsClient>>>,
-    tokens: Vec<CustomToken>,
-}
-
-impl SolanaAdapterBuilder {
-    #[cfg(feature = "test-util")]
-    #[must_use]
-    pub const fn config(mut self, config: SolanaConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    #[must_use]
-    pub fn pushes(mut self, pushes: Arc<Pool<WsClient>>) -> Self {
-        self.pushes = Some(pushes);
-        self
-    }
-
-    #[must_use]
-    pub fn tokens(mut self, tokens: Vec<CustomToken>) -> Self {
-        self.tokens = tokens;
-        self
-    }
-
-    pub fn build(self) -> SolanaAdapter {
-        let client = SolanaClient::new(self.node, &self.config);
-        SolanaAdapter {
-            config: self.config,
-            client,
-            states: States::new(self.cursors, self.tokens.clone()),
-            pushes: self.pushes,
-            clock: self.clock,
-            watch: RwLock::new(Arc::from([])),
-            tokens: TokenTable::new(&self.tokens),
-            rent: RentCache::default(),
-            pass: AsyncMutex::default(),
         }
     }
 }
@@ -243,9 +218,9 @@ impl ChainAdapter for SolanaAdapter {
             .iter()
             .find(|entry| entry.owner == payer)
             .map(|entry| entry.address_id)
-            .ok_or(SolanaError::PayerNotWatched)?;
-        let rent = tx.preview.rent.unwrap_or(Amount::ZERO);
-        let charge = tx.preview.fee.base_units().saturating_add(rent.base_units());
+            .ok_or(SolanaError::Invalid(
+                "The sending address is no longer available in this wallet.",
+            ))?;
         let send = Tracked {
             signature: signed.txid.value().to_owned(),
             address_id,
@@ -255,7 +230,7 @@ impl ChainAdapter for SolanaAdapter {
             recipient: payload.recipient().to_owned(),
             expiry_height: payload.expiry_height(),
             closes_secs: None,
-            charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
+            charge_lamports: payload.charge_lamports(),
             raw: BASE64.encode(signed.raw.as_bytes()),
             had_by: Vec::new(),
         };

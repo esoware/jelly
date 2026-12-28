@@ -320,9 +320,13 @@ impl SolanaToken {
         if let Some(account) =
             recipient_account.filter(|account| TokenProgram::of(account.owner).is_some())
         {
-            let held = TokenAccount::read(account).ok_or(SolanaError::NotARecipient)?;
+            let held = TokenAccount::read(account).ok_or(SolanaError::Invalid(
+                "This address is a token record such as a mint, not a wallet or a token account.",
+            ))?;
             if !held.is_of(self) {
-                return Err(SolanaError::ForeignMint);
+                return Err(SolanaError::Invalid(
+                    "This address is a token account for a different token.",
+                ));
             }
             held.check_receivable(self, has_memo)?;
             return Ok(Destination { account: recipient, is_open: true });

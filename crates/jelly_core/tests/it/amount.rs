@@ -54,15 +54,15 @@ const PARSE_OK: [(&str, u8, u128); 15] = [
 
 const PARSE_ERR: [(&str, u8, DecimalError); 19] = [
     ("", 8, DecimalError::Empty),
-    ("+1", 8, DecimalError::InvalidDigit { position: 0 }),
-    ("-1", 8, DecimalError::InvalidDigit { position: 0 }),
-    (" 1", 8, DecimalError::InvalidDigit { position: 0 }),
-    ("1 ", 8, DecimalError::InvalidDigit { position: 1 }),
-    ("1a", 8, DecimalError::InvalidDigit { position: 1 }),
-    ("1_000", 8, DecimalError::InvalidDigit { position: 1 }),
-    ("1e8", 8, DecimalError::InvalidDigit { position: 1 }),
-    ("1,5", 8, DecimalError::InvalidDigit { position: 1 }),
-    ("1\u{660}", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("+1", 8, DecimalError::InvalidDigit),
+    ("-1", 8, DecimalError::InvalidDigit),
+    (" 1", 8, DecimalError::InvalidDigit),
+    ("1 ", 8, DecimalError::InvalidDigit),
+    ("1a", 8, DecimalError::InvalidDigit),
+    ("1_000", 8, DecimalError::InvalidDigit),
+    ("1e8", 8, DecimalError::InvalidDigit),
+    ("1,5", 8, DecimalError::InvalidDigit),
+    ("1\u{660}", 8, DecimalError::InvalidDigit),
     ("1.2.3", 8, DecimalError::MultipleDecimalPoints),
     (".", 8, DecimalError::MissingDigits),
     ("1.", 8, DecimalError::MissingDigits),
@@ -230,10 +230,7 @@ mod fee_rate {
         assert_eq!(FeeRate::parse_sat_per_vb(""), Err(DecimalError::Empty));
         assert_eq!(FeeRate::parse_sat_per_vb("1.2.3"), Err(DecimalError::MultipleDecimalPoints));
         assert_eq!(FeeRate::parse_sat_per_vb("1."), Err(DecimalError::MissingDigits));
-        assert_eq!(
-            FeeRate::parse_sat_per_vb("1e3"),
-            Err(DecimalError::InvalidDigit { position: 1 })
-        );
+        assert_eq!(FeeRate::parse_sat_per_vb("1e3"), Err(DecimalError::InvalidDigit));
         assert_eq!(FeeRate::parse_sat_per_vb("100000000000000000000"), Err(DecimalError::Overflow));
     }
 }

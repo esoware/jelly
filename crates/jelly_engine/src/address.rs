@@ -185,9 +185,6 @@ impl WalletEngine {
         let spec = self.inner.table.spec(chain);
         require_standalone_keys(spec)?;
         let material = session.vault_read(|vault| vault.key_material(id))?;
-        if material.kind() != spec.key_kind {
-            return Err(KeyError::WrongKeyKind { chain }.into());
-        }
         let StandaloneKey { script_kind, address, .. } = session
             .derive(move |session| StandaloneKey::new(session.entry(chain), material, script))
             .await?;

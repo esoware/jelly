@@ -35,6 +35,7 @@ unicode-normalization = { workspace = true }
 zeroize               = { workspace = true }
 
 [dev-dependencies]
+jelly_core  = { workspace = true, features = ["test-util"] }
 jelly_vault = { workspace = true, features = ["test-util"] }
 
 base64 = { workspace = true }

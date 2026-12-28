@@ -164,6 +164,7 @@ fn pushes(script: &[u8]) -> Option<Vec<&[u8]>> {
 #[cfg(test)]
 mod tests {
     use bitcoin::consensus::deserialize;
+    use jelly_core::test_util::{assert_reads_any, changed_bytes};
     use serde::Deserialize;
 
     use super::*;
@@ -245,5 +246,16 @@ mod tests {
         tx.output.rotate_left(1);
         assert!((0..4).all(|vout| !carries_tokens(&tx, vout)));
         assert!(!carries_tokens(&Transaction { output: Vec::new(), ..tx }, 1));
+    }
+
+    #[test]
+    fn a_changed_script_is_read_or_refused_but_never_panics() {
+        let file: Scripts = serde_json::from_str(SCRIPTS).unwrap();
+        let scripts = file.cases.into_iter().map(|case| hex::decode(case.script).unwrap());
+        assert_reads_any(2_048, changed_bytes(scripts.collect()), |script| {
+            for vout in token_vouts(&script).into_iter().flatten() {
+                assert!(vout <= 255, "a message names an output by one byte");
+            }
+        });
     }
 }

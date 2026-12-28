@@ -19,8 +19,8 @@ pub(crate) struct CashAddr {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
-    InvalidCharacter { position: usize },
-    MixedCase { position: usize },
+    InvalidCharacter,
+    MixedCase,
     Checksum,
     Length,
     ReservedBit,
@@ -58,17 +58,18 @@ impl CashAddr {
     /// scheme has no case, though, and a browser writes it in lower case before an upper case
     /// payload.
     pub(crate) fn decode(text: &str, default_prefix: &str) -> Result<Self, Error> {
-        let (prefix, payload, offset) = match text.split_once(SEPARATOR) {
-            Some((prefix, payload)) => (prefix.to_ascii_lowercase(), payload, prefix.len() + 1),
-            None => (default_prefix.to_owned(), text, 0),
+        let (prefix, payload) = match text.split_once(SEPARATOR) {
+            Some((prefix, payload)) => (prefix.to_ascii_lowercase(), payload),
+            None => (default_prefix.to_owned(), text),
         };
-        check_case(payload, offset)?;
+        // The spec allows upper case for QR alphanumeric mode but refuses mixed case.
+        let has = |is_case: fn(&u8) -> bool| payload.as_bytes().iter().any(is_case);
+        if has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) {
+            return Err(Error::MixedCase);
+        }
         let values = payload
-            .char_indices()
-            .map(|(index, character)| {
-                Fe32::from_char(character)
-                    .map_err(|_| Error::InvalidCharacter { position: offset + index })
-            })
+            .chars()
+            .map(|character| Fe32::from_char(character).map_err(|_| Error::InvalidCharacter))
             .collect::<Result<Vec<_>, _>>()?;
         let data_groups = values.len().checked_sub(CHECKSUM_GROUPS).ok_or(Error::Length)?;
         if polymod(prefix_values(&prefix).chain(values.iter().map(|value| value.to_u8()))) != 0 {
@@ -83,18 +84,6 @@ impl CashAddr {
             return Err(Error::Length);
         }
         Ok(Self { prefix, version, hash: hash.to_vec() })
-    }
-}
-
-/// The spec allows upper case for QR alphanumeric mode but refuses mixed case.
-fn check_case(payload: &str, offset: usize) -> Result<(), Error> {
-    let mut letters = payload.bytes().enumerate().filter(|(_, byte)| byte.is_ascii_alphabetic());
-    let Some((_, first)) = letters.next() else {
-        return Ok(());
-    };
-    match letters.find(|(_, byte)| byte.is_ascii_uppercase() != first.is_ascii_uppercase()) {
-        Some((index, _)) => Err(Error::MixedCase { position: offset + index }),
-        None => Ok(()),
     }
 }
 
@@ -197,14 +186,14 @@ mod tests {
     }
 
     #[test]
-    fn a_character_outside_the_alphabet_is_named_by_its_position() {
+    fn a_character_outside_the_alphabet_is_refused() {
         assert_eq!(
             CashAddr::decode("bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekgb", "unused"),
-            Err(Error::InvalidCharacter { position: 53 })
+            Err(Error::InvalidCharacter)
         );
         assert_eq!(
             CashAddr::decode("qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekgi", "bitcoincash"),
-            Err(Error::InvalidCharacter { position: 41 })
+            Err(Error::InvalidCharacter)
         );
     }
 
@@ -257,11 +246,8 @@ mod tests {
     }
 
     #[test]
-    fn a_mix_of_cases_is_refused_at_the_first_character_that_breaks_it() {
+    fn a_mix_of_cases_is_refused() {
         let text = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6A";
-        assert_eq!(
-            CashAddr::decode(text, "bitcoincash"),
-            Err(Error::MixedCase { position: text.len() - 1 })
-        );
+        assert_eq!(CashAddr::decode(text, "bitcoincash"), Err(Error::MixedCase));
     }
 }

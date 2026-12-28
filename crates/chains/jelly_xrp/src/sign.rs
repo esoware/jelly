@@ -1,4 +1,4 @@
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
+use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use sha2::{Digest as _, Sha512};
 
@@ -72,9 +72,6 @@ pub(crate) fn sign(
         return Err(XrpError::Invalid("The XRP payment does not match its preview."));
     }
     let not_owner = XrpError::Invalid("The signing key does not belong to this XRP account.");
-    if key.kind() != KeyKind::Secp256k1 {
-        return Err(not_owner);
-    }
     let signer = Secp256k1Key::try_from(key)?;
     let pubkey = signer.public_compressed();
     if pubkey_address(&pubkey) != payment.from {
@@ -91,7 +88,7 @@ pub(crate) fn sign(
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount,
+        Amount, KeyError, KeyKind,
         test_util::{assert_refused, key_material_of},
     };
     use serde::Deserialize;
@@ -207,10 +204,9 @@ mod tests {
                 &sign(&payment, &approved, &other_key).unwrap_err().into(),
                 "The signing key does not belong to this XRP account.",
             );
-            assert_refused(
-                &sign(&payment, &approved, &key(&vector, KeyKind::Ed25519Seed)).unwrap_err().into(),
-                "The signing key does not belong to this XRP account.",
-            );
+            let ed25519 = key(&vector, KeyKind::Ed25519Seed);
+            let refused = sign(&payment, &approved, &ed25519).unwrap_err();
+            assert!(matches!(refused, XrpError::Key(KeyError::WrongKeyKind { .. })), "{refused:?}");
         }
     }
 }

@@ -134,15 +134,6 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         Err(KeyError::NoSubaddresses { chain: self.spec().chain })
     }
 
-    fn subaddress_key(
-        &self,
-        _account: &KeyMaterial,
-        _major: u32,
-        _minor: u32,
-    ) -> Result<KeyMaterial, KeyError> {
-        Err(KeyError::NoSubaddresses { chain: self.spec().chain })
-    }
-
     /// Reads the seed words of the chain's own wallets. Every passphrase opens an account, so a
     /// mistyped one opens another.
     fn import_account(

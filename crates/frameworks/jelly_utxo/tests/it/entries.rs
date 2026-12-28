@@ -169,14 +169,14 @@ fn a_key_of_another_curve_is_refused() {
         assert!(
             matches!(
                 entry.export_key(&ed25519),
-                Err(KeyError::WrongKeyKind { chain: refused }) if refused == chain
+                Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
             ),
             "{chain}"
         );
         assert!(
             matches!(
                 entry.address(&ed25519, None),
-                Err(KeyError::WrongKeyKind { chain: refused }) if refused == chain
+                Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
             ),
             "{chain}"
         );

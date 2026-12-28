@@ -88,9 +88,8 @@ fn is_bare_cashaddr(text: &str) -> bool {
 
 fn parse_cashaddr(value: &str) -> Result<Parsed, AddressError> {
     let decoded = CashAddr::decode(value, PREFIX).map_err(|error| match error {
-        cashaddr::Error::InvalidCharacter { position }
-        | cashaddr::Error::MixedCase { position } => {
-            AddressError::Malformed { chain: CHAIN, position }
+        cashaddr::Error::InvalidCharacter | cashaddr::Error::MixedCase => {
+            AddressError::Malformed { chain: CHAIN }
         }
         cashaddr::Error::Checksum => AddressError::Checksum { chain: CHAIN },
         cashaddr::Error::Length => AddressError::WrongLength { chain: CHAIN },

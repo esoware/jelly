@@ -105,6 +105,14 @@ pub(crate) async fn resolve(
     }
 
     let client = inputs.client;
+    if let Some(Token::Custom(custom)) = token
+        && !inputs.states.is_checked(custom)
+    {
+        if !client.is_scaled_as_added(custom).await? {
+            return Err(TronError::Rescaled);
+        }
+        inputs.states.mark_checked(custom);
+    }
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
     let head = match now_millis {
         Some(now_millis) => client.head_near(now_millis).await?,

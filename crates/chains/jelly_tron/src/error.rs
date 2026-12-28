@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, KeyKind, Rejection,
+    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, Rejection,
     SendBookError,
 };
 use jelly_net::NetError;
@@ -69,6 +69,11 @@ pub enum TronError {
          paused or may block one of the addresses."
     )]
     WouldFail,
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token \
+         and add it again, or try another endpoint."
+    )]
+    Rescaled,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -88,8 +93,6 @@ pub enum TronError {
     #[error("the preview does not describe the transaction it was built with")]
     PreviewMismatch,
 
-    #[error("tron signs with secp256k1, not {}", got.as_str())]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not hold the address this transaction spends from")]
     KeyNotOwner,
     #[error("the transaction could not be signed")]
@@ -124,7 +127,8 @@ impl TronError {
             | Self::Shape { .. }
             | Self::Fault { .. }
             | Self::CallFailed { .. }
-            | Self::WouldFail => true,
+            | Self::WouldFail
+            | Self::Rescaled => true,
             Self::Cursor(_)
             | Self::Sends(_)
             | Self::OutOfTime
@@ -147,7 +151,6 @@ impl TronError {
             | Self::Protobuf(_)
             | Self::Foreign { .. }
             | Self::PreviewMismatch
-            | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_) => false,
         }
@@ -184,6 +187,7 @@ impl From<TronError> for ChainError {
             | TronError::HeadTooOld
             | TronError::HeadTooNew
             | TronError::WouldFail
+            | TronError::Rescaled
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::Overflow { .. }) => Self::invalid_input(error),
@@ -191,7 +195,6 @@ impl From<TronError> for ChainError {
             error @ (TronError::Payload
             | TronError::Foreign { .. }
             | TronError::PreviewMismatch
-            | TronError::WrongKeyKind { .. }
             | TronError::KeyNotOwner
             | TronError::Signing(_)) => Self::signing(error),
 

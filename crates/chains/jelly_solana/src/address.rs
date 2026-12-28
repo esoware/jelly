@@ -1,4 +1,3 @@
-use bs58::decode::Error as Base58Error;
 use jelly_core::{Address, AddressError, Amount, payment_uri};
 use solana_pubkey::Pubkey;
 use url::form_urlencoded;
@@ -63,16 +62,8 @@ fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
     if trimmed.len() > MAX_ADDRESS_CHARS {
         return Err(AddressError::WrongLength { chain: CHAIN });
     }
-    let raw = bs58::decode(trimmed).into_vec().map_err(|error| {
-        let position = if let Base58Error::InvalidCharacter { index, .. }
-        | Base58Error::NonAsciiCharacter { index } = error
-        {
-            index
-        } else {
-            0
-        };
-        AddressError::Malformed { chain: CHAIN, position }
-    })?;
+    let raw =
+        bs58::decode(trimmed).into_vec().map_err(|_| AddressError::Malformed { chain: CHAIN })?;
     raw.as_slice().try_into().map_err(|_| AddressError::WrongLength { chain: CHAIN })
 }
 
@@ -118,15 +109,10 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_character_is_reported_at_its_own_position() {
-        for (value, position) in
-            [("HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpq0", 43), ("ab\u{e9}c", 2)]
-        {
-            assert_eq!(
-                address_bytes(value),
-                Err(AddressError::Malformed { chain: CHAIN, position }),
-                "{value}"
-            );
+    fn a_character_outside_the_alphabet_is_called_invalid() {
+        for value in ["HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpq0", "ab\u{e9}c"] {
+            let refused = address_bytes(value);
+            assert_eq!(refused, Err(AddressError::Malformed { chain: CHAIN }), "{value}");
         }
     }
 }

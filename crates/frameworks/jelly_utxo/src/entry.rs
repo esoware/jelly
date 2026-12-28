@@ -1,13 +1,12 @@
 use std::fmt;
 
 use jelly_core::{
-    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
     KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
 
-use crate::legacy::is_legacy;
 use crate::message;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
@@ -24,8 +23,6 @@ pub struct UtxoEntry {
     pub wif: WifFormat,
     /// The version bytes other wallets give the account key of P2PKH addresses.
     pub xpub_version: [u8; 4],
-    /// The URI scheme is also the address prefix, as in `CashAddr`.
-    pub is_scheme_prefix: bool,
     pub default_endpoints: &'static str,
 }
 
@@ -45,7 +42,6 @@ impl ChainEntry for UtxoEntry {
         self.default_endpoints
     }
 
-    /// A legacy address has no prefix of its own, so it's read without the scheme.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let chain = self.spec.chain;
         let trimmed = value.trim();
@@ -63,11 +59,7 @@ impl ChainEntry for UtxoEntry {
             }
         }
         let target = uri.map_or(trimmed, |uri| uri.target);
-        let address = if self.is_scheme_prefix && !is_legacy(target) {
-            self.params.codec.validate(with_scheme(trimmed, target))?
-        } else {
-            self.params.codec.validate(target)?
-        };
+        let address = self.params.codec.validate(target)?;
         Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
     }
 
@@ -95,7 +87,7 @@ impl ChainEntry for UtxoEntry {
             .spec
             .resolve_script(None, script)?
             .expect("a utxo chain spec names its script kinds");
-        let pubkey = self.secp256k1_key(key)?.public_compressed();
+        let pubkey = Secp256k1Key::try_from(key)?.public_compressed();
         self.params.key_address(resolved, &pubkey)
     }
 
@@ -121,7 +113,7 @@ impl ChainEntry for UtxoEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(self.wif.export(&self.secp256k1_key(key)?))
+        Ok(self.wif.export(&Secp256k1Key::try_from(key)?))
     }
 
     fn sign_message(
@@ -133,24 +125,6 @@ impl ChainEntry for UtxoEntry {
         let resolved = script
             .and_then(UtxoScript::of)
             .ok_or(KeyError::NoMessages { chain: self.spec.chain })?;
-        message::sign(self.params.message_magic, &self.secp256k1_key(key)?, resolved, text)
-    }
-}
-
-impl UtxoEntry {
-    fn secp256k1_key(&self, key: &KeyMaterial) -> Result<Secp256k1Key, KeyError> {
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain: self.spec.chain });
-        }
-        Secp256k1Key::try_from(key)
-    }
-}
-
-/// Keeps the scheme so an error position counts from where the user's text does.
-fn with_scheme<'a>(trimmed: &'a str, target: &'a str) -> &'a str {
-    let address = trimmed.split_once('?').map_or(trimmed, |(address, _)| address);
-    match address.split_once(':') {
-        Some((_, payload)) if payload == target => address,
-        Some(_) | None => target,
+        message::sign(self.params.message_magic, &Secp256k1Key::try_from(key)?, resolved, text)
     }
 }

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeBump, FeeQuote,
-    FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SecretText, SignedTx, TxCancel,
-    TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxSource, TxWarning,
+    FeeSelection, PaymentRequest, PendingTxId, RequestedAsset, SecretText, SendAmount, SignedTx,
+    TxCancel, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxSource, TxWarning,
     TxWarningKind, UnsignedTx, clean_reference, random_bytes, wire_enum,
 };
 use jelly_store::{AddressRow, SyncBatch, TxFilter};
@@ -56,7 +56,9 @@ impl WalletEngine {
             let payee = parties.payee(&unsigned.preview).await?;
             let original = parties.original_of(chain, &unsigned.preview.to, true).await?;
             let repeat = self.repeat_warning(session.wallet_id(), &unsigned.preview).await?;
-            let warnings = original.iter().map(Original::warning).chain(repeat).collect();
+            let left = self.leftover_note(session.wallet_id(), &request).await?;
+            let engine_warnings = original.iter().map(Original::warning).chain(repeat).chain(left);
+            let warnings = engine_warnings.collect();
             self.hold(chain, signers, &adapter, &unsigned, payee, warnings)
         };
         let held = holding.await;
@@ -312,6 +314,34 @@ impl WalletEngine {
             TxWarning::new(
                 TxWarningKind::RepeatedPayment,
                 "You already sent this amount to this address, and that payment is still pending.",
+            )
+        }))
+    }
+
+    /// Every chain takes the fee of a token payment in its own coin.
+    async fn leftover_note(
+        &self,
+        wallet_id: i64,
+        request: &TxRequest,
+    ) -> Result<Option<TxWarning>, CoreError> {
+        let AssetId::Native(chain) = request.asset else { return Ok(None) };
+        if request.amount != SendAmount::Max || request.should_delete_account {
+            return Ok(None);
+        }
+        let hidden = self.inner.store.hidden_tokens(wallet_id).await?;
+        let balances = self.inner.store.list_balances(wallet_id).await?;
+        let has_tokens = balances.iter().any(|held| {
+            matches!(held.asset, AssetId::Token(token) if !hidden.contains(&token))
+                && !held.balance.is_zero()
+                && request.from_address_ids.contains(&held.address_id)
+        });
+        Ok(has_tokens.then(|| {
+            let symbol = chain.coin().symbol();
+            TxWarning::new(
+                TxWarningKind::Note,
+                format!(
+                    "This leaves tokens at the address. Sending them later takes more {symbol}."
+                ),
             )
         }))
     }

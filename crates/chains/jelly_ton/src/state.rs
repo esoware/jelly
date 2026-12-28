@@ -86,6 +86,8 @@ pub(crate) struct States {
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
+    /// Jettons whose master still answered the decimals they were added with.
+    checked: Mutex<BTreeSet<CustomToken>>,
     /// Jetton wallets this run found never deployed.
     idle: Mutex<BTreeSet<(i64, String)>>,
 }
@@ -102,6 +104,7 @@ impl States {
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
+            checked: Mutex::default(),
             idle: Mutex::default(),
         }
     }
@@ -127,6 +130,14 @@ impl States {
 
     pub(crate) fn ask_again(&self, address_id: i64, token: Token) {
         self.asked.lock().remove(&(address_id, token));
+    }
+
+    pub(crate) fn mark_checked(&self, token: CustomToken) {
+        self.checked.lock().insert(token);
+    }
+
+    pub(crate) fn is_checked(&self, token: CustomToken) -> bool {
+        self.checked.lock().contains(&token)
     }
 
     pub(crate) fn mark_idle(&self, address_id: i64, wallet: &TonAddress) {

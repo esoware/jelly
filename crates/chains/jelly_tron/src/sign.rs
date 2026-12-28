@@ -1,4 +1,4 @@
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
+use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
 use jelly_keypair::Secp256k1Key;
 
 use crate::address::Body;
@@ -13,9 +13,6 @@ pub(crate) fn sign(
     key: &KeyMaterial,
     tokens: &TokenTable,
 ) -> Result<(Facts, SignedTx), TronError> {
-    if key.kind() != KeyKind::Secp256k1 {
-        return Err(TronError::WrongKeyKind { got: key.kind() });
-    }
     let payload = TronPayload::of(unsigned)?;
     let facts = payload.facts(tokens)?;
     matches_preview(unsigned, &facts)?;
@@ -52,7 +49,7 @@ fn matches_preview(unsigned: &UnsignedTx, facts: &Facts) -> Result<(), TronError
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount, AssetId, ChainId, TokenId, TxPayload, TxPreview,
+        Amount, AssetId, ChainId, KeyError, KeyKind, TokenId, TxPayload, TxPreview,
         test_util::{key_material, key_material_of},
     };
 
@@ -134,7 +131,7 @@ mod tests {
         let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
         assert!(matches!(
             sign(&tx, &ed25519),
-            Err(TronError::WrongKeyKind { got: KeyKind::Ed25519Seed })
+            Err(TronError::Signing(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed }))
         ));
 
         let zero = key_material(KeyKind::Secp256k1, 0);

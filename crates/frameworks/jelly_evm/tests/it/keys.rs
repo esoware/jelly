@@ -100,14 +100,13 @@ fn a_hex_key_outside_the_curve_order_is_refused() {
 #[test]
 fn a_key_on_another_curve_has_no_evm_address() {
     let ed25519 = key_material(KeyKind::Ed25519Seed, 0x46);
-    let ethereum = ETHEREUM.spec().chain;
     assert!(matches!(
         ETHEREUM.address(&ed25519, None),
-        Err(KeyError::WrongKeyKind { chain }) if chain == ethereum
+        Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
     ));
     assert!(matches!(
         ETHEREUM.export_key(&ed25519),
-        Err(KeyError::WrongKeyKind { chain }) if chain == ethereum
+        Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed })
     ));
 }
 

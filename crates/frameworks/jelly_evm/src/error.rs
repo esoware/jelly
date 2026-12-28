@@ -4,7 +4,7 @@ use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    KeyKind, Rejection,
+    Rejection,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -76,6 +76,11 @@ pub enum EvmError {
         "This contract call was sent by an older version of Jelly, which cannot be sped up. You can still cancel it."
     )]
     OldTokenCall,
+    #[error(
+        "This token's contract answers with other decimals than when you added it. Remove the token \
+         and add it again, or try another endpoint."
+    )]
+    Rescaled,
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
     #[error("Transaction {txid} is not pending in this wallet.")]
@@ -140,8 +145,6 @@ pub enum EvmError {
     #[error("the history api answered in a shape this build cannot read")]
     HistoryShape,
 
-    #[error("evm signing needs a secp256k1 key, not {got}")]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not own the sending address")]
     KeyNotOwner,
     #[error("the signature could not be produced")]
@@ -245,6 +248,7 @@ impl EvmError {
             | Self::OwnContract
             | Self::DataWithToken { .. }
             | Self::OldTokenCall
+            | Self::Rescaled
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
@@ -264,7 +268,6 @@ impl EvmError {
             | Self::AbiDecode { .. }
             | Self::Payload
             | Self::HistoryShape
-            | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
             | Self::UnencodableRecovery { .. } => HistoryFailure::OneAddress,
@@ -305,6 +308,7 @@ impl From<EvmError> for ChainError {
             | EvmError::OwnContract
             | EvmError::DataWithToken { .. }
             | EvmError::OldTokenCall
+            | EvmError::Rescaled
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }
@@ -319,8 +323,7 @@ impl From<EvmError> for ChainError {
             | EvmError::GasPriceUnderpriced { .. }
             | EvmError::WouldFail) => Self::invalid_input(error),
 
-            error @ (EvmError::WrongKeyKind { .. }
-            | EvmError::KeyNotOwner
+            error @ (EvmError::KeyNotOwner
             | EvmError::Signing(_)
             | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
 

@@ -176,7 +176,7 @@ fn a_tron_address_is_the_ethereum_address_behind_its_prefix() {
 fn a_key_of_another_kind_has_no_tron_address() {
     let ed25519 = KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(vec![7; 32]));
     let wrong_kind =
-        |result| matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Tron }));
+        |result| matches!(result, Err(KeyError::WrongKeyKind { got: KeyKind::Ed25519Seed }));
     assert!(wrong_kind(ENTRY.address(&ed25519, None).map(|_| ())));
     assert!(wrong_kind(ENTRY.export_key(&ed25519).map(|_| ())));
 }

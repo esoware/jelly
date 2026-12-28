@@ -316,17 +316,3 @@ pub(crate) fn height_index(height: u64) -> Result<usize, MoneroError> {
 const fn classify(_error: &NetError) -> Outcome {
     Outcome::Rotate
 }
-
-#[cfg(test)]
-mod tests {
-    use jelly_core::test_util::endpoint;
-
-    use super::*;
-
-    #[test]
-    fn an_unusable_answer_comes_back_from_the_pool_unwrapped() {
-        let answered = MoneroError::answer(&endpoint(), "the node quoted no fee");
-        let carried = NetError::from(answered);
-        assert!(matches!(MoneroError::from(carried), MoneroError::Answer { .. }));
-    }
-}

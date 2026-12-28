@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
-    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, RawTx, ReservationSlot,
-    ScanStream, SendBook, SignedTx, TxId,
+    BookedPayment, ControlWatch, CursorBytes, CursorScope, CursorStore, CustomToken, RawTx,
+    ReservationSlot, ScanStream, SendBook, SignedTx, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,8 @@ pub(crate) struct States {
     streams: Mutex<BTreeMap<i64, StreamCursors>>,
     custom_tokens: Vec<String>,
     claimed_millis: Mutex<BTreeSet<i64>>,
+    /// Tokens whose contract still answered the decimals they were added with.
+    checked: Mutex<BTreeSet<CustomToken>>,
     pub(crate) balance_turn: Turn,
     pub(crate) history_turn: Turn,
 }
@@ -193,9 +195,18 @@ impl States {
             streams: Mutex::default(),
             custom_tokens: tokens.custom_keys(),
             claimed_millis: Mutex::default(),
+            checked: Mutex::default(),
             balance_turn: Turn::default(),
             history_turn: Turn::default(),
         }
+    }
+
+    pub(crate) fn mark_checked(&self, token: CustomToken) {
+        self.checked.lock().insert(token);
+    }
+
+    pub(crate) fn is_checked(&self, token: CustomToken) -> bool {
+        self.checked.lock().contains(&token)
     }
 
     /// Reloads every cursor, so history whose events were dropped before commit is walked again.
@@ -286,7 +297,7 @@ impl States {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{CustomToken, HeldSend, SendStage, test_util::MemoryCursorStore};
+    use jelly_core::{HeldSend, SendStage, test_util::MemoryCursorStore};
     use serde_json::Value;
 
     use super::*;

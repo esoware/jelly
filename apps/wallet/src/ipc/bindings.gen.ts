@@ -858,6 +858,8 @@ export type TokenInspection = {
 	resembles: Coin | null,
 	/**  The issuer can move or burn the token in any account. */
 	hasPermanentDelegate: boolean,
+	/**  Its holders claim some of it from an airdrop, and Jelly reads and claims nothing there. */
+	isMintless: boolean,
 };
 
 export type TokenListing = {

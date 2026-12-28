@@ -59,13 +59,16 @@ pub(crate) struct Inputs<'a> {
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
     let token = inputs.tokens.of_asset(inputs.client, request.asset).await?;
     let chosen_fee = chosen_priority_fee(&request.fee)?;
-    let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
+    let address_id =
+        request.sole_source().ok_or(SolanaError::Invalid("Choose one address to send from."))?;
     let payer = sender(inputs, address_id)?;
     let Payment { recipient, memo: requested_memo, .. } = Payment::parse(&request.to)
         .map_err(|reason| SolanaError::InvalidAddress { field: "recipient", reason })?;
     let comment = request.comment.clone().filter(|comment| !comment.is_empty());
     if requested_memo.is_some() && comment.is_some() {
-        return Err(SolanaError::TwoMemos);
+        return Err(SolanaError::Invalid(
+            "The payment request already includes a comment. Clear this field to use it.",
+        ));
     }
 
     let mut route = match token {
@@ -128,9 +131,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     };
     let amount = match request.amount {
         SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
-        SendAmount::Exact { value } => {
-            u64::try_from(value.base_units()).map_err(|_| SolanaError::AmountTooLarge)?
-        }
+        SendAmount::Exact { value } => u64::try_from(value.base_units())
+            .map_err(|_| SolanaError::Invalid("The amount exceeds Solana's limit."))?,
     };
 
     Ok(Plan {
@@ -179,7 +181,7 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
         .iter()
         .find(|entry| entry.address_id == address_id)
         .map(|entry| entry.owner)
-        .ok_or(SolanaError::NotWatched { address_id })
+        .ok_or(SolanaError::Invalid("This address is no longer available in this wallet."))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,11 +288,15 @@ impl Plan {
         self.token_account_rent.map_or(0, RentQuote::lamports)
     }
 
-    pub(crate) fn lamports_out(&self) -> Result<u64, SolanaError> {
-        let mut total = self
-            .fee()?
+    /// What the payment costs besides its amount.
+    fn charge(&self) -> Result<u64, SolanaError> {
+        self.fee()?
             .checked_add(self.deposit())
-            .ok_or(SolanaError::Overflow { what: "the total cost" })?;
+            .ok_or(SolanaError::Overflow { what: "the total cost" })
+    }
+
+    pub(crate) fn lamports_out(&self) -> Result<u64, SolanaError> {
+        let mut total = self.charge()?;
         if matches!(self.route.leg, Leg::Native) {
             total = total
                 .checked_add(self.amount)
@@ -320,27 +326,28 @@ impl Plan {
         Ok(())
     }
 
-    fn payload(&self) -> SolanaPayload {
+    fn payload(&self) -> Result<SolanaPayload, SolanaError> {
         let budget = Budget {
             units: self.units,
             micro_lamports_per_unit: self.pricing.micro_lamports_per_unit,
             loaded_data_bytes: self.loaded_data_limit,
         };
         let message = self.route.compile(self.amount, budget, self.blockhash);
-        SolanaPayload::new(
+        Ok(SolanaPayload::new(
             message,
             self.route.payer,
             self.expiry_height,
             self.route.leg.asset(),
             self.amount,
+            self.charge()?,
             self.route.recipient.to_string(),
-        )
+        ))
     }
 }
 
 fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
     if plan.amount == 0 {
-        return Err(SolanaError::AmountZero);
+        return Err(SolanaError::Invalid("Enter an amount above zero."));
     }
     if let Leg::Token { token, .. } = plan.route.leg {
         let held = plan.available.spendable;
@@ -368,10 +375,10 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
 
 pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {
     let remainder = check_affordable(&plan)?;
-    let mut payload = plan.payload();
+    let mut payload = plan.payload()?;
     while !states.claim_message(payload.message_bytes(), plan.expiry_height) {
         plan.vary()?;
-        payload = plan.payload();
+        payload = plan.payload()?;
     }
     let preview = preview::of(&plan, &payload, remainder)?;
     Ok(UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None })

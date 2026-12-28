@@ -11,12 +11,16 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, balances_only, detail, funded, history_page, key_material,
-    pass, quiet_history, request, returned, watched, word,
+    Answer, Call, FakeNode, Harness, TRX, balances_only, detail, funded, history_page,
+    key_material, pass, quiet_history, request, returned, watched, word,
 };
+use jelly_core::test_util::assert_refused;
 
 const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
 const STRANGER: &str = "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo";
+
+const RESCALED: &str = "This token's contract answers with other decimals than when you added it. \
+     Remove the token and add it again, or try another endpoint.";
 
 fn usdd() -> CustomToken {
     CustomToken::new(ChainId::Tron, USDD, 18).expect("a spelled contract")
@@ -200,9 +204,11 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
 
 #[tokio::test]
 async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticker() {
+    let fake = quiet_history(&funded(100_000_000));
+    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(18)));
     let harness = Harness::carrying(
         &[usdd()],
-        &quiet_history(&funded(100_000_000)),
+        &fake,
         TronConfig::default(),
         Arc::new(MemoryCursorStore::new()),
     );
@@ -223,4 +229,31 @@ async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticke
         .sign_tx(&unsigned, &[key_material(OWNER_KEY)])
         .expect_err("a token this wallet does not carry");
     assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_added_token_is_sent_only_while_its_contract_answers_the_same_decimals() {
+    let fake = quiet_history(&funded(100_000_000));
+    fake.on_matching(Route::ConstantContract, &view("decimals()"), returned(&word(6))).on_matching(
+        Route::ConstantContract,
+        &view("decimals()"),
+        returned(&word(18)),
+    );
+    let harness = Harness::carrying(
+        &[usdd()],
+        &fake,
+        TronConfig::default(),
+        Arc::new(MemoryCursorStore::new()),
+    );
+    harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let send = request(usdd_asset(), RECIPIENT, 1_000);
+    let error = harness.adapter.build_tx(&send).await.expect_err("the contract answers six");
+    assert_refused(&error, RESCALED);
+
+    for _ in 0..2 {
+        harness.adapter.quote_fee(&send).await.expect("the contract answered eighteen");
+    }
+    let is_decimals =
+        |call: &&Call| call.body.as_ref().is_some_and(|body| body.contains("decimals()"));
+    assert_eq!(fake.calls().iter().filter(is_decimals).count(), 2, "the match is remembered");
 }

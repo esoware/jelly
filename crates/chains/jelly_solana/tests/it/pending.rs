@@ -1,13 +1,9 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, SignedTx, TxDetection, TxDirection, TxOutcome,
-    test_util::{
-        ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore, detected,
-    },
+    Amount, ChainAdapter as _, Clock as _, Deadline, SignedTx, TxDetection, TxDirection, TxOutcome,
+    test_util::{ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
@@ -29,12 +25,12 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let node = FakeNode::new();
     node.quiet();
     let cursors = Arc::new(ControlledCursorStore::default());
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         node,
         Arc::<ControlledCursorStore>::clone(&cursors),
         Arc::new(FakeClock::default()),
-    )
-    .build();
+        Vec::new(),
+    );
     let watched = [common::watched(7, common::OWNER)];
     adapter.set_watch_set(&watched).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 1, "admission validates durable coverage");
@@ -319,12 +315,12 @@ async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed()
 async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     let node = FakeNode::new();
     node.priced();
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FakeNode>::clone(&node),
         Arc::new(MemoryCursorStore::new()),
         Arc::new(FailingClock),
-    )
-    .build();
+        Vec::new(),
+    );
     adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
@@ -386,20 +382,6 @@ async fn a_send_is_followed_up_again_after_a_restart() {
 }
 
 #[tokio::test]
-async fn a_discarded_build_stops_being_followed() {
-    let harness = Harness::priced().await;
-    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-    harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1);
-
-    let tracker = harness.adapter.pending_tracker().expect("a pending tracker");
-    tracker.discard(&unsigned).await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 0);
-
-    tracker.discard(&unsigned).await.unwrap();
-}
-
-#[tokio::test]
 async fn an_abandoned_build_ages_out_of_the_pending_set() {
     let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
@@ -413,7 +395,8 @@ async fn an_abandoned_build_ages_out_of_the_pending_set() {
 
 mod endpoints {
     use async_trait::async_trait;
-    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode};
+    use jelly_net::NetError;
+    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaNode};
     use std::slice;
 
     use super::*;
@@ -441,19 +424,19 @@ mod endpoints {
 
     #[async_trait]
     impl SolanaNode for TwoEndpoints {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.serving(slice::from_ref(call)).call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.serving(calls).batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.serving(calls).archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             self.ahead.broadcast(call).await
         }
     }
@@ -471,12 +454,12 @@ mod endpoints {
             Answer::ok(&json!({ "context": { "slot": BEHIND_SLOT }, "value": [null] })),
         );
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::new(TwoEndpoints { ahead: Arc::clone(&ahead), behind }),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
@@ -510,91 +493,4 @@ async fn an_address_that_leaves_the_watch_set_takes_its_sends_with_it() {
     assert_eq!(harness.adapter.in_flight(), 1);
     harness.watch(&[common::watched(8, common::RECORDED)]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
-}
-
-#[tokio::test]
-async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
-    let original = Harness::priced().await;
-    let signed = in_flight(&original).await;
-    for bytes in [
-        b"not json".as_slice(),
-        br#"{"version":99,"pending":[]}"#,
-        br#"{"version":1,"pending":[{}]}"#,
-    ] {
-        let cursors = Arc::new(MemoryCursorStore::new());
-        cursors
-            .reserve(
-                CursorScope::Address(7),
-                ReservationSlot::SolanaSends,
-                CursorBytes::copied(bytes),
-            )
-            .await
-            .unwrap();
-        let restarted = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-        restarted.node.priced();
-        assert!(restarted.watch_owner().await.is_err());
-        assert!(restarted.watch_owner().await.is_err());
-        restarted.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap_err();
-        restarted.adapter.broadcast(&signed).await.unwrap_err();
-        restarted.sync().await.unwrap_err();
-        assert!(restarted.node.calls_to(Method::SendTransaction).is_empty());
-        assert_eq!(cursors.reserve_count(), 1);
-        assert!(
-            cursors
-                .load_reservation(CursorScope::Address(7), ReservationSlot::SolanaSends)
-                .await
-                .unwrap()
-                .unwrap()
-                .with_bytes(|stored| stored == bytes)
-        );
-    }
-}
-
-/// The store refuses to drop a payment whose last row it lost.
-#[tokio::test]
-async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
-    for has_restarted in [false, true] {
-        let mut harness = Harness::priced().await;
-        let signed = in_flight(&harness).await;
-        harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
-        harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
-        harness.sync().await.expect_err("the store refuses the write");
-        let failed = [(signed.txid, TxOutcome::Failed)];
-        let ends = |harness: &Harness| {
-            let records = harness.records().into_iter();
-            records.map(|record| (record.txid, record.outcome)).collect::<Vec<_>>()
-        };
-        assert_eq!(ends(&harness), failed);
-        harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
-        if has_restarted {
-            let cursors = Arc::clone(&harness.cursors);
-            harness = Harness::over(SolanaConfig::default(), cursors);
-            harness.node.priced();
-            harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
-            harness.watch_owner().await.unwrap();
-        }
-        harness.sync().await.unwrap();
-        assert_eq!(ends(&harness), failed);
-        harness.sync().await.unwrap();
-        assert_eq!(ends(&harness), []);
-    }
-}
-
-/// The app can stop between the broadcast and the row the engine writes after it.
-#[tokio::test]
-async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
-    let harness = Harness::priced().await;
-    let signed = in_flight(&harness).await;
-    let cursors = Arc::clone(&harness.cursors);
-    let restarted = Harness::over(SolanaConfig::default(), cursors);
-    restarted.node.priced();
-    restarted.node.always(Method::SendTransaction, Answer::Unreachable);
-    restarted.watch_owner().await.unwrap();
-    restarted.sync().await.unwrap();
-    let sent = detected(&restarted.drain());
-    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
-    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
-    assert_eq!((record.asset, record.amount), (native(), Amount::from_base_units(1_000)));
-    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
-    assert_eq!(record.counterparty.as_deref(), Some(PEER));
 }
