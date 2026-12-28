@@ -1744,3 +1744,42 @@ async fn a_server_that_was_stuck_is_asked_first_again_after_a_while() {
         assert_eq!(servers_asked(&harness, Method::GetHistory), [asked], "{waited_minutes}");
     }
 }
+
+/// Every later server confirms the history, and none is asked about the coins.
+#[tokio::test]
+async fn bug_a_coin_one_server_left_out_counts_again_after_a_restart() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, other, theirs] = [1, 3, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 10_000); 2]);
+    let [payment, kept] = [(0, &ours, 9_000), (1, &other, 8_000)]
+        .map(|(vout, key, sat)| tx_spending(&funding, vout, &[(key.script_pubkey(), sat)]));
+    let short = ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&payment, MINED_AT, &[&ours])
+        .confirmed(&kept, MINED_AT, &[&other])
+        .unspent(&kept, 0, MINED_AT);
+    let whole = short.clone().unspent(&payment, 0, MINED_AT);
+    let keys = [&ours, &other];
+    let addresses = [watched(&BITCOIN, 7, ours.address()), watched(&BITCOIN, 8, other.address())];
+    let balance_after = async |harness: &Harness| {
+        harness.sync().await.unwrap();
+        balances(&harness.drain()).first().map(|(_, _, balance)| *balance)
+    };
+    short.serve(&harness, &keys);
+    harness.watch(&addresses).await.unwrap();
+    assert_eq!(balance_after(&harness).await, Some(Amount::ZERO));
+
+    let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+    whole.serve(&restarted, &keys);
+    let answers = [(&ours, REFUSED_HISTORY), (&other, "[]")]
+        .map(|(key, json)| (script_hash(&key.script_pubkey()), json.to_owned()));
+    restarted.chain.server.on(Method::ListUnspent, Answer::Keyed(answers.into()));
+    restarted.watch(&addresses).await.unwrap();
+    assert_eq!(balance_after(&restarted).await, Some(Amount::ZERO), "its coins went unlisted");
+    assert_eq!(balance_after(&restarted).await, Some(units(9_000)));
+
+    restarted.forget_calls();
+    restarted.sync().await.unwrap();
+    assert_eq!(restarted.calls(Method::ListUnspent), 0, "once a session is enough");
+    assert_eq!(restarted.calls(Method::GetTransaction), 0);
+}

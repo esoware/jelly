@@ -18,6 +18,7 @@ struct AddressState {
     heights: HashMap<Txid, Option<u32>>,
     /// The next pass reads this without holding the state's lock.
     pending: Arc<[PendingTx]>,
+    has_listed_coins: bool,
 }
 
 /// Each pass rebuilds this from scratch, so the next full pass picks up any cursor a
@@ -40,9 +41,15 @@ impl ChainState {
         coins: Vec<Utxo>,
         history: &[HistoryEntry],
         pending: Arc<[PendingTx]>,
+        has_listed_coins: bool,
     ) {
         let heights = history.iter().map(|item| (item.txid, item.height)).collect();
-        self.addresses.insert(address_id, AddressState { coins, heights, pending });
+        let state = AddressState { coins, heights, pending, has_listed_coins };
+        self.addresses.insert(address_id, state);
+    }
+
+    pub(super) fn has_listed_coins(&self, address_id: i64) -> bool {
+        self.addresses.get(&address_id).is_some_and(|state| state.has_listed_coins)
     }
 
     pub(super) fn remember<'a>(&mut self, txs: impl IntoIterator<Item = &'a CursorPending>) {
@@ -110,8 +117,14 @@ mod tests {
     fn a_confirmed_sighting_is_not_hidden_by_an_earlier_unconfirmed_address() {
         let txid = fixture_txid(1);
         let mut state = ChainState::at_tip(102);
-        state.record(1, Vec::new(), &[HistoryEntry { txid, height: None }], Arc::default());
-        state.record(2, Vec::new(), &[HistoryEntry { txid, height: Some(100) }], Arc::default());
+        state.record(1, Vec::new(), &[HistoryEntry { txid, height: None }], Arc::default(), true);
+        state.record(
+            2,
+            Vec::new(),
+            &[HistoryEntry { txid, height: Some(100) }],
+            Arc::default(),
+            true,
+        );
 
         assert_eq!(state.confirmations(&txid), 3);
     }

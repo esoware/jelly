@@ -29,6 +29,9 @@ pub(crate) struct WatchedScript<'a> {
     pub(crate) cursor: Option<SyncCursor>,
     /// Decoded by an earlier pass this session.
     pub(crate) pending: Arc<[PendingTx]>,
+    /// This session has read its coins. A right history says nothing about those an earlier session
+    /// stored.
+    pub(crate) has_listed_coins: bool,
 }
 
 impl WatchedScript<'_> {
@@ -116,6 +119,7 @@ pub(crate) struct AddressPass {
     pub(crate) cursor: SyncCursor,
     pub(crate) refused: Vec<RefusedUnspent>,
     pub(crate) pending: Vec<PendingTx>,
+    pub(crate) has_listed_coins: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -188,10 +192,11 @@ impl Snapshot {
             .filter(|(index, _)| !refused.contains(index))
             .filter(|(index, entry)| {
                 let history = &histories[*index];
-                let is_current = entry.cursor.as_ref().is_some_and(|cursor| {
-                    cursor.matches(HistoryDigest::of(history))
-                        && cursor.reshared(history, &shared[*index]).is_empty()
-                });
+                let is_current = entry.has_listed_coins
+                    && entry.cursor.as_ref().is_some_and(|cursor| {
+                        cursor.matches(HistoryDigest::of(history))
+                            && cursor.reshared(history, &shared[*index]).is_empty()
+                    });
                 !is_current
                     || history.iter().any(|item| {
                         item.height.is_none()
@@ -534,6 +539,7 @@ fn restored(
         cursor,
         refused: Vec::new(),
         pending,
+        has_listed_coins: entry.has_listed_coins,
     }
 }
 
@@ -665,6 +671,7 @@ fn refreshed(
         cursor,
         refused,
         pending,
+        has_listed_coins: true,
     }
 }
 
@@ -809,6 +816,7 @@ mod tests {
                 script: self.ours.script(),
                 cursor,
                 pending: Arc::default(),
+                has_listed_coins: false,
             }]
         }
 
@@ -855,6 +863,7 @@ mod tests {
                 script: key.script(),
                 cursor: None,
                 pending: Arc::default(),
+                has_listed_coins: false,
             });
         }
         let outcome = run(&BITCOIN, &client, &watched, &events).await.unwrap();
@@ -885,7 +894,11 @@ mod tests {
         let known: Vec<WatchedScript<'_>> = chain
             .watched(Some(decoded.cursor.clone()))
             .into_iter()
-            .map(|entry| WatchedScript { pending: decoded.pending.clone().into(), ..entry })
+            .map(|entry| WatchedScript {
+                pending: decoded.pending.clone().into(),
+                has_listed_coins: true,
+                ..entry
+            })
             .collect();
         let quiet = run(&BITCOIN, &client, &known, &events).await.unwrap();
         let address = &quiet.addresses[0];
@@ -935,8 +948,15 @@ mod tests {
                 script: chain.ours.script(),
                 cursor: Some(cursor),
                 pending: Arc::default(),
+                has_listed_coins: false,
             },
-            WatchedScript { address_id: 8, script: other.script(), cursor: None, pending: decoded },
+            WatchedScript {
+                address_id: 8,
+                script: other.script(),
+                cursor: None,
+                pending: decoded,
+                has_listed_coins: true,
+            },
         ];
         let mined = HistoryEntry { txid: replacement.compute_txid(), height: Some(MINED_AT) };
         let heights = heights_of(&[vec![mined], Vec::new()]);

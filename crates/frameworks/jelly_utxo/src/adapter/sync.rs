@@ -40,15 +40,19 @@ impl UtxoAdapter {
     ) -> Result<Option<ChainSyncProgress>, UtxoError> {
         let params = &self.params;
         let mut stored = self.load_cursors(watched).await?;
-        let mut scripts: Vec<WatchedScript<'_>> = watched
-            .iter()
-            .map(|entry| WatchedScript {
-                address_id: entry.address_id,
-                script: &entry.script,
-                cursor: stored.remove(&entry.address_id),
-                pending: pending.remove(&entry.address_id).unwrap_or_default(),
-            })
-            .collect();
+        let mut scripts: Vec<WatchedScript<'_>> = {
+            let state = self.state.read();
+            watched
+                .iter()
+                .map(|entry| WatchedScript {
+                    address_id: entry.address_id,
+                    script: &entry.script,
+                    cursor: stored.remove(&entry.address_id),
+                    pending: pending.remove(&entry.address_id).unwrap_or_default(),
+                    has_listed_coins: state.has_listed_coins(entry.address_id),
+                })
+                .collect()
+        };
         // Two servers a block apart are both current.
         let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
         let mined = scripts
@@ -110,10 +114,18 @@ impl UtxoAdapter {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
                 let kept: Arc<[PendingTx]> = pass.pending.into();
-                state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                let has_listed_coins = pass.has_listed_coins;
+                state.record(
+                    pass.address_id,
+                    pass.coins,
+                    history,
+                    Arc::clone(&kept),
+                    has_listed_coins,
+                );
                 state.remember(pass.cursor.pending());
                 entry.cursor = Some(pass.cursor);
                 entry.pending = kept;
+                entry.has_listed_coins = has_listed_coins;
             }
             *self.state.write() = state;
             // After the state, or a build could read a spent coin whose claim is already gone.

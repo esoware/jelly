@@ -403,7 +403,7 @@ mod tests {
         adapter.set_watch_set(&[watched]).await.unwrap();
         let script = ours.script().clone();
         let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
-        adapter.state.write().record(7, vec![coin], &[], Arc::default());
+        adapter.state.write().record(7, vec![coin], &[], Arc::default(), true);
         adapter.claims.claim(txid, &[spent], units(1_000)).unwrap();
 
         let adapter = Arc::new(adapter);
