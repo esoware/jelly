@@ -36,11 +36,7 @@ async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
     let sources = ids[0].clone();
     let prepared = harness.engine.prepare_tx(send(CHAIN, &sources)).await.unwrap();
     assert_eq!(prepared.preview.from.len(), 2);
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
     assert_eq!(*harness.builder.state(CHAIN).signed_key_counts.lock(), [2]);
 
     let query = TxQuery { txid: Some(sent.value().to_owned()), ..TxQuery::default() };

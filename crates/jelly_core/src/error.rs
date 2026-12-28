@@ -200,7 +200,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    #[cfg_attr(feature = "ipc", derive(specta::Type))]
     pub enum RetryPolicy {
         /// In no mempool. Rebuild and resend.
         DidNotLand => "did_not_land",

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
-    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxRequest,
+    UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -195,7 +195,7 @@ impl ChainAdapter for TronAdapter {
     }
 
     /// An ambiguous failure keeps tracking, since the transaction may have reached the network.
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {
             return Err(TronError::ForeignChain { chain }.into());
@@ -226,7 +226,7 @@ impl ChainAdapter for TronAdapter {
                         "the endpoint echoed a txid other than the one it was sent"
                     );
                 }
-                Ok(tx.txid.clone())
+                Ok(())
             }
             BroadcastReply::Refused { rejection, .. } => {
                 let is_absent = rejection.retry.proves_absent() && forget().await?;

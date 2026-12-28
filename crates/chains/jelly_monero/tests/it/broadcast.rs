@@ -58,8 +58,7 @@ async fn the_same_signed_bytes_may_be_offered_twice() {
     let (_, signed) = harness.send(Some(1_000)).await;
     let reserved = account_balance(&harness.adapter, 0).reserved();
 
-    let again = harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(again, signed.txid);
+    harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(in_flight(&harness.adapter), 1, "one transaction, one reservation");
     assert_eq!(account_balance(&harness.adapter, 0).reserved(), reserved);
     assert_eq!(
@@ -142,7 +141,7 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
     harness.node.serve(chain().finish());
     harness.node.set_tip(landed);
     harness.sync().await;
-    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(harness.node.published().len(), 1, "a mined send isn't sent again");
 
     harness.node.serve(chain().run(landed + 1, 128, 1).finish());

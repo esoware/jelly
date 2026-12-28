@@ -44,14 +44,12 @@ fn refuse(harness: &Harness, message: &str) {
 }
 
 #[tokio::test]
-async fn a_transaction_the_server_accepts_comes_back_with_its_own_id() {
+async fn a_transaction_the_server_accepts_was_offered_once() {
     for params in CHAINS {
         let (harness, _wallet, tx) = signed(&params).await;
         harness.serve(Method::Broadcast, &quoted(tx.txid.value()));
 
-        let txid = harness.adapter.broadcast(&tx).await.unwrap();
-        assert_eq!(txid, tx.txid);
-        assert_eq!(txid.chain(), params.chain);
+        harness.adapter.broadcast(&tx).await.unwrap();
         assert_eq!(harness.calls(Method::Broadcast), 1);
     }
 }
@@ -63,8 +61,8 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
             let (harness, _wallet, tx) = signed(&params).await;
             refuse(&harness, message);
 
-            let txid = harness.adapter.broadcast(&tx).await.unwrap();
-            assert_eq!(txid, tx.txid, "{}: {message}", params.chain);
+            let sent = harness.adapter.broadcast(&tx).await;
+            assert!(sent.is_ok(), "{}: {message}: {sent:?}", params.chain);
             assert_eq!(harness.calls(Method::Broadcast), 1, "a broadcast never walks the rotation");
         }
     }
@@ -136,7 +134,7 @@ async fn bug_a_server_a_block_behind_leaves_the_send_to_the_next() {
         let sent = harness.adapter.broadcast(&tx).await;
         let calls = harness.servers().map(|chain| chain.server.calls_to(Method::Broadcast).len());
         if behind < 3 {
-            assert_eq!(sent.expect("the next server is current"), tx.txid);
+            sent.expect("the next server is current");
             assert_eq!(calls.sum::<usize>(), behind + 1);
             continue;
         }

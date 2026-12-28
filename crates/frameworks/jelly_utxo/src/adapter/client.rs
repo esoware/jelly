@@ -141,7 +141,7 @@ impl UtxoClient {
 
     /// One attempt only, since a failed send leaves its outcome unknown. A server that hasn't seen
     /// the newest block refuses its locktime and keeps nothing, so that doesn't count as one.
-    pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<Txid, UtxoError> {
+    pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<(), UtxoError> {
         let behind: Mutex<Vec<ElectrumError>> = Mutex::default();
         let sent = self
             .pool
@@ -151,7 +151,7 @@ impl UtxoClient {
                 |endpoint| self.standing(endpoint),
                 async |client: Arc<ElectrumClient>| {
                     let error = match client.broadcast(tx).await {
-                        Ok(txid) => return Ok(txid),
+                        Ok(_txid) => return Ok(()),
                         Err(error) => error,
                     };
                     let kind = error.rejection().map(|rejection| rejection.kind);

@@ -15,7 +15,6 @@ pub(crate) fn password() -> SecretText {
     SecretText::new("test wallet password".to_owned())
 }
 
-/// The frozen digest in `digest.rs` hashes this preview.
 pub(crate) fn preview() -> TxPreview {
     TxPreview {
         chain: ChainId::Bitcoin,

@@ -1,5 +1,5 @@
 use jelly_core::{FeeQuote, FeeSelection, PendingTxId, SecretText, TxId, TxRequest};
-use jelly_engine::{PendingChange, PreparedTx, PreviewDigest, TxPage, TxQuery};
+use jelly_engine::{PendingChange, PreparedTx, TxPage, TxQuery};
 use tauri::State;
 
 use crate::command::{open_in_browser, with_engine};
@@ -20,7 +20,7 @@ pub(crate) async fn quote_fees(
     with_engine(&state, async move |engine| engine.quote_fees(request).await).await
 }
 
-/// Builds a transaction and binds its signing authorization to the returned preview digest.
+/// Builds a transaction. Its ID authorizes what the returned preview shows, once.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn prepare_tx(
@@ -30,20 +30,16 @@ pub(crate) async fn prepare_tx(
     with_engine(&state, async move |engine| engine.prepare_tx(request).await).await
 }
 
-/// Requires the approved preview digest. A wrong password or a signing failure leaves the
-/// authorization usable, and a failed broadcast consumes it.
+/// A wrong password or a signing failure leaves the authorization usable, and a failed broadcast
+/// consumes it.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn submit_tx(
     state: State<'_, AppState>,
     pending_id: PendingTxId,
     password: SecretText,
-    preview_digest: PreviewDigest,
 ) -> Result<TxId, IpcError> {
-    with_engine(&state, async move |engine| {
-        engine.submit_tx(pending_id, password, preview_digest).await
-    })
-    .await
+    with_engine(&state, async move |engine| engine.submit_tx(pending_id, password).await).await
 }
 
 /// Reserves no funds. A fee level is raised to the network's minimum for the change.

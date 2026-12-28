@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -117,7 +117,7 @@ impl ChainAdapter for XrpAdapter {
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         // Without an answer the payment still goes out, and a pass finds out how it ends.
         if let Some(payment) = self.states.unsent(tx)
             && self.client.ledger().await.is_ok_and(|ledger| ledger.seq >= payment.last_ledger)
@@ -136,7 +136,7 @@ impl ChainAdapter for XrpAdapter {
                 Err(error.into())
             }
             Err(error) => Err(ChainError::unresolved(error)),
-            Ok(Submission::Accepted) => Ok(tx.txid.clone()),
+            Ok(Submission::Accepted) => Ok(()),
             Ok(Submission::Unresolved) => Err(ChainError::unresolved(ChainError::rpc(
                 "the server did not accept the XRP submission",
             ))),

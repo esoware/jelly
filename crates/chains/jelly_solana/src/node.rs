@@ -605,8 +605,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use jelly_core::{
         Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
-        EndpointAttempt, KeyKind, RejectionKind, ScanStream, SystemClock, Transport, TxId,
-        TxOutcome,
+        EndpointAttempt, KeyKind, RejectionKind, ScanStream, SystemClock, Transport, TxOutcome,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
             balances, endpoint, key_material,
@@ -1350,7 +1349,7 @@ mod tests {
         servers: Vec<LoopbackHttp>,
         words: Vec<Arc<Mutex<Word>>>,
         signature: String,
-        broadcast: Result<TxId, ChainError>,
+        broadcast: Result<(), ChainError>,
     }
 
     impl Payment {
@@ -1410,7 +1409,7 @@ mod tests {
             assert_eq!(sends, asked, "{case}");
             let is_followed = payment.adapter.in_flight() == 1;
             match payment.broadcast {
-                Ok(_) => assert!(replies.contains(&Taken) && !is_pinned && is_followed, "{case}"),
+                Ok(()) => assert!(replies.contains(&Taken) && !is_pinned && is_followed, "{case}"),
                 Err(ChainError::Rejected(_)) => {
                     assert!(!replies.contains(&Garbled) && !is_followed, "{case}");
                 }

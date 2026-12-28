@@ -47,7 +47,7 @@ async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
     assert_eq!(bundle.vout().len(), 2);
     assert_eq!(u64::from(bundle.vout()[0].value()), 500_000);
     assert_eq!(u64::from(bundle.vout()[1].value()), 498_000);
-    assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    adapter.broadcast(&signed).await.unwrap();
     assert_eq!(node.state.lock().submissions.len(), 1);
 }
 

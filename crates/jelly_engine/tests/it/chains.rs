@@ -400,7 +400,7 @@ async fn bug_an_endpoint_edit_leaves_the_other_chains_alone() {
     assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes);
     harness
         .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
+        .submit_tx(prepared.id, secret(PASSWORD))
         .await
         .expect("the review outlives an edit on another chain");
 }

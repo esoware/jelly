@@ -7,7 +7,7 @@ use jelly_core::{
     PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
     TxRequest, TxWarningKind, WalletColor, WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PassphraseInput, PendingChange, PreviewDigest, TxQuery, test_util};
+use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep, timeout};
 
@@ -40,10 +40,6 @@ async fn ready_on(chain: ChainId) -> (Harness, i64) {
     (harness, added.id)
 }
 
-fn forged(byte: &str) -> PreviewDigest {
-    serde_json::from_value(byte.repeat(PreviewDigest::LEN).into()).expect("a lowercase hex digest")
-}
-
 fn rate(sat_per_vb: &str) -> FeeSelection {
     FeeSelection::Rate { rate: String::from(sat_per_vb) }
 }
@@ -55,7 +51,7 @@ fn request(from: i64) -> TxRequest {
 
 async fn send(harness: &Harness, request: TxRequest) -> TxId {
     let prepared = harness.engine.prepare_tx(request).await.expect("the send is prepared");
-    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD));
     sent.await.expect("the send is broadcast")
 }
 
@@ -70,11 +66,7 @@ async fn a_prepared_transaction_is_signed_broadcast_and_recorded() {
     assert_eq!(test_util::list_pending_txs(&harness.engine).await.unwrap().len(), 1);
 
     let mut events = harness.engine.subscribe();
-    let txid = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let txid = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
     assert_eq!(
         detected_so_far(&mut events).len(),
         1,
@@ -97,7 +89,7 @@ async fn a_sent_transaction_is_recorded_with_the_rent_its_review_showed() {
     harness.builder.state(CHAIN).charge_rent(Amount::from_base_units(2_039_280));
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     assert_eq!(prepared.preview.rent, Some(Amount::from_base_units(2_039_280)));
-    harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
 
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     let row = page.rows.first().expect("the sent row");
@@ -151,13 +143,12 @@ async fn a_payment_uri_reaches_the_adapter_as_its_bare_address() {
 async fn a_guessed_or_spent_token_is_refused() {
     let (harness, from) = ready().await;
     let guessed = PendingTxId::from_bytes([0u8; PendingTxId::LEN]);
-    let refused = harness.engine.submit_tx(guessed, secret(PASSWORD), forged("00")).await;
+    let refused = harness.engine.submit_tx(guessed, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
 
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let digest = prepared.preview_digest;
-    harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await.unwrap();
-    let again = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
+    let again = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(again, Err(CoreError::UnknownPendingTx(_))), "{again:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
 }
@@ -166,8 +157,7 @@ async fn a_guessed_or_spent_token_is_refused() {
 async fn two_submits_of_one_authorization_at_once_broadcast_once() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let submit =
-        || harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    let submit = || harness.engine.submit_tx(prepared.id, secret(PASSWORD));
     let (first, second) = tokio::join!(submit(), submit());
     let (sent, refused) = if first.is_ok() { (first, second) } else { (second, first) };
     sent.expect("one of them is sent");
@@ -179,42 +169,13 @@ async fn two_submits_of_one_authorization_at_once_broadcast_once() {
 async fn a_wrong_password_leaves_the_token_unspent() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let digest = prepared.preview_digest;
 
-    let refused = harness.engine.submit_tx(prepared.id, secret(OTHER_PASSWORD), digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
     assert_eq!(test_util::list_pending_txs(&harness.engine).await.unwrap().len(), 1);
 
-    harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_preview_the_user_did_not_see_needs_a_rebuild() {
-    let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-
-    for byte in ["00", "ff"] {
-        let wrong = forged(byte);
-        let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD), wrong).await;
-        assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{wrong}: {refused:?}");
-    }
-    assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
-    assert_eq!(test_util::list_pending_txs(&harness.engine).await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn the_same_request_previews_to_the_same_digest() {
-    let (harness, from) = ready().await;
-    let first = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let second = harness.engine.prepare_tx(request(from)).await.unwrap();
-    assert_eq!(first.preview_digest, second.preview_digest);
-    assert_ne!(first.id, second.id);
-
-    let mut other = request(from);
-    other.amount = SendAmount::Exact { value: Amount::from_base_units(10_001) };
-    let third = harness.engine.prepare_tx(other).await.unwrap();
-    assert_ne!(first.preview_digest, third.preview_digest);
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
 }
 
 #[tokio::test]
@@ -226,7 +187,7 @@ async fn a_fee_above_the_chains_limit_is_warned_about_and_still_signs() {
     let kinds: Vec<TxWarningKind> =
         prepared.preview.warnings.iter().map(|warning| warning.kind).collect();
     assert_eq!(kinds, [TxWarningKind::HighFee]);
-    harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -237,7 +198,6 @@ async fn locking_clears_every_authorization() {
     let from = harness.engine.add_address(CHAIN, None, None).await.unwrap().id;
     run_pass(&harness, CHAIN).await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let digest = prepared.preview_digest;
     harness.engine.lock_wallet().await;
 
     let refused = test_util::list_pending_txs(&harness.engine).await;
@@ -246,7 +206,7 @@ async fn locking_clears_every_authorization() {
     harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
     assert!(test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty());
 
-    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
 }
 
@@ -267,8 +227,7 @@ async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.clock.advance(PAST_EXPIRY);
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
     let state = harness.builder.state(CHAIN);
     assert_eq!(state.broadcast_count(), 0);
@@ -287,8 +246,7 @@ async fn bug_a_review_is_built_again_before_its_network_stops_taking_it() {
         for (waited_secs, is_sent) in [(secs - 1, true), (secs, false)] {
             let prepared = harness.engine.prepare_tx(request_on(chain, from, to)).await.unwrap();
             harness.clock.advance(Duration::from_secs(waited_secs));
-            let digest = prepared.preview_digest;
-            let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+            let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
             let is_rebuild = matches!(sent, Err(CoreError::RebuildRequired));
             assert_eq!((sent.is_ok(), is_rebuild), (is_sent, !is_sent), "{chain:?}: {sent:?}");
         }
@@ -302,8 +260,7 @@ async fn bug_a_review_does_not_outlive_a_computer_that_slept() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.clock.suspend(PAST_EXPIRY);
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
 }
@@ -315,8 +272,7 @@ async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
     state.sign_slowly(Arc::clone(&harness.clock), PAST_EXPIRY);
 
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
     assert_eq!(state.signs.load(Ordering::SeqCst), 1, "it expired during signing, not before");
     assert_eq!(state.broadcast_count(), 0);
@@ -330,8 +286,7 @@ async fn a_payment_its_adapter_finds_expired_is_released_and_built_again() {
         let state = harness.builder.state(CHAIN);
         *state.expires_at.lock() = Some(step);
         let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-        let digest = prepared.preview_digest;
-        let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+        let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
         assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{step:?}: {refused:?}");
         assert_eq!((state.broadcast_count(), state.discards()), (0, 1), "{step:?}");
 
@@ -347,10 +302,27 @@ async fn a_refusal_releases_the_reservation() {
     let state = harness.builder.state(CHAIN);
     state.refuse(RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand);
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::Chain(ChainError::Rejected(_)))), "{refused:?}");
     assert_eq!(state.discards(), 1);
+}
+
+/// An endpoint has read the signed bytes, so building the payment again by itself could pay twice.
+#[tokio::test]
+async fn a_payment_refused_as_stale_ends_as_refused_and_is_not_built_again() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.refuse(RejectionKind::StaleReference, RetryPolicy::DidNotLand);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert!(
+        matches!(refused, Err(CoreError::Chain(ChainError::Rejected(ref rejection)))
+            if rejection.kind == RejectionKind::StaleReference),
+        "{refused:?}"
+    );
+    assert_eq!((state.broadcast_count(), state.discards()), (1, 1));
+    let again = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
+    assert!(matches!(again, Err(CoreError::UnknownPendingTx(_))), "{again:?}");
 }
 
 #[tokio::test]
@@ -371,8 +343,7 @@ async fn an_unresolved_broadcast_is_reported_and_listed_as_pending_if_its_chain_
         let prepared = harness.engine.prepare_tx(send).await.unwrap();
         let mut events = harness.engine.subscribe();
 
-        let outcome =
-            harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+        let outcome = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
         assert!(
             matches!(outcome, Err(CoreError::Chain(ChainError::Unresolved(_)))),
             "{chain}: {outcome:?}"
@@ -398,7 +369,7 @@ async fn a_store_failure_after_a_broadcast_is_not_an_error() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let mut events = harness.engine.subscribe();
 
-    harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap();
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
     // Any announcement is published before `submit_tx` returns, so an empty drain is
     // enough.
@@ -412,8 +383,7 @@ async fn a_clock_failure_after_a_broadcast_still_reports_the_payment_as_sent() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let mut events = harness.engine.subscribe();
 
-    let outcome =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let outcome = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(
         outcome.is_ok(),
         "the network accepted the payment, so submit must answer with its txid, but it \
@@ -491,8 +461,7 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
         .prepare_change(&sent, PendingChange::Cancel, &FeeSelection::NORMAL)
         .await
         .unwrap();
-    let canceled =
-        harness.engine.submit_tx(cancel.id, secret(PASSWORD), cancel.preview_digest).await.unwrap();
+    let canceled = harness.engine.submit_tx(cancel.id, secret(PASSWORD)).await.unwrap();
 
     let query = TxQuery { txid: Some(canceled.value().to_owned()), ..Default::default() };
     let rows = harness.engine.list_txs(query).await.unwrap().rows;
@@ -576,8 +545,7 @@ async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
         test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
         "an authorization outlived the adapter holding its reservation"
     );
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 0);
 }
@@ -612,8 +580,7 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let bump =
         harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
     assert_eq!(bump.preview.to, format!("replacement-of-{}", sent.value()));
-    let replaced =
-        harness.engine.submit_tx(bump.id, secret(PASSWORD), bump.preview_digest).await.unwrap();
+    let replaced = harness.engine.submit_tx(bump.id, secret(PASSWORD)).await.unwrap();
     let query = TxQuery { txid: Some(replaced.value().to_owned()), ..Default::default() };
     let rows = harness.engine.list_txs(query).await.unwrap().rows;
     assert_eq!(
@@ -630,8 +597,7 @@ async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
     state.lose_every_endpoint();
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
 
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert!(
         matches!(refused, Err(CoreError::Chain(ChainError::EndpointsDown { .. }))),
         "{refused:?}"
@@ -673,11 +639,7 @@ async fn bug_a_late_sent_record_keeps_the_fee_and_time_the_chain_reported() {
     )
     .build();
     let prepared = harness.engine.prepare_tx(send).await.unwrap();
-    harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap_err();
+    harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await.unwrap_err();
 
     let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
     let row = rows.first().expect("the payment is listed");
@@ -765,7 +727,7 @@ async fn bug_a_send_ends_a_running_pass_and_no_failure_is_recorded() {
     // The pass the build ended starts over, and the submission ends that one too.
     started += 1;
     state.sync_starts_reach(started).await;
-    let submit = harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    let submit = harness.engine.submit_tx(prepared.id, secret(PASSWORD));
     timeout(Duration::from_secs(30), submit).await.unwrap().unwrap();
     started += 1;
     state.sync_starts_reach(started).await;
@@ -782,9 +744,7 @@ async fn no_pass_starts_while_a_send_is_out() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let submitting = {
         let engine = harness.engine.clone();
-        tokio::spawn(async move {
-            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
-        })
+        tokio::spawn(async move { engine.submit_tx(prepared.id, secret(PASSWORD)).await })
     };
     state.read_started.notified().await;
 
@@ -805,11 +765,9 @@ async fn bug_a_new_review_releases_the_one_a_crashed_page_abandoned() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     assert_eq!(state.discards(), 1, "the second build has to find the first one's nonce free");
 
-    let digest = abandoned.preview_digest;
-    let refused = harness.engine.submit_tx(abandoned.id, secret(PASSWORD), digest).await;
+    let refused = harness.engine.submit_tx(abandoned.id, secret(PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
-    let sent =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     let sent = sent.unwrap();
 
     harness.engine.prepare_tx(request(from)).await.unwrap();
@@ -872,9 +830,7 @@ async fn bug_a_lock_shows_at_once_while_a_broadcast_hangs() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let submitting = {
         let engine = harness.engine.clone();
-        tokio::spawn(async move {
-            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
-        })
+        tokio::spawn(async move { engine.submit_tx(prepared.id, secret(PASSWORD)).await })
     };
     state.read_started.notified().await;
 
@@ -893,8 +849,7 @@ async fn a_send_the_full_disk_cannot_record_is_refused_as_a_storage_failure() {
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     test_util::set_disk_full(&harness.engine, true).await;
 
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD)).await;
     assert_eq!(refused.unwrap_err().code(), ErrorCode::Storage);
     assert_eq!(state.broadcast_count(), 0);
     assert_eq!(state.discards(), 1);

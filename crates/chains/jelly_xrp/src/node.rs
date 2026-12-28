@@ -476,11 +476,11 @@ mod tests {
         TxRequestBuilder::new(1, RECIPIENT, XRP, Amount::from_base_units(2_000_000)).build()
     }
 
-    async fn send(adapter: &XrpAdapter) -> Result<TxId, ChainError> {
+    async fn send(adapter: &XrpAdapter) -> Result<(), ChainError> {
         submit(adapter, &payment()).await
     }
 
-    async fn submit(adapter: &XrpAdapter, request: &TxRequest) -> Result<TxId, ChainError> {
+    async fn submit(adapter: &XrpAdapter, request: &TxRequest) -> Result<(), ChainError> {
         let key = key_material_of(KeyKind::Secp256k1, hex::decode(OWNER_SECRET).unwrap());
         let unsigned = adapter.build_tx(request).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[key]).unwrap();
@@ -791,12 +791,11 @@ mod tests {
         let full = following(&tip, TIP, "tesSUCCESS").await;
         let clock = Arc::new(FakeClock::default());
         let adapter = adapter(&[&pruned, &full], Arc::<FakeClock>::clone(&clock)).await;
-        let txid = send(&adapter).await.unwrap();
+        send(&adapter).await.unwrap();
         tip.fetch_add(1_000, Ordering::SeqCst);
         let records = run_passes(&adapter, &clock).await;
-        let outcomes: Vec<(TxId, TxOutcome)> =
-            records.into_iter().map(|record| (record.txid, record.outcome)).collect();
-        assert_eq!(outcomes, [(txid, TxOutcome::Failed)], "the full server lists the window");
+        let outcomes: Vec<TxOutcome> = records.into_iter().map(|record| record.outcome).collect();
+        assert_eq!(outcomes, [TxOutcome::Failed], "the full server lists the window");
         let next = adapter.build_tx(&payment()).await;
         assert!(
             next.is_ok(),

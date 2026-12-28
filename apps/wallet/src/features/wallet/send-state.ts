@@ -402,7 +402,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         rebuildCount: number,
     ): Promise<TxId | null> {
         try {
-            return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
+            return await ipc.submitTx(prepared.id, variables.password)
         } catch (error) {
             if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
                 dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })

@@ -4,7 +4,7 @@ use std::time::Duration;
 use bitcoin::consensus::deserialize;
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, SignedTx, TxId, TxPayload, TxRequest,
+    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, SignedTx, TxPayload, TxRequest,
     TxWarning, UnsignedTx,
 };
 use tokio::time::timeout;
@@ -178,18 +178,18 @@ pub(super) async fn deliver(
     params: &UtxoParams,
     client: &UtxoClient,
     tx: &SignedTx,
-) -> Result<TxId, UtxoError> {
+) -> Result<(), UtxoError> {
     params.check_chain(tx.chain())?;
     let decoded: Transaction =
         deserialize(tx.raw.as_bytes()).map_err(|_| UtxoError::NotATransaction)?;
     match client.broadcast(&decoded).await {
-        Ok(txid) => Ok(params.txid(txid)),
+        Ok(()) => Ok(()),
         Err(error)
             if error
                 .rejection()
                 .is_some_and(|rejection| rejection.retry == RetryPolicy::AlreadyLanded) =>
         {
-            Ok(tx.txid.clone())
+            Ok(())
         }
         Err(error) => Err(error),
     }

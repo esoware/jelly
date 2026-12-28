@@ -333,7 +333,7 @@ impl ChainAdapter for EvmAdapter {
 
     /// One attempt against one endpoint. It saves the sent set before the bytes go out,
     /// so after a crash a pass can still ask about the transaction and resend it.
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         if tx.chain() != self.params.chain {
             return Err(EvmError::ForeignChain { chain: tx.chain() }.into());
         }
@@ -349,7 +349,7 @@ impl ChainAdapter for EvmAdapter {
 
         let delivered = send::deliver(&self.client, tx, txid).await;
         let is_absent = match &delivered {
-            Ok(_) => false,
+            Ok(()) => false,
             Err(EvmError::Rejected(rejection)) => rejection.retry.proves_absent(),
             Err(error) => error.is_unsent(),
         };
@@ -359,7 +359,7 @@ impl ChainAdapter for EvmAdapter {
             self.sent.notify_one();
         }
         match delivered {
-            Ok(id) => Ok(id),
+            Ok(()) => Ok(()),
             Err(error) => {
                 let released = {
                     let mut ledger = self.ledger.lock();

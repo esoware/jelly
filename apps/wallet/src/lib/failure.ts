@@ -3,7 +3,6 @@ import type {
     FailureKind,
     IpcErrorDetail,
     RejectionKind,
-    RetryPolicy,
     SkipReason,
     StaleChain,
 } from "@/ipc/bindings.gen.ts"
@@ -97,13 +96,6 @@ const SKIP_MESSAGES: Record<SkipReason, (name: string) => string> = {
     build_failed: (name) => `Jelly could not set up ${name}. Check your network settings.`,
 }
 
-const RETRY_MESSAGES: Record<RetryPolicy, string> = {
-    did_not_land: "Nothing was sent. Review the transaction and try again.",
-    final_everywhere: "The transaction must change before you retry.",
-    try_another_endpoint: "Another endpoint may still accept it.",
-    already_landed: "Do not send it again.",
-}
-
 function describeAttempts(attempts: readonly EndpointAttempt[]): string {
     const listed = attempts
         .slice(0, MAX_LISTED_ATTEMPTS)
@@ -125,7 +117,7 @@ function describeDetail(detail: IpcErrorDetail): string {
             return `Jelly could not reach ${chainName(detail.chain)}. Endpoint failures: ${describeAttempts(detail.attempts)}.`
         }
         case "rejected": {
-            return `${REJECTION_MESSAGES[detail.rejection]} ${RETRY_MESSAGES[detail.retry]}`
+            return `${REJECTION_MESSAGES[detail.rejection]} Nothing was sent.`
         }
         case "no_adapter": {
             const name = chainName(detail.chain)

@@ -9,7 +9,6 @@ use jelly_store::AddressRow;
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::digest::PreviewDigest;
 use crate::session::Moment;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -18,15 +17,14 @@ use crate::session::Moment;
 pub struct PreparedTx {
     pub id: PendingTxId,
     pub preview: TxPreview,
-    pub preview_digest: PreviewDigest,
 }
 
-/// The preview is the only copy of the chain, asset, and amounts, because the digest
-/// covers it and the user approved it.
+/// The user approves the preview by the ID handed out with it, which names this entry and no
+/// other.
 ///
 /// `unsigned` stays exactly as the adapter built it, because a signer may rebuild the
 /// preview from the payload and refuse one that differs. The engine's own warnings join
-/// only the preview the user sees and the digest.
+/// only the preview the user sees.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingTx {
     /// In the preview's source order.
@@ -34,7 +32,6 @@ pub(crate) struct PendingTx {
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
     engine_warnings: Vec<TxWarning>,
-    pub(crate) digest: PreviewDigest,
     /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
     /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
@@ -53,13 +50,11 @@ impl PendingTx {
         review: Duration,
     ) -> Self {
         let record_address_id = signers.first().expect("a preview names at least one source").id;
-        let digest = PreviewDigest::of(&unsigned.preview, &engine_warnings);
         Self {
             signers,
             record_address_id,
             unsigned,
             engine_warnings,
-            digest,
             adapter: Arc::downgrade(adapter),
             built_at,
             review,
@@ -81,7 +76,7 @@ impl PendingTx {
     pub(crate) fn view(&self, id: PendingTxId) -> PreparedTx {
         let mut preview = self.unsigned.preview.clone();
         preview.warnings.extend(self.engine_warnings.iter().cloned());
-        PreparedTx { id, preview, preview_digest: self.digest }
+        PreparedTx { id, preview }
     }
 
     fn is_expired(&self, now: Moment) -> bool {
@@ -181,8 +176,8 @@ mod tests {
     use async_trait::async_trait;
     use jelly_core::{
         ChainError, ChainOutcome, ChainSyncProgress, Deadline, DerivationPath, EventSink, FeeQuote,
-        KeyMaterial, KeySource, SignedTx, TxId, TxPayload, TxRequest, TxWarningKind,
-        WatchedAddress, test_util::FakeClock,
+        KeyMaterial, KeySource, SignedTx, TxPayload, TxRequest, TxWarningKind, WatchedAddress,
+        test_util::FakeClock,
     };
 
     use super::*;
@@ -222,7 +217,7 @@ mod tests {
             Err(ChainError::unsupported("the stand-in signs nothing"))
         }
 
-        async fn broadcast(&self, _tx: &SignedTx) -> Result<TxId, ChainError> {
+        async fn broadcast(&self, _tx: &SignedTx) -> Result<(), ChainError> {
             Err(ChainError::unsupported("the stand-in broadcasts nothing"))
         }
     }
@@ -260,8 +255,6 @@ mod tests {
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
         assert_eq!(view.preview.warnings, [warning]);
-        assert_eq!(view.preview_digest, PreviewDigest::of(&view.preview, &[]));
-        assert_ne!(view.preview_digest, PreviewDigest::of(&preview(), &[]));
     }
 
     #[test]

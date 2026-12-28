@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
     Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TokenFacts,
-    TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    TokenReader, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -127,7 +127,7 @@ impl ChainAdapter for TonAdapter {
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let first_attempt =
             (!self.states.has_left(tx)).then(|| self.states.first_attempts.begin(&tx.txid));
         self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
@@ -139,7 +139,7 @@ impl ChainAdapter for TonAdapter {
                 Err(error.into())
             }
             Err(error) => Err(ChainError::unresolved(error)),
-            Ok(()) => Ok(tx.txid.clone()),
+            Ok(()) => Ok(()),
         }
     }
 

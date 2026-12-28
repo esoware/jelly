@@ -20,7 +20,7 @@ use bitcoin::Txid;
 use jelly_core::{
     Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
     Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, ScriptProbe,
-    SignedTx, TxId, TxRequest, UnsignedTx, WatchedAddress,
+    SignedTx, TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -213,7 +213,7 @@ impl UtxoAdapter {
         Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: self.params.txid(txid) })
     }
 
-    async fn deliver(&self, tx: &SignedTx) -> Result<TxId, UtxoError> {
+    async fn deliver(&self, tx: &SignedTx) -> Result<(), UtxoError> {
         self.ensure_readable()?;
         send::deliver(&self.params, &self.client, tx).await
     }
@@ -297,9 +297,9 @@ impl ChainAdapter for UtxoAdapter {
 
     /// Records nothing. The build claimed the coins, and they stay claimed until a pass
     /// sees them spent.
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let error = match self.deliver(tx).await {
-            Ok(txid) => return Ok(txid),
+            Ok(()) => return Ok(()),
             Err(error) => error,
         };
         // No pass resends a transaction, so one that no server read is simply not sent.

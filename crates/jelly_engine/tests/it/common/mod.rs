@@ -468,7 +468,7 @@ impl ChainAdapter for FakeAdapter {
         })
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, _tx: &SignedTx) -> Result<(), ChainError> {
         let _gate = self.state.gate.lock().await;
         if self.state.should_reserve.load(Ordering::SeqCst) {
             let from = self.state.last_watch_set.lock().first().expect("a watched address").id;
@@ -509,7 +509,7 @@ impl ChainAdapter for FakeAdapter {
         if let Some(clock) = self.state.clock_broken_on_broadcast.lock().as_ref() {
             clock.set_broken(true);
         }
-        Ok(tx.txid.clone())
+        Ok(())
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {

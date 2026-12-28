@@ -96,10 +96,7 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
     )));
     assert_eq!(
         rejected.detail.as_deref(),
-        Some(&IpcErrorDetail::Rejected {
-            rejection: RejectionKind::BelowRelayFee,
-            retry: RetryPolicy::DidNotLand,
-        })
+        Some(&IpcErrorDetail::Rejected { rejection: RejectionKind::BelowRelayFee })
     );
 
     let schema = IpcError::from(StartupError::SchemaTooNew { found: 9, supported: 1 });

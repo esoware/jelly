@@ -100,13 +100,13 @@ export const commands = {
 	setSecretScreen: (isProtected: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_secret_screen", { isProtected })),
 	/**  Builds nothing and reserves no funds. */
 	quoteFees: (request: TxRequest) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_fees", { request })),
-	/**  Builds a transaction and binds its signing authorization to the returned preview digest. */
+	/**  Builds a transaction. Its ID authorizes what the returned preview shows, once. */
 	prepareTx: (request: TxRequest) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("prepare_tx", { request })),
 	/**
-	 *  Requires the approved preview digest. A wrong password or a signing failure leaves the
-	 *  authorization usable, and a failed broadcast consumes it.
+	 *  A wrong password or a signing failure leaves the authorization usable, and a failed broadcast
+	 *  consumes it.
 	 */
-	submitTx: (pendingId: PendingTxId, password: string, previewDigest: PreviewDigest) => typedError<TxId, IpcError>(__TAURI_INVOKE("submit_tx", { pendingId, password, previewDigest })),
+	submitTx: (pendingId: PendingTxId, password: string) => typedError<TxId, IpcError>(__TAURI_INVOKE("submit_tx", { pendingId, password })),
 	/**  Reserves no funds. A fee level is raised to the network's minimum for the change. */
 	quoteChange: (txid: TxId, change: PendingChange, fee: FeeSelection) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_change", { txid, change, fee })),
 	/**  Takes only the price from `fee`. Everything else comes from the original transaction. */
@@ -488,7 +488,9 @@ export type IpcError = {
 export type IpcErrorCode = ErrorCode | ShellErrorCode;
 
 /**  `NoAdapter` has no reason when the chain is off or the adapters aren't built yet. */
-export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | { kind: "rejected"; rejection: RejectionKind; retry: RetryPolicy } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
+export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | 
+/**  Nothing was sent. */
+{ kind: "rejected"; rejection: RejectionKind } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 
@@ -542,14 +544,7 @@ export type PhraseLength = "twelve" | "twenty_four";
 export type PreparedTx = {
 	id: PendingTxId,
 	preview: TxPreview,
-	previewDigest: PreviewDigest,
 };
-
-/**
- *  A submit must echo the digest of the preview the user approved, so what was shown is
- *  what gets signed. It isn't a secret, so an ordinary comparison is fine.
- */
-export type PreviewDigest = string;
 
 export type Price = string;
 
@@ -599,10 +594,6 @@ export type RateHistory = {
 export type RejectionKind = "already_known" | "below_relay_fee" | "below_incremental_relay_fee" | "missing_or_spent" | "insufficient_funds" | "double_spend" | "dust" | "too_long_mempool_chain" | "nonce_too_low" | "nonce_too_high" | "replacement_underpriced" | "gas_too_low" | "stale_reference" | 
 /**  It names a block the node hasn't seen yet. */
 "not_yet_final" | "reverted" | "unclassified";
-
-export type RetryPolicy = 
-/**  In no mempool. Rebuild and resend. */
-"did_not_land" | "final_everywhere" | "try_another_endpoint" | "already_landed";
 
 export type RouteKind = "direct" | "proxy" | 
 /**  Names a proxy Jelly can't follow, so every connection fails. */

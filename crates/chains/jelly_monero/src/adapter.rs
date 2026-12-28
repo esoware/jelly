@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
-    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    KeyMaterial, SignedTx, Subaddresses, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
@@ -22,7 +22,7 @@ use crate::decoys::{Candidate, Distribution, OutputPlace, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
-use crate::params::{ASSET, CHAIN, check_chain};
+use crate::params::{ASSET, check_chain};
 use crate::pending::InFlight;
 use crate::select::{Coin, Selection, Shortfall, select};
 use crate::send::Request;
@@ -427,7 +427,7 @@ impl ChainAdapter for MoneroAdapter {
         Ok(answer)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         check_chain(tx.chain())?;
         let transaction = parse_signed(tx.raw.as_bytes())?;
         let txid = transaction.hash();
@@ -448,7 +448,7 @@ impl ChainAdapter for MoneroAdapter {
                 }
             })?;
             if send.has_landed(&guard) {
-                return Ok(TxId::new(CHAIN, hex::encode(txid)));
+                return Ok(());
             }
             (None, send.endpoint.clone())
         };
@@ -456,7 +456,7 @@ impl ChainAdapter for MoneroAdapter {
         let delivered = broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await;
         let (error, is_absent) = match delivered {
             Ok(Delivery { reply: BroadcastReply::Accepted, .. }) => {
-                return Ok(TxId::new(CHAIN, hex::encode(txid)));
+                return Ok(());
             }
             Ok(Delivery { reply: BroadcastReply::Refused(rejection), can_be_held_elsewhere }) => {
                 (MoneroError::Rejected(rejection), !can_be_held_elsewhere)
@@ -509,7 +509,7 @@ impl Subaddresses for MoneroAdapter {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        RawTx, SystemClock, Transport,
+        RawTx, SystemClock, Transport, TxId,
         test_util::{FakeEventSink, MemoryCursorStore},
     };
     use jelly_net::{Endpoint, HttpClient, NetRuntime, PacerPolicy, test_util::LoopbackHttp};
@@ -520,6 +520,7 @@ mod tests {
     use crate::daemon::MoneroConnector;
     use crate::fixtures::{account, compressed, distributions_answer};
     use crate::node::{NodeChoice, PooledNode};
+    use crate::params::CHAIN;
 
     const HEIGHT: u64 = 3_000_000;
     const GENESIS: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";

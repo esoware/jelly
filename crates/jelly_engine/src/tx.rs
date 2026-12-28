@@ -12,7 +12,6 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::address::own_spelling;
 use crate::chains::PassPause;
-use crate::digest::PreviewDigest;
 use crate::error::task_error;
 use crate::events::announcement;
 use crate::pending::{PendingTx, PreparedTx};
@@ -112,14 +111,13 @@ impl WalletEngine {
         &self,
         id: PendingTxId,
         password: SecretText,
-        digest: PreviewDigest,
     ) -> Result<TxId, CoreError> {
         let (session, sending) = self.begin_send().await?;
-        self.authorized(id, digest).await?;
+        self.authorized(id).await?;
         session.verify_password(password).await?;
 
         // Password checking and signing can each outlast the review.
-        let authorized = self.authorized(id, digest).await?;
+        let authorized = self.authorized(id).await?;
         let adapter = self.adapter(authorized.chain())?;
         let _paused = self.pause_passes(authorized.chain());
         let signing = sign(
@@ -158,13 +156,13 @@ impl WalletEngine {
                 return Err(error);
             }
         };
-        let (txid, unresolved) = match adapter.broadcast(&signed).await {
-            Ok(txid) => (txid, None),
+        let unresolved = match adapter.broadcast(&signed).await {
+            Ok(()) => None,
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
             Err(error @ ChainError::Unresolved(_))
                 if self.inner.table.spec(spent.chain()).can_track_sends =>
             {
-                (signed.txid, Some(error))
+                Some(error)
             }
             Err(error) => {
                 if !matches!(error, ChainError::Unresolved(_)) {
@@ -177,6 +175,7 @@ impl WalletEngine {
                 });
             }
         };
+        let txid = signed.txid;
         let to = spent.preview().to.clone();
         let to = own_spelling(&self.inner, session.wallet_id(), spent.chain(), to).await;
         let record = sent_record(&spent, to, &txid, seen_unix_secs);
@@ -231,14 +230,9 @@ impl WalletEngine {
         Ok((session, sending))
     }
 
-    async fn authorized(
-        &self,
-        id: PendingTxId,
-        digest: PreviewDigest,
-    ) -> Result<PendingTx, CoreError> {
+    async fn authorized(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
         self.evict_stale().await;
-        let pending = self.inner.pending.get(id)?;
-        if pending.digest == digest { Ok(pending) } else { Err(CoreError::RebuildRequired) }
+        self.inner.pending.get(id)
     }
 
     async fn hold_replacement(
@@ -255,7 +249,7 @@ impl WalletEngine {
         self.hold(chain, signers, adapter, unsigned, None)
     }
 
-    /// The preview's chain is what the digest covers and what picks the adapter that signs
+    /// The preview's chain is what the user approves and what picks the adapter that signs
     /// and broadcasts, so a preview whose chain differs from its sources' is refused.
     fn hold(
         &self,

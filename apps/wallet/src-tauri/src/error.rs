@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
-    RejectionKind, RetryPolicy, SkipReason, wire_enum,
+    RejectionKind, SkipReason, wire_enum,
 };
 use jelly_engine::StartupError;
 use serde::Serialize;
@@ -50,12 +50,31 @@ impl From<ErrorCode> for IpcErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcErrorDetail {
-    InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
-    NoAdapter { chain: ChainId, reason: Option<SkipReason> },
-    EndpointsDown { chain: ChainId, attempts: Vec<EndpointAttempt> },
-    Rejected { rejection: RejectionKind, retry: RetryPolicy },
-    ProtocolTooNew { chain: ChainId, version: String },
-    SchemaTooNew { found: u32, supported: u32 },
+    InsufficientFunds {
+        asset: AssetId,
+        needed: Amount,
+        available: Amount,
+    },
+    NoAdapter {
+        chain: ChainId,
+        reason: Option<SkipReason>,
+    },
+    EndpointsDown {
+        chain: ChainId,
+        attempts: Vec<EndpointAttempt>,
+    },
+    /// Nothing was sent.
+    Rejected {
+        rejection: RejectionKind,
+    },
+    ProtocolTooNew {
+        chain: ChainId,
+        version: String,
+    },
+    SchemaTooNew {
+        found: u32,
+        supported: u32,
+    },
 }
 
 /// The frontend branches on `code` and `detail`, never on the wording.
@@ -109,8 +128,8 @@ impl From<CoreError> for IpcError {
             CoreError::Chain(ChainError::EndpointsDown { chain, attempts, .. }) => {
                 Some(IpcErrorDetail::EndpointsDown { chain, attempts })
             }
-            CoreError::Chain(ChainError::Rejected(Rejection { kind, retry, .. })) => {
-                Some(IpcErrorDetail::Rejected { rejection: kind, retry })
+            CoreError::Chain(ChainError::Rejected(Rejection { kind, .. })) => {
+                Some(IpcErrorDetail::Rejected { rejection: kind })
             }
             CoreError::Chain(ChainError::InsufficientFunds { asset, needed, available }) => {
                 Some(IpcErrorDetail::InsufficientFunds { asset, needed, available })

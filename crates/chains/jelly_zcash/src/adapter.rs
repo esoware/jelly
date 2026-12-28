@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
     FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxId, TxRequest, UnsignedTx, WatchedAddress,
+    TxRequest, UnsignedTx, WatchedAddress,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -172,12 +172,12 @@ impl ChainAdapter for ZcashAdapter {
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
         let txid = tx.txid.value();
         let can_have_landed = self.submitted.read().contains(txid) || self.states.is_own_send(txid);
         match self.submit(tx, can_have_landed).await {
-            Ok(()) => Ok(tx.txid.clone()),
+            Ok(()) => Ok(()),
             Err(error) if can_have_landed && !matches!(error, ChainError::Unresolved(_)) => {
                 Err(ChainError::unresolved(error))
             }

@@ -8,8 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
-    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxId,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxRequest,
+    UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -243,7 +243,7 @@ impl ChainAdapter for SolanaAdapter {
         Ok(signed)
     }
 
-    async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+    async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {
             return Err(SolanaError::ForeignChain { chain }.into());
@@ -260,14 +260,14 @@ impl ChainAdapter for SolanaAdapter {
         match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
             Ok(Delivery::Accepted { endpoint }) => {
                 self.states.set_had_by(signature, endpoint);
-                Ok(tx.txid.clone())
+                Ok(())
             }
             Ok(Delivery::AlreadyLanded) => {
                 tracing::info!(
                     target: TARGET,
                     "the network already had this transaction, so the send is done"
                 );
-                Ok(tx.txid.clone())
+                Ok(())
             }
             Err(error) if matches!(error, SolanaError::Rejected(_)) || error.is_unsent() => {
                 match self.states.drop_refused(&first_attempt).await {

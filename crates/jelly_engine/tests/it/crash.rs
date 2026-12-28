@@ -107,7 +107,7 @@ async fn bug_a_payment_sent_just_before_a_crash_is_listed_and_holds_its_coins() 
     let amount = Amount::from_base_units(2_000_000);
     let request = || -> TxRequest { TxRequestBuilder::new(from, RECIPIENT, xrp, amount).build() };
     let prepared = engine.prepare_tx(request()).await.unwrap();
-    let txid = engine.submit_tx(prepared.id, password(), prepared.preview_digest).await.unwrap();
+    let txid = engine.submit_tx(prepared.id, password()).await.unwrap();
     engine.shutdown().await.unwrap();
 
     clock.set_broken(false);

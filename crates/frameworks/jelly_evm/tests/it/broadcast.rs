@@ -116,7 +116,7 @@ async fn delayed_signed_bytes_keep_their_nonce_through_later_quotes_and_builds()
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    harness.adapter.broadcast(&signed).await.unwrap();
     let stored = harness.stored_sent_set().await;
     assert!(stored.is_some(), "the delayed send is durably tracked before broadcast");
 }
@@ -144,8 +144,7 @@ async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transacti
     assert_ne!(invented, signed.txid.value());
     harness.node.on(Method::SendRawTransaction, Answer::ok(&format!("\"{invented}\"")));
 
-    let id = harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(id.value(), signed.txid.value(), "the id is the one this build computed");
+    harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 1, "the send is still followed under its own id");
 
     let stored = harness.stored_sent_set().await.expect("a stored set");
@@ -160,8 +159,7 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::refused("already known"));
 
-    let id = harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(id.value(), signed.txid.value(), "the id is derived from the bytes either way");
+    harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(
         harness.adapter.in_flight(),
         1,
@@ -281,7 +279,7 @@ async fn bug_a_payment_whose_own_nonce_is_refused_as_used_is_sent_when_a_node_ha
         harness.node.on(Method::GetTransactionByHash, Answer::ok(&mined));
 
         let sent = harness.adapter.broadcast(&signed).await;
-        assert_eq!(sent.expect("the payment took the nonce itself"), signed.txid);
+        sent.expect("the payment took the nonce itself");
         assert_eq!(harness.adapter.in_flight(), 1, "its receipt is still to come");
     }
 }
@@ -381,7 +379,7 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    harness.adapter.broadcast(&signed).await.unwrap();
 
     let stored =
         harness.stored_sent_set().await.expect("the reservation survived the ambiguous send");
@@ -391,7 +389,7 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
     restored
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    assert_eq!(restored.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    restored.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(restored.adapter.in_flight(), 1);
 }
 
