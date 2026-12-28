@@ -1,5 +1,4 @@
-use jelly_core::{Amount, AssetId, CoreError};
-use jelly_store::BalanceRow;
+use jelly_core::{Amount, AssetId, BalanceUpdate, CoreError};
 use serde::Serialize;
 
 use crate::WalletEngine;
@@ -15,9 +14,9 @@ pub struct BalanceRecord {
     pub amount: Amount,
 }
 
-impl From<BalanceRow> for BalanceRecord {
-    fn from(row: BalanceRow) -> Self {
-        Self { address_id: row.address_id, asset: row.asset, amount: row.amount }
+impl From<BalanceUpdate> for BalanceRecord {
+    fn from(row: BalanceUpdate) -> Self {
+        Self { address_id: row.address_id, asset: row.asset, amount: row.balance }
     }
 }
 
@@ -34,7 +33,7 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let keyless_ids = self.keyless_ids().await?;
         let rows = self.inner.store.list_balances(session.wallet_id()).await?;
-        let is_ours = |row: &BalanceRow| !keyless_ids.contains(&row.address_id);
+        let is_ours = |row: &BalanceUpdate| !keyless_ids.contains(&row.address_id);
         Ok(rows.into_iter().filter(is_ours).map(BalanceRecord::from).collect())
     }
 

@@ -4,14 +4,13 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use jelly_core::{
-    AssetId, ChainId, CursorBytes, CursorScope, CustomToken, DatabasePart, DerivationPath,
-    EndpointOverride, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
-    ScriptKind, SpkiPin, Token, TokenId, TxId, WalletColor,
+    AssetId, ChainId, ChainSyncProgress, CursorBytes, CursorScope, CustomToken, DatabasePart,
+    DerivationPath, EndpointOverride, KeySource, PassphrasePolicy, ReservationSlot, ScanAdvance,
+    ScanStream, ScriptKind, SpkiPin, Token, TokenId, TxId, WalletColor,
 };
 use jelly_store::{
-    AddressRow, ChainStatePatch, ChainStateRow, ContactRow, NewAddress, NewContact, NewWallet,
-    Patch, PinRow, Recovered, Store, SyncBatch, TokenLabel, TokenRow, TxFilter, TxNoteRow,
-    WalletRow,
+    AddressRow, ChainStateRow, ContactRow, NewAddress, NewContact, NewWallet, PinRow, Recovered,
+    Store, SyncBatch, TokenLabel, TokenRow, TxFilter, TxNoteRow, WalletRow,
 };
 use rusqlite::Connection;
 
@@ -93,14 +92,12 @@ async fn populated() -> (Closed, Irreplaceable) {
             is_backed_up: name == "daily",
         };
         let id = store.insert_wallet(new).await.expect("the fixture works").id;
-        let state = ChainStatePatch {
-            enabled: Some(false),
-            poll_secs: Patch::Set(45),
-            restore_height: Patch::Set(3_000_000),
-            tip_height: Some(3_100_000),
-            is_history_complete: Some(true),
-        };
-        store.set_chain_state(id, ChainId::Monero, state).await.expect("the fixture works");
+        let chain = ChainId::Monero;
+        store.set_chain_enabled(id, chain, false).await.expect("the fixture works");
+        store.set_poll_secs(id, chain, Some(45)).await.expect("the fixture works");
+        store.set_restore_height(id, chain, Some(3_000_000)).await.expect("the fixture works");
+        let progress = ChainSyncProgress::at_tip(chain, 3_100_000, true);
+        store.set_chain_progress(id, progress).await.expect("the fixture works");
         let gone = common::address(store, id, ChainId::Bitcoin, "bc1qgone").await;
         store.delete_address(gone.id).await.expect("the fixture works");
         for (chain, address, source) in [

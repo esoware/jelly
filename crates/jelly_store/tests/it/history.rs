@@ -7,8 +7,7 @@ use jelly_core::{
     TxRecord,
 };
 use jelly_store::{
-    ChainStatePatch, Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter,
-    TxRow, TxWrite,
+    Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxRow, TxWrite,
 };
 use rusqlite::Connection;
 
@@ -1118,8 +1117,7 @@ async fn a_list_naming_no_chain_pages_past_a_chain_the_wallet_switched_off() {
         );
     }
     write(&harness.store, txs).await.unwrap();
-    let switched_off = ChainStatePatch { enabled: Some(false), ..ChainStatePatch::default() };
-    harness.store.set_chain_state(wallet.id, ChainId::Litecoin, switched_off).await.unwrap();
+    harness.store.set_chain_enabled(wallet.id, ChainId::Litecoin, false).await.unwrap();
 
     let groups = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
     assert_eq!(groups.groups.iter().map(|group| summary(group).0).collect::<Vec<_>>(), ["kept"]);

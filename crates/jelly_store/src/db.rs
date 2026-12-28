@@ -28,7 +28,7 @@ const BACKUP_SUFFIX: &str = ".sqlite";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 const IDLE_READERS: usize = 2;
-const STATEMENT_CACHE_CAPACITY: usize = 64;
+const STATEMENT_CACHE_CAPACITY: usize = 80;
 
 /// What the replacement lacks exists only in the file at `moved_to`, except balances and history,
 /// which sync again.

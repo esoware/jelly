@@ -30,7 +30,7 @@ async fn a_balance_comes_back_with_its_address() {
     let row = rows.first().expect("one row");
     assert_eq!(row.address_id, address.id);
     assert_eq!(row.asset, AssetId::Native(ChainId::Bitcoin));
-    assert_eq!(row.amount, Amount::from_base_units(123_456));
+    assert_eq!(row.balance, Amount::from_base_units(123_456));
 }
 
 #[tokio::test]
@@ -45,7 +45,7 @@ async fn writing_the_same_pair_twice_replaces_the_amount() {
 
     let rows = harness.store.list_balances(wallet.id).await.unwrap();
     assert_eq!(rows.len(), 1, "the second write added a row instead of replacing one");
-    assert_eq!(rows.first().map(|row| row.amount), Some(Amount::from_base_units(2)));
+    assert_eq!(rows.first().map(|row| row.balance), Some(Amount::from_base_units(2)));
 }
 
 #[tokio::test]

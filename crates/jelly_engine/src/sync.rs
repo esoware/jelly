@@ -8,7 +8,7 @@ use jelly_core::{
     TxId, WalletEvent, WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
-use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
+use jelly_store::{AddressRow, TxFilter};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -180,16 +180,11 @@ impl ChainLoop {
     }
 
     async fn persist_progress(&self, inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
-        let patch = ChainStatePatch {
-            tip_height: progress.tip_height,
-            is_history_complete: Some(progress.is_history_complete),
-            ..ChainStatePatch::default()
-        };
-        if self.slot.has_stored(patch) {
+        if self.slot.has_stored(progress) {
             return;
         }
-        match inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
-            Ok(()) => self.slot.record_stored(patch),
+        match inner.store.set_chain_progress(wallet_id, progress).await {
+            Ok(()) => self.slot.record_stored(progress),
             Err(error) => tracing::warn!(
                 target: TARGET,
                 %error,

@@ -34,26 +34,19 @@ statements! {
              WHERE h.wallet_id = a.wallet_id AND h.asset = b.asset)";
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BalanceRow {
-    pub address_id: i64,
-    pub asset: AssetId,
-    pub amount: Amount,
-}
-
 const ASSET: Column = Column::new(BALANCE, "asset");
 const AMOUNT: Column = Column::new(BALANCE, "amount");
 
-fn map(row: &Row<'_>) -> Result<BalanceRow, StoreError> {
-    Ok(BalanceRow {
+fn map(row: &Row<'_>) -> Result<BalanceUpdate, StoreError> {
+    Ok(BalanceUpdate {
         address_id: row.get("address_id")?,
         asset: codec::wire(row, ASSET, AssetId::parse_key)?,
-        amount: codec::amount(row, AMOUNT)?,
+        balance: codec::amount(row, AMOUNT)?,
     })
 }
 
 impl Reader<'_> {
-    pub(crate) fn list_balances(&self, wallet_id: i64) -> Result<Vec<BalanceRow>, StoreError> {
+    pub(crate) fn list_balances(&self, wallet_id: i64) -> Result<Vec<BalanceUpdate>, StoreError> {
         sql::all(self.connection, LIST, params![wallet_id], map)
     }
 
@@ -65,13 +58,13 @@ impl Reader<'_> {
     ) -> Result<BTreeMap<AssetId, Amount>, StoreError> {
         let rows = sql::all(self.connection, TOTALS, params![wallet_id], map)?;
         let mut totals: BTreeMap<AssetId, Amount> = BTreeMap::new();
-        for BalanceRow { address_id, asset, amount } in rows {
+        for BalanceUpdate { address_id, asset, balance } in rows {
             if without_address_ids.contains(&address_id) {
                 continue;
             }
             let running = totals.entry(asset).or_insert(Amount::ZERO);
             *running = asset
-                .checked_add(*running, amount)
+                .checked_add(*running, balance)
                 .ok_or(StoreError::Overflow { entity: BALANCE, column: AMOUNT.name() })?;
         }
         Ok(totals)

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use jelly_core::{
     ChainId, CoreError, KeySource, PassphrasePolicy, PhraseLength, SecretText, WalletColor,
 };
-use jelly_store::{AddressRow, ChainStatePatch, ChainStateRow, NewWallet, Patch, WalletRow};
+use jelly_store::{AddressRow, ChainStateRow, NewWallet, WalletRow};
 use jelly_vault::{BlobKind, Vault, VaultPassword, remove_leftovers};
 use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
@@ -506,11 +506,7 @@ impl WalletEngine {
         birthdays: &BTreeMap<ChainId, u64>,
     ) -> Result<(), CoreError> {
         for (&chain, &height) in birthdays {
-            let patch = ChainStatePatch {
-                restore_height: Patch::Set(height),
-                ..ChainStatePatch::default()
-            };
-            self.inner.store.set_chain_state(wallet_id, chain, patch).await?;
+            self.inner.store.set_restore_height(wallet_id, chain, Some(height)).await?;
         }
         Ok(())
     }

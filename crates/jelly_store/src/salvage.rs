@@ -16,10 +16,9 @@ use crate::codec::{self, Column};
 use crate::contact::NewContact;
 use crate::db;
 use crate::error::{Refusal, StoreError};
-use crate::patch::Patch;
 use crate::store::{Reader, Writer};
 use crate::tx::TxNoteRow;
-use crate::wallet::{self, ChainStatePatch};
+use crate::wallet;
 
 /// The version that added `is_backed_up`, `has_unchecked_scripts`, `reference`, and the notes.
 const NEW_COLUMNS_IN: i64 = 6;
@@ -104,17 +103,18 @@ impl<'a> Salvage<'a> {
             for chain in ChainId::ALL {
                 let state = self.read(DatabasePart::Wallets, |damaged| {
                     first(damaged.connection, CHAIN_STATE, params![id, chain.as_str()], |row| {
-                        Ok(ChainStatePatch {
-                            enabled: Some(row.get("enabled")?),
-                            poll_secs: kept(codec::optional_int(row, POLL_SECS)?),
-                            restore_height: kept(codec::optional_int(row, RESTORE_HEIGHT)?),
-                            ..ChainStatePatch::default()
-                        })
+                        Ok((
+                            row.get("enabled")?,
+                            codec::optional_int(row, POLL_SECS)?,
+                            codec::optional_int(row, RESTORE_HEIGHT)?,
+                        ))
                     })
                 });
-                if let Some(state) = state {
+                if let Some((is_enabled, poll_secs, restore_height)) = state {
                     self.write(DatabasePart::Wallets, |fresh| {
-                        fresh.set_chain_state(id, chain, state)
+                        fresh.set_chain_enabled(id, chain, is_enabled)?;
+                        fresh.set_poll_secs(id, chain, poll_secs)?;
+                        fresh.set_restore_height(id, chain, restore_height)
                     })?;
                 }
             }
@@ -333,13 +333,6 @@ impl<'a> Salvage<'a> {
                 Ok(false)
             }
         }
-    }
-}
-
-const fn kept<T: Copy>(value: Option<T>) -> Patch<T> {
-    match value {
-        Some(value) => Patch::Set(value),
-        None => Patch::Keep,
     }
 }
 

@@ -3,16 +3,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, CustomToken, EndpointHealthRecord,
-    EndpointOverride, HeldReservation, PassphrasePolicy, ReservationSlot, ScanAdvance, ScanStream,
-    Token, TxId, WalletColor,
+    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock, CursorBytes, CursorScope,
+    CustomToken, EndpointHealthRecord, EndpointOverride, HeldReservation, PassphrasePolicy,
+    ReservationSlot, ScanAdvance, ScanStream, Token, TxId, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
-use crate::balance::BalanceRow;
 use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
@@ -21,7 +20,7 @@ use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
 use crate::tx::TxNoteRow;
-use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
+use crate::wallet::{ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
 #[derive(Debug)]
 pub struct Store {
@@ -77,7 +76,7 @@ forward! { read =>
     fn hidden_tokens(wallet_id: i64) -> BTreeSet<Token> =
         |reader| reader.hidden_tokens(wallet_id);
 
-    fn list_balances(wallet_id: i64) -> Vec<BalanceRow> = |reader| reader.list_balances(wallet_id);
+    fn list_balances(wallet_id: i64) -> Vec<BalanceUpdate> = |reader| reader.list_balances(wallet_id);
     fn balance_totals(wallet_id: i64, without_address_ids: Vec<i64>) -> BTreeMap<AssetId, Amount> =
         |reader| reader.balance_totals(wallet_id, &without_address_ids);
 
@@ -105,8 +104,14 @@ forward! { transact =>
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
     fn set_wallet_backed_up(wallet_id: i64) -> () = |writer| writer.set_wallet_backed_up(wallet_id);
-    fn set_chain_state(wallet_id: i64, chain: ChainId, patch: ChainStatePatch) -> () =
-        |writer| writer.set_chain_state(wallet_id, chain, patch);
+    fn set_chain_enabled(wallet_id: i64, chain: ChainId, is_enabled: bool) -> () =
+        |writer| writer.set_chain_enabled(wallet_id, chain, is_enabled);
+    fn set_poll_secs(wallet_id: i64, chain: ChainId, poll_secs: Option<u32>) -> () =
+        |writer| writer.set_poll_secs(wallet_id, chain, poll_secs);
+    fn set_restore_height(wallet_id: i64, chain: ChainId, height: Option<u64>) -> () =
+        |writer| writer.set_restore_height(wallet_id, chain, height);
+    fn set_chain_progress(wallet_id: i64, progress: ChainSyncProgress) -> () =
+        |writer| writer.set_chain_progress(wallet_id, progress);
 
     fn insert_address(new: NewAddress) -> AddressRow = |writer| writer.insert_address(&new);
     fn set_address_label(address_id: i64, label: Option<String>) -> AddressRow =
@@ -293,7 +298,7 @@ mod tests {
     use crate::batch::SyncBatch;
     use crate::error::StoreError;
     use crate::history::TxFilter;
-    use crate::wallet::{ChainStatePatch, NewWallet};
+    use crate::wallet::NewWallet;
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
@@ -361,9 +366,7 @@ mod tests {
         let outcome: Result<(), StoreError> = store
             .transact(|writer| {
                 let wallet = writer.insert_wallet(&new_wallet("half")).unwrap();
-                writer
-                    .set_chain_state(wallet.id, ChainId::Bsc, ChainStatePatch::default())
-                    .unwrap();
+                writer.set_chain_enabled(wallet.id, ChainId::Bsc, false).unwrap();
                 Err(StoreError::Internal { context: "the transaction failed" })
             })
             .await;

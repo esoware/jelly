@@ -1,9 +1,8 @@
-use jelly_core::{ChainId, PassphrasePolicy, WalletColor};
+use jelly_core::{ChainId, ChainSyncProgress, PassphrasePolicy, WalletColor};
 use rusqlite::{Row, params};
 
 use crate::codec::{self, Column};
 use crate::error::{Classify as _, StoreError};
-use crate::patch::Patch;
 use crate::sql::{self, statements};
 use crate::store::{Reader, Writer};
 
@@ -51,18 +50,25 @@ statements! {
 
     GET_SETTINGS = "SELECT passphrase_policy FROM wallet_settings WHERE wallet_id = ?1";
 
-    /// `?4` and `?6` say whether to write the value after them.
-    UPSERT_CHAIN_STATE =
-        "INSERT INTO wallet_chain_state \
-           (wallet_id, chain, enabled, is_history_complete, poll_secs, restore_height, \
-            tip_height) \
-         VALUES (?1, ?2, COALESCE(?3, 1), COALESCE(?9, 0), ?5, ?7, ?8) \
+    SET_CHAIN_ENABLED =
+        "INSERT INTO wallet_chain_state (wallet_id, chain, enabled) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (wallet_id, chain) DO UPDATE SET enabled = excluded.enabled";
+
+    SET_POLL_SECS =
+        "INSERT INTO wallet_chain_state (wallet_id, chain, poll_secs) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (wallet_id, chain) DO UPDATE SET poll_secs = excluded.poll_secs";
+
+    SET_RESTORE_HEIGHT =
+        "INSERT INTO wallet_chain_state (wallet_id, chain, restore_height) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (wallet_id, chain) DO UPDATE SET restore_height = excluded.restore_height";
+
+    /// A pass that read no address saw no tip.
+    SET_CHAIN_PROGRESS =
+        "INSERT INTO wallet_chain_state (wallet_id, chain, tip_height, is_history_complete) \
+         VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (wallet_id, chain) DO UPDATE SET \
-           enabled = COALESCE(?3, enabled), \
-           is_history_complete = COALESCE(?9, is_history_complete), \
-           poll_secs = CASE ?4 WHEN 1 THEN ?5 ELSE poll_secs END, \
-           restore_height = CASE ?6 WHEN 1 THEN ?7 ELSE restore_height END, \
-           tip_height = COALESCE(?8, tip_height)";
+           tip_height = COALESCE(excluded.tip_height, tip_height), \
+           is_history_complete = excluded.is_history_complete";
 
     LIST_CHAIN_STATE =
         "SELECT chain, enabled, poll_secs, restore_height, tip_height, is_history_complete \
@@ -113,15 +119,6 @@ impl ChainStateRow {
     pub fn has_lost_history(&self) -> bool {
         self.tip_height == Some(LOST_HISTORY)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ChainStatePatch {
-    pub enabled: Option<bool>,
-    pub poll_secs: Patch<u32>,
-    pub restore_height: Patch<u64>,
-    pub tip_height: Option<u64>,
-    pub is_history_complete: Option<bool>,
 }
 
 const COLOR: Column = Column::new(WALLET, "color");
@@ -207,9 +204,9 @@ impl Writer<'_> {
         let values = params![id, name, color.as_str(), created_at_unix_secs, is_backed_up];
         sql::run(self.connection, ADOPT, values).constrained(WALLET)?;
         sql::run(self.connection, INSERT_SETTINGS, params![id, passphrase_policy.as_str()])?;
-        let state =
-            ChainStatePatch { tip_height: Some(LOST_HISTORY), ..ChainStatePatch::default() };
-        ChainId::ALL.into_iter().try_for_each(|chain| self.set_chain_state(*id, chain, state))
+        ChainId::ALL.into_iter().try_for_each(|chain| {
+            self.set_chain_progress(*id, ChainSyncProgress::at_tip(chain, LOST_HISTORY, false))
+        })
     }
 
     pub(crate) fn set_passphrase_policy(
@@ -250,31 +247,49 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub(crate) fn set_chain_state(
+    pub(crate) fn set_chain_enabled(
         &self,
         wallet_id: i64,
         chain: ChainId,
-        patch: ChainStatePatch,
+        is_enabled: bool,
     ) -> Result<(), StoreError> {
-        let restore_height =
-            codec::optional_u64_to_db(patch.restore_height.value(), RESTORE_HEIGHT)?;
-        let tip_height = codec::optional_u64_to_db(patch.tip_height, TIP_HEIGHT)?;
-        sql::run(
-            self.connection,
-            UPSERT_CHAIN_STATE,
-            params![
-                wallet_id,
-                chain.as_str(),
-                patch.enabled,
-                patch.poll_secs.is_touched(),
-                patch.poll_secs.value().map(i64::from),
-                patch.restore_height.is_touched(),
-                restore_height,
-                tip_height,
-                patch.is_history_complete,
-            ],
-        )
-        .referring_to(WALLET, wallet_id)?;
+        let values = params![wallet_id, chain.as_str(), is_enabled];
+        sql::run(self.connection, SET_CHAIN_ENABLED, values).referring_to(WALLET, wallet_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_poll_secs(
+        &self,
+        wallet_id: i64,
+        chain: ChainId,
+        poll_secs: Option<u32>,
+    ) -> Result<(), StoreError> {
+        let values = params![wallet_id, chain.as_str(), poll_secs];
+        sql::run(self.connection, SET_POLL_SECS, values).referring_to(WALLET, wallet_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_restore_height(
+        &self,
+        wallet_id: i64,
+        chain: ChainId,
+        height: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let height = codec::optional_u64_to_db(height, RESTORE_HEIGHT)?;
+        let values = params![wallet_id, chain.as_str(), height];
+        sql::run(self.connection, SET_RESTORE_HEIGHT, values).referring_to(WALLET, wallet_id)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_chain_progress(
+        &self,
+        wallet_id: i64,
+        progress: ChainSyncProgress,
+    ) -> Result<(), StoreError> {
+        let ChainSyncProgress { chain, tip_height, is_history_complete, .. } = progress;
+        let tip_height = codec::optional_u64_to_db(tip_height, TIP_HEIGHT)?;
+        let values = params![wallet_id, chain.as_str(), tip_height, is_history_complete];
+        sql::run(self.connection, SET_CHAIN_PROGRESS, values).referring_to(WALLET, wallet_id)?;
         Ok(())
     }
 }

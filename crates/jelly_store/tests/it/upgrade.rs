@@ -230,14 +230,14 @@ async fn bug_a_token_the_user_added_is_one_token_once_jelly_lists_it() {
         assert!(tokens.iter().all(|row| row.token != custom), "{has_same_scale}: {tokens:?}");
 
         let balances = store.list_balances(SAVINGS).await.unwrap();
-        let of_token = |row: &&jelly_store::BalanceRow| match row.asset {
+        let of_token = |row: &&jelly_core::BalanceUpdate| match row.asset {
             AssetId::Token(token) => token.contract() == listed.contract(),
             AssetId::Native(_) => false,
         };
         let mut found: Vec<_> = balances
             .iter()
             .filter(of_token)
-            .map(|row| (row.address_id, row.asset, row.amount.base_units()))
+            .map(|row| (row.address_id, row.asset, row.balance.base_units()))
             .collect();
         found.sort_unstable_by_key(|(address_id, ..)| *address_id);
         let expected: &[_] =

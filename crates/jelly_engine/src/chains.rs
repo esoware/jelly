@@ -9,10 +9,10 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures_util::FutureExt as _;
 use jelly_core::{
-    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, Clock, CoreError, CustomToken,
-    Deadline,
+    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, ChainSyncProgress, Clock,
+    CoreError, CustomToken, Deadline,
 };
-use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
+use jelly_store::ChainStateRow;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::sleep;
@@ -55,8 +55,8 @@ pub(crate) struct ChainSlot {
     failures: AtomicU32,
     /// Whether the next loop waits before its first pass.
     should_rest_first: AtomicBool,
-    /// Only the loop writes these columns, so a patch equal to the last one changes nothing.
-    stored_progress: Mutex<Option<ChainStatePatch>>,
+    /// Only the loop writes it, so what equals the last one changes nothing.
+    stored_progress: Mutex<Option<ChainSyncProgress>>,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) passes: PassLog,
 }
@@ -133,11 +133,11 @@ impl ChainSlot {
         });
     }
 
-    pub(crate) fn has_stored(&self, progress: ChainStatePatch) -> bool {
+    pub(crate) fn has_stored(&self, progress: ChainSyncProgress) -> bool {
         *self.stored_progress.lock() == Some(progress)
     }
 
-    pub(crate) fn record_stored(&self, progress: ChainStatePatch) {
+    pub(crate) fn record_stored(&self, progress: ChainSyncProgress) {
         *self.stored_progress.lock() = Some(progress);
     }
 
@@ -309,8 +309,7 @@ impl WalletEngine {
         is_enabled: bool,
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
-        let patch = ChainStatePatch { enabled: Some(is_enabled), ..ChainStatePatch::default() };
-        self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
+        self.inner.store.set_chain_enabled(session.wallet_id(), chain, is_enabled).await?;
         self.rebuild_chains(&[chain]).await
     }
 
@@ -324,12 +323,8 @@ impl WalletEngine {
         if poll_secs == Some(0) {
             return Err(CoreError::invalid_input("Enter at least one second."));
         }
-        let patch = ChainStatePatch {
-            poll_secs: Patch::set_or_clear(poll_secs),
-            ..ChainStatePatch::default()
-        };
         let _pacing = self.inner.chains.pacing.lock().await;
-        self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
+        self.inner.store.set_poll_secs(session.wallet_id(), chain, poll_secs).await?;
         let poll = self.poll_interval(chain, poll_secs);
         self.inner.session.while_current(&session, || {
             self.inner.chains.slot(chain).poll.send_replace(Some(poll));
@@ -350,11 +345,7 @@ impl WalletEngine {
         if let Some(height) = height {
             self.require_reached(chain, height)?;
         }
-        let patch = ChainStatePatch {
-            restore_height: Patch::set_or_clear(height),
-            ..ChainStatePatch::default()
-        };
-        self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
+        self.inner.store.set_restore_height(session.wallet_id(), chain, height).await?;
         self.rebuild_chains(&[chain]).await
     }
 
