@@ -10,7 +10,7 @@ use crate::daemon::MoneroConnector;
 use crate::entry::SPEC;
 use crate::keys::MoneroKeys;
 use crate::node::PooledNode;
-use crate::params::CHAIN;
+use crate::params::{CHAIN, FIRST_DERIVED_BLOCK};
 
 pub async fn build(
     network: &Network,
@@ -30,7 +30,7 @@ pub async fn build(
         MoneroConfig::default(),
         Arc::clone(&request.cursors),
         Arc::clone(network.clock()),
-        request.restore_height(CHAIN),
+        request.restore_height(CHAIN).max(FIRST_DERIVED_BLOCK),
     )
     .await?;
     Ok(Arc::new(adapter))

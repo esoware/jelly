@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use jelly_core::{
     Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
     KeyError, KeyKind, KeyMaterial, ScriptKind, Transport,
@@ -6,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::address::{CODEC, request_target};
 use crate::keys::MoneroKeys;
-use crate::params::{CHAIN, FEE_RATE_UNIT};
+use crate::params::{self, CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
@@ -89,5 +91,9 @@ impl ChainEntry for MoneroEntry {
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Ok(MoneroKeys::try_from(account)?.to_seed_words())
+    }
+
+    fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
+        Some(params::height_range_at(unix_secs))
     }
 }
