@@ -350,6 +350,8 @@ async fn a_speed_up_builds_on_the_wallets_own_copy() {
 async fn bug_a_speed_up_never_waits_for_a_running_pass() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
     let signed = send(&harness, &wallet, PAYMENT_SAT).await;
+    listing(&wallet, &decode(signed.raw.as_bytes()), 0).serve(&harness);
+    harness.sync().await.unwrap();
     harness.chain.server.always(Method::GetHistory, Answer::Silence);
     let bump = harness.adapter.fee_bump().unwrap();
     let fee = FeeSelection::Rate { rate: "9".to_owned() };
