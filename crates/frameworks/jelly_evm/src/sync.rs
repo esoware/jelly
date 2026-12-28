@@ -72,9 +72,8 @@ impl PassInputs<'_> {
 #[derive(Debug)]
 pub(crate) struct Carried {
     window: WindowSize,
-    /// Set when the service's plan doesn't cover this network or it refuses the key. Passes read
-    /// logs until the adapter is rebuilt.
-    is_history_unserved: bool,
+    /// Passes read logs until then, because the history service won't serve this network.
+    logs_until: Option<Deadline>,
     indexing_by_address: HashMap<i64, Indexing>,
     /// The height each address's unstored balance delta was first recorded at, so a retried
     /// judgment keeps the txid the failed pass gave it.
@@ -91,7 +90,7 @@ impl Carried {
     pub(crate) fn new(params: &EvmParams, config: &EvmConfig) -> Self {
         Self {
             window: WindowSize::new(params, config),
-            is_history_unserved: false,
+            logs_until: None,
             indexing_by_address: HashMap::new(),
             deltas: HashMap::new(),
             expected: HashMap::new(),
@@ -153,7 +152,10 @@ pub(crate) async fn run(
     }
 
     let mut indexed = Indexed::default();
-    if let Some(api) = inputs.history.filter(|_| !carried.is_history_unserved) {
+    if carried.logs_until.is_some_and(|until| until.is_expired(inputs.clock)) {
+        carried.logs_until = None;
+    }
+    if let Some(api) = inputs.history.filter(|_| carried.logs_until.is_none()) {
         indexed = indexed_history(
             inputs,
             api,
@@ -164,9 +166,9 @@ pub(crate) async fn run(
             tip,
         )
         .await;
-        carried.is_history_unserved = indexed.is_unserved;
+        carried.logs_until = indexed.outage.map(|outage| inputs.clock.deadline_in(outage));
     }
-    let is_indexed = inputs.history.is_some() && !carried.is_history_unserved;
+    let is_indexed = inputs.history.is_some() && carried.logs_until.is_none();
     if !is_indexed {
         carried.window = log_history(inputs, watched, &mut cursors, tip, carried.window).await;
         // The log scan records every native transfer eventually, so a delta for a

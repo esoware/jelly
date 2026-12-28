@@ -10,8 +10,7 @@ use super::balances::{Explained, Sheet, Sheets};
 use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, TARGET};
 use crate::cursor::{Frontier, Newest, ScanCursor, Window};
-use crate::error::EvmError;
-use crate::etherscan::HistoryRefusal;
+use crate::error::{EvmError, HistoryFailure};
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
 use crate::record;
 use crate::watched::Watched;
@@ -23,6 +22,9 @@ const NEWS_WINDOW: Duration = Duration::from_secs(120);
 /// The wait doubles from here up to the sweep, so a transfer listed after the news window shows up
 /// about as late as the service listed it.
 const FIRST_REREAD: Duration = Duration::from_secs(60);
+
+/// A read is three requests, keyless Routescan allows 10,000 a day, and two networks use it.
+const SWEEP_PER_ADDRESS: Duration = Duration::from_secs(60);
 
 /// A coin change no row explains by then becomes a balance delta. Sooner, a transfer listed late
 /// would be recorded twice.
@@ -82,11 +84,10 @@ impl Indexing {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
     }
 
-    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>) -> bool {
+    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>, wait: Duration) -> bool {
         let mut has_news = false;
         let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
         for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
-            let wait = inputs.config.history_sweep;
             if before != now && self.token_news.admit(token.asset(), wait, inputs.clock) {
                 has_news = true;
             }
@@ -107,7 +108,8 @@ impl Indexing {
 pub(super) struct Indexed {
     pub(super) explanations: BTreeMap<i64, Explained>,
     pub(super) new_txids: BTreeMap<i64, BTreeSet<B256>>,
-    pub(super) is_unserved: bool,
+    /// How long the service won't serve this network.
+    pub(super) outage: Option<Duration>,
 }
 
 /// An address with a recent change or a truncated or skipped read is deferred, because the service
@@ -127,6 +129,8 @@ pub(super) async fn indexed_history(
     // One node can answer with another chain's height, so no read counts past the lower of two.
     let indexed = tip.min(sheets.height).saturating_sub(inputs.params.indexer_lag_blocks());
     let overlap = inputs.params.rescan_overlap_blocks();
+    let addresses = u32::try_from(watched.len()).unwrap_or(u32::MAX);
+    let sweep = inputs.config.history_sweep.max(SWEEP_PER_ADDRESS.saturating_mul(addresses));
     indexing_by_address.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
     let mut entries: Vec<(&Watched, &Sheet)> = watched.iter().zip(&sheets.rows).collect();
     entries.sort_by_key(|(entry, _)| {
@@ -146,7 +150,7 @@ pub(super) async fn indexed_history(
                 .is_some_and(|(judged, balance)| balance != judged),
         };
         let state = indexing_by_address.entry(address_id).or_default();
-        let has_token_news = state.has_token_news(sheet, inputs);
+        let has_token_news = state.has_token_news(sheet, inputs, sweep);
         state.sheet = sheet.clone();
         if state.emitted_to != cursor.forward_to {
             state.emitted.clear();
@@ -196,17 +200,17 @@ pub(super) async fn indexed_history(
         };
         let (native, internal, tokens, Priced { records, unpriced_from }) = match read.await {
             Ok(pages) => pages,
-            Err(EvmError::HistoryRefused(
-                HistoryRefusal::ChainNotCovered | HistoryRefusal::InvalidKey,
-            )) => {
-                tracing::info!(
-                    target: TARGET,
-                    "the history service doesn't serve this network for this key, so history comes from logs and balances"
-                );
-                outcome.is_unserved = true;
-                return outcome;
-            }
             Err(error) => {
+                let failure = error.history_failure();
+                if let HistoryFailure::Outage(outage) = failure {
+                    outcome.outage = Some(outage);
+                    tracing::info!(
+                        target: TARGET,
+                        %error,
+                        "the history service doesn't serve this network, so history comes from logs and balances"
+                    );
+                    return outcome;
+                }
                 tracing::warn!(
                     target: TARGET,
                     address_id,
@@ -216,9 +220,8 @@ pub(super) async fn indexed_history(
                 state.failed_millis = Some(inputs.clock.elapsed_millis());
                 // The reread stays due after a transient failure, so it defers every pass's
                 // judgment until a read succeeds.
-                has_stopped = error.is_transient();
+                has_stopped = failure == HistoryFailure::Passing;
                 if !has_stopped {
-                    let sweep = inputs.config.history_sweep;
                     state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
                 }
                 if has_stopped || state.is_deferring(inputs.clock) {
@@ -281,7 +284,7 @@ pub(super) async fn indexed_history(
             if state.has_news(inputs.clock) {
                 state.reread.restart();
             }
-            state.reread.back_off(FIRST_REREAD, inputs.config.history_sweep, inputs.clock);
+            state.reread.back_off(FIRST_REREAD, sweep, inputs.clock);
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()

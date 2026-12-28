@@ -985,6 +985,95 @@ async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     );
 }
 
+/// Since 1 November 2026 every free Etherscan key shares one pool of calls for Arbitrum One.
+const SPENT_POOL: &str = r#"{"status":"0","message":"NOTOK","result":"Community Free API limit reached. Resets 2026-06-24 12:00:00 UTC."}"#;
+
+#[tokio::test]
+async fn bug_a_service_with_nothing_left_to_give_leaves_the_history_to_logs_for_an_hour() {
+    let history = FakeHistory::new();
+    history.refuse(SPENT_POOL);
+    let harness =
+        Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::on(ARBITRUM) });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(ARBITRUM, 1, ETH));
+    harness.sync().await.unwrap();
+    assert!(
+        !harness.node.calls_to(Method::GetLogs).is_empty(),
+        "a user without a key sees the token transfers, so one with a key should too"
+    );
+    assert_eq!(history.reads().len(), 1);
+
+    history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "empty"));
+    history.accept();
+    harness.clock.advance(Duration::from_mins(59));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), 1, "it is left alone for a while");
+
+    harness.clock.advance(Duration::from_mins(1));
+    harness.drain();
+    harness.node.forget_calls();
+    harness.sync().await.unwrap();
+    assert!(history.reads().len() > 1, "then it is asked again");
+    assert!(!harness.records().is_empty(), "and lists what the logs left out");
+    assert!(harness.node.calls_to(Method::GetLogs).is_empty());
+}
+
+/// A bot filter answers a proxy or Tor address this way.
+#[tokio::test]
+async fn bug_a_service_that_refuses_the_caller_leaves_the_history_to_logs() {
+    for status in ["403 Forbidden", "401 Unauthorized"] {
+        let service = LoopbackHttp::start(move |_| (status, String::from("<html>no</html>")))
+            .await
+            .expect("the loopback service starts");
+        let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+        let node = FakeNode::new();
+        node.quiet(&sheet(ETH));
+        let clock = Arc::new(FakeClock::default());
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = EvmAdapter::builder(
+            ETHEREUM,
+            Arc::<FakeNode>::clone(&node),
+            cursors,
+            Arc::<FakeClock>::clone(&clock),
+        )
+        .history(Arc::new(EtherscanHistory::keyless(pool, ETHEREUM)))
+        .build();
+        let owner = watched(7, ChainId::Ethereum, OWNER);
+        adapter.set_watch_set(&[owner]).await.unwrap();
+        for _ in 0..2 {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
+        }
+        assert!(!node.calls_to(Method::GetLogs).is_empty(), "{status}: nothing else lists tokens");
+        assert_eq!(service.requests().len(), 1, "{status}");
+    }
+}
+
+/// Keyless Routescan allows 10,000 requests a day, and Ethereum and Avalanche both use it.
+#[tokio::test]
+async fn a_wallet_with_many_addresses_sweeps_each_of_them_less_often() {
+    const HALF_A_DAYS_LIMIT: usize = 5_000;
+    for count in [1u8, 10, 40] {
+        let history = FakeHistory::new();
+        let harness = Harness::new(Setup::with_history(Arc::clone(&history)));
+        let addresses: Vec<WatchedAddress> = (1..=count)
+            .map(|index| {
+                let address = Address::repeat_byte(index).to_checksum(None);
+                watched(index.into(), ChainId::Ethereum, &address)
+            })
+            .collect();
+        harness.watch(&addresses).await.unwrap();
+        harness.node.quiet(&sheets_on(ETHEREUM, addresses.len(), 0));
+        for _ in 0..24 * 60 / 5 {
+            harness.sync().await.unwrap();
+            harness.clock.advance(Duration::from_mins(5));
+        }
+        let asked = history.reads().len() + history.internal_reads().len();
+        assert!(asked < HALF_A_DAYS_LIMIT, "{count} addresses asked {asked} times in a day");
+        assert!(asked > usize::from(count) * 3, "{count} addresses are still swept");
+    }
+}
+
 #[tokio::test]
 async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
     let owner: Address = OWNER.parse().unwrap();

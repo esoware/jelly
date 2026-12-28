@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
@@ -9,6 +11,17 @@ use jelly_net::{NetError, Outcome};
 use crate::broadcast::BroadcastRefusal;
 use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
+
+const HISTORY_OUTAGE: Duration = Duration::from_hours(1);
+
+/// What a failed read says of a history service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryFailure {
+    Passing,
+    /// It won't serve this network for that long.
+    Outage(Duration),
+    OneAddress,
+}
 
 /// No variant carries key material, a URL or a query string, so `Debug` output is
 /// safe to log.
@@ -187,16 +200,22 @@ impl EvmError {
         matches!(*self, Self::LogWindowTooWide { .. })
     }
 
-    pub(crate) const fn is_transient(&self) -> bool {
+    pub(crate) const fn history_failure(&self) -> HistoryFailure {
         match *self {
-            Self::Net(NetError::Status { status, .. }) => status >= 500,
-            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => true,
-            Self::HistoryRefused(
-                HistoryRefusal::InvalidKey
-                | HistoryRefusal::ChainNotCovered
-                | HistoryRefusal::BadQuery
-                | HistoryRefusal::Unclassified,
-            )
+            // A bot filter answers a proxy or Tor address with HTTP 403.
+            Self::Net(NetError::Status { status, .. }) if status < 500 => {
+                HistoryFailure::Outage(HISTORY_OUTAGE)
+            }
+            Self::HistoryRefused(HistoryRefusal::QuotaSpent | HistoryRefusal::Unclassified) => {
+                HistoryFailure::Outage(HISTORY_OUTAGE)
+            }
+            Self::HistoryRefused(HistoryRefusal::InvalidKey | HistoryRefusal::ChainNotCovered) => {
+                HistoryFailure::Outage(Duration::MAX)
+            }
+            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => {
+                HistoryFailure::Passing
+            }
+            Self::HistoryRefused(HistoryRefusal::BadQuery)
             | Self::Rejected(_)
             | Self::Rpc { .. }
             | Self::Reverted { .. }
@@ -236,7 +255,7 @@ impl EvmError {
             | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
-            | Self::UnencodableRecovery { .. } => false,
+            | Self::UnencodableRecovery { .. } => HistoryFailure::OneAddress,
         }
     }
 }
