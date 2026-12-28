@@ -445,11 +445,13 @@ mod tests {
         let shared: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
         let pool = http_pool(CHAIN, Transport::Blockbook, Arc::clone(&shared), &[server.url()]);
         let node = PooledNode::new(pool, shared, Duration::from_secs(3_600));
-        let read = async || timeout(Duration::from_millis(200), node.get(Route::Status)).await;
-        read().await.expect("an idle endpoint is asked at once").unwrap();
-        read().await.expect_err("the next read is an hour away");
+        let read_within = async |limit| timeout(limit, node.get(Route::Status)).await;
+        let answered = Duration::from_secs(30);
+        read_within(answered).await.expect("an idle endpoint is asked at once").unwrap();
+        let too_soon = read_within(Duration::from_millis(200)).await;
+        too_soon.expect_err("the next read is an hour away");
         clock.advance(Duration::from_secs(3_600));
-        read().await.expect("the hour is over").unwrap();
+        read_within(answered).await.expect("the hour is over").unwrap();
     }
 
     #[tokio::test]
