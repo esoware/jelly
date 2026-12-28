@@ -5,9 +5,10 @@ use std::time::Duration;
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
     PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
-    TxRequest, TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
+    TxRequest, TxWarningKind, WalletColor, WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PreviewDigest, TxQuery, test_util};
+use jelly_engine::{PassphraseInput, PreviewDigest, TxQuery, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
@@ -818,4 +819,70 @@ async fn a_send_the_full_disk_cannot_record_is_refused_as_a_storage_failure() {
     assert_eq!(refused.unwrap_err().code(), ErrorCode::Storage);
     assert_eq!(state.broadcast_count(), 0);
     assert_eq!(state.discards(), 1);
+}
+
+/// The all-abandon phrase's first two Zcash addresses, and the first as a TEX address, encoded by a
+/// script that also reproduces ZIP 320's pair.
+const ZCASH_FIRST_TEX: &str = "tex1j4jdnlkjg7vxk9dz747skwcr9m4js3mvsg2wra";
+const ZCASH_FIRST: &str = "t1XVXWCvpMgBvUaed4XDqWtgQgJSu1Ghz7F";
+/// ZIP 320's.
+const STRANGERS_TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+
+/// The two ids of the phrase's first two addresses.
+async fn zcash_wallet() -> (Harness, [i64; 2]) {
+    const ZCASH: ChainId = ChainId::Zcash;
+    let harness = harness().await;
+    harness.builder.install(&[ZCASH]);
+    let (password, phrase) = (secret(PASSWORD), secret(TEST_PHRASE));
+    let color = WalletColor::default();
+    harness
+        .engine
+        .import_seed_wallet("zcash", color, password, phrase, PassphraseInput::None)
+        .await
+        .expect("the wallet imports");
+    test_util::wait_for_pass(&harness.engine, ZCASH, 0).await;
+    let first = add_synced_address(&harness, ZCASH).await;
+    assert_eq!(first.address, ZCASH_FIRST, "the phrase's first address");
+    let second = add_synced_address(&harness, ZCASH).await;
+    (harness, [first.id, second.id])
+}
+
+async fn zcash_row(harness: &Harness, txid: &str) -> (TxDirection, Option<String>) {
+    let query = TxQuery { txid: Some(txid.to_owned()), ..TxQuery::default() };
+    let row = harness.engine.list_txs(query).await.expect("the row is listed").rows.remove(0);
+    (row.direction, row.counterparty)
+}
+
+#[tokio::test]
+async fn bug_a_payment_to_another_spelling_of_an_own_address_reads_as_a_self_transfer() {
+    let (harness, [first, second]) = zcash_wallet().await;
+    for (from, counterparty) in [(first, None), (second, Some(ZCASH_FIRST.to_owned()))] {
+        let sent = send(&harness, request_on(ChainId::Zcash, from, ZCASH_FIRST_TEX)).await;
+        let own = (TxDirection::SelfTransfer, counterparty);
+        assert_eq!(zcash_row(&harness, sent.value()).await, own, "sent from {from}");
+    }
+    let sent = send(&harness, request_on(ChainId::Zcash, second, STRANGERS_TEX)).await;
+    let theirs = (TxDirection::Outgoing, Some(STRANGERS_TEX.to_owned()));
+    assert_eq!(zcash_row(&harness, sent.value()).await, theirs, "as the user entered it");
+}
+
+#[tokio::test]
+async fn bug_a_pass_that_names_an_own_address_in_another_spelling_reports_a_self_transfer() {
+    let (harness, [_, second]) = zcash_wallet().await;
+    let sink = test_util::event_sink(&harness.engine);
+    let txid = TxId::new(ChainId::Zcash, "aa".repeat(32));
+    let record = TxRecord::builder(
+        AssetId::Native(ChainId::Zcash),
+        second,
+        txid.clone(),
+        TxDirection::Outgoing,
+        Amount::from_base_units(5),
+    )
+    .counterparty(ZCASH_FIRST_TEX)
+    .seen_at(1_700_000_000)
+    .build();
+    sink.emit(WalletEvent::TxDetected(record)).await;
+    test_util::settled(&harness.engine).await;
+    let own = (TxDirection::SelfTransfer, Some(ZCASH_FIRST.to_owned()));
+    assert_eq!(zcash_row(&harness, txid.value()).await, own);
 }

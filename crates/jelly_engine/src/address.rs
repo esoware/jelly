@@ -88,6 +88,29 @@ impl StandaloneKey {
     }
 }
 
+/// `address` as the wallet lists it if it is one of its own, or unchanged.
+///
+/// Zcash can pay one account under a t1, a TEX, or a unified address, and history finds the wallet's
+/// own payments by text.
+pub(crate) async fn own_spelling(
+    inner: &Inner,
+    wallet_id: i64,
+    chain: ChainId,
+    address: String,
+) -> String {
+    let codec = inner.table.entry(chain).codec();
+    let listed = codec.script_pubkey(&address).and_then(|script| codec.address_of(&script));
+    let Some(listed) = listed.filter(|listed| *listed != address) else { return address };
+    match inner.store.list_addresses(wallet_id, Some(chain)).await {
+        Ok(rows) if rows.iter().any(|row| row.address == listed) => listed,
+        Ok(_) => address,
+        Err(error) => {
+            tracing::warn!(target: TARGET, %error, "could not tell whether a payment stays here");
+            address
+        }
+    }
+}
+
 impl WalletEngine {
     /// Leaves out what [`WalletEngine::list_mismatched_addresses`] lists.
     pub async fn list_addresses(

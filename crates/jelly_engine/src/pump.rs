@@ -14,6 +14,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
+use crate::address::own_spelling;
 use crate::config::EngineConfig;
 use crate::engine::Inner;
 use crate::events::{Emitted, Events, Inbound, announcement};
@@ -272,9 +273,17 @@ impl Flush {
     }
 
     /// Persists before publishing, so the interface can query the announced rows.
-    async fn apply(self, inner: &Inner, capacity: usize) -> Carry {
+    async fn apply(mut self, inner: &Inner, capacity: usize) -> Carry {
         if self.is_empty() {
             return Carry::default();
+        }
+        for Emitted { event, wallet_id } in &mut self.lossless {
+            if let WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) = event
+                && let Some(named) = record.counterparty.take()
+            {
+                let named = own_spelling(inner, *wallet_id, record.txid.chain(), named).await;
+                record.counterparty = Some(named);
+            }
         }
         for progress in self.progress.values() {
             inner.chains.status.record_progress(*progress);

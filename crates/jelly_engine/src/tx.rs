@@ -10,6 +10,7 @@ use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::sleep;
 
+use crate::address::own_spelling;
 use crate::chains::PassPause;
 use crate::digest::PreviewDigest;
 use crate::engine::Inner;
@@ -161,7 +162,9 @@ impl WalletEngine {
                 return Err(CoreError::Chain(error));
             }
         };
-        let record = sent_record(&spent, &txid, seen_unix_secs);
+        let to = spent.preview().to.clone();
+        let to = own_spelling(&self.inner, session.wallet_id(), spent.chain(), to).await;
+        let record = sent_record(&spent, to, &txid, seen_unix_secs);
         // Persist before announcing, so a record the database refused is announced only by
         // the retry that lands it.
         match record_sent(&self.inner, record.clone()).await {
@@ -287,9 +290,10 @@ impl WalletEngine {
         wallet_id: i64,
         preview: &TxPreview,
     ) -> Result<Option<TxWarning>, CoreError> {
-        let &TxPreview { asset, ref to, amount, destination_tag, .. } = preview;
+        let &TxPreview { chain, asset, ref to, amount, destination_tag, .. } = preview;
+        let to = own_spelling(&self.inner, wallet_id, chain, to.clone()).await;
         let is_repeat = destination_tag.is_none()
-            && self.inner.store.has_pending_send(wallet_id, asset, to.clone(), amount).await?;
+            && self.inner.store.has_pending_send(wallet_id, asset, to, amount).await?;
         Ok(is_repeat.then(|| {
             TxWarning::new(
                 TxWarningKind::RepeatedPayment,
@@ -499,13 +503,10 @@ fn high_fee_warning(spec: &ChainSpec, fee: Amount) -> Option<TxWarning> {
 /// Built from the approved preview, not the request. Filed under the first source, which
 /// the transaction always spends from, so the sync pass that sees it rewrites the row with
 /// that address's own share.
-fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecord {
+fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64) -> TxRecord {
     let preview = pending.preview();
-    let direction = if preview.from.contains(&preview.to) {
-        TxDirection::SelfTransfer
-    } else {
-        TxDirection::Outgoing
-    };
+    let direction =
+        if preview.from.contains(&to) { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
     let mut record = TxRecord::builder(
         preview.asset,
         pending.record_address_id,
@@ -514,7 +515,7 @@ fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecor
         preview.amount,
     )
     .fee(preview.fee)
-    .counterparty(preview.to.clone())
+    .counterparty(to)
     .outcome(TxOutcome::Unknown)
     .seen_at(seen_unix_secs);
     if let Some(rent) = preview.rent {
