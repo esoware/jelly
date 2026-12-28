@@ -4,16 +4,12 @@
         "credits": 0,
         "status": "OK",
         "top_hash": "",
-        "tx_hashes": [
-            "fac19821f4b948094728a07f8727b33bf03dc60ba548fbc7da374a5b3efdae77"
-        ],
+        "tx_hashes": ["fac19821f4b948094728a07f8727b33bf03dc60ba548fbc7da374a5b3efdae77"],
         "untrusted": false
     },
     "transactions": {
         "credits": 0,
-        "missed_tx": [
-            "0101010101010101010101010101010101010101010101010101010101010101"
-        ],
+        "missed_tx": ["0101010101010101010101010101010101010101010101010101010101010101"],
         "status": "OK",
         "top_hash": "",
         "txs": [
@@ -30,9 +26,7 @@
                 "tx_hash": "fac19821f4b948094728a07f8727b33bf03dc60ba548fbc7da374a5b3efdae77"
             }
         ],
-        "txs_as_hex": [
-            ""
-        ],
+        "txs_as_hex": [""],
         "untrusted": false
     }
 }
