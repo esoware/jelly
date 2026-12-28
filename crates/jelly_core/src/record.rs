@@ -111,7 +111,8 @@ pub struct TxRecord {
     /// The comment or destination tag it carries, empty when it was read and carries none. A
     /// stranger can write anything here.
     pub reference: Option<String>,
-    /// Unix seconds of the block, or of the first sighting while unmined.
+    /// Unix seconds of the block, of the first sighting while unmined, or of the pass that saw an
+    /// unexplained change of a balance.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
     pub confirmations: u32,

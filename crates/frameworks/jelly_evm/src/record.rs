@@ -124,6 +124,7 @@ pub(crate) fn of_balance_delta(
     previous: u128,
     current: u128,
     tip: u64,
+    seen_unix_secs: Option<i64>,
 ) -> TxRecord {
     let direction = if current > previous { TxDirection::Incoming } else { TxDirection::Outgoing };
     let delta = current.abs_diff(previous);
@@ -136,7 +137,7 @@ pub(crate) fn of_balance_delta(
     )
     .detection(TxDetection::BalanceDelta)
     .outcome(TxOutcome::Unknown)
-    .confirmed_at(tip, None, tip)
+    .confirmed_at(tip, seen_unix_secs, tip)
     .build()
 }
 
@@ -1008,15 +1009,15 @@ mod tests {
     fn a_delta_record_says_it_only_saw_a_balance_change() {
         let entry = watched(7, 1);
         let asset = AssetId::Native(ChainId::Ethereum);
-        let up = of_balance_delta(&entry, asset, 100, 300, 42);
+        let up = of_balance_delta(&entry, asset, 100, 300, 42, Some(9));
         assert_eq!(up.direction, TxDirection::Incoming);
         assert_eq!(up.amount.base_units(), 200);
         assert_eq!(up.detection, TxDetection::BalanceDelta);
         assert_eq!(up.outcome, TxOutcome::Unknown);
         assert_eq!(up.height.value(), Some(42));
-        assert_eq!(up.confirmations, 1);
+        assert_eq!((up.confirmations, up.timestamp), (1, Some(9)));
 
-        let down = of_balance_delta(&entry, asset, 300, 100, 42);
+        let down = of_balance_delta(&entry, asset, 300, 100, 42, None);
         assert_eq!(down.direction, TxDirection::Outgoing);
         assert_eq!(down.amount.base_units(), 200);
         assert_eq!(up.txid.value(), format!("delta:{}:42", address(1)));
