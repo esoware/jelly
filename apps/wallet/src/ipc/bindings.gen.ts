@@ -720,6 +720,8 @@ export type TokenInspection = {
 	symbol: string | null,
 	/**  The coin Jelly ships that this contract is named like, though it is not one of that coin's. */
 	resembles: Coin | null,
+	/**  The issuer can move or burn the token in any account. */
+	hasPermanentDelegate: boolean,
 };
 
 export type TokenListing = {
