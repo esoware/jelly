@@ -46,7 +46,7 @@ export function LabelFields({
     const [fileError, setFileError] = useState<string | null>(null)
     const draw = useIpcMutation<LogoRecord, LogoSource>({
         mutationFn: ipc.drawTokenLogo,
-        errorTitle: "Could not use that image",
+        errorTitle: null,
         onDone: (logo) => {
             setLink(null)
             onChange({ logo })

@@ -335,6 +335,11 @@ export function DialogDescription({ render, children }: DialogDescriptionProps) 
     )
 }
 
+interface FormFailure {
+    title: string
+    message: string
+}
+
 interface FormDialogProps {
     open: boolean
     onOpenChange: (open: boolean) => void
@@ -347,7 +352,7 @@ interface FormDialogProps {
     isDestructive?: boolean | undefined
     canCloseOnOutsideClick?: boolean | undefined
     isBusy: boolean
-    error?: string | null | undefined
+    failure?: FormFailure | null | undefined
     onSubmit: () => void
     children: ReactNode
 }
@@ -364,7 +369,7 @@ export function FormDialog({
     isDestructive = false,
     canCloseOnOutsideClick = true,
     isBusy,
-    error,
+    failure,
     onSubmit,
     children,
 }: FormDialogProps) {
@@ -392,9 +397,9 @@ export function FormDialog({
                     </DialogHeader>
                     <DialogBody>
                         {children}
-                        {error === undefined || error === null ? null : (
-                            <Callout tone="danger" heading="Could not complete the request">
-                                {error}
+                        {failure === undefined || failure === null ? null : (
+                            <Callout tone="danger" heading={failure.title}>
+                                {failure.message}
                             </Callout>
                         )}
                     </DialogBody>

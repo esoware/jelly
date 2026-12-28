@@ -392,10 +392,6 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     )
 }
 
-type CreateAttempt = { kind: "idle" } | { kind: "creating" } | { kind: "failed"; message: string }
-
-const IDLE_ATTEMPT: CreateAttempt = { kind: "idle" }
-
 interface SetupFormProps {
     onCreated: (created: CreatedWallet) => void
 }
@@ -408,64 +404,38 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
-    const [createAttempt, setCreateAttempt] = useState<CreateAttempt>(IDLE_ATTEMPT)
 
-    const restoreWallet = useIpcMutation({
-        mutationFn: () =>
-            ipc.importSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                phraseWords(form.phrase).join(" "),
-                toPassphraseInput(form),
-            ),
-        errorTitle: FLOW_COPY.restore.failureTitle,
-        onDone: () => {
-            void navigate({ to: "/wallet", replace: true })
-        },
-    })
-
-    async function createWallet(): Promise<void> {
-        setCreateAttempt({ kind: "creating" })
-        try {
-            const created = await ipc.createSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                form.words,
-                toPassphraseInput(form),
-            )
+    const submit = useIpcMutation<null, SetupFlow>({
+        mutationFn: async (submittedFlow) => {
+            const { color, password, words } = form
+            const name = form.name.trim()
+            const passphrase = toPassphraseInput(form)
+            if (submittedFlow === "restore") {
+                const phrase = phraseWords(form.phrase).join(" ")
+                return ipc.importSeedWallet(name, color, password, phrase, passphrase)
+            }
+            const created = await ipc.createSeedWallet(name, color, password, words, passphrase)
             await setSecretScreen(true)
             onCreated(created)
-        } catch (error) {
-            setCreateAttempt({ kind: "failed", message: describeFailure(error) })
-        }
-    }
+            return null
+        },
+        errorTitle: null,
+        onDone: (_outcome, submittedFlow) => {
+            if (submittedFlow === "restore") {
+                void navigate({ to: "/wallet", replace: true })
+            }
+        },
+    })
 
     const hasWallets = (wallets.data?.length ?? 0) > 0
     const validationErrors = validateWalletForm(form, flow)
     const errors = hasAttempted ? validationErrors : NO_ERRORS
-    const isBusy = createAttempt.kind === "creating" || restoreWallet.isPending
-    const createFailure = createAttempt.kind === "failed" ? createAttempt.message : null
-    const restoreFailure =
-        restoreWallet.error === null ? null : describeFailure(restoreWallet.error)
-    const failure = flow === "create" ? createFailure : restoreFailure
+    const isBusy = submit.isPending || submit.isSuccess
 
     function handleSubmit(): void {
         setHasAttempted(true)
-        if (isBusy || Object.keys(validationErrors).length > 0) {
-            return
-        }
-
-        switch (flow) {
-            case "create": {
-                void createWallet()
-                break
-            }
-            case "restore": {
-                restoreWallet.mutate()
-                break
-            }
+        if (!isBusy && Object.keys(validationErrors).length === 0) {
+            submit.mutate(flow)
         }
     }
 
@@ -476,9 +446,11 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     value={flow}
                     variant="cards"
                     orientation="vertical"
+                    isDisabled={isBusy}
                     onValueChange={(next) => {
                         setFlow(next)
                         setHasAttempted(false)
+                        submit.reset()
                     }}
                     items={FLOWS.map((value) => ({
                         value,
@@ -534,9 +506,9 @@ function SetupForm({ onCreated }: SetupFormProps) {
                                 }}
                             />
 
-                            {failure === null ? null : (
+                            {submit.error === null ? null : (
                                 <Callout tone="danger" heading={FLOW_COPY[flow].failureTitle}>
-                                    {failure}
+                                    {describeFailure(submit.error)}
                                 </Callout>
                             )}
                         </div>

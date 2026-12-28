@@ -430,7 +430,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
 
     const submit = useIpcMutation<TxId | null, SubmitVariables<TIntent>>({
         mutationFn: (variables) => attemptSubmit(variables, variables.prepared, 0),
-        errorTitle: "Could not send the transaction",
+        errorTitle: (error) =>
+            hasCode(error, "wrong_password") ? null : "Could not send the transaction",
         invalidates: [txKeys.root, txKeys.quotes, moneyKeys.root],
         onDone: (txid) => {
             if (txid !== null) {

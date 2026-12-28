@@ -21,6 +21,7 @@ interface TypedConfirmDialogProps extends DialogStateProps {
     confirmLabel: string
     isPasswordRequired?: boolean | undefined
     isBusy: boolean
+    errorTitle: string
     error: IpcError | null
     onConfirm: (confirmation: string, password: string) => void
 }
@@ -32,6 +33,7 @@ export function TypedConfirmDialog({
     confirmLabel,
     isPasswordRequired = false,
     isBusy,
+    errorTitle,
     error,
     onConfirm,
     ...dialog
@@ -50,7 +52,7 @@ export function TypedConfirmDialog({
             isSubmitDisabled={!isReady}
             isDestructive
             isBusy={isBusy}
-            error={error === null ? null : describeFailure(error)}
+            failure={error === null ? null : { title: errorTitle, message: describeFailure(error) }}
             onSubmit={() => {
                 onConfirm(confirmation, password)
             }}
@@ -113,7 +115,7 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
         invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
         shouldRefreshOnError: true,
         successToast: "Wallet deleted",
-        errorTitle: "Could not delete the wallet",
+        errorTitle: null,
         onDone: () => {
             dialog.onOpenChange(false)
             onDeleted?.()
@@ -128,6 +130,7 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
             confirmationText={wallet.name}
             confirmLabel="Delete wallet"
             isBusy={destroy.isPending}
+            errorTitle="Could not delete the wallet"
             error={destroy.error}
             onConfirm={(confirmation) => {
                 destroy.mutate({ id: wallet.id, confirmation })

@@ -46,6 +46,8 @@ import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 
+const ADD_FAILURE_TITLE = "Could not add the address"
+
 type ScriptChoice = ScriptKind | "default"
 
 const DEFAULT_CHOICE = "default"
@@ -134,7 +136,7 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
 
     const add = useIpcMutation<null>({
         mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -154,7 +156,11 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
             }
             submitLabel="Add"
             isBusy={add.isPending}
-            error={add.error === null ? null : describeFailure(add.error)}
+            failure={
+                add.error === null
+                    ? null
+                    : { title: ADD_FAILURE_TITLE, message: describeFailure(add.error) }
+            }
             onSubmit={() => {
                 add.mutate()
             }}
@@ -177,7 +183,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
 
     const add = useIpcMutation<null>({
         mutationFn: () => ipc.addAddressAt(chain, trimmedPath, script, trimmedOrNull(label)),
-        errorTitle: "Could not add the address",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
@@ -197,7 +203,7 @@ export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
             submitLabel="Add"
             isSubmitDisabled={trimmedPath === ""}
             isBusy={add.isPending}
-            error={isRejected ? null : message}
+            failure={message === null || isRejected ? null : { title: ADD_FAILURE_TITLE, message }}
             onSubmit={() => {
                 add.mutate()
             }}
@@ -243,7 +249,7 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
 
     const generate = useIpcMutation<null>({
         mutationFn: () => ipc.createImportedAddress(chain, script, trimmedOrNull(label)),
-        errorTitle: "Could not generate the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key generated",
         onDone: () => {
@@ -259,7 +265,14 @@ export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) 
             description={GENERATE_KEY_DESCRIPTION}
             submitLabel="Generate"
             isBusy={generate.isPending}
-            error={generate.error === null ? null : describeFailure(generate.error)}
+            failure={
+                generate.error === null
+                    ? null
+                    : {
+                          title: "Could not generate the key",
+                          message: describeFailure(generate.error),
+                      }
+            }
             onSubmit={() => {
                 generate.mutate()
             }}
@@ -304,7 +317,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 script,
                 trimmedOrNull(label),
             ),
-        errorTitle: "Could not import the key",
+        errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key imported",
         onDone: () => {
@@ -321,7 +334,14 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
             canCloseOnOutsideClick={false}
             isSubmitDisabled={trimmedMaterial === ""}
             isBusy={importKey.isPending}
-            error={importKey.error === null ? null : describeFailure(importKey.error)}
+            failure={
+                importKey.error === null
+                    ? null
+                    : {
+                          title: "Could not import the key",
+                          message: describeFailure(importKey.error),
+                      }
+            }
             onSubmit={() => {
                 importKey.mutate()
             }}
@@ -486,7 +506,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             ipc.deleteKey(variables.addressId, variables.password, variables.confirmation),
         invalidates: ADDRESS_CHANGE_KEYS,
         shouldRefreshOnError: true,
-        errorTitle: "Could not delete the key",
+        errorTitle: null,
         successToast: "Key deleted",
         onDone: () => {
             dialog.onOpenChange(false)
@@ -530,6 +550,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
             confirmLabel="Delete key"
             isPasswordRequired
             isBusy={deleteKey.isPending}
+            errorTitle="Could not delete the key"
             error={deleteKey.error}
             onConfirm={(confirmation, password) => {
                 deleteKey.mutate({ addressId, password, confirmation })

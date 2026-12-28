@@ -41,7 +41,8 @@ function ChangePasswordForm() {
     const change = useIpcMutation<null, PasswordChange>({
         mutationFn: (variables) => ipc.changePassword(variables.current, variables.next),
         successToast: "Password changed",
-        errorTitle: "Could not change the password",
+        errorTitle: (error) =>
+            hasCode(error, "wrong_password") ? null : "Could not change the password",
         onDone: () => {
             setCurrent("")
             setNext("")
