@@ -832,6 +832,8 @@ export type TxPreview = {
 	from: string[],
 	to: string,
 	destinationTag: number | null,
+	/**  Sent along with the payment, where anyone can read it. */
+	comment: string | null,
 	amount: Amount,
 	fee: Amount,
 	/**

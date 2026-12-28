@@ -17,6 +17,7 @@ pub(crate) fn of(plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
         from: vec![plan.from.clone()],
         to: plan.recipient.to_string(),
         destination_tag: None,
+        comment: None,
         amount: Amount::from(built.sent_piconero),
         fee: Amount::from(built.fee_piconero),
         rent: None,

@@ -55,6 +55,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         from: vec![payment.from.clone()],
         to: payment.to.clone(),
         destination_tag: payment.destination_tag,
+        comment: None,
         amount: Amount::from(payment.amount_drops),
         fee: Amount::from(payment.fee_drops),
         rent: None,

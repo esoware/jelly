@@ -593,6 +593,7 @@ mod tests {
             from: Vec::new(),
             to: String::new(),
             destination_tag: None,
+            comment: None,
             amount: Amount::from_base_units(amount),
             fee: Amount::from_base_units(fee),
             rent: None,

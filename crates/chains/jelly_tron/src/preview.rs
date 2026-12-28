@@ -18,6 +18,7 @@ pub(crate) fn of(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> TxPreview {
         from: vec![facts.owner.to_string()],
         to: facts.recipient.to_string(),
         destination_tag: None,
+        comment: None,
         amount: facts.amount,
         fee: Amount::from(plan.cost.burn_sun),
         rent: None,

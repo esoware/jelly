@@ -315,6 +315,7 @@ impl FakeAdapter {
             from,
             to: to.to_owned(),
             destination_tag: None,
+            comment: None,
             amount,
             fee: self.state.fee.lock().unwrap_or(Amount::from_base_units(1_000)),
             rent: *self.state.rent.lock(),

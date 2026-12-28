@@ -1046,6 +1046,7 @@ mod comments {
             for wanted in [commented(PEER, asset, COMMENT), request(&link, asset, 1_000_000)] {
                 let unsigned = harness.adapter.build_tx(&wanted).await.unwrap();
                 assert_eq!(unsigned.preview.to, PEER);
+                assert_eq!(unsigned.preview.comment.as_deref(), Some(COMMENT));
                 assert_eq!(detail(&unsigned.preview.details, "Comment").as_deref(), Some(COMMENT));
                 let signed = harness.adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
                 let sent = common::wire(&signed);

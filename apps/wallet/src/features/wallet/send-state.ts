@@ -252,6 +252,7 @@ function isStillApproved(approved: TxPreview, rebuilt: TxPreview): boolean {
         BigInt(rebuilt.fee) <= BigInt(approved.fee) &&
         approved.rent === rebuilt.rent &&
         approved.destinationTag === rebuilt.destinationTag &&
+        approved.comment === rebuilt.comment &&
         approved.warnings.length === rebuilt.warnings.length &&
         approved.warnings.every(({ kind, message }, i) => {
             const warning = rebuilt.warnings.at(i)

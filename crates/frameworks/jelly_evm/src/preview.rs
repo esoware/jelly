@@ -117,6 +117,7 @@ pub(crate) fn of(
         from: vec![plan.from.to_string()],
         to: plan.to.to_string(),
         destination_tag: None,
+        comment: None,
         amount: plan.amount,
         fee: Amount::from_base_units(expected_fee_wei),
         rent: None,

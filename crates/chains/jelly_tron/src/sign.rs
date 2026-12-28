@@ -86,6 +86,7 @@ mod tests {
             from: vec![facts.owner.to_string()],
             to: facts.recipient.to_string(),
             destination_tag: None,
+            comment: None,
             amount: facts.amount,
             fee: Amount::ZERO,
             rent: None,

@@ -129,6 +129,7 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
         request.to = to;
         request.comment = comment;
         let tx = adapter.build_tx(&request).await.unwrap();
+        assert_eq!(tx.preview.comment.as_deref(), Some("order 123"));
         assert!(
             tx.preview
                 .details

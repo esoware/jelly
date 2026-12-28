@@ -22,6 +22,7 @@ pub(crate) fn preview() -> TxPreview {
         from: vec![String::from("bc1qfrom")],
         to: String::from("bc1qto"),
         destination_tag: None,
+        comment: None,
         amount: Amount::from_base_units(10_000),
         fee: Amount::from_base_units(250),
         rent: None,

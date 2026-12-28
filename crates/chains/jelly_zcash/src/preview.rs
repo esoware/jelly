@@ -91,6 +91,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         from: payment.sources.iter().map(|source| source.address.clone()).collect(),
         to: payment.to.clone(),
         destination_tag: None,
+        comment: None,
         amount: Amount::from(payment.amount_zat),
         fee: Amount::from(payment.fee_zat),
         rent: None,

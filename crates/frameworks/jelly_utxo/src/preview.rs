@@ -382,6 +382,7 @@ fn flatten(
         from: intent.sources.clone(),
         to: intent.to.clone(),
         destination_tag: None,
+        comment: None,
         amount: decoded.paid,
         fee: payload.fee(),
         rent: None,

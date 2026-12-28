@@ -35,6 +35,7 @@ pub(crate) fn of(
         from: vec![plan.route.payer.to_string()],
         to: plan.route.recipient.to_string(),
         destination_tag: None,
+        comment: plan.route.memo.clone(),
         amount: Amount::from(plan.amount),
         fee: Amount::from(plan.fee()?),
         rent: plan.token_account_rent.map(|rent| Amount::from(rent.lamports())),

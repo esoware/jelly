@@ -120,6 +120,8 @@ pub struct TxPreview {
     pub from: Vec<String>,
     pub to: String,
     pub destination_tag: Option<u32>,
+    /// Sent along with the payment, where anyone can read it.
+    pub comment: Option<String>,
     pub amount: Amount,
     pub fee: Amount,
     /// Native-asset deposit to open the recipient's token account. Only the recipient can
