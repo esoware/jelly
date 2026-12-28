@@ -830,6 +830,18 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_listed_between_two_approvals_is_the_only_payment() {
+        let transfer = usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, "97435484671");
+        let approval = |value: &str| {
+            usdt_row("cc", TRX_OWNER, TRX_RECIPIENT, value).replace("Transfer", "Approval")
+        };
+        let tx = token_tx(&[&approval("0"), &transfer, &approval("97435484671")]);
+        let record = placed(&tx, 4, TRX_OWNER, 1).expect("a record");
+        assert_eq!(record.direction, TxDirection::Outgoing);
+        assert_eq!(record.amount.base_units(), 97_435_484_671);
+    }
+
+    #[test]
     fn a_receipts_logs_read_as_the_rows_the_indexer_lists() {
         let info: TransactionInfo =
             serde_json::from_str(include_str!("../tests/fixtures/tx_usdt_info.json")).unwrap();

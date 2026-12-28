@@ -179,6 +179,8 @@ mod tests {
             built_on + 65_737,
             "the block's low bits come round again, which only makes the wait longer"
         );
+        let before_wrap = Header { ref_block_bytes: [0xff, 0xf0], ..header };
+        assert_eq!(last_height(&before_wrap, &tip(0x1_0002, 0)), 0xfff0 + 201);
     }
 
     #[test]

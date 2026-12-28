@@ -128,6 +128,14 @@ async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
         "{}",
         "<html>",
         r#"{"Error":"internal server error"}"#,
+        "null",
+        "[]",
+        r#""ok""#,
+        r#"{"result":"true"}"#,
+        r#"{"result":1}"#,
+        r#"{"result":false}"#,
+        r#"{"txid":"abc"}"#,
+        r#"{"message":{},"code":42}"#,
     ] {
         let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(refusal));
         let harness = ready(&fake).await;

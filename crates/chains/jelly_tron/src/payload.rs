@@ -93,7 +93,7 @@ pub(crate) struct Facts {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, TokenId};
+    use jelly_core::{ChainId, CustomToken, TokenId};
 
     use super::*;
     use crate::fixtures::{body, header};
@@ -160,6 +160,47 @@ mod tests {
         assert_eq!(facts.recipient, body(RECIPIENT));
         assert_eq!(facts.amount, Amount::from_base_units(5_000_000));
         assert_eq!(facts.header.fee_limit_sun, 15_000_000);
+    }
+
+    /// From `trustwallet/wallet-core`'s `Tron/DeserializationTests.cpp`. The recipient's word is
+    /// padded with TRON's prefix byte, and the second amount is past a u64.
+    #[test]
+    fn a_token_transfer_another_wallet_encoded_reads_back() {
+        const BEFORE_AMOUNT: &str = concat!(
+            "0a027b3b2208b21ace8d6ac20e7e40d8abb9bae62c5aae01081f12a9010a31747970652e676f6f676c65",
+            "617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412740a15",
+            "415cd0fb0ab3ce40f3051414c604b27756e69e43db121541521ea197907927725ef36d70f25f850d1659",
+            "c7c72244a9059cbb000000000000000000000041dbd7c53729b3310e1843083000fa84abad996961"
+        );
+        const AFTER_AMOUNT: &str = "70d889a4a9e62c";
+        let base58 = |text: &str| {
+            let bytes = hex::decode(text).expect("a hex address");
+            address::Body::from_bytes("test", &bytes).expect("an address").to_string()
+        };
+        let contract = base58("41521ea197907927725ef36d70f25f850d1659c7c7");
+        let token = CustomToken::new(ChainId::Tron, &contract, 6).expect("a token");
+        for (amount, txid) in [
+            (1_000, "0d644290e3cf554f6219c7747f5287589b6e7e30e1b02793b48ba362da6a5058"),
+            (
+                10_000_000_000_000_000_000_000,
+                "774422d8d205760876496f22b7d4395cfceda03f139b8362a3693f1f405f0c36",
+            ),
+        ] {
+            let raw_data = format!("{BEFORE_AMOUNT}{amount:064x}{AFTER_AMOUNT}");
+            let payload = TronPayload::new(hex::decode(raw_data).expect("hex"));
+            assert_eq!(payload.txid_hex(), txid);
+            let facts = payload.facts(&TokenTable::new(&[token])).expect("it reads back");
+            assert_eq!(facts.asset, AssetId::Token(token.into()));
+            assert_eq!(
+                facts.owner.to_string(),
+                base58("415cd0fb0ab3ce40f3051414c604b27756e69e43db")
+            );
+            assert_eq!(
+                facts.recipient.to_string(),
+                base58("41dbd7c53729b3310e1843083000fa84abad996961")
+            );
+            assert_eq!(facts.amount, Amount::from_base_units(amount));
+        }
     }
 
     #[test]
