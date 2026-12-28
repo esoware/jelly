@@ -8,7 +8,7 @@ use jelly_core::{
     TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
 };
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
-use tokio::time::{pause, timeout};
+use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
     Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
@@ -632,4 +632,95 @@ async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
         "a quote reserves nothing, so the wallet must lock at once, but it is still {:?}",
         harness.engine.lock_state_now()
     );
+}
+
+async fn ready_on_both(first: ChainId, second: ChainId) -> (Harness, i64, i64) {
+    let harness = harness().await;
+    harness.builder.install(&[first, second]);
+    harness.seed_wallet("spender").await;
+    let mut from = [0; 2];
+    for (chain, from) in [first, second].into_iter().zip(&mut from) {
+        test_util::wait_for_pass(&harness.engine, chain, 0).await;
+        *from = harness.engine.add_address(chain, None, None).await.unwrap().id;
+        run_pass(&harness, chain).await;
+    }
+    (harness, from[0], from[1])
+}
+
+fn request_on(chain: ChainId, from: i64, to: &str) -> TxRequest {
+    let amount = Amount::from_base_units(10_000);
+    TxRequestBuilder::new(from, to, AssetId::Native(chain), amount).build()
+}
+
+#[tokio::test]
+async fn bug_a_quote_that_hangs_holds_up_nothing_else() {
+    const HANGING: ChainId = ChainId::Zcash;
+    let (harness, slow, from) = ready_on_both(HANGING, CHAIN).await;
+    let state = harness.builder.state(HANGING);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let hanging = {
+        let engine = harness.engine.clone();
+        let to = "t1b9xfAk3kZp5Qk3rinDPq7zzLkJGHTChDS";
+        tokio::spawn(async move { engine.quote_fees(request_on(HANGING, slow, to)).await })
+    };
+    state.read_started.notified().await;
+
+    let others = async {
+        harness.engine.quote_fees(request(from)).await.unwrap();
+        send(&harness, request(from)).await;
+        test_util::rebuild_adapters(&harness.engine).await.unwrap();
+    };
+    timeout(Duration::from_secs(30), others).await.expect("nothing waits for the quote");
+    assert!(!hanging.is_finished());
+}
+
+#[tokio::test]
+async fn bug_a_send_ends_a_running_pass_and_no_failure_is_recorded() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    let mut started = state.sync_starts();
+    let mut hang_a_pass = async || {
+        harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+        started += 1;
+        state.sync_starts_reach(started).await;
+    };
+
+    hang_a_pass().await;
+    let prepare = harness.engine.prepare_tx(request(from));
+    let prepared = timeout(Duration::from_secs(30), prepare).await.unwrap().unwrap();
+    // The pass the build ended starts over, and the submission ends that one too.
+    started += 1;
+    state.sync_starts_reach(started).await;
+    let submit = harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    timeout(Duration::from_secs(30), submit).await.unwrap().unwrap();
+    started += 1;
+    state.sync_starts_reach(started).await;
+
+    assert_eq!(test_util::sync_passes(&harness.engine, CHAIN), passes, "no pass has finished");
+    assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
+}
+
+#[tokio::test]
+async fn no_pass_starts_while_a_send_is_out() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_broadcast.store(true, Ordering::SeqCst);
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+    let submitting = {
+        let engine = harness.engine.clone();
+        tokio::spawn(async move {
+            engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await
+        })
+    };
+    state.read_started.notified().await;
+
+    let started = state.sync_starts();
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    pause();
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(state.sync_starts(), started);
+    submitting.abort();
+    state.sync_starts_reach(started + 1).await;
 }

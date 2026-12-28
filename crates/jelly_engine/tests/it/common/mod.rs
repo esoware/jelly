@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use secrecy::SecretString;
 use tempfile::TempDir;
 use tokio::sync::{
-    Notify,
+    Mutex as AsyncMutex, Notify,
     broadcast::{self, error::TryRecvError},
     watch,
 };
@@ -121,6 +121,10 @@ pub(crate) fn stored(value: &str) -> PassphraseInput {
 #[derive(Debug, Default)]
 pub(crate) struct FakeState {
     watch_sets: watch::Sender<u64>,
+    sync_starts: watch::Sender<u64>,
+    /// Like the adapters that let one task at a time read their state, a pass holds it to the end
+    /// and a send waits for it.
+    gate: AsyncMutex<()>,
     broadcasts: AtomicU64,
     pub(crate) signs: AtomicU64,
     pub(crate) signed_key_counts: Mutex<Vec<usize>>,
@@ -137,6 +141,7 @@ pub(crate) struct FakeState {
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
+    pub(crate) should_hang_broadcast: AtomicBool,
     pub(crate) read_started: Notify,
     pub(crate) has_unread_history: AtomicBool,
     pub(crate) is_behind: AtomicBool,
@@ -241,6 +246,15 @@ impl FakeState {
         handed.wait_for(|&so_far| so_far >= count).await.expect("the state owns the sender");
     }
 
+    pub(crate) fn sync_starts(&self) -> u64 {
+        *self.sync_starts.borrow()
+    }
+
+    pub(crate) async fn sync_starts_reach(&self, count: u64) {
+        let mut started = self.sync_starts.subscribe();
+        started.wait_for(|&so_far| so_far >= count).await.expect("the state owns the sender");
+    }
+
     pub(crate) fn broadcast_count(&self) -> u64 {
         self.broadcasts.load(Ordering::SeqCst)
     }
@@ -319,6 +333,8 @@ impl ChainAdapter for FakeAdapter {
         _deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
+        self.state.sync_starts.send_modify(|started| *started += 1);
+        let _gate = self.state.gate.lock().await;
         self.state.has_unread_history.store(false, Ordering::SeqCst);
         assert!(
             !self.state.should_panic_next_sync.swap(false, Ordering::SeqCst),
@@ -394,6 +410,7 @@ impl ChainAdapter for FakeAdapter {
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
+        let _gate = self.state.gate.lock().await;
         let amount = match request.amount {
             SendAmount::Exact { value } => value,
             SendAmount::Max => Amount::from_base_units(10_000),
@@ -426,7 +443,12 @@ impl ChainAdapter for FakeAdapter {
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+        let _gate = self.state.gate.lock().await;
         self.state.broadcasts.fetch_add(1, Ordering::SeqCst);
+        if self.state.should_hang_broadcast.load(Ordering::SeqCst) {
+            self.state.read_started.notify_one();
+            sleep(Duration::from_secs(3600)).await;
+        }
         if self.state.is_unreachable.load(Ordering::SeqCst) {
             return Err(ChainError::endpoints_down(self.chain, "broadcast", Vec::new()));
         }
@@ -563,6 +585,7 @@ impl FeeBump for FakeAdapter {
 #[async_trait]
 impl PendingTracker for FakeAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
+        let _gate = self.state.gate.lock().await;
         self.state.discarded.lock().push(tx.payload.as_bytes().to_vec());
         Ok(())
     }

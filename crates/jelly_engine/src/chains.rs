@@ -35,6 +35,8 @@ struct BuildPlan {
 #[derive(Debug, Default)]
 pub(crate) struct ChainSlot {
     kick: Notify,
+    /// The sends that pause the chain's passes.
+    pauses: watch::Sender<usize>,
     /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
     /// because in-flight progress moves it before the pass that found the block returns.
     announced_tip: Mutex<Option<u64>>,
@@ -63,6 +65,14 @@ impl ChainSlot {
         self.kick.notified().await;
     }
 
+    pub(crate) async fn passes_paused(&self) {
+        let _ = self.pauses.subscribe().wait_for(|&pauses| pauses > 0).await;
+    }
+
+    pub(crate) async fn passes_resumed(&self) {
+        let _ = self.pauses.subscribe().wait_for(|&pauses| pauses == 0).await;
+    }
+
     pub(crate) fn count_failure(&self) -> u32 {
         self.failures.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
@@ -77,6 +87,23 @@ impl ChainSlot {
 
     pub(crate) fn take_hold_off(&self) -> Option<Duration> {
         self.hold_off.lock().take()
+    }
+}
+
+/// Ends the chain's running pass, and holds back the next one until it's dropped.
+#[derive(Debug)]
+pub(crate) struct PassPause(Arc<ChainSlot>);
+
+impl PassPause {
+    pub(crate) fn new(slot: Arc<ChainSlot>) -> Self {
+        slot.pauses.send_modify(|pauses| *pauses += 1);
+        Self(slot)
+    }
+}
+
+impl Drop for PassPause {
+    fn drop(&mut self) {
+        self.0.pauses.send_modify(|pauses| *pauses -= 1);
     }
 }
 

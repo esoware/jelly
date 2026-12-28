@@ -42,9 +42,19 @@ impl ChainLoop {
         if let Some(hold_off) = self.slot.take_hold_off() {
             self.rest(hold_off, false).await;
         }
-        while let Some(inner) = weak.upgrade() {
+        loop {
+            self.slot.passes_resumed().await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
             let began_elapsed_millis = inner.clock.elapsed_millis();
-            let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind().await;
+            let pass = AssertUnwindSafe(self.pass(&inner, &mut stored)).catch_unwind();
+            let pass = tokio::select! {
+                biased;
+                // The next one reads again what this one hadn't stored.
+                () = self.slot.passes_paused() => continue,
+                finished = pass => finished,
+            };
             let has_panicked = pass.is_err();
             let outcome = pass.unwrap_or_else(|_| {
                 Err(CoreError::internal_without_source("a sync pass panicked"))
@@ -100,8 +110,8 @@ impl ChainLoop {
         }
     }
 
-    /// Canceling the supervision token drops the pass at an await. Committed batches stay
-    /// atomic, and uncommitted work resumes from the last cursor.
+    /// Canceling the supervision token or a send drops the pass at an await. Committed batches
+    /// stay atomic, and uncommitted work resumes from the last cursor.
     async fn pass(
         &self,
         inner: &Inner,
