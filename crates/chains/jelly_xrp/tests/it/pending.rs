@@ -12,7 +12,7 @@ use jelly_core::{
 use jelly_xrp::XrpAdapter;
 use serde_json::{Value, json};
 
-use super::common::{BUSY, Node, OWNER, RECIPIENT, key, request, transaction, watched};
+use super::common::{BUSY, Gate, Node, OWNER, RECIPIENT, key, request, transaction, watched};
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
@@ -472,4 +472,59 @@ async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_
         assert_eq!(node.cursors.reserve_count(), writes);
         assert_eq!(node.state.lock().submissions.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().is_unreachable = true;
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
+
+    node.state.lock().is_unreachable = false;
+    adapter.build_tx(&request()).await.expect("the address is free");
+    let restored = node.adapter().await;
+    restored.build_tx(&request()).await.expect("and stays free after a restart");
+    for adapter in [adapter, restored] {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    }
+    assert!(node.state.lock().submissions.is_empty(), "no pass sends it");
+}
+
+#[tokio::test]
+async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().has_submission_error = true;
+    adapter.broadcast(&signed).await.unwrap_err();
+    node.state.lock().is_unreachable = true;
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    adapter.build_tx(&request()).await.expect_err("it can still land");
+}
+
+/// An endpoint that takes it from the pass would have a payment the attempt calls unsent.
+#[tokio::test]
+async fn a_pass_leaves_a_payment_alone_until_its_first_attempt_is_over() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let gate = Arc::new(Gate::default());
+    node.state.lock().gate = Some(Arc::clone(&gate));
+    let overlapping = async {
+        gate.reached.notified().await;
+        node.state.lock().gate = None;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert!(node.state.lock().submissions.is_empty(), "the pass sent it");
+        node.state.lock().is_unreachable = true;
+        gate.open.notify_one();
+    };
+    let (sent, ()) = tokio::join!(adapter.broadcast(&signed), overlapping);
+    assert!(matches!(sent, Err(ChainError::EndpointsDown { .. })), "{sent:?}");
 }

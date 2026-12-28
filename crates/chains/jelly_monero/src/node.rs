@@ -287,6 +287,7 @@ pub(crate) struct Delivery {
     pub can_be_held_elsewhere: bool,
 }
 
+/// An error is unsent only if neither node was offered the transaction.
 pub(crate) async fn broadcast_through_ring(
     node: &dyn MoneroNode,
     endpoint: &str,
@@ -300,8 +301,10 @@ pub(crate) async fn broadcast_through_ring(
                 %error,
                 "the ring node did not answer a broadcast, so another node is offered it"
             );
-            let reply = node.broadcast(None, transaction).await?;
-            Ok(Delivery { reply, can_be_held_elsewhere: !error.is_unsent() })
+            match node.broadcast(None, transaction).await {
+                Ok(reply) => Ok(Delivery { reply, can_be_held_elsewhere: !error.is_unsent() }),
+                Err(other) => Err(if error.is_unsent() { other } else { error }),
+            }
         }
     }
 }

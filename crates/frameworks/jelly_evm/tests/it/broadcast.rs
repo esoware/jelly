@@ -85,7 +85,7 @@ async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() 
 #[tokio::test]
 async fn a_retry_that_cannot_be_stored_leaves_the_earlier_attempt_unresolved() {
     let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
-    node.on(Method::SendRawTransaction, Answer::Unreachable);
+    node.on(Method::SendRawTransaction, Answer::Lost);
     adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
     let retried = adapter.broadcast(&signed).await;
     assert!(matches!(retried, Err(ChainError::Unresolved(_))), "{retried:?}");
@@ -338,21 +338,45 @@ async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
 #[tokio::test]
 async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
     let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
+    harness.node.on(Method::SendRawTransaction, Answer::Lost);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing answered");
-    assert!(
-        matches!(error, ChainError::Unresolved(ref source)
-            if matches!(**source, ChainError::EndpointsDown { .. })),
-        "{error:?}"
-    );
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     assert_eq!(harness.adapter.in_flight(), 1, "a transport failure is not a refusal");
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_frees_its_nonce_and_is_never_sent() {
+    let (harness, signed) = signed().await;
+    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
+    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+    let next = harness.adapter.build_tx(&payment(PEER, 7)).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "7");
+
+    let stored = harness.stored_sent_set().await.expect("the released set was written");
+    let restored = Harness::new(Setup::default());
+    restored.seed_sent_set(stored).await;
+    restored.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
+}
+
+#[tokio::test]
+async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
+    let (harness, signed) = signed().await;
+    harness.node.on(Method::SendRawTransaction, Answer::Lost);
+    harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
+    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    assert_eq!(harness.adapter.in_flight(), 1);
 }
 
 #[tokio::test]
 async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored() {
     let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
+    harness.node.on(Method::SendRawTransaction, Answer::Lost);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
     harness
         .node
@@ -379,7 +403,7 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
     let harness = Harness::signer(Setup::default().one_window(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
-    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
+    harness.node.on(Method::SendRawTransaction, Answer::Lost);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
 
     harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));

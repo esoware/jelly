@@ -89,7 +89,7 @@ async fn bug_a_send_to_a_contract_warns_that_the_funds_can_be_lost() {
 
 #[tokio::test]
 async fn bug_a_send_built_while_an_earlier_one_can_still_land_warns_about_it() {
-    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Transport);
+    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Lost);
     let harness = ready(&fake).await;
     let everything = send_max(USDT_ASSET, RECIPIENT);
     let is_warned = async || {

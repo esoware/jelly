@@ -76,8 +76,8 @@ pub use crate::record::{
 pub use crate::script::ScriptKind;
 pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
-    HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest,
-    TxWarning, TxWarningKind, UnsignedTx,
+    FirstAttempt, FirstAttempts, HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail,
+    TxPayload, TxPreview, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
 };
 pub use crate::spec::ChainSpec;
 pub use crate::table::ChainTable;

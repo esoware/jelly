@@ -356,22 +356,26 @@ impl ChainAdapter for EvmAdapter {
         }
 
         let delivered = send::deliver(&self.client, tx, txid).await;
-        let has_refused = matches!(delivered, Err(EvmError::Rejected(_)));
+        let is_absent = match &delivered {
+            Ok(_) => false,
+            Err(EvmError::Rejected(rejection)) => rejection.retry.proves_absent(),
+            Err(error) => error.is_unsent(),
+        };
+        let has_refused = is_absent || matches!(delivered, Err(EvmError::Rejected(_)));
         if !has_refused && Duration::from_millis(self.params.block_millis) <= EARLY_WAKE {
             self.early_wakes_left.store(EARLY_WAKES, Ordering::Release);
             self.sent.notify_one();
         }
         match delivered {
             Ok(id) => Ok(id),
-            Err(EvmError::Rejected(rejection)) => {
+            Err(error) => {
                 let released = {
                     let mut ledger = self.ledger.lock();
                     let entry = ledger.entry(txid).cloned();
-                    entry.filter(|_| ledger.release_refused(txid, rejection.retry))
+                    entry.filter(|_| is_absent && ledger.release_only_attempt(txid))
                 };
-                let refused = EvmError::Rejected(rejection);
                 let Some(released) = released else {
-                    return Err(ChainError::unresolved(refused));
+                    return Err(ChainError::unresolved(error));
                 };
                 if let Err(error) = self.store_sent_set(released.intent().from).await {
                     // The stored set still holds it, so a pass after a restart would send it.
@@ -379,9 +383,8 @@ impl ChainAdapter for EvmAdapter {
                     self.ledger.lock().restore(Restored { entries, ..Restored::default() });
                     return Err(ChainError::unresolved(error));
                 }
-                Err(refused.into())
+                Err(error.into())
             }
-            Err(other) => Err(ChainError::unresolved(other)),
         }
     }
 

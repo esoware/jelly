@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
-    AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, HeldReservation, HeldSend,
-    RawTx, ReservationSlot, ScanStream, SendStage, SignedTx, Token, TxId,
+    AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, FirstAttempts,
+    HeldReservation, HeldSend, RawTx, ReservationSlot, ScanStream, SendStage, SignedTx, Token,
+    TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,7 @@ pub(crate) struct States {
     /// Jetton wallets this run found never deployed.
     idle: Mutex<BTreeSet<(i64, String)>>,
     landed: Mutex<BTreeSet<String>>,
+    pub(crate) first_attempts: FirstAttempts,
 }
 
 impl States {
@@ -102,6 +104,7 @@ impl States {
             asked: Mutex::default(),
             idle: Mutex::default(),
             landed: Mutex::default(),
+            first_attempts: FirstAttempts::default(),
         }
     }
 
@@ -331,6 +334,18 @@ impl States {
             || self.pending.read().values().any(
                 |entry| matches!(&entry.stage, SendStage::Sent(sent) if sent.txid.value() == hash),
             )
+    }
+
+    /// Call only for a first attempt no endpoint was offered. If the write fails the payment stays
+    /// followed, since the stored one would go out after a restart.
+    pub(crate) async fn withdraw(&self, tx: &SignedTx) -> Result<(), TonError> {
+        let held = self.pending.read().iter().find_map(|(address_id, entry)| {
+            entry.signed().is_some_and(|signed| signed.txid == tx.txid).then_some(*address_id)
+        });
+        match held {
+            Some(address_id) => self.settle(address_id).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use jelly_core::{
-    CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
-    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
+    CursorBytes, CursorScope, CursorStore, FirstAttempts, HeldReservation, HeldSend, RawTx,
+    ReservationSlot, ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,7 @@ pub(crate) struct States {
     /// How far this run read histories whose start no server keeps.
     recent: Mutex<BTreeMap<i64, Cursor>>,
     landed: Mutex<BTreeSet<String>>,
+    pub(crate) first_attempts: FirstAttempts,
 }
 
 impl States {
@@ -92,6 +93,7 @@ impl States {
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
             landed: Mutex::default(),
+            first_attempts: FirstAttempts::default(),
         }
     }
 
@@ -257,6 +259,18 @@ impl States {
             || self.pending.read().values().any(
                 |entry| matches!(&entry.stage, SendStage::Sent(sent) if sent.txid.value() == hash),
             )
+    }
+
+    /// Call only for a first attempt no endpoint was offered. If the write fails the payment stays
+    /// followed, since the stored one would go out after a restart.
+    pub(crate) async fn withdraw(&self, tx: &SignedTx) -> Result<(), XrpError> {
+        let held = self.pending.read().iter().find_map(|(address_id, entry)| {
+            entry.signed().is_some_and(|signed| signed.txid == tx.txid).then_some(*address_id)
+        });
+        match held {
+            Some(address_id) => self.settle(address_id).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {

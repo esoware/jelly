@@ -229,6 +229,9 @@ impl Pass<'_> {
             }
             return Ok(());
         };
+        if states.first_attempts.is_out(&signed.txid) {
+            return Ok(());
+        }
         let hash = signed.txid.value();
         let verdict = if !has_expired {
             match client.tx(hash).await? {

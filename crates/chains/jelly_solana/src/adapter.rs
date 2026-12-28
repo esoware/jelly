@@ -281,14 +281,14 @@ impl ChainAdapter for SolanaAdapter {
                 );
                 Ok(tx.txid.clone())
             }
-            Err(refused @ SolanaError::Rejected(_)) => {
+            Err(error) if matches!(error, SolanaError::Rejected(_)) || error.is_unsent() => {
                 match self.states.drop_refused(&first_attempt).await {
-                    Ok(true) => Err(refused.into()),
-                    Ok(false) => Err(ChainError::unresolved(refused)),
+                    Ok(true) => Err(error.into()),
+                    Ok(false) => Err(ChainError::unresolved(error)),
                     Err(error) => Err(ChainError::unresolved(error)),
                 }
             }
-            Err(other) => Err(ChainError::unresolved(other)),
+            Err(error) => Err(ChainError::unresolved(error)),
         }
     }
 

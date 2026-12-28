@@ -12,13 +12,13 @@ workspace = true
 [features]
 ipc = ["dep:specta"]
 # Enable only from [dev-dependencies].
-test-util = ["dep:parking_lot", "dep:tokio"]
+test-util = ["dep:tokio"]
 
 [dependencies]
 async-trait = { workspace = true }
 getrandom   = { workspace = true }
 hex         = { workspace = true }
-parking_lot = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
 secrecy     = { workspace = true }
 serde       = { workspace = true }

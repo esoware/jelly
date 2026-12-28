@@ -134,11 +134,19 @@ impl ChainAdapter for TonAdapter {
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+        let first_attempt =
+            (!self.states.has_left(tx)).then(|| self.states.first_attempts.begin(&tx.txid));
         self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;
-        self.client.broadcast(&tx.raw).await.map_err(ChainError::unresolved)?;
-        Ok(tx.txid.clone())
+        match self.client.broadcast(&tx.raw).await {
+            Err(error) if first_attempt.is_some() && error.is_unsent() => {
+                self.states.withdraw(tx).await.map_err(ChainError::unresolved)?;
+                Err(error.into())
+            }
+            Err(error) => Err(ChainError::unresolved(error)),
+            Ok(()) => Ok(tx.txid.clone()),
+        }
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {

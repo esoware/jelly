@@ -56,6 +56,13 @@ fn sendable_text(sendable_drops: u64) -> String {
     }
 }
 
+impl XrpError {
+    /// No endpoint can have acted on the request.
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
+    }
+}
+
 impl From<XrpError> for ChainError {
     fn from(error: XrpError) -> Self {
         match error {

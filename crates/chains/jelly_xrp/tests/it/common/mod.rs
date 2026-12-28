@@ -15,6 +15,7 @@ use jelly_net::NetError;
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 pub(crate) const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
 pub(crate) const RECIPIENT: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
@@ -62,6 +63,9 @@ pub(crate) struct State {
     pub(crate) fee: String,
     pub(crate) ledger: u32,
     pub(crate) has_submission_error: bool,
+    /// No endpoint can be offered a payment.
+    pub(crate) is_unreachable: bool,
+    pub(crate) gate: Option<Arc<Gate>>,
     pub(crate) has_history_error: bool,
     pub(crate) engine_result: String,
     /// The oldest ledger the servers keep.
@@ -103,6 +107,8 @@ impl Default for State {
             fee: String::from("10"),
             ledger: 90_000_000,
             has_submission_error: false,
+            is_unreachable: false,
+            gate: None,
             has_history_error: false,
             engine_result: String::from("tesSUCCESS"),
             first_ledger: 0,
@@ -112,6 +118,13 @@ impl Default for State {
             submissions: Vec::new(),
         }
     }
+}
+
+/// Holds each submission back until the test opens it.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    pub(crate) reached: Notify,
+    pub(crate) open: Notify,
 }
 
 #[derive(Debug)]
@@ -244,7 +257,18 @@ impl XrpNode for Node {
     }
 
     async fn broadcast(&self, blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
-        self.state.lock().submissions.push(blob.to_owned());
+        let gate = self.state.lock().gate.clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+        }
+        {
+            let mut state = self.state.lock();
+            if state.is_unreachable {
+                return Err(NetError::NoEndpoints { chain: ChainId::Xrp }.into());
+            }
+            state.submissions.push(blob.to_owned());
+        }
         let saved = self
             .cursors
             .load_reservation(CursorScope::Address(1), ReservationSlot::XrpSends)

@@ -17,6 +17,7 @@ use jelly_ton::{ENTRY, Method, TonAdapter, TonError, TonNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
 use tonlib_core::cell::dict::predefined_writers::val_writer_ref_cell;
 use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
@@ -85,6 +86,9 @@ pub(crate) struct State {
     pub(crate) recipient_status: String,
     pub(crate) is_signature_allowed: bool,
     pub(crate) has_submission_error: bool,
+    /// No endpoint can be offered a payment.
+    pub(crate) is_unreachable: bool,
+    pub(crate) gate: Option<Arc<Gate>>,
     pub(crate) is_stale: bool,
     /// TON Center's open-source server writes the balance of an account that never existed as the
     /// number 0.
@@ -124,6 +128,8 @@ impl Default for State {
             recipient_status: String::from("active"),
             is_signature_allowed: true,
             has_submission_error: false,
+            is_unreachable: false,
+            gate: None,
             is_stale: false,
             has_number_for_zero: false,
             fees: json!({"in_fwd_fee":100_000,"storage_fee":"10","gas_fee":200_000,"fwd_fee":100_000}),
@@ -413,6 +419,13 @@ fn run_result(stack: &Value, tip: u64) -> Value {
     json!({"stack": stack, "exit_code": 0, "block_id": {"seqno": tip}})
 }
 
+/// Holds each submission back until the test opens it.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    pub(crate) reached: Notify,
+    pub(crate) open: Notify,
+}
+
 #[derive(Debug)]
 pub(crate) struct Node {
     pub(crate) state: Mutex<State>,
@@ -643,7 +656,15 @@ impl TonNode for Node {
             saved.with_bytes(|bytes| String::from_utf8_lossy(bytes).contains(boc)),
             "a send is reserved before it is broadcast"
         );
+        let gate = self.state.lock().gate.clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.open.notified().await;
+        }
         let mut state = self.state.lock();
+        if state.is_unreachable {
+            return Err(NetError::NoEndpoints { chain: ChainId::Ton }.into());
+        }
         state.submissions.push(boc.to_owned());
         if state.has_submission_error {
             return Err(TonError::Protocol);

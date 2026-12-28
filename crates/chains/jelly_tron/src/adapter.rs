@@ -208,9 +208,16 @@ impl ChainAdapter for TronAdapter {
             let has_sent = self.states.has_sent(txid);
             return Err(if has_sent { ChainError::unresolved(error) } else { error.into() });
         }
-        let reply = broadcast::deliver(&self.client, tx.raw.as_bytes())
-            .await
-            .map_err(ChainError::unresolved)?;
+        // A sync pass can have resent the bytes meanwhile and had them taken.
+        let forget =
+            async || self.states.forget_refused(txid).await.map_err(ChainError::unresolved);
+        let reply = match broadcast::deliver(&self.client, tx.raw.as_bytes()).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                let is_absent = error.is_unsent() && forget().await?;
+                return Err(if is_absent { error.into() } else { ChainError::unresolved(error) });
+            }
+        };
         match reply {
             BroadcastReply::Accepted { txid: echoed, .. } => {
                 // Harmless, since follow-up only asks about our own txid.
@@ -225,9 +232,7 @@ impl ChainAdapter for TronAdapter {
                 Ok(tx.txid.clone())
             }
             BroadcastReply::Refused { rejection, .. } => {
-                // A sync pass can have resent the bytes meanwhile and had them taken.
-                let is_absent = rejection.retry.proves_absent()
-                    && self.states.forget_refused(txid).await.map_err(ChainError::unresolved)?;
+                let is_absent = rejection.retry.proves_absent() && forget().await?;
                 let error = TronError::Rejected(rejection);
                 Err(if is_absent { error.into() } else { ChainError::unresolved(error) })
             }

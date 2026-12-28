@@ -349,6 +349,7 @@ impl Pass<'_> {
         };
         let is_expired = account.sync_utime > payment.valid_until;
         match stage {
+            SendStage::Sent(signed) if self.states.first_attempts.is_out(&signed.txid) => {}
             SendStage::Sent(signed) if is_expired || account.has_used_sequence_of(&payment) => {
                 // The message can never execute, so it charged no fee.
                 let record = TxRecord::builder(

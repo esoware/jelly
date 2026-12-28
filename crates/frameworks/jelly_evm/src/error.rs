@@ -154,6 +154,11 @@ pub enum EvmError {
 }
 
 impl EvmError {
+    /// No endpoint can have acted on the request.
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
+    }
+
     pub(crate) fn answer(
         endpoint: &EndpointLabel,
         method: Method,

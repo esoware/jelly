@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, B256, Bytes};
-use jelly_core::{AssetId, RetryPolicy};
+use jelly_core::AssetId;
 
 use crate::error::EvmError;
 use crate::fee::FeePair;
@@ -299,12 +299,12 @@ impl Ledger {
         self.entries.retain(|entry| entry.is_sent() || !entry.holds(from, nonce));
     }
 
-    /// A refusal speaks for one attempt and proves nothing about the others.
-    pub(crate) fn release_refused(&mut self, txid: B256, retry: RetryPolicy) -> bool {
+    /// For an attempt that left the send in no mempool. It proves nothing about the others.
+    pub(crate) fn release_only_attempt(&mut self, txid: B256) -> bool {
         let is_only_attempt = self
             .entry(txid)
             .is_some_and(|entry| matches!(entry.state, State::Signed { attempts: 1, .. }));
-        is_only_attempt && retry.proves_absent() && self.release(txid)
+        is_only_attempt && self.release(txid)
     }
 
     pub(crate) fn release(&mut self, txid: B256) -> bool {
@@ -645,19 +645,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_proving_the_send_is_in_no_mempool_releases_a_sent_slot() {
+    fn a_sent_slot_is_released_only_after_a_single_attempt() {
         let txid = txid_of(4);
         let mut ledger = sent_ledger(4);
         assert_eq!(ledger.watching().len(), 1);
-        for retry in [RetryPolicy::AlreadyLanded, RetryPolicy::TryAnotherEndpoint] {
-            assert!(!ledger.release_refused(txid, retry), "{retry:?}");
-            assert_eq!(ledger.len(), 1);
-        }
-        for retry in [RetryPolicy::DidNotLand, RetryPolicy::FinalEverywhere] {
-            let mut ledger = sent_ledger(4);
-            assert!(ledger.release_refused(txid, retry), "{retry:?}");
-            assert_eq!(ledger.len(), 0, "{retry:?}");
-        }
+        assert!(ledger.release_only_attempt(txid));
+        assert_eq!(ledger.len(), 0);
+
+        let mut ledger = sent_ledger(4);
+        assert!(ledger.mark_sent(txid));
+        assert!(!ledger.release_only_attempt(txid), "the first attempt may have been taken");
+        assert_eq!(ledger.len(), 1);
     }
 
     #[test]

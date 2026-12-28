@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, ErrorCode, RawTx, RejectionKind, RetryPolicy, SignedTx,
+    Amount, ChainAdapter as _, ChainError, ErrorCode, FailureKind, RawTx, RejectionKind,
+    RetryPolicy, SignedTx,
 };
 use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
 use tokio::sync::Notify;
@@ -186,6 +187,38 @@ async fn a_refusal_that_proves_the_send_did_not_land_releases_the_inputs_at_once
             "a refused transaction is still reserved on disk: {reason}"
         );
     }
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_node_was_offered_is_dropped_and_its_inputs_are_free() {
+    let harness = Harness::new().await;
+    let spendable = account_balance(&harness.adapter, 0).spendable();
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.node.set_unreachable();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no node is up");
+    assert_eq!(error.code(), ErrorCode::EndpointsDown, "{error}");
+    assert_eq!(harness.node.broadcast_endpoints(), [Some(ENDPOINT.to_owned()), None]);
+    assert_eq!(in_flight(&harness.adapter), 0);
+    assert_eq!(account_balance(&harness.adapter, 0).spendable(), spendable);
+
+    let raw = signed.raw.as_bytes();
+    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
+    assert!(
+        stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)),
+        "no later session sends it"
+    );
+}
+
+#[tokio::test]
+async fn a_payment_the_ring_node_may_have_taken_stays_followed_once_no_other_node_is_up() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.node.set_unreachable();
+    harness.node.fail_named_with(FailureKind::Timeout);
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no node confirmed it");
+    assert_eq!((error.code(), in_flight(&harness.adapter)), (ErrorCode::Unresolved, 1), "{error}");
 }
 
 #[tokio::test]

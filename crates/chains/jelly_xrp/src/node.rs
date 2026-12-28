@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -186,12 +187,11 @@ pub(crate) async fn request(
         return Err(NetError::Status { endpoint: label.clone(), status });
     }
     let response = response.ok_or_else(|| NetError::protocol(label, "invalid XRP response"))?;
-    if method == Method::Submit && is_turned_away(&response["result"]) {
-        let result = &response["result"];
-        let code = result["engine_result"].as_str().or_else(|| result["error"].as_str());
-        let code = printable_code(code.unwrap_or_default());
-        tracing::info!(target: TARGET, code, "the server turned the XRP submission away");
-        return Err(NetError::rate_limited(endpoint.label()));
+    if method == Method::Submit
+        && let Some(code) = response["result"]["error"].as_str()
+        && is_unread(code)
+    {
+        return Err(turned_away(label, code));
     }
     let result = answer(endpoint.label(), method, response)?;
     if method == Method::AccountTx && !lists_to_the_end(&params, &result) {
@@ -207,22 +207,25 @@ pub(crate) fn printable_code(code: &str) -> &str {
     if is_code { code } else { "unreadable" }
 }
 
-/// rippled sends these errors before it reads the transaction. A tel code is a local refusal.
-fn is_turned_away(result: &Value) -> bool {
-    result["engine_result"].as_str().is_some_and(|code| code.starts_with("tel"))
-        || matches!(
-            result["error"].as_str(),
-            Some(
-                "tooBusy"
-                    | "slowDown"
-                    | "noNetwork"
-                    | "noCurrent"
-                    | "noClosed"
-                    | "notSynced"
-                    | "amendmentBlocked"
-                    | "unlBlocked"
-            )
-        )
+fn turned_away(label: &EndpointLabel, code: &str) -> NetError {
+    let code = printable_code(code);
+    tracing::info!(target: TARGET, code, "the server turned the XRP submission away");
+    NetError::rate_limited(label)
+}
+
+/// rippled sends these errors before it reads the transaction.
+fn is_unread(error: &str) -> bool {
+    matches!(
+        error,
+        "tooBusy"
+            | "slowDown"
+            | "noNetwork"
+            | "noCurrent"
+            | "noClosed"
+            | "notSynced"
+            | "amendmentBlocked"
+            | "unlBlocked"
+    )
 }
 
 fn answer(label: &EndpointLabel, method: Method, mut response: Value) -> Result<Value, NetError> {
@@ -274,23 +277,36 @@ impl XrpNode for PooledNode {
 
     async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError> {
         let params = json!({"tx_blob": blob, "fail_hard": should_fail_hard});
-        Ok(self
+        let can_be_held = AtomicBool::new(false);
+        let submitted = self
             .pool
             .broadcast_once(
                 Method::Submit.as_str(),
                 classify,
                 async |endpoint: Arc<HttpEndpoint>| {
-                    request(&endpoint, Method::Submit, &params, REQUEST_TIMEOUT).await
+                    let result =
+                        request(&endpoint, Method::Submit, &params, REQUEST_TIMEOUT).await?;
+                    // A local refusal. Without `fail_hard`, rippled still tries the transaction
+                    // again on the next ledgers and relays it if it then applies.
+                    match result["engine_result"].as_str() {
+                        Some(code) if code.starts_with("tel") => {
+                            can_be_held.fetch_or(!should_fail_hard, Ordering::Relaxed);
+                            Err(turned_away(endpoint.label(), code))
+                        }
+                        _ => Ok(result),
+                    }
                 },
             )
-            .await?)
+            .await;
+        let can_be_held = can_be_held.into_inner();
+        Ok(submitted.map_err(|error| if can_be_held { error.possibly_sent() } else { error })?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use jelly_core::{
         Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SendAmount, SystemClock,
@@ -728,6 +744,18 @@ mod tests {
             server.requests().iter().filter(|request| request.body.contains(&submit)).count()
         };
         assert_eq!((submissions(&busy), submissions(&idle)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_payment_a_server_refused_for_now_can_still_go_out_and_a_deletion_cannot() {
+        let deletion =
+            TxRequest { should_delete_account: true, amount: SendAmount::Max, ..payment() };
+        for (request, can_land) in [(payment(), true), (deletion, false)] {
+            let server = following(&Arc::new(AtomicU64::new(TIP)), TIP, "telINSUF_FEE_P").await;
+            let adapter = adapter(&[&server], Arc::new(FakeClock::default())).await;
+            let error = submit(&adapter, &request).await.unwrap_err();
+            assert_eq!(matches!(error, ChainError::Unresolved(_)), can_land, "{error:?}");
+        }
     }
 
     #[tokio::test]

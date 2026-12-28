@@ -138,6 +138,15 @@ impl NetError {
         }
     }
 
+    /// For a broadcast an endpoint turned away and may still have kept.
+    #[must_use]
+    pub const fn possibly_sent(mut self) -> Self {
+        if let Self::AllFailed { ref mut has_sent, .. } = self {
+            *has_sent = true;
+        }
+        self
+    }
+
     /// An endpoint may have read the request, but none can have acted on it.
     pub const fn is_unsent(&self) -> bool {
         match *self {

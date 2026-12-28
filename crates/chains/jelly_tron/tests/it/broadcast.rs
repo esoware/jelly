@@ -8,7 +8,7 @@ use jelly_core::{
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_tron::{
-    Answered, Request, Route, TronAdapter, TronError, TronNode,
+    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 use serde_json::Value;
@@ -16,8 +16,8 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, ready, request,
-    sender, watched,
+    Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, pass,
+    quiet_history, ready, request, sender, watched,
 };
 
 async fn signed(harness: &Harness) -> SignedTx {
@@ -127,9 +127,27 @@ async fn bug_a_balance_that_fell_short_is_what_the_refusal_says() {
 }
 
 #[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Transport);
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
+    assert!(!matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+
+    let attempts = fake.count(Route::BroadcastHex);
+    let cursors = Arc::clone(&harness.cursors);
+    let restored = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
+    restored.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
+    pass(&harness, &FakeEventSink::new()).await;
+    assert_eq!(fake.count(Route::BroadcastHex), attempts, "and no pass does");
+}
+
+#[tokio::test]
 async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_followed() {
     let fake = funded(100_000_000)
-        .on(Route::BroadcastHex, Answer::Transport)
+        .on(Route::BroadcastHex, Answer::Lost)
         .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"TAPOS_ERROR"}"#));
     let harness = ready(&fake).await;
     let signed = signed(&harness).await;

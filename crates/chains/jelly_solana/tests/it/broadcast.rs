@@ -9,7 +9,7 @@ use jelly_core::{
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaError, SolanaNode,
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaError, SolanaNode,
 };
 use serde_json::json;
 
@@ -150,15 +150,29 @@ async fn bug_a_send_refused_as_invalid_params_is_refused_and_not_followed() {
 #[tokio::test]
 async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     let error = deliver(&harness).await.expect_err("no answer");
-    assert!(
-        matches!(error, ChainError::Unresolved(ref source)
-            if matches!(**source, ChainError::EndpointsDown { .. })),
-        "{error}"
-    );
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
     assert_eq!(harness.node.count(Method::SendTransaction), 1, "one attempt, one endpoint");
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let harness = Harness::priced().await;
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    let error = deliver(&harness).await.expect_err("no endpoint is up");
+    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
+    assert_eq!(harness.adapter.in_flight(), 0);
+    let attempts = harness.node.count(Method::SendTransaction);
+
+    let restored = Harness::over(SolanaConfig::default(), Arc::clone(&harness.cursors));
+    restored.node.priced();
+    restored.watch_owner().await.unwrap();
+    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
+    harness.sync().await.unwrap();
+    assert_eq!(harness.node.count(Method::SendTransaction), attempts, "and no pass does");
+    assert!(harness.records().is_empty());
 }
 
 #[tokio::test]
@@ -187,7 +201,7 @@ async fn a_signed_transaction_from_another_chain_never_reaches_an_endpoint() {
 #[tokio::test]
 async fn a_first_attempt_asks_the_node_to_simulate_it() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     deliver(&harness).await.expect_err("no endpoint answered");
     let call = harness.node.calls_to(Method::SendTransaction).into_iter().next().expect("a send");
     assert!(call.contains(r#""skipPreflight":false"#), "{}", call.params);
@@ -246,7 +260,7 @@ mod after_an_earlier_attempt {
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-        node.always(Method::SendTransaction, Answer::Unreachable);
+        node.always(Method::SendTransaction, Answer::Lost);
         adapter.broadcast(&signed).await.unwrap_err();
 
         store.reservation_refusal().store(true, Ordering::SeqCst);
@@ -469,7 +483,7 @@ mod overlapping_pass {
 #[tokio::test]
 async fn a_send_is_persisted_as_sent_even_when_no_endpoint_answers() {
     let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::SendTransaction, Answer::Lost);
     let before = harness.cursors.reserve_count();
     deliver(&harness).await.expect_err("no endpoint answered");
     assert!(harness.cursors.reserve_count() > before, "the send was reserved");

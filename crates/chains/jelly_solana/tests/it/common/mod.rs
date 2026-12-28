@@ -92,8 +92,14 @@ pub(crate) const VECTORS: &str = include_str!("../../vectors/instructions.json")
 #[derive(Debug, Clone)]
 pub(crate) enum Answer {
     Result(String),
-    Error { code: i64, message: String, data: Option<Value> },
+    Error {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     Unreachable,
+    /// The bytes left, and no answer came back.
+    Lost,
 }
 
 impl Answer {
@@ -127,7 +133,7 @@ impl Answer {
                 }
                 json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string()
             }
-            Self::Unreachable => unreachable!("an endpoint no one reached sends no body"),
+            Self::Unreachable | Self::Lost => unreachable!("no body came back"),
         }
     }
 }
@@ -511,6 +517,10 @@ impl FakeNode {
                 call.method(),
                 NetError::NoEndpoints { chain: ChainId::Solana },
             )),
+            Answer::Lost => Err(SolanaError::from_net(
+                call.method(),
+                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
+            )),
         }
     }
 
@@ -574,6 +584,12 @@ impl SolanaNode for FakeNode {
             return Err(SolanaError::from_net(
                 Method::SendTransaction,
                 NetError::NoEndpoints { chain: ChainId::Solana },
+            ));
+        }
+        if matches!(answer, Answer::Lost) {
+            return Err(SolanaError::from_net(
+                Method::SendTransaction,
+                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
             ));
         }
         BroadcastReply::read(&endpoint(), &answer.body())

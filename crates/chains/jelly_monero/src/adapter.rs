@@ -455,36 +455,38 @@ impl ChainAdapter for MoneroAdapter {
             (None, send.endpoint.clone())
         };
 
-        let Delivery { reply, can_be_held_elsewhere } =
-            broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction)
-                .await
-                .map_err(ChainError::unresolved)?;
-        match reply {
-            BroadcastReply::Accepted => Ok(TxId::new(CHAIN, hex::encode(txid))),
-            // A refusal proves that no node holds it only if none could have read it before.
-            BroadcastReply::Refused(rejection)
-                if first_attempt.is_some() && !can_be_held_elsewhere =>
-            {
-                let writer = self.blobs.sends_writer().await;
-                let released = self.state.lock().sends_mut().forget(&txid);
-                if let Err(error) = writer.write(&self.state).await {
-                    tracing::warn!(
-                        target: TARGET,
-                        %error,
-                        "a refused monero transaction could not be released on disk"
-                    );
-                    // The next session would find it stored and send it again.
-                    if let Some(send) = released {
-                        self.state.lock().sends_mut().track(send);
-                    }
-                    return Err(ChainError::unresolved(MoneroError::Rejected(rejection)));
-                }
-                Err(MoneroError::Rejected(rejection).into())
+        let delivered = broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await;
+        let (error, is_absent) = match delivered {
+            Ok(Delivery { reply: BroadcastReply::Accepted, .. }) => {
+                return Ok(TxId::new(CHAIN, hex::encode(txid)));
             }
-            BroadcastReply::Refused(rejection) => {
-                Err(ChainError::unresolved(MoneroError::Rejected(rejection)))
+            Ok(Delivery { reply: BroadcastReply::Refused(rejection), can_be_held_elsewhere }) => {
+                (MoneroError::Rejected(rejection), !can_be_held_elsewhere)
             }
+            Err(error) => {
+                let is_unsent = error.is_unsent();
+                (error, is_unsent)
+            }
+        };
+        // No node holds it only if none could have read it before either.
+        if first_attempt.is_none() || !is_absent {
+            return Err(ChainError::unresolved(error));
         }
+        let writer = self.blobs.sends_writer().await;
+        let released = self.state.lock().sends_mut().forget(&txid);
+        if let Err(unwritten) = writer.write(&self.state).await {
+            tracing::warn!(
+                target: TARGET,
+                error = %unwritten,
+                "a refused monero transaction could not be released on disk"
+            );
+            // The next session would find it stored and send it again.
+            if let Some(send) = released {
+                self.state.lock().sends_mut().track(send);
+            }
+            return Err(ChainError::unresolved(error));
+        }
+        Err(error.into())
     }
 
     fn subaddresses(&self) -> Option<&dyn Subaddresses> {

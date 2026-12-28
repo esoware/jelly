@@ -17,8 +17,8 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Ending, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row,
-    three_passes, watched, watched_as,
+    Ending, Gate, Node, RECIPIENT, SECRET, USDT_SECRET, key, key_of, outbound, replay_usdt,
+    request, row, three_passes, watched, watched_as,
 };
 
 const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
@@ -600,4 +600,59 @@ async fn bug_a_send_is_never_built_on_a_state_older_than_the_last_send() {
         &adapter.build_tx(&request()).await.unwrap_err(),
         "The TON node is not up to date. Try again shortly.",
     );
+}
+
+#[tokio::test]
+async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().is_unreachable = true;
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
+
+    node.state.lock().is_unreachable = false;
+    adapter.build_tx(&request()).await.expect("the address is free");
+    let restored = node.adapter().await;
+    restored.build_tx(&request()).await.expect("and stays free after a restart");
+    for adapter in [adapter, restored] {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    }
+    assert!(node.state.lock().submissions.is_empty(), "no pass sends it");
+}
+
+#[tokio::test]
+async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().has_submission_error = true;
+    adapter.broadcast(&signed).await.unwrap_err();
+    node.state.lock().is_unreachable = true;
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    adapter.build_tx(&request()).await.expect_err("it can still land");
+}
+
+/// An endpoint that takes it from the pass would have a payment the attempt calls unsent.
+#[tokio::test]
+async fn a_pass_leaves_a_payment_alone_until_its_first_attempt_is_over() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let gate = Arc::new(Gate::default());
+    node.state.lock().gate = Some(Arc::clone(&gate));
+    let overlapping = async {
+        gate.reached.notified().await;
+        node.state.lock().gate = None;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert!(node.state.lock().submissions.is_empty(), "the pass sent it");
+        node.state.lock().is_unreachable = true;
+        gate.open.notify_one();
+    };
+    let (sent, ()) = tokio::join!(adapter.broadcast(&signed), overlapping);
+    assert!(matches!(sent, Err(ChainError::EndpointsDown { .. })), "{sent:?}");
 }

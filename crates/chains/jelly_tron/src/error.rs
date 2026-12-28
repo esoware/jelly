@@ -96,6 +96,11 @@ pub enum TronError {
 }
 
 impl TronError {
+    /// No endpoint can have acted on the request.
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
+    }
+
     pub(crate) fn invalid_address(field: &'static str, detail: impl Into<String>) -> Self {
         Self::InvalidAddress { field, detail: detail.into() }
     }

@@ -281,6 +281,7 @@ pub(crate) struct FakeNode {
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
     named_failure: Mutex<Option<FailureKind>>,
+    is_unreachable: AtomicBool,
     has_named_answers_lost: Mutex<bool>,
     missing_members: Mutex<HashSet<u64>>,
     rings_time_out_until: AtomicUsize,
@@ -343,6 +344,7 @@ impl FakeNode {
             broadcast_endpoints: Mutex::new(Vec::new()),
             known_endpoints: Mutex::new(Vec::new()),
             named_failure: Mutex::new(None),
+            is_unreachable: AtomicBool::new(false),
             has_named_answers_lost: Mutex::new(false),
             missing_members: Mutex::new(HashSet::new()),
             rings_time_out_until: AtomicUsize::new(0),
@@ -496,6 +498,12 @@ impl FakeNode {
 
     pub(crate) fn set_named_unreachable(&self, is_unreachable: bool) {
         *self.named_failure.lock() = is_unreachable.then_some(FailureKind::Connect);
+    }
+
+    /// No node can be offered a transaction.
+    pub(crate) fn set_unreachable(&self) {
+        self.set_named_unreachable(true);
+        self.is_unreachable.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn fail_named_with(&self, kind: FailureKind) {
@@ -666,6 +674,9 @@ impl MoneroNode for FakeNode {
             before.await;
         }
         self.refuse_named(endpoint)?;
+        if self.is_unreachable.load(Ordering::SeqCst) {
+            return Err(MoneroError::Net(NetError::NoEndpoints { chain: ChainId::Monero }));
+        }
         if endpoint.is_some() && *self.has_named_answers_lost.lock() {
             self.accept(transaction);
             return Err(timed_out());

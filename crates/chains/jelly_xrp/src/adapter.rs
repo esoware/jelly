@@ -131,12 +131,19 @@ impl ChainAdapter for XrpAdapter {
             self.states.release_unsent(&payment);
             return Err(XrpError::Expired.into());
         }
+        let first_attempt =
+            (!self.states.has_left(tx)).then(|| self.states.first_attempts.begin(&tx.txid));
         let kind = self.states.mark_sent(tx).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;
-        match self.client.submit(&tx.raw, kind).await.map_err(ChainError::unresolved)? {
-            Submission::Accepted => Ok(tx.txid.clone()),
-            Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(
+        match self.client.submit(&tx.raw, kind).await {
+            Err(error) if first_attempt.is_some() && error.is_unsent() => {
+                self.states.withdraw(tx).await.map_err(ChainError::unresolved)?;
+                Err(error.into())
+            }
+            Err(error) => Err(ChainError::unresolved(error)),
+            Ok(Submission::Accepted) => Ok(tx.txid.clone()),
+            Ok(Submission::Unresolved) => Err(ChainError::unresolved(ChainError::rpc(
                 "the server did not accept the XRP submission",
             ))),
         }

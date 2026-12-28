@@ -151,6 +151,11 @@ fn ticker(token: Token) -> String {
 }
 
 impl SolanaError {
+    /// No endpoint can have acted on the request.
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
+    }
+
     pub(crate) fn unreadable(
         endpoint: &EndpointLabel,
         method: Method,

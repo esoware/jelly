@@ -230,8 +230,13 @@ fn pad(value: U256) -> Vec<u8> {
 #[derive(Debug, Clone)]
 pub(crate) enum Answer {
     Result(String),
-    Error { code: i64, message: String },
+    Error {
+        code: i64,
+        message: String,
+    },
     Unreachable,
+    /// The bytes left, and no answer came back.
+    Lost,
 }
 
 impl Answer {
@@ -343,6 +348,10 @@ impl FakeNode {
             Answer::Unreachable => Err(EvmError::from_net(
                 call.method(),
                 NetError::NoEndpoints { chain: ChainId::Ethereum },
+            )),
+            Answer::Lost => Err(EvmError::from_net(
+                call.method(),
+                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
             )),
         }
     }

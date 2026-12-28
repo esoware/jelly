@@ -266,7 +266,6 @@ mod tests {
     use alloy::consensus::SignableTransaction as _;
     use alloy::eips::eip2718::Encodable2718 as _;
     use alloy::primitives::Signature;
-    use jelly_core::RetryPolicy;
     use proptest::prelude::*;
     use proptest::sample::Index;
     use proptest::test_runner::RngSeed;
@@ -556,7 +555,7 @@ mod tests {
                         let is_only_attempt = slot.attempts == 1;
                         let txid = slot.txid.expect("a signed send");
                         prop_assert!(ledger.mark_sent(txid));
-                        let has_released = ledger.release_refused(txid, RetryPolicy::DidNotLand);
+                        let has_released = ledger.release_only_attempt(txid);
                         prop_assert_eq!(has_released, is_only_attempt);
                         if is_only_attempt {
                             model.slots.remove(at);

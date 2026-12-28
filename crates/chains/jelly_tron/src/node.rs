@@ -361,7 +361,9 @@ impl TronNode for PooledNode {
             answered => answered,
         };
         let can_be_held = can_be_held.into_inner();
-        answered.map(|answer| Answered { can_be_held, ..answer }).map_err(TronError::Net)
+        answered.map(|answer| Answered { can_be_held, ..answer }).map_err(|error| {
+            TronError::Net(if can_be_held { error.possibly_sent() } else { error })
+        })
     }
 }
 
@@ -432,6 +434,7 @@ mod tests {
             Ok(BroadcastReply::Refused { rejection, .. }) if rejection.retry.proves_absent() => {
                 Offer::Refused
             }
+            Err(error) if error.is_unsent() => Offer::Refused,
             Ok(BroadcastReply::Refused { .. }) | Err(_) => Offer::Unknown,
         };
         (outcome, servers.iter().map(|server| server.requests().len()).collect())
@@ -467,6 +470,8 @@ mod tests {
             (&[TAPOS, UNRELAYED], Offer::Unknown, &[1, 1]),
             (&[THROWN, TAPOS], Offer::Unknown, &[1, 1]),
             (&[UNRELAYED], Offer::Unknown, &[1]),
+            (&[BUSY], Offer::Refused, &[1]),
+            (&[BUSY, UNRELAYED], Offer::Unknown, &[1, 1]),
             (&[SEEN, TAKEN], Offer::Taken, &[1, 1]),
             (&[SEEN, SEEN], Offer::Taken, &[1, 1]),
             (&[SEEN], Offer::Taken, &[1]),
