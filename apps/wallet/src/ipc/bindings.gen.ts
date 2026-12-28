@@ -24,8 +24,8 @@ export const commands = {
 	touchSession: () => typedError<null, IpcError>(__TAURI_INVOKE("touch_session")),
 	listAddresses: (chain: ChainId) => typedError<AddressRecord[], IpcError>(__TAURI_INVOKE("list_addresses", { chain })),
 	openAddressExplorer: (chain: ChainId, address: string) => typedError<null, IpcError>(__TAURI_INVOKE("open_address_explorer", { chain, address })),
-	/**  Derives the lowest free index on the script's path. */
-	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
+	/**  Derives the lowest free index on the script's path, and answers with the new row's ID. */
+	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<number, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
 	addAddressAt: (chain: ChainId, path: DerivationPath, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address_at", { chain, path, script, label })),
 	/**  The seed phrase can't restore the new key. */
 	createImportedAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("create_imported_address", { chain, script, label })),

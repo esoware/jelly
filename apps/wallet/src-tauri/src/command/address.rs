@@ -30,7 +30,7 @@ pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Re
     open_in_browser(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
 }
 
-/// Derives the lowest free index on the script's path.
+/// Derives the lowest free index on the script's path, and answers with the new row's ID.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_address(
@@ -38,9 +38,9 @@ pub(crate) async fn add_address(
     chain: ChainId,
     script: Option<ScriptKind>,
     label: Option<String>,
-) -> Result<(), IpcError> {
+) -> Result<i64, IpcError> {
     with_engine(&state, async move |engine| {
-        engine.add_address(chain, script, label).await.map(|_| ())
+        engine.add_address(chain, script, label).await.map(|added| added.id)
     })
     .await
 }

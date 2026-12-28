@@ -134,7 +134,7 @@ export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     const [script, setScript] = useState<ScriptKind | null>(null)
     const isSubaddress = chainMeta(chain).hasSubaddresses
 
-    const add = useIpcMutation<null>({
+    const add = useIpcMutation<number>({
         mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
         errorTitle: null,
         invalidates: ADDRESS_CHANGE_KEYS,

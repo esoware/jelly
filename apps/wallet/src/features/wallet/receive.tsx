@@ -1,10 +1,14 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { QRCodeSVG } from "qrcode.react"
 import { useState } from "react"
 
-import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
+import type { AssetId, ChainId, ScriptKind } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { assetLabel, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
-import { addressQueries } from "@/query/address.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
+import { useIpcMutation } from "@/query/mutation.ts"
+import { txPageQuery, txQueries } from "@/query/tx.ts"
+import { Button } from "@/ui/button.tsx"
 import { Card } from "@/ui/card.tsx"
 import {
     Dialog,
@@ -42,8 +46,25 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
     const addresses = useQuery(addressQueries.list(chain))
     const [chosenId, setChosenId] = useState<number | null>(null)
 
+    const { canPoolSources, hasSubaddresses } = chainMeta(chain)
     const addressRows = addresses.data ?? []
     const selected = addressRows.find((row) => row.id === chosenId) ?? addressRows.at(0) ?? null
+    const payments = useQuery({
+        ...txQueries.page(txPageQuery({ chain, addressId: selected?.id ?? null })),
+        enabled: selected !== null && (canPoolSources || hasSubaddresses),
+    })
+    const isUsed = payments.data !== undefined && payments.data.rows.length > 0
+
+    const client = useQueryClient()
+    const add = useIpcMutation<number, ScriptKind | null>({
+        mutationFn: async (script) => {
+            const addedId = await ipc.addAddress(chain, script, null)
+            await client.invalidateQueries({ queryKey: addressKeys.root })
+            return addedId
+        },
+        errorTitle: "Could not add the address",
+        onDone: setChosenId,
+    })
 
     return (
         <ListStatus
@@ -94,6 +115,24 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
                             <Mono value={selected.address} className="min-w-0 flex-1 py-1" />
                             <CopyButton value={selected.address} size="icon-sm" />
                         </Card>
+
+                        {isUsed ? (
+                            <div className="flex items-center justify-between gap-2">
+                                <p className="text-caption text-fg-muted">
+                                    This address has been used. A new one keeps your payments apart.
+                                </p>
+                                <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    isLoading={add.isPending}
+                                    onClick={() => {
+                                        add.mutate(selected.scriptKind)
+                                    }}
+                                >
+                                    {hasSubaddresses ? "New subaddress" : "New address"}
+                                </Button>
+                            </div>
+                        ) : null}
                     </div>
                 </div>
             )}
