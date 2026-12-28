@@ -407,6 +407,10 @@ impl Ledger {
             .collect()
     }
 
+    pub(crate) fn is_waiting_for_a_block(&self) -> bool {
+        self.entries.iter().any(|entry| entry.is_sent() && entry.landing.is_none())
+    }
+
     pub(crate) fn was_sent(&self, txid: B256) -> bool {
         self.entry(txid).is_some_and(Tracked::is_sent)
             || self.settled.iter().any(|entry| entry.txid == txid)

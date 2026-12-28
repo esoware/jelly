@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Bsc,
     // Fast finality makes a block final once the next two carry validator votes.
     settled_confirmations: 3,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::GasPrice,
     // About $2.
     high_fee: Amount::from_base_units(2_700_000_000_000_000),

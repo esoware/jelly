@@ -4,7 +4,8 @@ mod replacing;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use jelly_core::{
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 
 use self::draft::Draft;
@@ -48,6 +49,9 @@ pub struct EvmAdapter {
     building: AsyncMutex<()>,
     /// Keeps a slow write of an older sent set from overwriting a newer one.
     writing: AsyncMutex<()>,
+    /// Notified when a payment goes out.
+    sent: Notify,
+    early_wakes_left: AtomicU8,
     is_blocked: AtomicBool,
     /// No endpoint had a recent block in the last pass.
     has_old_tip: AtomicBool,
@@ -131,6 +135,19 @@ impl EvmAdapter {
         Ok(())
     }
 
+    /// Resolves at once after a broadcast, and then a few times while the payment waits for a block.
+    async fn wait_payment(&self) {
+        let is_waiting = self.early_wakes_left.load(Ordering::Acquire) > 0
+            && self.ledger.lock().is_waiting_for_a_block();
+        if !is_waiting {
+            self.sent.notified().await;
+            return;
+        }
+        if timeout(EARLY_WAKE, self.sent.notified()).await.is_err() {
+            self.early_wakes_left.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     async fn reserve(&self, txid: B256) -> Result<(), EvmError> {
         self.ensure_readable()?;
         let watched = self.watch_set();
@@ -143,6 +160,10 @@ impl EvmAdapter {
         sent_set::store(self.cursors.as_ref(), &self.ledger, &self.writing, &watched, owner).await
     }
 }
+
+/// How soon a pass looks for a payment that is in no block yet, and how often after each broadcast.
+const EARLY_WAKE: Duration = Duration::from_secs(2);
+const EARLY_WAKES: u8 = 5;
 
 fn txid_of(txid: &TxId) -> Result<B256, EvmError> {
     txid.value().parse::<B256>().map_err(|_| EvmError::NotATxid)
@@ -203,6 +224,8 @@ impl EvmAdapterBuilder {
             pass: AsyncMutex::new(carried),
             building: AsyncMutex::new(()),
             writing: AsyncMutex::new(()),
+            sent: Notify::new(),
+            early_wakes_left: AtomicU8::new(0),
             is_blocked: AtomicBool::new(false),
             has_old_tip: AtomicBool::new(false),
         }
@@ -259,15 +282,18 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn wait_activity(&self) {
-        let Some(pushes) = self.pushes.as_ref() else {
-            pending::<()>().await;
-            return;
+        let new_head = async {
+            let Some(pushes) = self.pushes.as_ref() else { return pending().await };
+            pushes
+                .wait_push("evm watch", self.params.watch_floor, || {
+                    vec![WsSubscription::new("eth_subscribe", serde_json::json!(["newHeads"]))]
+                })
+                .await;
         };
-        pushes
-            .wait_push("evm watch", self.params.watch_floor, || {
-                vec![WsSubscription::new("eth_subscribe", serde_json::json!(["newHeads"]))]
-            })
-            .await;
+        tokio::select! {
+            () = self.wait_payment() => {}
+            () = new_head => {}
+        }
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -321,7 +347,13 @@ impl ChainAdapter for EvmAdapter {
             });
         }
 
-        match send::deliver(&self.client, tx, txid).await {
+        let delivered = send::deliver(&self.client, tx, txid).await;
+        let has_refused = matches!(delivered, Err(EvmError::Rejected(_)));
+        if !has_refused && Duration::from_millis(self.params.block_millis) <= EARLY_WAKE {
+            self.early_wakes_left.store(EARLY_WAKES, Ordering::Release);
+            self.sent.notify_one();
+        }
+        match delivered {
             Ok(id) => Ok(id),
             Err(EvmError::Rejected(rejection)) => {
                 let released = {

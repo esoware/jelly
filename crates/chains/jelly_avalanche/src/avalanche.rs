@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Avalanche,
     // An accepted block never reorgs, and a node has a receipt only once the block has run.
     settled_confirmations: 1,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(220_000_000_000_000_000),

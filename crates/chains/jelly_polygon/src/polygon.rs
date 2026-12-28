@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Polygon,
     // Milestones finalize a block within about five seconds.
     settled_confirmations: 5,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(22_000_000_000_000_000_000),
