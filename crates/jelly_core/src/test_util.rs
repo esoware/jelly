@@ -34,8 +34,10 @@ use crate::record::{TxRecord, TxSource};
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
 
+mod changed;
 mod send_rules;
 
+pub use self::changed::{JsonChange, assert_reads_any, changed_bytes, changed_json, json_change};
 pub use self::send_rules::{
     ExpiringRig, Offer, SendRig, a_discarded_build_leaves_nothing_behind,
     a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing,

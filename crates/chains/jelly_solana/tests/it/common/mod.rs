@@ -1,3 +1,4 @@
+use jelly_core::test_util::JsonChange;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -227,6 +228,7 @@ pub(crate) struct FakeNode {
     block_height: AtomicU64,
     /// Up to where the nodes that list signatures have their history, if not up to the tip.
     history_slot: Mutex<Option<u64>>,
+    change: Mutex<Option<JsonChange>>,
 }
 
 impl FakeNode {
@@ -268,6 +270,10 @@ impl FakeNode {
         self.always(Method::SimulateTransaction, Answer::ok(&simulation(450)));
         self.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
         self
+    }
+
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        *self.change.lock() = Some(change);
     }
 
     pub(crate) fn set_slot(&self, slot: u64) -> &Self {
@@ -433,6 +439,16 @@ impl FakeNode {
     }
 
     fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
+        let answer = self.scripted(call, is_archive)?;
+        let mut change = self.change.lock();
+        if change.is_none() {
+            return Ok(answer);
+        }
+        let answer = serde_json::from_str(answer.get()).expect("a scripted answer is json");
+        Ok(raw(&JsonChange::answer(&mut change, answer).to_string()))
+    }
+
+    fn scripted(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
         if call.method() == Method::GetFirstAvailableBlock {
             let is_pruned = !is_archive && self.archived.lock().is_some();
             let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };

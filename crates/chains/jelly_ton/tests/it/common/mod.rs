@@ -1,3 +1,4 @@
+use jelly_core::test_util::JsonChange;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 
 /// The mainnet content cell of Notcoin, which keeps its nine decimals on chain and links to its
 /// labels.
-pub(crate) const NOT_CONTENT: &str = "te6cckEBBgEAiQABAwDAAQIBIAIDAUO/+HLr21FNnJfCg7fwrlF5Ap4rYRnDlGJxnk9G7Y90E+ZABAFDv/dAfpePAaQHEUEbGst3Opa92T+oO7XKhDUBPIxLOskfQAUAXgBodHRwczovL2Nkbi5qb2luY29tbXVuaXR5Lnh5ei9jbGlja2VyL25vdC5qc29uAAQAOYPYoig=";
+pub(crate) const NOT_CONTENT: &str = include_str!("../../fixtures/not_content.txt");
 
 /// For a jetton the user added.
 pub(crate) const ADDED_SEED: u8 = 9;
@@ -97,6 +98,9 @@ pub(crate) struct State {
     pub(crate) has_submission_error: bool,
     /// No endpoint can be offered a payment.
     pub(crate) is_unreachable: bool,
+    pub(crate) change: Option<JsonChange>,
+    /// Refuses what no test prepared, where the fake usually calls it a mistake in the test.
+    pub(crate) is_lenient: bool,
     pub(crate) gate: Option<Arc<Gate>>,
     /// How far the node's time is behind the computer's.
     pub(crate) lag_secs: i64,
@@ -140,6 +144,8 @@ impl Default for State {
             telegram_key: None,
             has_submission_error: false,
             is_unreachable: false,
+            change: None,
+            is_lenient: false,
             gate: None,
             lag_secs: 0,
             has_number_for_zero: false,
@@ -548,9 +554,8 @@ impl Node {
     }
 }
 
-#[async_trait]
-impl TonNode for Node {
-    async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+impl Node {
+    fn answer(&self, method: Method, params: &Value) -> Result<Value, TonError> {
         let mut state = self.state.lock();
         state.calls.push((method, params.clone()));
         match method {
@@ -558,7 +563,7 @@ impl TonNode for Node {
                 "root_hash":"F6OpKZKqvqeFp6CQmFomXNMfMj2EnaUSOXN+Mh+wVWk=",
                 "file_hash":"XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24="}})),
             Method::GetAddressInformation => {
-                let address = address_param(&params, "address");
+                let address = address_param(params, "address");
                 let sync_utime = self.clock.now_secs()? - state.lag_secs;
                 if state.malformed.contains(&address) {
                     return Ok(json!({"state": "active", "block_id": {"seqno": state.tip}}));
@@ -594,7 +599,7 @@ impl TonNode for Node {
                 )
             }
             Method::RunGet => {
-                let address = address_param(&params, "address");
+                let address = address_param(params, "address");
                 match params["method"].as_str() {
                     Some("get_wallet_address") => {
                         let jetton = state
@@ -616,7 +621,7 @@ impl TonNode for Node {
                             return Ok(json!({"stack": [], "exit_code": 11,
                                 "block_id": {"seqno": state.tip}}));
                         }
-                        let owner = stack_owner(&params);
+                        let owner = stack_owner(params);
                         let wallet = if owner == state.sender {
                             jetton.wallet.clone()
                         } else {
@@ -662,7 +667,7 @@ impl TonNode for Node {
             }
             Method::EstimateFee => Ok(json!({"source_fees":state.fees})),
             Method::GetTransactions => {
-                let address = address_param(&params, "address");
+                let address = address_param(params, "address");
                 let lt: u64 = params["lt"]
                     .as_str()
                     .and_then(|lt| lt.parse().ok())
@@ -670,20 +675,31 @@ impl TonNode for Node {
                 if lt < state.oldest_lt {
                     return Err(TonError::Protocol);
                 }
+                let is_lenient = state.is_lenient;
                 let pages = if address == state.sender {
                     &mut state.pages
                 } else {
-                    let jetton = state
-                        .jettons
-                        .iter_mut()
-                        .find(|jetton| jetton.wallet == address)
-                        .expect("only a known wallet's history is read");
-                    &mut jetton.pages
+                    let known = state.jettons.iter_mut().find(|jetton| jetton.wallet == address);
+                    match known {
+                        None if is_lenient => return Err(TonError::Protocol),
+                        known => &mut known.expect("only a known wallet's history is read").pages,
+                    }
                 };
-                Ok(pages.pop_front().expect("the test queued every page the walk reads"))
+                match pages.pop_front() {
+                    None if is_lenient => Err(TonError::Protocol),
+                    page => Ok(page.expect("the test queued every page the walk reads")),
+                }
             }
             Method::SendBoc => panic!("a BOC is sent through broadcast"),
         }
+    }
+}
+
+#[async_trait]
+impl TonNode for Node {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+        let answer = self.answer(method, &params)?;
+        Ok(JsonChange::answer(&mut self.state.lock().change, answer))
     }
 
     async fn broadcast(&self, boc: &str) -> Result<(), TonError> {

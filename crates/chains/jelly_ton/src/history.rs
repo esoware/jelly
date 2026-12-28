@@ -794,8 +794,10 @@ impl Reader<'_> {
 mod tests {
     use std::slice::from_ref;
 
-    use jelly_core::{CustomToken, TokenId};
-    use tonlib_core::cell::{Cell, CellBuilder};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use jelly_core::{CustomToken, TokenId, test_util::assert_reads_any};
+    use serde_json::{Value, json};
+    use tonlib_core::cell::{ArcCell, Cell, CellBuilder};
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
     use tonlib_core::tlb_types::tep::jetton::{
@@ -804,10 +806,11 @@ mod tests {
     use tonlib_core::tlb_types::tlb::TLB as _;
 
     use super::*;
-    use crate::client::Position;
-    use crate::fixtures::{address, rows};
+    use crate::client::base64_bytes;
+    use crate::fixtures::{address, changed_cells, rows};
     use crate::message::comment_body;
     use crate::tx::{AccountTx, Phases};
+    use crate::{boc, client::Position};
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
     const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
@@ -1416,5 +1419,70 @@ mod tests {
                 one(reader.wallet_tx(&funding, &mut Returns::default()).unwrap().records);
             assert_eq!(references(&[received]), [text(expected)]);
         }
+    }
+
+    /// A node writes the cells, and names their hash, their time, and their owner itself.
+    fn read_as_stated(cell: &ArcCell) -> Option<()> {
+        let mut parser = cell.parser();
+        parser.load_u8(4).ok()?;
+        let owner = TonAddress::new(0, parser.load_tonhash().ok()?);
+        let lt = parser.load_u64(64).ok()?;
+        parser.load_tonhash().ok()?;
+        parser.load_u64(64).ok()?;
+        let utime = parser.load_u32(32).ok()?;
+        let boc = cell.to_boc(false).expect("the cell serializes");
+        let row: AccountTx = serde_json::from_value(json!({
+            "utime": utime,
+            "data": STANDARD.encode(boc),
+            "transaction_id": {
+                "lt": lt.to_string(),
+                "hash": STANDARD.encode(Cell::cell_hash(cell).as_slice()),
+            },
+        }))
+        .expect("the row has its fields");
+        let tx = row.read(&owner).ok()?;
+        let sender =
+            if let Inbound::Internal { ref from, .. } = tx.inbound { Some(from) } else { None };
+        let addresses = tx.outbound.iter().map(|sent| &sent.to).chain(sender);
+        let token = Token::from(TokenId::UsdtJetton);
+        let wallets: Vec<JettonWallet> =
+            addresses.map(|address| JettonWallet { token, address: address.clone() }).collect();
+        for wallets in [&[], wallets.as_slice()] {
+            let reader = reader(&owner, wallets);
+            let mut returns = Returns::default();
+            returns.hold();
+            let _ = reader.wallet_tx(&tx, &mut returns);
+            for wallet in wallets {
+                let _ = reader.jetton_tx(&tx, wallet, &mut returns);
+            }
+            let _ = reader.claim(&mut returns, 0);
+            let _ = reader.expire(0, &mut returns);
+            let _ = reader.settle(&mut returns);
+        }
+        Some(())
+    }
+
+    #[test]
+    fn a_changed_transaction_is_read_or_refused_but_never_panics() {
+        let recordings = [
+            include_str!("../tests/fixtures/added_wallet.json"),
+            include_str!("../tests/fixtures/history.json"),
+            include_str!("../tests/fixtures/native_bounces.json"),
+            include_str!("../tests/fixtures/recipient_bounce_wallet.json"),
+            include_str!("../tests/fixtures/telegram_wallet.json"),
+            include_str!("../tests/fixtures/usdt_bounce_owner.json"),
+            include_str!("../tests/fixtures/usdt_owner.json"),
+            include_str!("../tests/fixtures/usdt_swap_excesses.json"),
+            include_str!("../tests/fixtures/usdt_wallet.json"),
+        ];
+        let cells: Vec<ArcCell> = recordings
+            .into_iter()
+            .flat_map(|text| serde_json::from_str::<Vec<Value>>(text).unwrap())
+            .map(|row| boc::root(&base64_bytes(row["data"].as_str().unwrap()).unwrap()).unwrap())
+            .collect();
+        assert!(cells.iter().all(|cell| read_as_stated(cell).is_some()), "each reads unchanged");
+        assert_reads_any(2_048, changed_cells(cells), |cell| {
+            let _ = read_as_stated(&cell);
+        });
     }
 }
