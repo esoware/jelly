@@ -7,7 +7,7 @@ use jelly_core::{
     PendingTxId, RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord,
     TxRequest, TxWarningKind, WalletColor, WalletEvent, test_util::TxRequestBuilder,
 };
-use jelly_engine::{PassphraseInput, PreviewDigest, TxQuery, test_util};
+use jelly_engine::{PassphraseInput, PendingChange, PreviewDigest, TxQuery, test_util};
 use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep, timeout};
 
@@ -433,7 +433,7 @@ async fn a_build_that_previews_another_chain_is_refused() {
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
     assert_eq!(state.discards(), 1, "nothing else would free the coins of a refused build");
 
-    let refused = harness.engine.bump_fee(&sent, &rate("20")).await;
+    let refused = harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await;
     assert!(matches!(refused, Err(CoreError::Internal { .. })), "{refused:?}");
     assert_eq!(state.discards(), 2);
 
@@ -455,11 +455,15 @@ async fn a_send_from_a_chain_with_no_adapter_is_refused() {
 async fn a_bump_of_an_unknown_transaction_is_not_found() {
     let (harness, _from) = ready().await;
     let unknown = TxId::new(CHAIN, "deadbeef");
-    let refused = harness.engine.bump_fee(&unknown, &rate("20")).await;
+    let refused =
+        harness.engine.prepare_change(&unknown, PendingChange::SpeedUp, &rate("20")).await;
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
 
     let elsewhere = TxId::new(ChainId::Monero, "deadbeef");
-    let refused = harness.engine.quote_bump(&elsewhere, &FeeSelection::NORMAL).await;
+    let refused = harness
+        .engine
+        .quote_change(&elsewhere, PendingChange::SpeedUp, &FeeSelection::NORMAL)
+        .await;
     assert!(
         matches!(refused, Err(CoreError::NoAdapter { chain: ChainId::Monero, .. })),
         "{refused:?}"
@@ -471,14 +475,22 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
     let (harness, from) = ready().await;
     let sent = send(&harness, request(from)).await;
 
-    let quote = harness.engine.quote_cancel(&sent, &FeeSelection::NORMAL).await.unwrap();
+    let quote = harness
+        .engine
+        .quote_change(&sent, PendingChange::Cancel, &FeeSelection::NORMAL)
+        .await
+        .unwrap();
     assert_eq!(quote.fee, Amount::from_base_units(1_000));
     assert!(
         test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
         "a quote reserves nothing"
     );
 
-    let cancel = harness.engine.cancel_tx(&sent, &FeeSelection::NORMAL).await.unwrap();
+    let cancel = harness
+        .engine
+        .prepare_change(&sent, PendingChange::Cancel, &FeeSelection::NORMAL)
+        .await
+        .unwrap();
     let canceled =
         harness.engine.submit_tx(cancel.id, secret(PASSWORD), cancel.preview_digest).await.unwrap();
 
@@ -494,11 +506,13 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
 async fn a_cancel_of_an_unknown_transaction_is_not_found() {
     let (harness, _from) = ready().await;
     let unknown = TxId::new(CHAIN, "deadbeef");
-    let refused = harness.engine.cancel_tx(&unknown, &FeeSelection::NORMAL).await;
+    let refused =
+        harness.engine.prepare_change(&unknown, PendingChange::Cancel, &FeeSelection::NORMAL).await;
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
 
     let elsewhere = TxId::new(ChainId::Monero, "deadbeef");
-    let refused = harness.engine.quote_cancel(&elsewhere, &FeeSelection::NORMAL).await;
+    let refused =
+        harness.engine.quote_change(&elsewhere, PendingChange::Cancel, &FeeSelection::NORMAL).await;
     assert!(
         matches!(refused, Err(CoreError::NoAdapter { chain: ChainId::Monero, .. })),
         "{refused:?}"
@@ -589,9 +603,14 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(arrival)).await;
     assert_eq!(next_announced(&mut events).await, sent.value());
 
-    let quote = harness.engine.quote_bump(&sent, &FeeSelection::NORMAL).await.unwrap();
+    let quote = harness
+        .engine
+        .quote_change(&sent, PendingChange::SpeedUp, &FeeSelection::NORMAL)
+        .await
+        .unwrap();
     assert_eq!(quote.fee, Amount::from_base_units(2_000));
-    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    let bump =
+        harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
     assert_eq!(bump.preview.to, format!("replacement-of-{}", sent.value()));
     let replaced =
         harness.engine.submit_tx(bump.id, secret(PASSWORD), bump.preview_digest).await.unwrap();
@@ -794,8 +813,13 @@ async fn bug_a_new_review_releases_the_one_a_crashed_page_abandoned() {
     let sent = sent.unwrap();
 
     harness.engine.prepare_tx(request(from)).await.unwrap();
-    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
-    let cancel = harness.engine.cancel_tx(&sent, &FeeSelection::NORMAL).await.unwrap();
+    let bump =
+        harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
+    let cancel = harness
+        .engine
+        .prepare_change(&sent, PendingChange::Cancel, &FeeSelection::NORMAL)
+        .await
+        .unwrap();
     assert_eq!(state.discards(), 3);
     let held = test_util::list_pending_txs(&harness.engine).await.unwrap();
     assert_eq!(held.iter().map(|held| held.id).collect::<Vec<_>>(), [cancel.id]);
@@ -820,7 +844,8 @@ async fn a_payment_that_repeats_a_pending_one_is_warned_about() {
     assert!(is_warned(EVM_RECIPIENT, 10_000).await);
     assert!(!is_warned(EVM_RECIPIENT, 10_001).await);
     assert!(!is_warned("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F", 10_000).await);
-    let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    let bump =
+        harness.engine.prepare_change(&sent, PendingChange::SpeedUp, &rate("20")).await.unwrap();
     let kinds: Vec<TxWarningKind> =
         bump.preview.warnings.iter().map(|warning| warning.kind).collect();
     assert_eq!(kinds, [TxWarningKind::HighFee], "a replacement repeats what it replaces");

@@ -1,6 +1,13 @@
 import { infiniteQueryOptions, queryOptions, skipToken } from "@tanstack/react-query"
 
-import type { FeeSelection, TxId, TxPage, TxQuery, TxRequest } from "@/ipc/bindings.gen.ts"
+import type {
+    FeeSelection,
+    PendingChange,
+    TxId,
+    TxPage,
+    TxQuery,
+    TxRequest,
+} from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 
 const QUOTE_STALE_MS = 20_000
@@ -22,19 +29,15 @@ export function txPageQuery(filters: TxPageFilters): TxQuery {
 
 export type QuoteTarget =
     | { kind: "send"; request: TxRequest | null }
-    | { kind: "bump"; txid: TxId }
-    | { kind: "cancel"; txid: TxId }
+    | { kind: "change"; txid: TxId; change: PendingChange }
 
 function quoteFn(target: QuoteTarget, fee: FeeSelection | null) {
     if (fee === null) {
         return skipToken
     }
     switch (target.kind) {
-        case "bump": {
-            return () => ipc.quoteBump(target.txid, fee)
-        }
-        case "cancel": {
-            return () => ipc.quoteCancel(target.txid, fee)
+        case "change": {
+            return () => ipc.quoteChange(target.txid, target.change, fee)
         }
         case "send": {
             const { request } = target

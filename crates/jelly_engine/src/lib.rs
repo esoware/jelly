@@ -45,4 +45,5 @@ pub use crate::session::{LockReason, LockState};
 pub use crate::settings::{AmountEntry, AppSettings, BackdropSetting};
 pub use crate::status::{LoadingChains, StaleChain};
 pub use crate::token::{IndexLabels, LogoRecord, TokenInspection, TokenRecord, WalletTokens};
+pub use crate::tx::PendingChange;
 pub use crate::wallet::{CreatedWallet, PassphraseInput, WalletRecord};

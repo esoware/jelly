@@ -1,5 +1,5 @@
 use jelly_core::{FeeQuote, FeeSelection, PendingTxId, SecretText, TxId, TxRequest};
-use jelly_engine::{PreparedTx, PreviewDigest, TxPage, TxQuery};
+use jelly_engine::{PendingChange, PreparedTx, PreviewDigest, TxPage, TxQuery};
 use tauri::State;
 
 use crate::command::{open_in_browser, with_engine};
@@ -46,48 +46,28 @@ pub(crate) async fn submit_tx(
     .await
 }
 
-/// Reserves no funds. A fee level is raised to the network's minimum for the bump.
+/// Reserves no funds. A fee level is raised to the network's minimum for the change.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn quote_bump(
+pub(crate) async fn quote_change(
     state: State<'_, AppState>,
     txid: TxId,
+    change: PendingChange,
     fee: FeeSelection,
 ) -> Result<FeeQuote, IpcError> {
-    with_engine(&state, async move |engine| engine.quote_bump(&txid, &fee).await).await
+    with_engine(&state, async move |engine| engine.quote_change(&txid, change, &fee).await).await
 }
 
 /// Takes only the price from `fee`. Everything else comes from the original transaction.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn bump_fee(
+pub(crate) async fn prepare_change(
     state: State<'_, AppState>,
     txid: TxId,
+    change: PendingChange,
     fee: FeeSelection,
 ) -> Result<PreparedTx, IpcError> {
-    with_engine(&state, async move |engine| engine.bump_fee(&txid, &fee).await).await
-}
-
-/// Reserves no funds. A fee level is raised to the network's replacement minimum.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn quote_cancel(
-    state: State<'_, AppState>,
-    txid: TxId,
-    fee: FeeSelection,
-) -> Result<FeeQuote, IpcError> {
-    with_engine(&state, async move |engine| engine.quote_cancel(&txid, &fee).await).await
-}
-
-/// Takes only the price from `fee`. The original transaction supplies the sender and nonce.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn cancel_tx(
-    state: State<'_, AppState>,
-    txid: TxId,
-    fee: FeeSelection,
-) -> Result<PreparedTx, IpcError> {
-    with_engine(&state, async move |engine| engine.cancel_tx(&txid, &fee).await).await
+    with_engine(&state, async move |engine| engine.prepare_change(&txid, change, &fee).await).await
 }
 
 /// Releases whatever the adapter reserved.

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
-    PendingTxId, SecretText, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord,
-    TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
+    AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeBump, FeeQuote,
+    FeeSelection, PendingTxId, SecretText, SignedTx, TxCancel, TxDirection, TxId, TxOutcome,
+    TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes, wire_enum,
 };
 use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use tokio::sync::OwnedMutexGuard;
@@ -22,6 +22,15 @@ use crate::{WalletEngine, derive};
 const TARGET: &str = "jelly::engine::tx";
 
 const HIGH_FEE_PERCENT: u128 = 5;
+
+wire_enum! {
+    #[cfg_attr(feature = "ipc", derive(specta::Type))]
+    /// To a sent transaction that no block has taken yet.
+    pub enum PendingChange {
+        SpeedUp => "speed_up",
+        Cancel => "cancel",
+    }
+}
 
 impl WalletEngine {
     /// Quotes reserve nothing, so none waits for a send or holds one up.
@@ -49,56 +58,49 @@ impl WalletEngine {
         self.discard_unless_held(chain, &adapter, &unsigned, held).await
     }
 
-    /// A fee level is raised to the network's floor for the bump, so
-    /// [`WalletEngine::bump_fee`] never refuses it as too cheap.
-    pub async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, CoreError> {
-        let session = self.require_session().await?;
-        let adapter = self.adapter(txid.chain())?;
-        let bump = adapter.fee_bump().ok_or_else(no_replacement)?;
-        session.until_locked(bump.quote_bump(txid, fee)).await
-    }
-
-    /// Only the price comes from `fee`. Everything else comes from the transaction being
-    /// sped up, so an adapter that reads it from a server has to check that this wallet signed it,
-    /// or a bump could redirect a payment.
-    pub async fn bump_fee(&self, txid: &TxId, fee: &FeeSelection) -> Result<PreparedTx, CoreError> {
-        let (session, _sending) = self.begin_send().await?;
-        self.require_sent_tx(session.wallet_id(), txid).await?;
-        let adapter = self.adapter(txid.chain())?;
-        let bump = adapter.fee_bump().ok_or_else(no_replacement)?;
-        self.release_abandoned().await;
-        let _paused = self.pause_passes(txid.chain());
-        let unsigned = session.until_locked(bump.build_bump(txid, fee)).await?;
-        let held = self.hold_replacement(&session, txid.chain(), &adapter, &unsigned).await;
-        self.discard_unless_held(txid.chain(), &adapter, &unsigned, held).await
-    }
-
-    pub async fn quote_cancel(
+    /// A fee level is raised to the network's floor for a replacement, so
+    /// [`WalletEngine::prepare_change`] never refuses it as too cheap.
+    pub async fn quote_change(
         &self,
         txid: &TxId,
+        change: PendingChange,
         fee: &FeeSelection,
     ) -> Result<FeeQuote, CoreError> {
         let session = self.require_session().await?;
         let adapter = self.adapter(txid.chain())?;
-        let cancel = adapter.tx_cancel().ok_or_else(no_cancel)?;
-        session.until_locked(cancel.quote_cancel(txid, fee)).await
+        let quoting = async {
+            Ok::<_, CoreError>(match change {
+                PendingChange::SpeedUp => fee_bump(&adapter)?.quote_bump(txid, fee).await?,
+                PendingChange::Cancel => tx_cancel(&adapter)?.quote_cancel(txid, fee).await?,
+            })
+        };
+        session.until_locked(quoting).await
     }
 
-    /// Only the price comes from `fee`, as in [`WalletEngine::bump_fee`].
-    pub async fn cancel_tx(
+    /// Only the price comes from `fee`. Everything else comes from the transaction being
+    /// changed, so an adapter that reads it from a server has to check that this wallet signed it,
+    /// or a speed-up could redirect a payment.
+    pub async fn prepare_change(
         &self,
         txid: &TxId,
+        change: PendingChange,
         fee: &FeeSelection,
     ) -> Result<PreparedTx, CoreError> {
         let (session, _sending) = self.begin_send().await?;
         self.require_sent_tx(session.wallet_id(), txid).await?;
-        let adapter = self.adapter(txid.chain())?;
-        let cancel = adapter.tx_cancel().ok_or_else(no_cancel)?;
+        let chain = txid.chain();
+        let adapter = self.adapter(chain)?;
         self.release_abandoned().await;
-        let _paused = self.pause_passes(txid.chain());
-        let unsigned = session.until_locked(cancel.build_cancel(txid, fee)).await?;
-        let held = self.hold_replacement(&session, txid.chain(), &adapter, &unsigned).await;
-        self.discard_unless_held(txid.chain(), &adapter, &unsigned, held).await
+        let building = async {
+            Ok::<_, CoreError>(match change {
+                PendingChange::SpeedUp => fee_bump(&adapter)?.build_bump(txid, fee).await?,
+                PendingChange::Cancel => tx_cancel(&adapter)?.build_cancel(txid, fee).await?,
+            })
+        };
+        let _paused = self.pause_passes(chain);
+        let unsigned = session.until_locked(building).await?;
+        let held = self.hold_replacement(&session, chain, &adapter, &unsigned).await;
+        self.discard_unless_held(chain, &adapter, &unsigned, held).await
     }
 
     /// Keeps the authorization through the password check and signing, so those failures
@@ -535,12 +537,14 @@ async fn sign(
         .map_err(task_error)?
 }
 
-const fn no_replacement() -> CoreError {
-    CoreError::Unsupported("this chain cannot replace a transaction")
+fn fee_bump(adapter: &Arc<dyn ChainAdapter>) -> Result<&dyn FeeBump, CoreError> {
+    let refused = CoreError::Unsupported("this chain cannot replace a transaction");
+    adapter.fee_bump().ok_or(refused)
 }
 
-const fn no_cancel() -> CoreError {
-    CoreError::Unsupported("this chain cannot cancel a transaction")
+fn tx_cancel(adapter: &Arc<dyn ChainAdapter>) -> Result<&dyn TxCancel, CoreError> {
+    let refused = CoreError::Unsupported("this chain cannot cancel a transaction");
+    adapter.tx_cancel().ok_or(refused)
 }
 
 #[cfg(test)]

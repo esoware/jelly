@@ -13,6 +13,7 @@ import type {
     ChainId,
     FeeSelection,
     FiatCurrency,
+    PendingChange,
     PreparedTx,
     TxEntry,
     TxId,
@@ -386,10 +387,8 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     )
 }
 
-type Replacement = "bump" | "cancel"
-
 const REPLACEMENT_COPY = {
-    bump: {
+    speed_up: {
         title: "Bump fee",
         description:
             "Pay a higher fee so this transaction confirms sooner. The review shows how the fee is paid before you sign.",
@@ -402,12 +401,12 @@ const REPLACEMENT_COPY = {
         amountLabel: "Amount not sent",
     },
 } as const satisfies Record<
-    Replacement,
+    PendingChange,
     { title: string; description: string; amountLabel: string }
 >
 
 interface ReplacementStepProps {
-    replacement: Replacement
+    replacement: PendingChange
     row: TxEntry
     isBusy: boolean
     error: string | null
@@ -479,20 +478,13 @@ const STEPS = ["details", "fee", "review"] as const
 type Step = (typeof STEPS)[number]
 
 interface ReplacementIntent {
-    replacement: Replacement
+    replacement: PendingChange
     txid: TxId
     fee: FeeSelection
 }
 
 function prepareReplacement(intent: ReplacementIntent): Promise<PreparedTx> {
-    switch (intent.replacement) {
-        case "bump": {
-            return ipc.bumpFee(intent.txid, intent.fee)
-        }
-        case "cancel": {
-            return ipc.cancelTx(intent.txid, intent.fee)
-        }
-    }
+    return ipc.prepareChange(intent.txid, intent.replacement, intent.fee)
 }
 
 interface TxDetailContentProps {
@@ -510,7 +502,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
         staleTime: 0,
     })
     const row = current.data?.rows.at(0) ?? opened
-    const [chosenReplacement, setChosenReplacement] = useState<Replacement | null>(null)
+    const [chosenReplacement, setChosenReplacement] = useState<PendingChange | null>(null)
 
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
     const txid: TxId = { chain, value: row.txid }
@@ -526,10 +518,10 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
 
     const isOffered = chosenReplacement === "cancel" ? canCancel(row) : canBumpFee(row)
     const replacement = isOffered || flow.isBusy ? chosenReplacement : null
-    const quoteTarget: QuoteTarget = { kind: replacement ?? "bump", txid }
+    const quoteTarget: QuoteTarget = { kind: "change", txid, change: replacement ?? "speed_up" }
     const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
 
-    function begin(next: Replacement): void {
+    function begin(next: PendingChange): void {
         setFee(NORMAL_FEE)
         setChosenReplacement(next)
     }
@@ -547,7 +539,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
                 <TxFacts
                     row={row}
                     onBumpFee={() => {
-                        begin("bump")
+                        begin("speed_up")
                     }}
                     onCancel={() => {
                         begin("cancel")

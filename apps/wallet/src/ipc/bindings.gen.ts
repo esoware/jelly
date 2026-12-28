@@ -107,14 +107,10 @@ export const commands = {
 	 *  authorization usable, and a failed broadcast consumes it.
 	 */
 	submitTx: (pendingId: PendingTxId, password: string, previewDigest: PreviewDigest) => typedError<TxId, IpcError>(__TAURI_INVOKE("submit_tx", { pendingId, password, previewDigest })),
-	/**  Reserves no funds. A fee level is raised to the network's minimum for the bump. */
-	quoteBump: (txid: TxId, fee: FeeSelection) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_bump", { txid, fee })),
+	/**  Reserves no funds. A fee level is raised to the network's minimum for the change. */
+	quoteChange: (txid: TxId, change: PendingChange, fee: FeeSelection) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_change", { txid, change, fee })),
 	/**  Takes only the price from `fee`. Everything else comes from the original transaction. */
-	bumpFee: (txid: TxId, fee: FeeSelection) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("bump_fee", { txid, fee })),
-	/**  Reserves no funds. A fee level is raised to the network's replacement minimum. */
-	quoteCancel: (txid: TxId, fee: FeeSelection) => typedError<FeeQuote, IpcError>(__TAURI_INVOKE("quote_cancel", { txid, fee })),
-	/**  Takes only the price from `fee`. The original transaction supplies the sender and nonce. */
-	cancelTx: (txid: TxId, fee: FeeSelection) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("cancel_tx", { txid, fee })),
+	prepareChange: (txid: TxId, change: PendingChange, fee: FeeSelection) => typedError<PreparedTx, IpcError>(__TAURI_INVOKE("prepare_change", { txid, change, fee })),
 	/**  Releases whatever the adapter reserved. */
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
@@ -534,6 +530,9 @@ export type PassphrasePolicy = "none" |
 "stored" | 
 /**  Never persisted, so every unlock asks for it. */
 "prompt";
+
+/**  To a sent transaction that no block has taken yet. */
+export type PendingChange = "speed_up" | "cancel";
 
 /**  Single-use authorization of a prepared transaction. */
 export type PendingTxId = string;
