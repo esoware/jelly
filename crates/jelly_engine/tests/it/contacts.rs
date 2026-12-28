@@ -7,7 +7,7 @@ use crate::common::{PASSWORD, harness, secret};
 const CHECKSUMMED: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 const BAD_CHECKSUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
 const BITCOIN: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
-const NOT_BITCOIN: &str = "The Bitcoin address has an invalid character at position 1.";
+const NOT_BITCOIN: &str = "This address belongs to Ethereum or another chain with the same format. Enter an address for Bitcoin.";
 
 fn is_invalid(outcome: &Result<impl Debug, CoreError>, wanted: &str) -> bool {
     matches!(outcome, Err(CoreError::InvalidInput { detail }) if detail == wanted)
