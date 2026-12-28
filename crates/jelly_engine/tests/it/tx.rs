@@ -229,7 +229,7 @@ async fn a_fee_above_the_chains_limit_is_warned_about_and_still_signs() {
     harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locking_clears_every_authorization() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -552,7 +552,7 @@ async fn a_page_token_this_build_did_not_issue_is_refused() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
@@ -727,7 +727,7 @@ async fn bug_a_quote_that_hangs_holds_up_nothing_else() {
     assert!(!hanging.is_finished());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_send_ends_a_running_pass_and_no_failure_is_recorded() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);

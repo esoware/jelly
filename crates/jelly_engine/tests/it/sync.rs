@@ -35,7 +35,7 @@ async fn record_first_row(harness: &Harness) -> broadcast::Receiver<WalletEvent>
     events
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_persists_what_the_adapter_reports() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
@@ -58,7 +58,7 @@ async fn a_pass_persists_what_the_adapter_reports() {
     assert_eq!(test_util::tip_height(&harness.engine, CHAIN), Some(TIP));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_watch_set_hands_the_adapter_the_stored_address() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
@@ -100,7 +100,7 @@ async fn concurrent_kicks_never_stack_a_second_pass() {
 
 /// The pump saves a cursor at the end of its flush window, and a kicked pass starts as soon
 /// as the one before it returns.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_reads_the_cursor_the_pass_before_it_saved() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
@@ -116,7 +116,7 @@ async fn a_pass_reads_the_cursor_the_pass_before_it_saved() {
     assert_eq!(counts, expected, "a pass judged against a cursor the pass before it replaced");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     let harness = harness().await;
     watching(&harness).await;
@@ -141,7 +141,7 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     assert!(!has_repeat, "an unmoved tip is not news");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tip_that_jumps_past_settled_announces_what_was_unsettled() {
     let harness = harness().await;
     watching(&harness).await;
@@ -155,7 +155,7 @@ async fn a_tip_that_jumps_past_settled_announces_what_was_unsettled() {
     assert_eq!(confirmed_in(drain(&mut events)).len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn history_read_before_the_adapters_are_built_counts_from_the_stored_height() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
@@ -195,7 +195,7 @@ fn confirmed_in(events: Vec<WalletEvent>) -> Vec<TxId> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_pass_records_its_failure() {
     let harness = harness().await;
     watching(&harness).await;
@@ -207,7 +207,7 @@ async fn a_failed_pass_records_its_failure() {
     assert!(failure.contains("refused"), "{failure}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_chain_keeps_its_last_balances_and_history() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
@@ -242,7 +242,7 @@ async fn a_failing_chain_keeps_its_last_balances_and_history() {
     assert_eq!(after.2.len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_that_keeps_failing_is_reported_until_it_recovers() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
@@ -287,7 +287,7 @@ async fn a_chain_that_keeps_failing_is_reported_until_it_recovers() {
     assert!(!is_stale());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_chain_whose_pass_panicked_syncs_again() {
     const OTHER: ChainId = ChainId::Litecoin;
     let harness = harness().await;
@@ -321,7 +321,7 @@ async fn bug_a_chain_whose_pass_panicked_syncs_again() {
 }
 
 /// On Solana and TON a watch set costs a private key per address.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_watch_set_is_handed_over_only_when_it_changes_or_was_refused() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
@@ -345,7 +345,7 @@ async fn bug_a_watch_set_is_handed_over_only_when_it_changes_or_was_refused() {
     assert_eq!(state.watch_set_count(), handed + 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
     let harness = harness().await;
     watching(&harness).await;
@@ -367,7 +367,7 @@ async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
     assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_adapter_that_never_returns_is_abandoned() {
     let budget = EngineConfig {
         pass_budget: Duration::from_millis(20),
@@ -386,7 +386,7 @@ async fn an_adapter_that_never_returns_is_abandoned() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locking_does_not_wait_for_a_pass_in_flight() {
     let harness = harness().await;
     watching(&harness).await;
@@ -401,7 +401,7 @@ async fn locking_does_not_wait_for_a_pass_in_flight() {
     assert!(!harness.engine.lock_state_now().is_unlocked());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_with_no_addresses_is_already_synced() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -429,7 +429,7 @@ async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<W
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tip_first_reported_in_flight_is_still_announced() {
     let harness = harness().await;
     watching(&harness).await;
@@ -449,7 +449,7 @@ async fn a_tip_first_reported_in_flight_is_still_announced() {
     assert_eq!(announced.len(), 1, "the block this pass found was never announced");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_synced_height_survives_a_lock() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
@@ -463,7 +463,7 @@ async fn the_synced_height_survives_a_lock() {
     assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     let harness = harness().await;
     watching(&harness).await;
@@ -482,7 +482,7 @@ async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
     assert!(loading.borrow().is_empty(), "a locked wallet loads nothing");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_chain_whose_last_address_was_deleted_waits_out_its_poll_interval() {
     let harness = harness().await;
     let (_, address_id) = watching(&harness).await;
@@ -496,7 +496,7 @@ async fn bug_a_chain_whose_last_address_was_deleted_waits_out_its_poll_interval(
     assert!(ran <= 1, "a chain with nothing to sync must wait, but ran {ran} passes in 500 ms");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_reopens() {
     let harness = harness().await;
     let (wallet_id, _) = watching(&harness).await;
@@ -517,7 +517,7 @@ async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_progress_left_over_from_a_locked_wallet_hides_no_first_sync_of_the_next_one() {
     let config = EngineConfig { event_flush: Duration::from_secs(30), ..test_util::config() };
     let harness = harness_with(config).await;
@@ -553,7 +553,7 @@ async fn bug_a_new_address_is_synced_at_once() {
     assert!(harness.engine.loading_chains().borrow().contains_key(&CHAIN));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asking_for_a_sync_hurries_an_adapter_at_most_once_in_ten_seconds() {
     let harness = harness().await;
     watching(&harness).await;

@@ -671,7 +671,7 @@ mod tests {
     const PASSPHRASE: &str = "eleven marmots";
     const OTHER_PASSPHRASE: &str = "twelve marmots";
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn editing_waits_for_a_lock_transition_and_keeps_the_wallet_locked() {
         let harness = harness().await;
         let engine = &harness.engine;

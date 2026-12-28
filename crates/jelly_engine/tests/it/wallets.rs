@@ -642,7 +642,7 @@ impl MasterKeyStore for PromptingKeyStore {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_key_created_as_the_wallet_locks_is_refused_or_kept() {
     let harness = harness_with_keystore(Arc::<PromptingKeyStore>::default()).await;
     let (engine, keystore) = (&harness.engine, &harness.keystore);

@@ -14,7 +14,7 @@ use crate::common::{Harness, PASSWORD, add_synced_address, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_publishes_one_generation() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -30,7 +30,7 @@ async fn a_rebuild_publishes_one_generation() {
     assert!(request.account_key(ChainId::Monero).is_some(), "a seed wallet has a monero account");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_chains_the_builder_built_are_synced() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN, ChainId::Solana, ChainId::Monero]);
@@ -54,7 +54,7 @@ async fn only_the_chains_the_builder_built_are_synced() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disabling_a_chain_takes_its_adapter_out_of_the_set() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -74,7 +74,7 @@ async fn disabling_a_chain_takes_its_adapter_out_of_the_set() {
     assert_eq!(harness.engine.sync_now(Some(CHAIN)).await.unwrap(), vec![CHAIN]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_chain_without_an_adapter_is_built_when_another_one_changes() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -85,7 +85,7 @@ async fn a_chain_without_an_adapter_is_built_when_another_one_changes() {
     assert_eq!(harness.engine.sync_now(None).await.unwrap(), vec![CHAIN, ChainId::Solana]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locking_retires_the_generation() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -101,7 +101,7 @@ async fn locking_retires_the_generation() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_that_outlives_its_session_publishes_nothing() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -126,7 +126,7 @@ async fn a_rebuild_that_outlives_its_session_publishes_nothing() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poll_interval_change_keeps_the_adapters() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -143,7 +143,7 @@ async fn a_poll_interval_change_keeps_the_adapters() {
     assert_eq!(harness.builder.builds(), builds);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poll_interval_is_listed_with_its_wallet() {
     let harness = harness().await;
     harness.seed_wallet("chains").await;
@@ -157,7 +157,7 @@ async fn a_poll_interval_is_listed_with_its_wallet() {
     assert!(wallets[0].poll_secs.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -178,7 +178,7 @@ async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<C
     wallet.expect("the wallet is listed").restore_heights
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() {
     const BLOCKS_A_MONTH: u64 = 30 * 720;
     // What monerod's chain can have reached on 1 January 2026, where the test clock stands.
@@ -206,7 +206,7 @@ async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() 
     assert!(imported.restore_heights.is_empty(), "nothing says when its phrase is from");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
     let harness = harness().await;
     let created = harness.seed_wallet("monero").await;
@@ -234,7 +234,7 @@ async fn read_monero_tip(harness: &Harness) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_restore_height_no_block_has_reached_is_refused() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
@@ -269,7 +269,7 @@ async fn bug_a_restore_height_no_block_has_reached_is_refused() {
     set(Some(3_820_000)).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_far_behind_does_not_limit_the_restore_height() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
@@ -279,7 +279,7 @@ async fn a_node_far_behind_does_not_limit_the_restore_height() {
     harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_date_is_kept_as_a_height_from_before_it() {
     const MARCH_2024: i64 = 1_709_251_200;
     const BLOCK_THEN: u64 = 3_095_000;
@@ -301,7 +301,7 @@ async fn a_restore_date_is_kept_as_a_height_from_before_it() {
     assert_eq!(stored, BTreeMap::from([(ChainId::Monero, height)]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rebuild_carries_the_stored_proxy_and_api_keys() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -371,7 +371,7 @@ async fn bug_a_poll_interval_saved_during_a_rebuild_takes_effect() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_an_endpoint_edit_leaves_the_other_chains_alone() {
     const EDITED: ChainId = ChainId::Solana;
     let harness = harness().await;

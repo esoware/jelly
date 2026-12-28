@@ -13,7 +13,7 @@ use jelly_vault::test_util::MemoryKeyStore;
 
 use crate::common::{self, PASSWORD, harness, harness_in, harness_with, record, secret};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_retires_the_adapters_of_a_wallet_with_chains_running() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Bitcoin]);
@@ -26,7 +26,7 @@ async fn shutdown_retires_the_adapters_of_a_wallet_with_chains_running() {
     assert!(weak.upgrade().is_none(), "an adapter outlived the shutdown");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_written_window_is_on_disk_after_shutdown() {
     let harness = harness().await;
     let created = harness.seed_wallet("closing").await;
@@ -46,7 +46,7 @@ async fn a_written_window_is_on_disk_after_shutdown() {
     reopened.shut_down().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_checkpoints_the_database_while_its_ports_live_on() {
     let harness = harness().await;
     let created = harness.seed_wallet("closing").await;
@@ -66,7 +66,7 @@ async fn shutdown_checkpoints_the_database_while_its_ports_live_on() {
     assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_locked_engine_still_shuts_down() {
     let harness = harness().await;
     let created = harness.seed_wallet("closing").await;
@@ -77,7 +77,7 @@ async fn a_locked_engine_still_shuts_down() {
     harness.shut_down().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_second_copy_cannot_open_the_same_data_directory() {
     let first = harness().await;
     let keystore = Arc::clone(&first.keystore);
@@ -101,7 +101,7 @@ async fn bug_a_second_copy_cannot_open_the_same_data_directory() {
     harness_in(test_util::config(), scratch, keystore).await.shut_down().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_a_start_removes_what_a_crash_left_of_a_settings_or_vault_write() {
     let harness = harness().await;
     let id = harness.seed_wallet("kept").await.wallet.id;
@@ -118,7 +118,7 @@ async fn bug_a_start_removes_what_a_crash_left_of_a_settings_or_vault_write() {
     harness.engine.unlock_wallet(id, secret(PASSWORD), None).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bug_rows_still_queued_at_shutdown_are_stored() {
     let config = EngineConfig { event_flush: Duration::from_millis(1), ..test_util::config() };
     let harness = harness_with(config).await;
