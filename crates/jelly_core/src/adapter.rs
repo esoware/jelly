@@ -3,6 +3,7 @@ use std::future::pending;
 use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
+use zeroize::Zeroizing;
 
 use crate::address::{Address, WatchedAddress};
 use crate::clock::Deadline;
@@ -53,6 +54,12 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     /// ambiguous failure keeps the reservations and is [`ChainError::Unresolved`]. Any other error
     /// means no node can have the transaction, from this attempt or an earlier one.
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError>;
+
+    /// The secret that proves what the wallet's own `txid` paid an address, on a chain that hides
+    /// it. `None` for a transaction whose secret the wallet doesn't have.
+    fn tx_key(&self, _txid: &TxId) -> Option<Zeroizing<String>> {
+        None
+    }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
         None
