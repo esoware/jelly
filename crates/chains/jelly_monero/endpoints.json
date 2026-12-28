@@ -33,16 +33,6 @@
             "note": "Surveillance Monster public node on the standard TLS port"
         },
         {
-            "url": "https://xmr-lim.tari.com",
-            "transport": "monero_rpc",
-            "note": "Tari Labs public node"
-        },
-        {
-            "url": "https://xmr-bhs.tari.com",
-            "transport": "monero_rpc",
-            "note": "Tari Labs public node, second site"
-        },
-        {
             "url": "https://kowalski.fiatfaucet.com",
             "transport": "monero_rpc",
             "note": "Fiat Faucet public node"
