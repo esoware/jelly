@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::mem::take;
 use std::time::Duration;
 
-use jelly_core::{ChainId, ChainSyncProgress, ErrorCode, duration_millis};
+use jelly_core::{AddressControl, ChainId, ChainSyncProgress, ErrorCode, duration_millis};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -63,7 +63,12 @@ pub(crate) struct StatusBoard {
     loading: watch::Sender<LoadingChains>,
     freshness: Mutex<BTreeMap<ChainId, Freshness>>,
     stale: watch::Sender<Vec<StaleChain>>,
+    controls: watch::Sender<AddressControls>,
 }
+
+/// The addresses whose coins the wallet's keys don't move alone, by ID. Not stored, so an address is
+/// in it only once a pass of this session has looked.
+pub type AddressControls = BTreeMap<i64, AddressControl>;
 
 /// The chains whose history isn't all read yet, with the blocks left to read where a chain is read
 /// block by block.
@@ -121,6 +126,20 @@ impl StatusBoard {
         self.chains.lock().clear();
         self.loading.send_if_modified(|chains| !take(chains).is_empty());
         self.update_freshness(BTreeMap::clear);
+        self.controls.send_if_modified(|controls| !take(controls).is_empty());
+    }
+
+    pub(crate) fn controls(&self) -> watch::Receiver<AddressControls> {
+        self.controls.subscribe()
+    }
+
+    pub(crate) fn record_controls(&self, updates: AddressControls) {
+        self.controls.send_if_modified(|controls| {
+            let before = controls.clone();
+            controls.extend(updates);
+            controls.retain(|_, control| *control != AddressControl::Sole);
+            *controls != before
+        });
     }
 
     pub(crate) fn stale(&self) -> watch::Receiver<Vec<StaleChain>> {

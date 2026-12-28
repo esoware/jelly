@@ -896,7 +896,8 @@ pub(crate) fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
         | WalletEvent::TxConfirmed(_)
         | WalletEvent::TxDropped(_)
         | WalletEvent::TxRetracted(_)
-        | WalletEvent::SyncProgress(_) => None,
+        | WalletEvent::SyncProgress(_)
+        | WalletEvent::ControlChanged(_) => None,
     };
     events.iter().filter_map(of_event).collect()
 }

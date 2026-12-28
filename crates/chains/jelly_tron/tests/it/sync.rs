@@ -4,10 +4,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, Deadline, KeyKind, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
-    WalletEvent, WatchedAddress,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, key_material_of, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainId, Clock as _, CursorBytes,
+    CursorScope, CursorStore as _, Deadline, HeldReason, KeyKind, ScanStream, TokenId, TxDetection,
+    TxDirection, TxOutcome, WalletEvent, WatchedAddress,
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, balance_updates, balances, key_material_of,
+        records,
+    },
 };
 use jelly_tron::{
     Answered, ENTRY, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
@@ -63,6 +66,36 @@ async fn a_recorded_mainnet_account_row_reports_its_recorded_balance() {
         seen.contains(&(1, TRX, Amount::from_base_units(2_061_293_364_479_502))),
         "the recorded balance, in sun: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn staked_trx_is_part_of_the_balance_and_moving_it_is_no_news() {
+    let staking = |balance: u64, staked: u64| {
+        Answer::body(&format!(
+            r#"{{"address":"{TRX_OWNER}","balance":{balance},"create_time":1542274980000,
+                "frozenV2":[{{"amount":{staked}}}]}}"#
+        ))
+    };
+    let fake = quiet_history(&balances_only(TRX_OWNER)).on_matching(
+        Route::Account,
+        TRX_OWNER,
+        staking(50, 20_000),
+    );
+    fake.always(Route::Account, staking(50, 20_000));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    let held = |staked: u128| {
+        BalanceUpdate::new(4, TRX, Amount::from_base_units(20_050))
+            .holding(HeldReason::Staked, Amount::from_base_units(staked))
+    };
+    pass(&harness, &sink).await;
+    assert!(balance_updates(&sink.drain()).contains(&held(20_000)));
+
+    fake.always(Route::Account, staking(20_050, 0));
+    harness.fake.forget_calls();
+    pass(&harness, &sink).await;
+    assert!(balance_updates(&sink.drain()).contains(&held(0)));
+    assert_eq!(harness.fake.count(Route::NativeHistory), 0);
 }
 
 #[tokio::test]

@@ -5,8 +5,8 @@ use std::sync::Weak;
 
 use futures_util::FutureExt as _;
 use jelly_core::{
-    AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes, CursorScope,
-    ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
+    AddressControl, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
+    CursorScope, ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
 };
 use jelly_store::{Refusal, SyncBatch, SyncWrites, TxWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -120,6 +120,7 @@ const fn address_of(emitted: &Emitted) -> Option<i64> {
         }
         WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
         WalletEvent::BalanceChanged(ref update) => Some(update.address_id),
+        WalletEvent::ControlChanged(update) => Some(update.address_id),
         WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_) | WalletEvent::SyncProgress(_) => {
             None
         }
@@ -134,6 +135,7 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
         WalletEvent::TxRetracted(ref retraction) => retraction.txid.chain(),
         WalletEvent::TxConfirmed(ref txid) | WalletEvent::TxDropped(ref txid) => txid.chain(),
         WalletEvent::BalanceChanged(ref update) => update.asset.chain(),
+        WalletEvent::ControlChanged(update) => update.chain,
         WalletEvent::SyncProgress(progress) => progress.chain,
     }
 }
@@ -147,6 +149,7 @@ fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> Vec<T> {
 struct Flush {
     balances: BTreeMap<(i64, AssetId), BalanceUpdate>,
     progress: BTreeMap<ChainId, ChainSyncProgress>,
+    controls: BTreeMap<i64, AddressControl>,
     lossless: Vec<Emitted>,
     scans: Scans,
     secrets: SecretScans,
@@ -188,6 +191,7 @@ impl Flush {
     fn is_empty(&self) -> bool {
         self.balances.is_empty()
             && self.progress.is_empty()
+            && self.controls.is_empty()
             && self.lossless.is_empty()
             && self.scans.is_empty()
             && self.secrets.is_empty()
@@ -218,6 +222,9 @@ impl Flush {
             WalletEvent::SyncProgress(progress) => {
                 self.progress.insert(progress.chain, progress);
             }
+            WalletEvent::ControlChanged(update) => {
+                self.controls.insert(update.address_id, update.control);
+            }
             WalletEvent::TxDetected(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
@@ -244,6 +251,7 @@ impl Flush {
                     corrections.push(Correction { preceding: take(&mut txs), fix });
                 }
                 WalletEvent::BalanceChanged(_)
+                | WalletEvent::ControlChanged(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::SyncProgress(_) => {}
             }
@@ -297,6 +305,10 @@ impl Flush {
         }
         for progress in self.progress.values() {
             inner.chains.status.record_progress(*progress);
+        }
+        if !self.controls.is_empty() {
+            let controls = take(&mut self.controls);
+            inner.session.while_open(|| inner.chains.status.record_controls(controls));
         }
 
         let balances = self.balance_updates();
@@ -415,6 +427,7 @@ fn rebroadcast(inner: &Inner, lossless: Vec<Emitted>, written: Written) {
                 event
             }
             WalletEvent::BalanceChanged(_)
+            | WalletEvent::ControlChanged(_)
             | WalletEvent::TxConfirmed(_)
             | WalletEvent::TxDropped(_)
             | WalletEvent::SyncProgress(_) => event,
@@ -636,6 +649,7 @@ mod tests {
             .filter_map(|emitted| match emitted.event {
                 WalletEvent::TxDetected(ref record) => Some(record.txid.value().to_owned()),
                 WalletEvent::BalanceChanged(_)
+                | WalletEvent::ControlChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::TxDropped(_)

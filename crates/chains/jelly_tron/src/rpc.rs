@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use jelly_core::{EndpointLabel, TxOutcome, confirmations, wire_enum};
+use jelly_core::{AddressControl, EndpointLabel, TxOutcome, confirmations, wire_enum};
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
@@ -169,8 +169,51 @@ pub(crate) struct Account {
     balance: u64,
     create_time: Option<i64>,
     owner_permission: Option<Permission>,
+    #[serde(default)]
+    active_permission: Vec<Permission>,
     #[serde(rename = "type", default)]
     kind: String,
+    #[serde(default)]
+    frozen: Vec<Frozen>,
+    tron_power: Option<Frozen>,
+    #[serde(default)]
+    delegated_frozen_balance_for_bandwidth: u64,
+    #[serde(rename = "frozenV2", default)]
+    frozen_v2: Vec<FrozenV2>,
+    #[serde(rename = "unfrozenV2", default)]
+    unfrozen_v2: Vec<UnfrozenV2>,
+    #[serde(rename = "delegated_frozenV2_balance_for_bandwidth", default)]
+    delegated_frozen_v2_balance_for_bandwidth: u64,
+    #[serde(rename = "account_resource", default)]
+    resource: AccountResource,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AccountResource {
+    #[serde(rename = "frozen_balance_for_energy")]
+    frozen: Option<Frozen>,
+    #[serde(rename = "delegated_frozen_balance_for_energy", default)]
+    delegated: u64,
+    #[serde(rename = "delegated_frozenV2_balance_for_energy", default)]
+    delegated_v2: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Frozen {
+    #[serde(rename = "frozen_balance", default)]
+    amount: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct FrozenV2 {
+    #[serde(default)]
+    amount: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct UnfrozenV2 {
+    #[serde(default)]
+    unfreeze_amount: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -179,6 +222,9 @@ struct Permission {
     threshold: i64,
     #[serde(default)]
     keys: Vec<PermissionKey>,
+    /// Only on an active permission. In hex, one bit for each contract type, the lowest first.
+    #[serde(default)]
+    operations: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -189,7 +235,72 @@ struct PermissionKey {
     weight: i64,
 }
 
+/// The contract types that can take coins or tokens out of an account: `TransferContract`,
+/// `TransferAssetContract`, `CreateSmartContract`, `TriggerSmartContract`, and
+/// `AccountPermissionUpdateContract`.
+const TAKING_CONTRACTS: [usize; 5] = [1, 2, 30, 31, 46];
+
+impl Permission {
+    fn can_take(&self) -> bool {
+        let operations = hex::decode(&self.operations).unwrap_or_default();
+        TAKING_CONTRACTS.iter().any(|contract| {
+            operations.get(contract / 8).is_some_and(|byte| byte & (1 << (contract % 8)) != 0)
+        })
+    }
+
+    /// Whether the keys that aren't `is_own` can use it without one that is.
+    fn is_met_by_others(&self, is_own: impl Fn(&address::Body) -> bool) -> bool {
+        let others = self
+            .keys
+            .iter()
+            .filter(|held| body_of(&held.address).is_none_or(|key| !is_own(&key)))
+            .map(|held| i128::from(held.weight))
+            .sum::<i128>();
+        others > 0 && others >= i128::from(self.threshold)
+    }
+}
+
 impl Account {
+    /// All that is staked, on loan to other accounts, or waiting out the days after an unstake.
+    ///
+    /// java-tron leaves a loan out of the stake, and a zero out of its JSON.
+    pub(crate) fn staked_sun(&self) -> u128 {
+        let resource = &self.resource;
+        let first_model = self.frozen.iter().chain(&self.tron_power).chain(&resource.frozen);
+        first_model
+            .map(|entry| entry.amount)
+            .chain(self.frozen_v2.iter().map(|entry| entry.amount))
+            .chain(self.unfrozen_v2.iter().map(|entry| entry.unfreeze_amount))
+            .chain([
+                self.delegated_frozen_balance_for_bandwidth,
+                self.delegated_frozen_v2_balance_for_bandwidth,
+                resource.delegated,
+                resource.delegated_v2,
+            ])
+            .map(u128::from)
+            .sum()
+    }
+
+    /// `is_own` names the keys the wallet holds, `key` among them.
+    pub(crate) fn control(
+        &self,
+        key: &address::Body,
+        is_own: impl Fn(&address::Body) -> bool,
+    ) -> AddressControl {
+        let has_other = self
+            .owner_permission
+            .iter()
+            .chain(self.active_permission.iter().filter(|permission| permission.can_take()))
+            .any(|permission| permission.is_met_by_others(&is_own));
+        if !self.can_sign_alone(key) {
+            AddressControl::Lost
+        } else if has_other {
+            AddressControl::Shared
+        } else {
+            AddressControl::Sole
+        }
+    }
+
     pub(crate) const fn balance_sun(&self) -> u64 {
         self.balance
     }
@@ -499,7 +610,7 @@ impl TransactionRow {
 mod tests {
     use super::*;
     use crate::fixtures::{answered, body as body_of};
-    use crate::test_util::{OWNER, RECIPIENT};
+    use crate::test_util::{OWNER, RECIPIENT, USDT};
 
     #[test]
     fn a_message_is_read_whether_it_is_hex_or_plain_words() {
@@ -550,6 +661,92 @@ mod tests {
         let funded: Account =
             answered(Route::Account, r#"{"balance":7}"#).decode().expect("it decodes");
         assert_eq!((funded.balance_sun(), funded.is_activated()), (7, true));
+    }
+
+    /// The first row is from wallet-cli's `account-response.test.ts`.
+    #[test]
+    fn a_stake_counts_whatever_it_is_for_and_a_missing_amount_is_zero() {
+        for (fields, staked_sun) in [
+            (
+                r#""frozenV2":[{"amount":1},{"type":"ENERGY","amount":2},
+                    {"type":"TRON_POWER","amount":4},{"type":"OTHER","amount":8}],
+                    "unfrozenV2":[{"unfreeze_amount":16,"unfreeze_expire_time":1700000000001}]"#,
+                31,
+            ),
+            (r#""frozenV2":[{},{"type":"ENERGY"},{"type":"TRON_POWER"}]"#, 0),
+            (r#""unfrozenV2":[{"unfreeze_amount":1},{"type":"ENERGY"}]"#, 1),
+            (r#""delegated_frozenV2_balance_for_bandwidth":3"#, 3),
+            (r#""account_resource":{"delegated_frozenV2_balance_for_energy":5}"#, 5),
+            (r#""frozen":[{"frozen_balance":7,"expire_time":1}]"#, 7),
+            (r#""account_resource":{"frozen_balance_for_energy":{"frozen_balance":9}}"#, 9),
+            (r#""tron_power":{"frozen_balance":11}"#, 11),
+            (r#""delegated_frozen_balance_for_bandwidth":13"#, 13),
+            (r#""account_resource":{"delegated_frozen_balance_for_energy":15}"#, 15),
+            (
+                r#""acquired_delegated_frozenV2_balance_for_bandwidth":17,"account_resource":{
+                    "acquired_delegated_frozenV2_balance_for_energy":19}"#,
+                0,
+            ),
+            (r#""allowance":21"#, 0),
+        ] {
+            let body = format!(r#"{{"address":"{OWNER}","balance":100,{fields}}}"#);
+            let account: Account = serde_json::from_str(&body).expect("an account");
+            assert_eq!(account.staked_sun(), staked_sun, "{fields}");
+            assert_eq!(account.balance_sun(), 100);
+        }
+    }
+
+    /// The operations java-tron gives a new account, as two full nodes answered on 2026-12-28.
+    const OPERATIONS: &str = "7fff1fc0033ec30f000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn an_account_is_shared_once_others_can_move_its_coins_without_the_wallet() {
+        const STRANGER: &str = USDT;
+        let permission = |threshold: i64, keys: &[(&str, i64)], operations: &str| {
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|(address, weight)| format!(r#"{{"address":"{address}","weight":{weight}}}"#))
+                .collect();
+            format!(
+                r#"{{"threshold":{threshold},"operations":"{operations}","keys":[{}]}}"#,
+                keys.join(",")
+            )
+        };
+        let control = |owner: &str, active: &str| {
+            let body = format!(
+                r#"{{"address":"{OWNER}","owner_permission":{owner},"active_permission":[{active}]}}"#
+            );
+            let account: Account = serde_json::from_str(&body).expect("an account");
+            let own = [body_of(OWNER), body_of(RECIPIENT)];
+            account.control(&own[0], |key| own.contains(key))
+        };
+        let owner = |threshold: i64, keys: &[(&str, i64)]| permission(threshold, keys, "");
+        let own = owner(1, &[(OWNER, 1)]);
+        let default = permission(1, &[(OWNER, 1)], OPERATIONS);
+        let voting = format!("10{}", "00".repeat(31));
+        for (owner_permission, active, expected) in [
+            (own.clone(), default.clone(), AddressControl::Sole),
+            (own.clone(), String::new(), AddressControl::Sole),
+            (owner(1, &[(STRANGER, 1)]), default.clone(), AddressControl::Lost),
+            (owner(2, &[(OWNER, 1), (STRANGER, 1)]), default.clone(), AddressControl::Lost),
+            (owner(1, &[(OWNER, 1), (STRANGER, 1)]), default.clone(), AddressControl::Shared),
+            (owner(2, &[(OWNER, 2), (STRANGER, 1)]), default.clone(), AddressControl::Sole),
+            (
+                owner(2, &[(OWNER, 2), (STRANGER, 1), ("unreadable", 1)]),
+                default.clone(),
+                AddressControl::Shared,
+            ),
+            (owner(1, &[(OWNER, 1), (RECIPIENT, 1)]), default, AddressControl::Sole),
+            (own.clone(), permission(1, &[(STRANGER, 1)], OPERATIONS), AddressControl::Shared),
+            (own.clone(), permission(1, &[(STRANGER, 1)], &voting), AddressControl::Sole),
+            (own.clone(), permission(1, &[(STRANGER, 1)], "zz"), AddressControl::Sole),
+            (own, permission(2, &[(OWNER, 1), (STRANGER, 1)], OPERATIONS), AddressControl::Sole),
+        ] {
+            let seen = control(&owner_permission, &active);
+            assert_eq!(seen, expected, "{owner_permission} {active}");
+        }
+        let never_set: Account = serde_json::from_str("{}").expect("an account");
+        assert_eq!(never_set.control(&body_of(OWNER), |_| false), AddressControl::Sole);
     }
 
     #[test]

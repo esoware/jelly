@@ -262,7 +262,8 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
                 | WalletEvent::TxDetected(_)
                 | WalletEvent::TxDropped(_)
                 | WalletEvent::TxRetracted(_)
-                | WalletEvent::SyncProgress(_) => None,
+                | WalletEvent::SyncProgress(_)
+                | WalletEvent::ControlChanged(_) => None,
             })
             .collect();
         let announced = TxId::new(params.chain, wallet.payment.compute_txid().to_string());

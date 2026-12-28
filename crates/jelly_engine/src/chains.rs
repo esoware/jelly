@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::status::{LoadingChains, StaleChain, StatusBoard};
+use crate::status::{AddressControls, LoadingChains, StaleChain, StatusBoard};
 use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
@@ -303,6 +303,11 @@ impl WalletEngine {
     /// locked.
     pub fn stale_chains(&self) -> watch::Receiver<Vec<StaleChain>> {
         self.inner.chains.status.stale()
+    }
+
+    /// Empty while locked.
+    pub fn address_controls(&self) -> watch::Receiver<AddressControls> {
+        self.inner.chains.status.controls()
     }
 
     pub async fn set_chain_enabled(
