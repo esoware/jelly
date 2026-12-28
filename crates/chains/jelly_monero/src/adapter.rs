@@ -315,7 +315,12 @@ impl MoneroAdapter {
             });
         }
         let mut attempt = FirstAttempt { state: &self.state, txid, is_reserved: false };
-        writer.write(&self.state).await?;
+        if let Err(error) = writer.write(&self.state).await {
+            drop(attempt);
+            // The failed write may have landed, and must not send the payment at the next start.
+            let _ = writer.write(&self.state).await;
+            return Err(error);
+        }
         attempt.is_reserved = true;
         Ok(Some((attempt, ring_endpoint)))
     }

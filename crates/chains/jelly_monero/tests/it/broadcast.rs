@@ -114,6 +114,19 @@ async fn retrying_after_reservation_persistence_fails_never_sends_untracked_byte
 }
 
 #[tokio::test]
+async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.cursors.lost_answer().store(true, Ordering::SeqCst);
+    let error = harness.adapter.broadcast(&signed).await.expect_err("the write failed");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+    let raw = signed.raw.as_bytes();
+    let stored = stored_sends(&*harness.cursors).await.unwrap().expect("a write landed");
+    assert!(stored.with_bytes(|bytes| !bytes.windows(raw.len()).any(|window| window == raw)));
+}
+
+#[tokio::test]
 async fn a_refused_send_whose_release_cannot_be_stored_stays_unresolved() {
     let harness = Harness::new().await;
     harness.node.refuse_with(Some(refusal("fee_too_low")));

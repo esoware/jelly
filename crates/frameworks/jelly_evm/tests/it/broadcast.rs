@@ -42,6 +42,25 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
+#[tokio::test]
+async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
+    let store = Arc::new(MemoryCursorStore::new());
+    let node = FakeNode::new();
+    let clock = Arc::new(FakeClock::default());
+    let cursors = || Arc::<MemoryCursorStore>::clone(&store);
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors(), &clock).await;
+    store.lost_answer().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.expect_err("the write before sending failed");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+
+    let node = Arc::<FakeNode>::clone(&node);
+    let clock = Arc::<FakeClock>::clone(&clock);
+    let reopened = EvmAdapter::builder(ETHEREUM, node, cursors(), clock).build();
+    reopened.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    assert_eq!(reopened.in_flight(), 0);
+}
+
 #[derive(Debug)]
 struct StoreFailsOnSend {
     inner: Arc<FakeNode>,

@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest, WalletEvent,
+    ErrorCode, ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest,
+    WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
 };
 use jelly_zcash::{ENTRY, ZcashAdapter};
@@ -602,6 +603,21 @@ async fn bug_a_payment_the_server_lost_is_offered_again_until_it_expires() {
 
     node.state.lock().height += 122;
     assert!(pass().await.is_empty(), "no block can take it any more");
+}
+
+#[tokio::test]
+async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.cursors.lost_answer().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.expect_err("the write failed");
+    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
+
+    let reopened = node.adapter().await;
+    reopened.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert!(node.state.lock().submissions.is_empty());
 }
 
 /// The store refuses to drop a payment whose last row it lost.

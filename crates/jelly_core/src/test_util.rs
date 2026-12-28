@@ -486,7 +486,8 @@ impl CursorStore for MemoryCursorStore {
         for HeldReservation { scope, slot, payload } in reservations {
             held.insert((scope, slot), payload);
         }
-        Ok(())
+        let is_lost = AtomicBool::new(self.is_losing_answer.swap(false, Ordering::SeqCst));
+        Self::refuse_if(&is_lost)
     }
 }
 

@@ -206,19 +206,25 @@ pub(crate) async fn reserve(
 ) -> Result<(), EvmError> {
     let mut stored = writing.lock().await;
     let not_ours = || EvmError::NotOurs { txid: txid.to_string() };
-    let (address_id, set) = {
+    let (owner, address_id, set) = {
         let ledger = ledger.lock();
         let owner = ledger.entry(txid).ok_or_else(not_ours)?.intent().from;
         let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
-        (address_id, SentSet::with(&ledger, owner, Some(txid)))
+        (owner, address_id, SentSet::with(&ledger, owner, Some(txid)))
     };
-    let written = write(cursors, &mut stored, address_id, set.encode()).await;
-    let mut ledger = ledger.lock();
-    if written.is_err() && !ledger.entry(txid).is_some_and(Tracked::is_sent) {
-        ledger.release(txid);
+    if let Err(error) = write(cursors, &mut stored, address_id, set.encode()).await {
+        let set = {
+            let mut ledger = ledger.lock();
+            if !ledger.entry(txid).is_some_and(Tracked::is_sent) {
+                ledger.release(txid);
+            }
+            SentSet::of(&ledger, owner)
+        };
+        // The failed write may have landed, and must not send the payment at the next start.
+        let _ = write(cursors, &mut stored, address_id, set.encode()).await;
+        return Err(error);
     }
-    written?;
-    if ledger.mark_sent(txid) { Ok(()) } else { Err(not_ours()) }
+    if ledger.lock().mark_sent(txid) { Ok(()) } else { Err(not_ours()) }
 }
 
 /// A failed write leaves the store in doubt, so the next one goes out whatever it holds.

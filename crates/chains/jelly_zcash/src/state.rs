@@ -226,7 +226,11 @@ impl States {
         self.ensure_readable()?;
         let reservations =
             self.reservations(payment, |send| send.is_sent() || send.payment == *payment)?;
-        self.cursors.reserve_all(reservations).await?;
+        if let Err(error) = self.cursors.reserve_all(reservations).await {
+            // The failed write may have landed, and must not send the payment at the next start.
+            let _ = self.cursors.reserve_all(self.reservations(payment, HeldSend::is_sent)?).await;
+            return Err(error.into());
+        }
         self.update(payment, |send| {
             let signed = send.signed().cloned().ok_or(NOT_SIGNED)?;
             send.stage = SendStage::Sent(signed);
