@@ -104,7 +104,7 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
     // Electron Cash also writes Bitcoin's version byte.
-    wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
+    wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
     is_scheme_prefix: true,
     default_endpoints: include_str!("../endpoints.json"),
 };

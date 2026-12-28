@@ -133,7 +133,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    wif: WifFormat { version: 0xb0, has_script_offsets: true, name: "Litecoin WIF key" },
+    wif: WifFormat { version: 0xb0, has_script_versions: true, name: "Litecoin WIF key" },
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };

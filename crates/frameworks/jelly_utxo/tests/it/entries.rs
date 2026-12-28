@@ -90,6 +90,28 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     }
 }
 
+/// From BIP-38, the second and fourth for a compressed key.
+#[test]
+fn bug_an_encrypted_paper_wallet_key_is_named_as_one() {
+    for key in [
+        "6PRVWUbkzzsbcVac2qwfssoUJAN1Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg",
+        "6PYNKZ1EAgYgmQfmNVamxyXVWHzK5s6DGhwP4J5o44cvXdoY7sRzhtpUeo",
+        "6PRNFFkZc2NZ6dJqFfhRoFNMR9Lnyj7dYGrzdgXXVMXcxoKTePPX1dWByq",
+        "6PYLtMnXvfG3oJde97zRyLYFZCYizPU5T3LwgdYJz1fRhh16bU7u6PPmY7",
+    ] {
+        for entry in ENTRIES {
+            let chain = entry.spec().chain;
+            let refused = entry.import_key(&format!(" {key} "), None);
+            assert!(matches!(refused, Err(KeyError::Bip38Key)), "{chain}: {key}");
+            let mut corrupted = key.to_owned();
+            corrupted.pop();
+            corrupted.push('X');
+            let refused = entry.import_key(&corrupted, None);
+            assert!(matches!(refused, Err(KeyError::UnknownFormat)), "{chain}: {corrupted}");
+        }
+    }
+}
+
 #[test]
 fn a_corrupted_wif_is_refused() {
     for (entry, wif) in OWN_WIFS {

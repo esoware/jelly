@@ -1,3 +1,4 @@
+use bitcoin::base58;
 use jelly_core::{ImportedKey, KeyError, ScriptKind};
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
@@ -12,12 +13,15 @@ const ELECTRUM_PREFIXES: [(&str, ScriptKind); 4] = [
     ("p2tr", ScriptKind::P2tr),
 ];
 
+const P2WPKH_VERSION: u8 = 0x81;
+const P2SH_P2WPKH_VERSION: u8 = 0x82;
+
 #[derive(Debug, Clone, Copy)]
 pub struct WifFormat {
     pub version: u8,
-    /// Electrum 3.0 wrote the script type into the version byte, one above it for P2WPKH
-    /// and two above it for P2SH-P2WPKH.
-    pub has_script_offsets: bool,
+    /// Electrum 3.0 wrote the script type into the version byte. Electrum-LTC counted from
+    /// Bitcoin's version too, so the bytes are the same on every chain.
+    pub has_script_versions: bool,
     /// Shown in errors, such as `Bitcoin WIF key`.
     pub name: &'static str,
 }
@@ -40,7 +44,8 @@ impl WifFormat {
             return Ok(ImportedKey { material: key.key_material(), named_script: None });
         }
         let (wif, prefix) = split_electrum_prefix(trimmed);
-        let decoded = wif_decode(wif)?;
+        let decoded = wif_decode(wif)
+            .map_err(|error| if is_bip38_key(wif) { KeyError::Bip38Key } else { error })?;
         let named = self.script_of(decoded.version)?;
         // Electrum reads the script type from the version byte only when there is no
         // prefix.
@@ -60,13 +65,19 @@ impl WifFormat {
     }
 
     const fn script_of(self, version: u8) -> Result<Option<ScriptKind>, KeyError> {
-        match version.checked_sub(self.version) {
-            Some(0) => Ok(None),
-            Some(1) if self.has_script_offsets => Ok(Some(ScriptKind::P2wpkh)),
-            Some(2) if self.has_script_offsets => Ok(Some(ScriptKind::P2shP2wpkh)),
-            Some(_) | None => Err(KeyError::UnknownFormat),
+        match version {
+            own if own == self.version => Ok(None),
+            P2WPKH_VERSION if self.has_script_versions => Ok(Some(ScriptKind::P2wpkh)),
+            P2SH_P2WPKH_VERSION if self.has_script_versions => Ok(Some(ScriptKind::P2shP2wpkh)),
+            _ => Err(KeyError::UnknownFormat),
         }
     }
+}
+
+/// BIP-38 gives every one of its keys this length and start.
+fn is_bip38_key(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.len() == 58 && trimmed.starts_with("6P") && base58::decode_check(trimmed).is_ok()
 }
 
 /// A colon after anything else, such as the list number in `1: abandon`, leaves the
