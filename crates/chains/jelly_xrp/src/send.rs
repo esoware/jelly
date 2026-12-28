@@ -1,7 +1,7 @@
 use jelly_core::{Clock, FeeSelection, SendAmount, TxRequest};
 
 use crate::address::{XrpDestination, classic_address};
-use crate::client::{AccountRoot, Ledger, NODE_BEHIND, NetworkFee, XrpClient};
+use crate::client::{AccountRoot, Ledger, NetworkFee, XrpClient};
 use crate::config::{MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, VALIDITY_LEDGERS, XRP};
 use crate::error::XrpError;
 use crate::node::is_current;
@@ -84,7 +84,10 @@ pub(crate) async fn resolve(
     }
     let ledger = client.newest_ledger(clock).await?;
     if !is_current(ledger.close_time, clock.now_secs()?) {
-        return Err(NODE_BEHIND);
+        return Err(XrpError::Invalid(
+            "The newest XRP ledger your endpoints report does not match this computer's clock. \
+             Check the clock, or try another endpoint.",
+        ));
     }
     if states.is_held(source_id) {
         return Err(XrpError::Busy);

@@ -279,13 +279,16 @@ async fn a_friendly_address_keeps_its_own_flag_whatever_the_recipient_state() {
 async fn stale_nodes_disabled_keys_and_excessive_fees_are_refused() {
     let node = Node::new();
     let adapter = node.adapter().await;
-    node.state.lock().is_stale = true;
-    assert_refused(
-        &adapter.quote_fee(&request()).await.unwrap_err(),
-        "The newest TON block your endpoints report does not match this computer's clock. Check \
-         the clock, or try another endpoint.",
-    );
-    node.state.lock().is_stale = false;
+    // The computer's clock ahead, and behind.
+    for lag_secs in [600, -600] {
+        node.state.lock().lag_secs = lag_secs;
+        assert_refused(
+            &adapter.quote_fee(&request()).await.unwrap_err(),
+            "The newest TON block your endpoints report does not match this computer's clock. \
+             Check the clock, or try another endpoint.",
+        );
+    }
+    node.state.lock().lag_secs = 0;
     node.state.lock().is_signature_allowed = false;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),

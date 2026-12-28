@@ -28,9 +28,6 @@ const HISTORY_PAGE_LIMIT: u32 = 200;
 // rippled raises a lower limit to this.
 const MIN_HISTORY_PAGE_LIMIT: u32 = 10;
 
-pub(crate) const NODE_BEHIND: XrpError =
-    XrpError::Invalid("The XRP node is not up to date. Try again shortly.");
-
 #[derive(Debug)]
 pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
@@ -275,7 +272,7 @@ impl XrpClient {
         let is_current = self.newest_ledger.admit(seq, ledger.close_time, clock.now_secs()?)
             || self.newest_ledger.seq().saturating_sub(seq) <= MAX_LEDGER_LAG;
         if !is_current || ledger.seq < self.reached_ledger.load(Ordering::Relaxed) {
-            return Err(NODE_BEHIND);
+            return Err(XrpError::Invalid("The XRP node is not up to date. Try again shortly."));
         }
         Ok(ledger)
     }

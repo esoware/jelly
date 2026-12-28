@@ -89,7 +89,8 @@ pub(crate) struct State {
     /// No endpoint can be offered a payment.
     pub(crate) is_unreachable: bool,
     pub(crate) gate: Option<Arc<Gate>>,
-    pub(crate) is_stale: bool,
+    /// How far the node's time is behind the computer's.
+    pub(crate) lag_secs: i64,
     /// TON Center's open-source server writes the balance of an account that never existed as the
     /// number 0.
     pub(crate) has_number_for_zero: bool,
@@ -130,7 +131,7 @@ impl Default for State {
             has_submission_error: false,
             is_unreachable: false,
             gate: None,
-            is_stale: false,
+            lag_secs: 0,
             has_number_for_zero: false,
             fees: json!({"in_fwd_fee":100_000,"storage_fee":"10","gas_fee":200_000,"fwd_fee":100_000}),
             position: json!({"lt":"0","hash":ZERO_HASH}),
@@ -523,7 +524,7 @@ impl TonNode for Node {
                 "file_hash":"XplPz01CXAps5qeSWUtxcyBfdAo5zVb1N979KLSKD24="}})),
             Method::GetAddressInformation => {
                 let address = address_param(&params, "address");
-                let sync_utime = self.clock.now_secs()? - if state.is_stale { 1000 } else { 0 };
+                let sync_utime = self.clock.now_secs()? - state.lag_secs;
                 if state.malformed.contains(&address) {
                     return Ok(json!({"state": "active", "block_id": {"seqno": state.tip}}));
                 }

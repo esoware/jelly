@@ -66,6 +66,8 @@ pub(crate) struct State {
     /// No endpoint can be offered a payment.
     pub(crate) is_unreachable: bool,
     pub(crate) gate: Option<Arc<Gate>>,
+    /// How far the newest ledger is behind the computer's clock.
+    pub(crate) lag_secs: i64,
     pub(crate) has_history_error: bool,
     pub(crate) engine_result: String,
     /// The oldest ledger the servers keep.
@@ -109,6 +111,7 @@ impl Default for State {
             has_submission_error: false,
             is_unreachable: false,
             gate: None,
+            lag_secs: 0,
             has_history_error: false,
             engine_result: String::from("tesSUCCESS"),
             first_ledger: 0,
@@ -179,7 +182,7 @@ impl XrpNode for Node {
                 Ok(json!({"state":{"validated_ledger":{
                     "seq":state.ledger, "hash":"AB".repeat(32), "reserve_base":state.reserve_base,
                     "reserve_inc":state.reserve_inc,
-                    "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
+                    "close_time":now_unix_secs - state.lag_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
             }
             Method::AccountInfo if state.has_timeouts => {

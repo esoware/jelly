@@ -261,3 +261,18 @@ async fn one_account_cannot_build_two_competing_payments() {
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     adapter.build_tx(&request).await.unwrap();
 }
+
+#[tokio::test]
+async fn bug_a_clock_that_is_off_is_not_blamed_on_the_node() {
+    // The computer's clock ahead, and behind.
+    for lag_secs in [600, -600] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        node.state.lock().lag_secs = lag_secs;
+        assert_refused(
+            &adapter.build_tx(&request()).await.unwrap_err(),
+            "The newest XRP ledger your endpoints report does not match this computer's clock. \
+             Check the clock, or try another endpoint.",
+        );
+    }
+}

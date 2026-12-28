@@ -320,11 +320,11 @@ async fn a_send_expires_by_the_nodes_time_and_not_the_local_clock() {
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     node.clock.advance(Duration::from_secs(301));
-    node.state.lock().is_stale = true;
+    node.state.lock().lag_secs = 1_000;
     let events = FakeEventSink::new();
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(events.records().is_empty());
-    node.state.lock().is_stale = false;
+    node.state.lock().lag_secs = 0;
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(
         events

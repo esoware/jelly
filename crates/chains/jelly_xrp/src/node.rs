@@ -728,7 +728,8 @@ mod tests {
         assert_eq!(progress.tip_height, Some(TIP), "the newest of the stale answers stands");
         assert_refused(
             &adapter.quote_fee(&payment()).await.unwrap_err(),
-            "The XRP node is not up to date. Try again shortly.",
+            "The newest XRP ledger your endpoints report does not match this computer's clock. \
+             Check the clock, or try another endpoint.",
         );
     }
 
