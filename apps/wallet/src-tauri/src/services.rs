@@ -5,10 +5,11 @@ use std::sync::Arc;
 use jelly_chains::AdapterFactory;
 use jelly_core::{
     AdapterBuilder, ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode,
-    FiatCurrency, ProxySetting,
+    FiatCurrency, ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
-    DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
+    DatabaseRebuilt, EngineConfig, EngineDeps, LockState, StartFailure, Started, StartupError,
+    WalletEngine,
 };
 use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
@@ -140,6 +141,7 @@ impl Services {
         );
         let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
+        let lock_state = engine.lock_state();
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
             network,
@@ -151,8 +153,15 @@ impl Services {
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
+        // The user can choose a proxy before the first wallet is open, so nothing goes out until
+        // then. The loops outlast a lock, since starting over asks for every price again.
         for price_loop in price_loops {
-            services.spawn(price_loop);
+            let mut lock_state = lock_state.clone();
+            services.spawn(async move {
+                if lock_state.wait_for(LockState::is_unlocked).await.is_ok() {
+                    price_loop.await;
+                }
+            });
         }
         Ok(services)
     }
@@ -219,8 +228,15 @@ impl Services {
         &self,
         chain: ChainId,
         url: &str,
-        plaintext: PlaintextPolicy,
+        should_allow_insecure: bool,
     ) -> Result<(), IpcError> {
+        let plaintext = if should_allow_insecure {
+            PlaintextPolicy::Allowed
+        } else if self.network.is_tor() {
+            PlaintextPolicy::LoopbackOrHiddenService
+        } else {
+            PlaintextPolicy::LoopbackOnly
+        };
         let endpoint =
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
@@ -233,11 +249,14 @@ impl Services {
         chain: ChainId,
         url: &str,
     ) -> Result<(), IpcError> {
-        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
+        let endpoint = self.find_listed(chain, url)?;
+        let canonical_url = endpoint.url().to_owned();
         let engine = self.engine()?;
         let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
         if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
             engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
+            let (host, port) = endpoint.host_port();
+            engine.forget_pin(chain, host.to_owned(), port).await;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
         self.endpoints_changed(chain).await
@@ -275,6 +294,22 @@ impl Services {
         self.engine()?;
         let endpoint = self.find_listed(chain, url)?;
         Ok(jelly_chains::probe(&self.network, &endpoint).await)
+    }
+
+    /// Pins the very key the user was shown, since the server could present another by now.
+    pub(crate) async fn trust_endpoint_key(
+        &self,
+        chain: ChainId,
+        url: &str,
+        spki_sha256: &str,
+    ) -> Result<(), IpcError> {
+        let endpoint = self.find_listed(chain, url)?;
+        let pin = SpkiPin::parse(spki_sha256)
+            .filter(|_| endpoint.transport() == Transport::ElectrumSsl)
+            .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
+        let (host, port) = endpoint.host_port();
+        self.engine()?.pin_store().put(chain, host, port, pin);
+        self.endpoints_changed(chain).await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -391,11 +426,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bug_a_deleted_endpoint_leaves_no_pinned_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "ssl://node.example.test:50002";
+        let pin = SpkiPin { sha256: [7; 32] };
+        let pinned = |services: &Services| {
+            let pins = services.engine().unwrap().pin_store();
+            pins.get(ChainId::Bitcoin, "node.example.test", 50002)
+        };
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        let pins = services.engine().unwrap().pin_store();
+        pins.put(ChainId::Bitcoin, "node.example.test", 50002, pin);
+        assert_eq!(pinned(&services), Some(pin));
+
+        services.delete_endpoint_override(ChainId::Bitcoin, url).await.unwrap();
+        assert_eq!(pinned(&services), None, "in the same session");
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        assert_eq!(pinned(&reopened), None, "after a restart");
+        reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_key_the_user_trusts_replaces_the_pin_of_a_listed_electrum_server_only() {
+        const KEY: &str = "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9";
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "ssl://node.example.test:50002";
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap_err();
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, "2942").await.unwrap_err();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap();
+        let pins = services.engine().unwrap().pin_store();
+        let pinned = pins.get(ChainId::Bitcoin, "node.example.test", 50002).unwrap();
+        assert_eq!(pinned.to_string(), KEY);
+
+        let web = "https://rpc.example.test";
+        services.add_endpoint(ChainId::Ethereum, web, false).await.unwrap();
+        services.trust_endpoint_key(ChainId::Ethereum, web, KEY).await.unwrap_err();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_onion_host_needs_no_permission_for_plaintext_only_behind_tor() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "tcp://example.onion:50001";
+        let refused = services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap_err();
+        assert_eq!(refused.message, UrlRejection::PlaintextNotAllowed.message());
+
+        let tor = ProxySetting::Tor { url: "127.0.0.1:9050".to_owned() };
+        services.set_proxy(Some(tor)).await.unwrap();
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        services.add_endpoint(ChainId::Bitcoin, "tcp://10.0.0.1:50001", false).await.unwrap_err();
+        services.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn bug_a_deleted_endpoint_leaves_no_health_record_in_the_database() {
         let directory = tempfile::tempdir().unwrap();
         let services = started(directory.path()).await;
         let url = "https://rpc.example.test/v2?api_key=PRIVATEKEY";
-        services.add_endpoint(ChainId::Ethereum, url, PlaintextPolicy::LoopbackOnly).await.unwrap();
+        services.add_endpoint(ChainId::Ethereum, url, false).await.unwrap();
         let endpoint = services.find_listed(ChainId::Ethereum, url).unwrap();
         services.network.health().record_success(&endpoint, Duration::from_millis(120));
         let saved_by_an_earlier_run = services.network.health().touched();

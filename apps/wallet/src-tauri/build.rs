@@ -1,4 +1,3 @@
-#[cfg(feature = "test-util")]
 use std::env;
 use std::error::Error;
 #[cfg(feature = "test-util")]
@@ -16,6 +15,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed=commands.rs");
     let manifest = tauri_build::AppManifest::new().commands(COMMAND_NAMES);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
+
+    // Windows would load a DLL lying next to the exe, in Downloads for one, before its own.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
 
     // Tauri links its common-controls-v6 manifest only into the app binary, but tests link Wry too.
     #[cfg(feature = "test-util")]

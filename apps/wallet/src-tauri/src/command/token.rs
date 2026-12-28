@@ -160,7 +160,13 @@ pub(crate) async fn update_token(
     symbol: String,
     logo: Option<String>,
 ) -> Result<(), IpcError> {
-    let logo = drawn_again(logo).await?;
+    let tokens = with_engine(&state, async move |engine| engine.list_tokens().await).await?;
+    let stored = tokens.custom.into_iter().find(|record| record.token == token);
+    let kept = stored.and_then(|record| unchanged(record.logo?, logo.as_deref()?));
+    let logo = match kept {
+        Some(kept) => Some(kept),
+        None => drawn_again(logo).await?,
+    };
     with_engine(&state, async move |engine| engine.update_token(token, &name, &symbol, logo).await)
         .await
 }
@@ -182,6 +188,14 @@ pub(crate) async fn set_token_hidden(
     is_hidden: bool,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| engine.set_token_hidden(token, is_hidden).await).await
+}
+
+/// The stored logo if it came back as it is. Drawing it again could refuse what an earlier version
+/// of the encoder wrote.
+fn unchanged(stored: LogoRecord, submitted: &str) -> Option<TokenLogo> {
+    let LogoRecord { image, color } = stored;
+    let encoded = image.rsplit_once(',').filter(|_| image == submitted)?.1;
+    Some(TokenLogo { webp: BASE64.decode(encoded).ok()?, color })
 }
 
 async fn drawn_again(logo: Option<String>) -> Result<Option<TokenLogo>, IpcError> {
@@ -220,18 +234,68 @@ async fn search(
     let engine = services.engine()?;
     let inspection = engine.inspect_token(chain, &contract, IndexLabels::default());
     let (found, inspection) = tokio::join!(found, inspection);
-    let inspection = inspection?;
+    let listed = found.unwrap_or_default().into_iter().find(|token| token.contract == contract);
+    Ok(vec![merged(contract, inspection?, listed)])
+}
+
+/// The index only fills in what the chain leaves out.
+fn merged(contract: String, inspection: TokenInspection, listed: Option<FoundToken>) -> TokenHit {
     let TokenInspection { name, symbol, .. } = inspection.clone();
     // Reading it again with the index's labels could only change a missing one.
     let is_final = name.is_some() && symbol.is_some();
-    let listed = found.unwrap_or_default().into_iter().find(|token| token.contract == contract);
     let has_logo = listed.as_ref().is_some_and(|token| token.has_logo);
     let (index_name, index_symbol) = listed.map(|token| (token.name, token.symbol)).unzip();
-    Ok(vec![TokenHit {
+    TokenHit {
         contract,
         name: name.or(index_name),
         symbol: symbol.or(index_symbol),
         has_logo,
         inspection: is_final.then_some(inspection),
-    }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTRACT: &str = "0x6982508145454Ce325dDbE47a25d4ec3d2311933";
+
+    fn inspected(name: Option<&str>, symbol: Option<&str>) -> TokenInspection {
+        TokenInspection {
+            token: CustomToken::new(ChainId::Ethereum, CONTRACT, 18).unwrap(),
+            name: name.map(str::to_owned),
+            symbol: symbol.map(str::to_owned),
+            resembles: None,
+        }
+    }
+
+    #[test]
+    fn a_logo_that_comes_back_unchanged_is_kept_without_being_read() {
+        let logo = TokenLogo { webp: vec![1, 2, 3], color: "#0054fa".to_owned() };
+        let stored = LogoRecord::from(logo.clone());
+        let image = stored.image.clone();
+        assert_eq!(unchanged(stored.clone(), &image), Some(logo));
+        assert_eq!(unchanged(stored, "data:image/webp;base64,AQIE"), None);
+    }
+
+    #[test]
+    fn the_index_fills_in_only_what_the_chain_leaves_out() {
+        let listed = || FoundToken {
+            contract: CONTRACT.to_owned(),
+            name: "Index name".to_owned(),
+            symbol: "INDEX".to_owned(),
+            has_logo: true,
+        };
+        for (chain, index, name, symbol, is_final) in [
+            ((Some("Pepe"), Some("PEPE")), Some(listed()), Some("Pepe"), Some("PEPE"), true),
+            ((Some("Pepe"), None), Some(listed()), Some("Pepe"), Some("INDEX"), false),
+            ((None, None), Some(listed()), Some("Index name"), Some("INDEX"), false),
+            ((None, Some("PEPE")), None, None, Some("PEPE"), false),
+        ] {
+            let has_logo = index.is_some();
+            let hit = merged(CONTRACT.to_owned(), inspected(chain.0, chain.1), index);
+            assert_eq!((hit.name.as_deref(), hit.symbol.as_deref()), (name, symbol));
+            assert_eq!((hit.has_logo, hit.inspection.is_some()), (has_logo, is_final));
+        }
+    }
 }

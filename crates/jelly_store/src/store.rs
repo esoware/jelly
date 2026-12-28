@@ -145,6 +145,8 @@ forward! { transact =>
         |writer| writer.delete_endpoint_health(chain, &url);
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
+    fn delete_pin(chain: ChainId, host: String, port: u16) -> () =
+        |writer| writer.delete_pin(chain, &host, port);
 
     fn apply_sync_batch(batch: SyncBatch) -> SyncWrites =
         |writer| writer.apply_sync_batch(&batch);

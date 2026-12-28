@@ -65,6 +65,10 @@ check:
 test *args:
     cargo nextest run --workspace {{ args }}
 
+# Change the code where a wrong operator costs money, and list what no test catches
+mutants *args:
+    cargo mutants --test-tool nextest --file crates/jelly_core/src/amount.rs --file 'crates/frameworks/jelly_utxo/src/{select,fee,weight,claim}.rs' --file 'crates/frameworks/jelly_evm/src/{fee,ledger}.rs' --file crates/chains/jelly_monero/src/state.rs {{ args }}
+
 # Format Rust and frontend code
 fmt:
     cargo fmt --all

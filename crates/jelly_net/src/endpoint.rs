@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
-use jelly_core::{ChainId, EndpointLabel, Transport, wire_enum};
+use jelly_core::{ChainId, EndpointLabel, SpkiPin, Transport, wire_enum};
 use url::{Host, ParseError, Url};
 
 use crate::error::NetError;
@@ -20,6 +20,8 @@ wire_enum! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaintextPolicy {
     LoopbackOnly,
+    /// For a Tor route, which encrypts everything on its way to an onion service.
+    LoopbackOrHiddenService,
     Allowed,
 }
 
@@ -66,6 +68,7 @@ pub struct Endpoint {
     is_plaintext: bool,
     label: EndpointLabel,
     port: u16,
+    shipped_pin: Option<SpkiPin>,
 }
 
 impl Endpoint {
@@ -89,12 +92,20 @@ impl Endpoint {
             is_plaintext: parts.is_plaintext,
             label: EndpointLabel::new(parts.scheme, &parts.host, parts.named_port),
             port: parts.port,
+            shipped_pin: None,
         })
     }
 
     #[must_use]
     pub(crate) fn with_note(mut self, note: Option<String>) -> Self {
         self.note = note;
+        self
+    }
+
+    /// The key an Electrum server had when this version of Jelly was made.
+    #[must_use]
+    pub const fn with_shipped_pin(mut self, pin: Option<SpkiPin>) -> Self {
+        self.shipped_pin = pin;
         self
     }
 
@@ -132,7 +143,12 @@ impl Endpoint {
         &self.label
     }
 
-    pub(crate) fn host_port(&self) -> (&str, u16) {
+    pub(crate) const fn shipped_pin(&self) -> Option<SpkiPin> {
+        self.shipped_pin
+    }
+
+    /// What a pin is stored under, along with the chain.
+    pub fn host_port(&self) -> (&str, u16) {
         (self.label.host(), self.port)
     }
 
@@ -197,19 +213,23 @@ fn canonical_parts(
     }
     let parsed = Url::parse(trimmed).map_err(|_| UrlRejection::Unparsable)?;
 
+    let is_electrum = transport == Transport::ElectrumSsl;
     let is_plaintext = match parsed.scheme() {
         "https" | "wss" | "ssl" | "tls" => false,
-        "http" | "ws" => true,
+        "http" | "ws" if !is_electrum => true,
+        "tcp" if is_electrum => true,
         _ => return Err(UrlRejection::UnsupportedScheme),
     };
-    if is_plaintext && transport == Transport::ElectrumSsl {
-        return Err(UrlRejection::UnsupportedScheme);
-    }
 
     let raw_host = parsed.host_str().ok_or(UrlRejection::MissingHost)?;
     let named_host = dns_host(raw_host).map_err(|_| UrlRejection::Unparsable)?;
     let host = named_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if is_plaintext && plaintext == PlaintextPolicy::LoopbackOnly && !is_loopback(&host) {
+    let can_be_plaintext = match plaintext {
+        PlaintextPolicy::LoopbackOnly => is_loopback(&host),
+        PlaintextPolicy::LoopbackOrHiddenService => is_loopback(&host) || is_hidden_service(&host),
+        PlaintextPolicy::Allowed => true,
+    };
+    if is_plaintext && !can_be_plaintext {
         return Err(UrlRejection::PlaintextNotAllowed);
     }
 
@@ -261,7 +281,8 @@ pub(crate) fn dns_host(host: &str) -> Result<Cow<'_, str>, ParseError> {
 
 const fn scheme_of(transport: Transport, is_plaintext: bool) -> &'static str {
     match (transport, is_plaintext) {
-        (Transport::ElectrumSsl, _) => "ssl",
+        (Transport::ElectrumSsl, false) => "ssl",
+        (Transport::ElectrumSsl, true) => "tcp",
         (Transport::WsJsonrpc, false) => "wss",
         (Transport::WsJsonrpc, true) => "ws",
         (_, false) => "https",
@@ -282,8 +303,17 @@ fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
     if Some(port) == default_port(scheme) { None } else { Some(port) }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+/// A name only Tor or I2P resolves.
+pub(crate) fn is_hidden_service(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.rsplit_once('.').is_some_and(|(name, zone)| {
+        !name.is_empty() && ["onion", "i2p"].iter().any(|known| zone.eq_ignore_ascii_case(known))
+    })
 }
 
 #[cfg(test)]
@@ -366,20 +396,72 @@ mod tests {
     }
 
     #[test]
-    fn an_electrum_address_must_be_tls_and_must_name_a_port() {
+    fn an_electrum_address_names_a_port_and_is_plaintext_only_as_tcp() {
         let no_port = electrum("ssl://example.com").expect_err("no port");
         assert_eq!(no_port, UrlRejection::MissingPort);
+        let no_port = electrum("tcp://127.0.0.1").expect_err("no port");
+        assert_eq!(no_port, UrlRejection::MissingPort);
 
-        let plaintext = electrum("http://example.com:50002").expect_err("plaintext");
-        assert_eq!(plaintext, UrlRejection::UnsupportedScheme);
+        assert_eq!(electrum("tcp://127.0.0.1:50001").expect("loopback"), "tcp://127.0.0.1:50001");
+        let lan = "tcp://192.168.1.10:50001";
+        assert_eq!(electrum(lan).expect_err("plaintext"), UrlRejection::PlaintextNotAllowed);
+        let allowed = canonicalize(lan, Transport::ElectrumSsl, PlaintextPolicy::Allowed);
+        assert_eq!(allowed.expect("insecure was allowed"), lan);
 
-        let permitted = canonicalize(
-            "http://127.0.0.1:50002",
-            Transport::ElectrumSsl,
-            PlaintextPolicy::Allowed,
-        )
-        .expect_err("electrum is tls only");
-        assert_eq!(permitted, UrlRejection::UnsupportedScheme);
+        for (url, transport) in [
+            ("http://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("ws://127.0.0.1:50002", Transport::ElectrumSsl),
+            ("tcp://127.0.0.1:8545", Transport::HttpJsonrpc),
+        ] {
+            let refused = canonicalize(url, transport, PlaintextPolicy::Allowed).expect_err(url);
+            assert_eq!(refused, UrlRejection::UnsupportedScheme, "{url}");
+        }
+    }
+
+    #[test]
+    fn only_a_real_onion_host_counts_as_one() {
+        let is_hidden = |url: &str, transport| {
+            Endpoint::parse_with(ChainId::Bitcoin, transport, url, PlaintextPolicy::Allowed)
+                .is_ok_and(|endpoint| is_hidden_service(endpoint.label().host()))
+        };
+        for (url, transport) in [
+            ("https://example.onion", Transport::HttpJsonrpc),
+            ("http://example.i2p", Transport::MoneroRpc),
+            ("https://example.onion:443", Transport::HttpJsonrpc),
+            ("tcp://sub.EXAMPLE.Onion:50001", Transport::ElectrumSsl),
+            ("ssl://example.onion.:50002", Transport::ElectrumSsl),
+        ] {
+            assert!(is_hidden(url, transport), "{url}");
+        }
+        for (url, transport) in [
+            ("https://example.org/foo.onion:443", Transport::HttpJsonrpc),
+            ("https://example.org?host=a.onion", Transport::HttpJsonrpc),
+            ("https://user.onion@example.org", Transport::HttpJsonrpc),
+            ("https://example.onion.org", Transport::HttpJsonrpc),
+            ("https://onion", Transport::HttpJsonrpc),
+            ("https://[fe80::1%25foo.onion]", Transport::HttpJsonrpc),
+            ("ssl://example.org%00.onion:50002", Transport::ElectrumSsl),
+            ("ssl://example.org%20.onion:50002", Transport::ElectrumSsl),
+            ("https://example.org\0.onion", Transport::HttpJsonrpc),
+            ("https://example.org .onion", Transport::HttpJsonrpc),
+        ] {
+            assert!(!is_hidden(url, transport), "{url}");
+        }
+    }
+
+    #[test]
+    fn plaintext_to_an_onion_host_is_encrypted_only_by_tor() {
+        let onion = "http://example.onion:18081";
+        let parse = |policy| canonicalize(onion, Transport::MoneroRpc, policy);
+        assert_eq!(parse(PlaintextPolicy::LoopbackOnly), Err(UrlRejection::PlaintextNotAllowed));
+        assert_eq!(parse(PlaintextPolicy::LoopbackOrHiddenService), Ok(onion.to_owned()));
+        let endpoint = Endpoint::parse_with(
+            ChainId::Monero,
+            Transport::MoneroRpc,
+            onion,
+            PlaintextPolicy::LoopbackOrHiddenService,
+        );
+        assert!(endpoint.expect("an onion host").is_plaintext(), "the dialer must not start tls");
     }
 
     #[test]

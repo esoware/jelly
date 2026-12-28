@@ -21,22 +21,24 @@ jelly_mnemonic = { workspace = true }
 jelly_store    = { workspace = true }
 jelly_vault    = { workspace = true }
 
-arc-swap     = { workspace = true }
-async-trait  = { workspace = true }
-base64       = { workspace = true }
-futures-util = { workspace = true }
-hex          = { workspace = true }
-hmac         = { workspace = true }
-parking_lot  = { workspace = true }
-serde        = { workspace = true }
-serde_json   = { workspace = true }
-sha2         = { workspace = true }
-specta       = { workspace = true, optional = true }
-thiserror    = { workspace = true }
-tokio        = { workspace = true }
-tokio-util   = { workspace = true }
-tracing      = { workspace = true }
-zeroize      = { workspace = true }
+arc-swap              = { workspace = true }
+async-trait           = { workspace = true }
+base64                = { workspace = true }
+futures-util          = { workspace = true }
+hex                   = { workspace = true }
+hmac                  = { workspace = true }
+parking_lot           = { workspace = true }
+serde                 = { workspace = true }
+serde_json            = { workspace = true }
+sha2                  = { workspace = true }
+specta                = { workspace = true, optional = true }
+thiserror             = { workspace = true }
+tokio                 = { workspace = true }
+tokio-util            = { workspace = true }
+tracing               = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-security      = { workspace = true }
+zeroize               = { workspace = true }
 
 [dev-dependencies]
 jelly_chains  = { workspace = true }

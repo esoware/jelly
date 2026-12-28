@@ -8,6 +8,8 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     #[cfg(unix)]
     disable_core_dumps();
     #[cfg(windows)]
+    jelly_win32::search_system_dlls_only()?;
+    #[cfg(windows)]
     if let Some(code) = relaunch_without_webview2_overrides()? {
         return Ok(code);
     }

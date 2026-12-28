@@ -73,7 +73,7 @@ impl PriceCharts {
         }) {
             return Ok(Arc::clone(&fresh.candles));
         }
-        let body = self.fetch.fetch_candles(&request).await?;
+        let body = self.fetch.fetch(request.request()).await?;
         let candles: Arc<[Candle]> = request.decode(&body, self.clock.now_secs()?)?.into();
         *held = Some(Held {
             candles: Arc::clone(&candles),
@@ -119,9 +119,8 @@ mod tests {
     use tokio::task::yield_now;
 
     use super::*;
-    use crate::fixtures::{kraken_market_key, ohlc_body};
-    use crate::llama::TokenQuoteRequest;
-    use crate::quote::QuoteRequest;
+    use crate::fetch::PriceRequest;
+    use crate::fixtures::{candles_asked, kraken_market_key, ohlc_body};
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
     const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
@@ -147,18 +146,15 @@ mod tests {
 
     #[async_trait]
     impl Fetch for CandleFetch {
-        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
-            Err(PriceError::Refused)
-        }
-
-        async fn fetch_candles(&self, request: &CandleRequest) -> Result<String, PriceError> {
-            self.calls.lock().push((request.market(), request.interval()));
+        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
+            let (market, interval) = candles_asked(request).ok_or(PriceError::Refused)?;
+            self.calls.lock().push((market, interval));
             yield_now().await;
             if self.is_failing.load(Ordering::SeqCst) {
                 return Err(PriceError::Refused);
             }
-            let [first, second, third] = opens(request.interval());
-            let rows = match request.market() {
+            let [first, second, third] = opens(interval);
+            let rows = match market {
                 Market::Asset(_) => vec![
                     (first, ["100", "100", "100", "100"]),
                     (second, ["100", "120", "90", "110"]),
@@ -166,11 +162,7 @@ mod tests {
                 ],
                 Market::Rate(_) => vec![(second, ["2", "2", "2", "2"])],
             };
-            Ok(ohlc_body(kraken_market_key(request.market()), &rows))
-        }
-
-        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
-            Err(PriceError::Refused)
+            Ok(ohlc_body(kraken_market_key(market), &rows))
         }
     }
 

@@ -1,4 +1,5 @@
 use std::error::Error as StdError;
+use std::io;
 use std::time::Duration;
 
 use jelly_core::{
@@ -141,7 +142,11 @@ impl NetError {
     pub const fn is_unsent(&self) -> bool {
         match *self {
             Self::Endpoint { kind, .. } => match kind {
-                FailureKind::Connect | FailureKind::Tls | FailureKind::RateLimited => true,
+                FailureKind::Connect
+                | FailureKind::Tls
+                | FailureKind::KeyChanged
+                | FailureKind::CertificateDates
+                | FailureKind::RateLimited => true,
                 FailureKind::Timeout
                 | FailureKind::Transport
                 | FailureKind::Protocol
@@ -282,6 +287,24 @@ impl From<UrlRejection> for NetError {
     fn from(reason: UrlRejection) -> Self {
         Self::InvalidUrl { reason }
     }
+}
+
+/// The first cause of type `E`. An `io::Error` hides what it wraps from `source`, so each is opened
+/// with `get_ref`.
+pub(crate) fn cause_of<'a, E: StdError + 'static>(
+    error: &'a (dyn StdError + 'static),
+) -> Option<&'a E> {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if let Some(found) = current.downcast_ref::<E>() {
+            return Some(found);
+        }
+        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
+            Some(wrapped) => Some(wrapped),
+            None => current.source(),
+        };
+    }
+    None
 }
 
 pub(crate) async fn within<T>(

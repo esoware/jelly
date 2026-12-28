@@ -1,6 +1,7 @@
 use jelly_core::{
     AssetId, ChainId, Coin, CustomFee, FeeLevel, KeyKind, ProxySetting, ScriptKind, Token,
 };
+use jelly_net::SystemRoute;
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
@@ -101,6 +102,13 @@ pub(crate) async fn repair_proxy(
     proxy: Option<ProxySetting>,
 ) -> Result<(), IpcError> {
     state.repair_proxy(proxy).await
+}
+
+/// Answers during a proxy repair too.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn get_system_route() -> Result<SystemRoute, IpcError> {
+    Ok(SystemRoute::read())
 }
 
 #[tauri::command]

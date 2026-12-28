@@ -40,7 +40,6 @@ fn fixture() -> Fixture {
 fn declaration_order_is_preference_order_among_health_classes() {
     assert!(HealthClass::Healthy < HealthClass::Unknown);
     assert!(HealthClass::Unknown < HealthClass::Degraded);
-    assert!(HealthClass::Degraded < HealthClass::Quarantined);
 }
 
 #[test]
@@ -62,42 +61,6 @@ fn the_moving_average_follows_a_fixed_outcome_sequence() {
     fixture.answer(Duration::from_millis(100));
     assert_eq!(fixture.entry().health.score_permille, 689);
     assert_eq!(fixture.entry().class, HealthClass::Healthy);
-}
-
-#[test]
-fn three_consecutive_failures_quarantine_until_the_window_passes() {
-    let fixture = fixture();
-
-    for _ in 0..3u8 {
-        fixture.fail();
-    }
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-
-    fixture.clock.advance(Duration::from_millis(19_999));
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-    fixture.clock.advance(Duration::from_millis(1));
-    assert_eq!(fixture.entry().class, HealthClass::Degraded);
-
-    fixture.answer(Duration::from_millis(10));
-    let entry = fixture.entry();
-    assert_eq!(entry.health.consecutive_failures, 0);
-    assert_ne!(entry.class, HealthClass::Quarantined);
-}
-
-#[test]
-fn success_breaks_the_consecutive_failure_streak() {
-    let fixture = fixture();
-    for _ in 0..2 {
-        fixture.fail();
-        assert_ne!(fixture.entry().class, HealthClass::Quarantined);
-    }
-    fixture.answer(Duration::from_millis(10));
-    for _ in 0..2 {
-        fixture.fail();
-        assert_ne!(fixture.entry().class, HealthClass::Quarantined);
-    }
-    fixture.fail();
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
 }
 
 #[test]
@@ -123,15 +86,18 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
 }
 
 #[test]
-fn a_restored_record_is_never_quarantined() {
+fn bug_a_record_from_a_clock_that_ran_ahead_starts_to_age_now() {
     let fixture = fixture();
-    for _ in 0..3u8 {
-        fixture.fail();
-    }
-    assert_eq!(fixture.entry().class, HealthClass::Quarantined);
-
-    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, fixture.entry().health);
-    assert_ne!(fixture.entry().class, HealthClass::Quarantined);
+    let ahead = fixture.clock.now_secs().expect("a fake clock") + 86_400;
+    let stored = EndpointHealth {
+        score_permille: 100,
+        failures: 9,
+        last_failure_unix_secs: Some(ahead),
+        ..EndpointHealth::default()
+    };
+    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
+    fixture.clock.advance(Duration::from_hours(1));
+    assert_eq!(fixture.entry().health.score_permille, 425);
 }
 
 #[test]

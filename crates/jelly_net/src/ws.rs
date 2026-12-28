@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -39,7 +39,6 @@ const TARGET: &str = "jelly::net::ws";
 const WATCH_RETRY: Duration = Duration::from_secs(5);
 
 const QUEUE_DEPTH: usize = 32;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -62,32 +61,29 @@ impl WsSubscription {
     }
 }
 
-/// Pushes are counted, never read. A push only wakes sync, so a bad backend can cause
-/// spurious wakes but never supply wallet data.
+/// Pushes are never read. A push only wakes sync, so a bad backend can cause spurious wakes but
+/// never supply wallet data.
 pub struct WsClient {
     sockets: Box<dyn WsSockets>,
     url: String,
     clock: Arc<dyn Clock>,
     connection: AsyncMutex<Option<Arc<WsConnection>>>,
+    /// Held through a wait, since a pool registers and waits in turn.
     watching: AsyncMutex<Option<WatchState>>,
-    notice_wait: AsyncMutex<()>,
-    sockets_opened: AtomicU64,
 }
 
 struct WatchState {
     connection: Arc<WsConnection>,
     registered: Vec<WsSubscription>,
-    seen: u64,
+    notices: watch::Receiver<()>,
     last_wake_millis: u64,
-    is_fresh: bool,
+    /// Kept until a wait returns, so a canceled one loses no push.
+    is_due: bool,
 }
 
 impl fmt::Debug for WsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WsClient")
-            .field("label", self.label())
-            .field("sockets_opened", &self.sockets_opened.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
+        f.debug_struct("WsClient").field("label", self.label()).finish_non_exhaustive()
     }
 }
 
@@ -104,8 +100,6 @@ impl WsClient {
             clock,
             connection: AsyncMutex::new(Some(Arc::new(connection))),
             watching: AsyncMutex::new(None),
-            notice_wait: AsyncMutex::new(()),
-            sockets_opened: AtomicU64::new(1),
         })
     }
 
@@ -132,16 +126,16 @@ impl WsClient {
             _ => guard.insert(WatchState {
                 connection: Arc::clone(&connection),
                 registered: Vec::with_capacity(subscriptions.len()),
-                seen: *connection.notices().borrow(),
+                notices: connection.notices(),
                 last_wake_millis,
-                is_fresh: true,
+                is_due: true,
             }),
         };
         for subscription in subscriptions {
             if !state.registered.contains(subscription) {
                 connection.call(&subscription.method, &subscription.params).await?;
                 state.registered.push(subscription.clone());
-                state.is_fresh = true;
+                state.is_due = true;
             }
         }
         Ok(())
@@ -150,43 +144,23 @@ impl WsClient {
     /// Returns at once after a registration added something, so sync covers the unwatched gap.
     /// Canceling keeps unread pushes for the next call.
     pub async fn wait_notice(&self, floor: Duration) -> Result<(), NetError> {
-        let _waiting = self.notice_wait.lock().await;
-        loop {
-            let (connection, seen, is_fresh, last_wake_millis) = {
-                let guard = self.watching.lock().await;
-                let Some(state) = guard.as_ref() else {
-                    return Err(NetError::protocol(
-                        self.label(),
-                        "nothing is registered to wait on",
-                    ));
-                };
-                (Arc::clone(&state.connection), state.seen, state.is_fresh, state.last_wake_millis)
-            };
-            if !is_fresh {
-                let mut notices = connection.notices();
-                if *notices.borrow() == seen && notices.changed().await.is_err() {
-                    return Err(closed(self.label()));
-                }
-            }
-
-            let floor_millis = duration_millis(floor);
-            let since_millis = self.clock.elapsed_millis() - last_wake_millis;
-            if since_millis < floor_millis {
-                sleep(Duration::from_millis(floor_millis - since_millis)).await;
-            }
-
-            let mut guard = self.watching.lock().await;
-            let Some(state) = guard.as_mut() else {
-                continue;
-            };
-            if !Arc::ptr_eq(&state.connection, &connection) {
-                continue;
-            }
-            state.is_fresh = false;
-            state.seen = *connection.notices().borrow();
-            state.last_wake_millis = self.clock.elapsed_millis();
-            return if connection.is_live() { Ok(()) } else { Err(closed(self.label())) };
+        let mut guard = self.watching.lock().await;
+        let Some(state) = guard.as_mut() else {
+            return Err(NetError::protocol(self.label(), "nothing is registered to wait on"));
+        };
+        if !state.is_due {
+            state.notices.changed().await.map_err(|_| closed(self.label()))?;
+            state.is_due = true;
         }
+        let floor_millis = duration_millis(floor);
+        let since_millis = self.clock.elapsed_millis() - state.last_wake_millis;
+        if since_millis < floor_millis {
+            sleep(Duration::from_millis(floor_millis - since_millis)).await;
+        }
+        state.notices.mark_unchanged();
+        state.is_due = false;
+        state.last_wake_millis = self.clock.elapsed_millis();
+        if state.connection.is_live() { Ok(()) } else { Err(closed(self.label())) }
     }
 
     /// Holds the lock across the dial, so concurrent callers share one redial.
@@ -199,13 +173,7 @@ impl WsClient {
         }
         *guard = None;
         let fresh = Arc::new(WsConnection::open(self.sockets.as_ref(), &self.url).await?);
-        self.sockets_opened.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %self.label(),
-            sockets = self.sockets_opened.load(Ordering::Relaxed),
-            "websocket opened"
-        );
+        tracing::debug!(target: TARGET, endpoint = %self.label(), "websocket opened");
         *guard = Some(Arc::clone(&fresh));
         Ok(fresh)
     }
@@ -304,10 +272,11 @@ impl WsConnection {
         let (sink, reader) = stream.split();
 
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);
-        let (notices, _) = watch::channel(0u64);
+        let (notices, _) = watch::channel(());
         let inner = Arc::new(Inner {
             label,
             is_live: AtomicBool::new(true),
+            is_heard: AtomicBool::new(true),
             waiters: Mutex::default(),
             notices,
         });
@@ -321,11 +290,12 @@ impl WsConnection {
         self.inner.is_live.load(Ordering::Acquire)
     }
 
-    fn notices(&self) -> watch::Receiver<u64> {
+    fn notices(&self) -> watch::Receiver<()> {
         self.inner.notices.subscribe()
     }
 
-    /// Registers the waiter before sending, so a fast reply has somewhere to go.
+    /// Registers the waiter before sending, so a fast reply has somewhere to go. Callers bound the
+    /// wait.
     async fn call<P: Serialize + Sync>(
         &self,
         method: &str,
@@ -335,28 +305,21 @@ impl WsConnection {
         let request = JsonRpcRequest::new(id, method, params)?;
         let wait = self.inner.register(id)?;
         if self.outgoing.send(Message::text(request.as_str())).await.is_err() {
-            self.inner.abandon(id);
             return Err(closed(&self.inner.label));
         }
-        match timeout(REQUEST_TIMEOUT, wait).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(closed(&self.inner.label)),
-            Err(_) => {
-                self.inner.abandon(id);
-                self.inner.close();
-                Err(NetError::timed_out(&self.inner.label, REQUEST_TIMEOUT))
-            }
-        }
+        wait.await.unwrap_or_else(|_| Err(closed(&self.inner.label)))
     }
 }
 
 struct Inner {
     label: EndpointLabel,
     is_live: AtomicBool,
+    /// Whether anything, a pong included, arrived since the last ping.
+    is_heard: AtomicBool,
     /// `register` checks `is_live` under this lock and `close` drains it after clearing
     /// `is_live`, so no waiter lands after the drain.
     waiters: Mutex<BTreeMap<u64, oneshot::Sender<Answer>>>,
-    notices: watch::Sender<u64>,
+    notices: watch::Sender<()>,
 }
 
 impl Inner {
@@ -370,10 +333,6 @@ impl Inner {
         Ok(wait)
     }
 
-    fn abandon(&self, id: u64) {
-        self.waiters.lock().remove(&id);
-    }
-
     fn close(&self) {
         if !self.is_live.swap(false, Ordering::AcqRel) {
             return;
@@ -382,15 +341,19 @@ impl Inner {
         for reply in waiters.into_values() {
             let _ = reply.send(Err(closed(&self.label)));
         }
-        self.notices.send_modify(|count| *count += 1);
+        self.notices.send_replace(());
     }
 
+    /// False for a message that leaves a request without its answer, so the socket is no use.
     fn deliver(&self, bytes: &[u8]) -> bool {
         let Ok(envelope) = serde_json::from_slice::<JsonRpcResponse<Box<RawValue>>>(bytes) else {
             return false;
         };
         let Some(id) = envelope.id else {
-            self.notices.send_modify(|count| *count += 1);
+            if envelope.error.is_some() {
+                return false;
+            }
+            self.notices.send_replace(());
             return true;
         };
         let waiter = self.waiters.lock().remove(&id);
@@ -404,6 +367,7 @@ impl Inner {
 async fn read_loop(mut reader: SplitStream<Ws>, inner: Arc<Inner>) {
     while let Some(next) = reader.next().await {
         let Ok(message) = next else { break };
+        inner.is_heard.store(true, Ordering::Release);
         match message {
             Message::Text(text) => {
                 if !inner.deliver(text.as_bytes()) {
@@ -442,6 +406,9 @@ async fn write_loop(
                 None => break,
             },
             _ = keepalive.tick() => {
+                if !inner.is_heard.swap(false, Ordering::AcqRel) {
+                    break;
+                }
                 if sink.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;
                 }
@@ -494,6 +461,10 @@ impl WsConnector {
 
 #[async_trait]
 impl Connect<WsClient> for WsConnector {
+    fn connect_timeout(&self) -> Duration {
+        self.dialer.connect_timeout()
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<WsClient>, NetError> {
         let sockets = Box::new(DialedSockets::new(self.dialer.clone(), endpoint.clone()));
         let url = endpoint.url().to_owned();

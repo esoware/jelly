@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::WalletEngine;
 use crate::engine::Inner;
 
 const TARGET: &str = "jelly::engine::pins";
@@ -27,7 +28,13 @@ const QUEUE_DEPTH: usize = 64;
 #[derive(Debug)]
 pub(crate) struct PinCache {
     pins: RwLock<Pins>,
-    writes: mpsc::Sender<PinRow>,
+    writes: mpsc::Sender<PinWrite>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PinWrite {
+    Put(PinRow),
+    Forget { chain: ChainId, host: String, port: u16 },
 }
 
 /// Keyed by chain and port first, so a lookup borrows the host instead of allocating a key.
@@ -43,7 +50,7 @@ impl PinStore for PinCache {
     fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) {
         self.pins.write().entry((chain, Some(port))).or_default().insert(host.to_owned(), pin);
         let row = PinRow { chain, host: host.to_owned(), port: Some(port), pin };
-        if self.writes.try_send(row).is_err() {
+        if self.writes.try_send(PinWrite::Put(row)).is_err() {
             tracing::warn!(
                 target: TARGET,
                 chain = chain.as_str(),
@@ -53,9 +60,36 @@ impl PinStore for PinCache {
     }
 }
 
+impl PinCache {
+    /// Waits for room in the queue, since a pin that came back at the next start would lock the
+    /// host out again.
+    async fn forget(&self, chain: ChainId, host: String, port: u16) {
+        for port in [Some(port), None] {
+            if let Some(hosts) = self.pins.write().get_mut(&(chain, port)) {
+                hosts.remove(&host);
+            }
+        }
+        if self.writes.send(PinWrite::Forget { chain, host, port }).await.is_err() {
+            tracing::warn!(
+                target: TARGET,
+                chain = chain.as_str(),
+                "a tls pin was not deleted from the database"
+            );
+        }
+    }
+}
+
+impl WalletEngine {
+    /// The next connection to the host is a first use again. `host` is lowercase, as in
+    /// [`PinStore`].
+    pub async fn forget_pin(&self, chain: ChainId, host: String, port: u16) {
+        self.inner.pins.forget(chain, host, port).await;
+    }
+}
+
 pub(crate) async fn load(
     store: &Store,
-) -> Result<(Arc<PinCache>, mpsc::Receiver<PinRow>), StoreError> {
+) -> Result<(Arc<PinCache>, mpsc::Receiver<PinWrite>), StoreError> {
     let rows = store.list_pins().await?;
     let mut pins = Pins::new();
     for row in rows {
@@ -71,7 +105,7 @@ pub(crate) async fn load(
 /// Holds the engine weakly, so it never keeps alive an engine dropped without a shutdown.
 pub(crate) async fn persist(
     weak: Weak<Inner>,
-    mut incoming: mpsc::Receiver<PinRow>,
+    mut incoming: mpsc::Receiver<PinWrite>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -83,14 +117,20 @@ pub(crate) async fn persist(
                 continue;
             }
         };
-        let Some(row) = queued else {
+        let Some(write) = queued else {
             return;
         };
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        if let Err(error) = inner.store.put_pin(row).await {
-            tracing::warn!(target: TARGET, %error, "a tls pin was not stored");
+        let written = match write {
+            PinWrite::Put(row) => inner.store.put_pin(row).await,
+            PinWrite::Forget { chain, host, port } => {
+                inner.store.delete_pin(chain, host, port).await
+            }
+        };
+        if let Err(error) = written {
+            tracing::warn!(target: TARGET, %error, "a change to the tls pins was not stored");
         }
     }
 }
@@ -100,11 +140,10 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::WalletEngine;
     use crate::fixtures::deps;
     use crate::test_util::config;
 
-    fn pins() -> (PinCache, mpsc::Receiver<PinRow>) {
+    fn pins() -> (PinCache, mpsc::Receiver<PinWrite>) {
         let (writes, incoming) = mpsc::channel(QUEUE_DEPTH);
         (PinCache { pins: RwLock::new(HashMap::new()), writes }, incoming)
     }
@@ -133,11 +172,13 @@ mod tests {
         let pin = SpkiPin { sha256: [1u8; 32] };
         store.put(ChainId::Monero, "node.example", PORT, pin);
 
-        let row = incoming.try_recv().expect("the write was queued");
-        assert_eq!(row.chain, ChainId::Monero);
-        assert_eq!(row.host, "node.example");
-        assert_eq!(row.port, Some(PORT));
-        assert_eq!(row.pin, pin);
+        let row = PinRow {
+            chain: ChainId::Monero,
+            host: "node.example".to_owned(),
+            port: Some(PORT),
+            pin,
+        };
+        assert_eq!(incoming.try_recv(), Ok(PinWrite::Put(row)));
         assert!(incoming.try_recv().is_err(), "one pin is one write");
     }
 
@@ -214,6 +255,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_forgotten_host_loses_the_pin_from_before_ports_too_and_no_other() {
+        let directory = tempfile::tempdir().expect("a scratch directory");
+        let pin = SpkiPin { sha256: [8u8; 32] };
+        let engine = engine_on(directory.path()).await;
+        let earlier =
+            PinRow { chain: ChainId::Bitcoin, host: "node.example".to_owned(), port: None, pin };
+        engine.inner.store.put_pin(earlier).await.expect("the row is stored");
+        engine.shutdown().await.expect("the engine shuts down");
+
+        let engine = engine_on(directory.path()).await;
+        let pins = engine.pin_store();
+        for (host, port) in [("node.example", PORT), ("node.example", 50004), ("b.example", PORT)] {
+            pins.put(ChainId::Bitcoin, host, port, pin);
+        }
+        engine.forget_pin(ChainId::Bitcoin, "node.example".to_owned(), PORT).await;
+        let left = |engine: &WalletEngine| {
+            let pins = engine.pin_store();
+            [
+                ("node.example", PORT),
+                ("node.example", 50001),
+                ("node.example", 50004),
+                ("b.example", PORT),
+            ]
+            .map(|(host, port)| pins.get(ChainId::Bitcoin, host, port).is_some())
+        };
+        assert_eq!(left(&engine), [false, false, true, true]);
+        engine.shutdown().await.expect("the engine shuts down");
+
+        let engine = engine_on(directory.path()).await;
+        assert_eq!(left(&engine), [false, false, true, true], "after a restart");
+        engine.shutdown().await.expect("the engine shuts down");
+    }
+
+    #[tokio::test]
     async fn a_pin_still_queued_when_the_engine_is_canceled_is_stored() {
         let directory = tempfile::tempdir().expect("a scratch directory");
         let engine = engine_on(directory.path()).await;
@@ -224,7 +299,7 @@ mod tests {
             port: Some(PORT),
             pin: SpkiPin { sha256: [5u8; 32] },
         };
-        writes.try_send(row.clone()).expect("the queue has room");
+        writes.try_send(PinWrite::Put(row.clone())).expect("the queue has room");
         let cancel = CancellationToken::new();
         cancel.cancel();
 

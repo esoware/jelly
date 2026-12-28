@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jelly_core::{ChainId, CustomToken, EndpointLabel};
+use jelly_core::{ChainId, CustomToken};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::error::PriceError;
+use crate::fetch::{PriceRequest, Provider};
 use crate::price::Price;
 
-const HOST: &str = "coins.llama.fi";
+pub(crate) const HOST: &str = "coins.llama.fi";
 
 /// `DefiLlama`'s own site shows no price it is less sure of. The rest are thin pools anyone can
 /// push.
@@ -19,19 +20,15 @@ const MIN_CONFIDENCE: &str = "0.9";
 /// Keeps a URL of TON addresses under four kilobytes.
 const TOKENS_PER_REQUEST: usize = 50;
 
-pub(crate) fn label() -> EndpointLabel {
-    EndpointLabel::new("https", HOST, None)
-}
-
 #[derive(Debug, Clone)]
-pub struct TokenQuoteRequest {
-    url: String,
+pub(crate) struct TokenQuoteRequest {
+    request: PriceRequest,
     tokens: Vec<(String, CustomToken)>,
 }
 
 impl TokenQuoteRequest {
     /// An entry is about two hundred bytes.
-    pub(crate) const MAX_BYTES: usize = 65_536;
+    const MAX_BYTES: usize = 65_536;
 
     pub(crate) fn for_tokens(tokens: &BTreeSet<CustomToken>) -> Vec<Self> {
         let keyed: Vec<(String, CustomToken)> = tokens
@@ -45,14 +42,15 @@ impl TokenQuoteRequest {
             .chunks(TOKENS_PER_REQUEST)
             .map(|chunk| {
                 let keys: Vec<&str> = chunk.iter().map(|(key, _)| key.as_str()).collect();
-                let url = format!("https://{HOST}/prices/current/{}", keys.join(","));
-                Self { url, tokens: chunk.to_vec() }
+                let path = format!("/prices/current/{}", keys.join(","));
+                let request = PriceRequest::new(Provider::DefiLlama, &path, Self::MAX_BYTES);
+                Self { request, tokens: chunk.to_vec() }
             })
             .collect()
     }
 
-    pub(crate) fn url(&self) -> &str {
-        &self.url
+    pub(crate) const fn request(&self) -> &PriceRequest {
+        &self.request
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -162,7 +160,11 @@ const fn network(chain: ChainId) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{Coin as Dollar, TokenId};
+    use jelly_net::test_util::direct_network;
+
     use super::*;
+    use crate::fetch::Fetch as _;
 
     /// Recorded from the endpoint on 2026-12-21.
     const RECORDED: &str = include_str!("../tests/fixtures/llama_current.json");
@@ -191,7 +193,12 @@ mod tests {
             token(ChainId::Ton, "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT", 9),
         ];
         let request = sole_request(&tokens);
-        assert!(request.url().starts_with("https://coins.llama.fi/prices/current/ethereum:0x4d22"));
+        assert!(
+            request
+                .request()
+                .url()
+                .starts_with("https://coins.llama.fi/prices/current/ethereum:0x4d22")
+        );
         let prices: Vec<String> = request
             .decode(RECORDED)
             .unwrap()
@@ -259,9 +266,31 @@ mod tests {
         let many = (0..120).map(|index| token(ChainId::Ethereum, &format!("0x{index:040x}"), 18));
         let requests = TokenQuoteRequest::for_tokens(&many.collect());
         assert_eq!(requests.iter().map(TokenQuoteRequest::len).collect::<Vec<_>>(), [50, 50, 20]);
-        assert!(requests.iter().all(|request| request.url().len() < 4_096));
+        assert!(requests.iter().all(|request| request.request().url().len() < 4_096));
         let bitcoin = token(ChainId::Bitcoin, "abc", 8);
         assert!(TokenQuoteRequest::for_tokens(&[bitcoin].into()).is_empty());
         assert!(TokenQuoteRequest::for_tokens(&BTreeSet::new()).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "Asks DefiLlama for the price of one stablecoin on every network."]
+    async fn live_defillama_prices_a_dollar_on_every_network() {
+        let dollars: BTreeSet<CustomToken> = ChainId::ALL
+            .into_iter()
+            .filter(|&chain| network(chain).is_some())
+            .map(|chain| {
+                let listed = TokenId::ALL.into_iter().find(|listed| {
+                    listed.chain() == chain && matches!(listed.coin(), Dollar::Usdt | Dollar::Usdc)
+                });
+                let listed = listed.expect("every network has a dollar");
+                token(chain, listed.contract(), listed.decimals())
+            })
+            .collect();
+        for request in TokenQuoteRequest::for_tokens(&dollars) {
+            let body = direct_network(&[]).fetch(request.request()).await.expect("it answers");
+            let quotes = request.decode(&body).expect("the documented shape");
+            let priced: BTreeSet<CustomToken> = quotes.iter().map(|quote| quote.token).collect();
+            assert_eq!(priced, dollars);
+        }
     }
 }
