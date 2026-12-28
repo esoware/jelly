@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, EndpointHealth,
-    EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _, Transport, TxOutcome,
-    WalletEvent,
+    EndpointOverride, FailureKind, SecretText, SystemClock, TokenReader as _, Transport, TxHeight,
+    TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_net::{
@@ -23,8 +23,8 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
-    HISTORY_SWEEP, TRX, USDT_ASSET, body_of, clock_at_head, fixture, head_json, key_material,
-    ready, request, sender, transfer_row, watched, word,
+    HEAD_MILLIS, HISTORY_SWEEP, TRX, USDT_ASSET, body_of, clock_at_head, fixture, head_json,
+    key_material, ready, request, sender, transfer_row, watched, word,
 };
 
 const TRONGRID: &str = "https://api.trongrid.io";
@@ -372,44 +372,27 @@ fn pruned(url: &str, path: &str) -> Option<String> {
     (is_lookup && url != TRONGRID).then(|| String::from("{}"))
 }
 
-async fn heights_reported(served: Served) -> Vec<Option<u64>> {
+async fn heights_reported(served: Served) -> Vec<TxHeight> {
     let mut hosts = Hosts::serving(&[], served).await;
     hosts.pace_by_the_system_clock();
     let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
     let mut heights = Vec::new();
     for _ in 0..3u8 {
         let reported = records(&hosts.pass_events(&adapter).await);
-        heights.extend(reported.iter().map(|record| record.height.value()));
+        heights.extend(reported.iter().map(|record| record.height));
         hosts.clock.advance(HISTORY_SWEEP);
     }
     heights
 }
 
+/// A minute old, since a block is looked up only for a young one.
 fn token_page() -> String {
+    let millis = HEAD_MILLIS - 60_000;
     format!(
         r#"{{"data":[{{"transaction_id":"ab","token_info":{{"address":"{USDT}"}},
-            "block_timestamp":1770671000000,"from":"{RECIPIENT}","to":"{OWNER}",
+            "block_timestamp":{millis},"from":"{RECIPIENT}","to":"{OWNER}",
             "type":"Transfer","value":"5000000"}}]}}"#
     )
-}
-
-#[tokio::test]
-async fn bug_a_token_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_block() {
-    let heights = heights_reported(|url, path| {
-        pruned(url, path).or_else(|| match path {
-            "/wallet/gettransactioninfobyid" => {
-                Some(String::from(r#"{"id":"ab","blockNumber":80000000,"receipt":{}}"#))
-            }
-            history if history.ends_with("/transactions/trc20") => Some(token_page()),
-            _ => None,
-        })
-    })
-    .await;
-    assert!(
-        heights.contains(&Some(80_000_000)),
-        "a payment settled months ago is not left without a block, which reads as pending: \
-         {heights:?}"
-    );
 }
 
 #[tokio::test]
@@ -428,17 +411,22 @@ async fn bug_a_token_transfer_in_a_batch_of_a_thousand_is_recorded_in_its_block(
         _ => None,
     })
     .await;
-    assert_eq!(heights, [Some(80_000_000)], "a payout to many addresses at once is received");
+    assert_eq!(
+        heights,
+        [TxHeight::Block(80_000_000)],
+        "a payout to many addresses at once is received"
+    );
 }
 
 #[tokio::test]
 async fn bug_a_token_transfer_whose_receipt_is_too_large_to_read_is_recorded_in_its_block() {
     let heights = heights_reported(|_, path| {
         let sent = format!(
-            r#"{{"txID":"ab","blockNumber":80000000,"block_timestamp":1770671000000,
+            r#"{{"txID":"ab","blockNumber":80000000,"block_timestamp":{},
                 "ret":[{{"contractRet":"SUCCESS"}}],
                 "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
-                  "owner_address":"{RECIPIENT}","contract_address":"{USDT}"}}}}}}]}}}}"#
+                  "owner_address":"{RECIPIENT}","contract_address":"{USDT}"}}}}}}]}}}}"#,
+            HEAD_MILLIS - 60_000
         );
         match path {
             "/wallet/gettransactioninfobyid" => Some(format!(
@@ -456,7 +444,7 @@ async fn bug_a_token_transfer_whose_receipt_is_too_large_to_read_is_recorded_in_
     .await;
     assert_eq!(
         heights,
-        [Some(80_000_000)],
+        [TxHeight::Block(80_000_000)],
         "logs past any limit neither hide a payment nor stop the walk at it"
     );
 }
@@ -487,7 +475,7 @@ async fn bug_an_internal_transfer_older_than_the_full_nodes_keep_is_recorded_in_
     })
     .await;
     assert!(
-        heights.contains(&Some(80_000_000)),
+        heights.contains(&TxHeight::Block(80_000_000)),
         "a payout from months ago is reported, not looked up forever on a node that dropped it: \
          {heights:?}"
     );

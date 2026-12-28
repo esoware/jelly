@@ -6,7 +6,7 @@ use crate::route::{HISTORY_PAGE_ROWS, Route};
 
 /// `TronGrid` can list a row this long after its block, behind rows it listed sooner, and the
 /// sender's history can list an internal transfer's transaction as late.
-const INDEXER_LAG_MILLIS: i64 = 3_600_000;
+pub(crate) const INDEXER_LAG_MILLIS: i64 = 3_600_000;
 
 /// Walks match on this instead of [`Route`] so each match stays exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

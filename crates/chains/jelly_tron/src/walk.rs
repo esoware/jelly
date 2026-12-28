@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use jelly_core::{Deadline, EventSink, TxId, TxOutcome, TxRecordBuilder, WalletEvent};
+use jelly_core::{Deadline, EventSink, TxHeight, TxId, TxOutcome, TxRecordBuilder, WalletEvent};
 use jelly_net::NetError;
 use serde::de::DeserializeOwned;
 
 use crate::client::Parent;
 use crate::config::CHAIN;
-use crate::cursor::{Inclusion, Position, Resume, Stream, StreamCursor};
+use crate::cursor::{INDEXER_LAG_MILLIS, Inclusion, Position, Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
@@ -499,14 +499,23 @@ impl AddressWalk<'_> {
         is_forward: bool,
     ) -> Result<(), TronError> {
         let tip = self.head.block;
-        let height = match row.height().or_else(|| self.heights.get(row.txid()).copied()) {
-            Some(height) => Some(height),
-            None => self.receipt(stream, row, is_forward).await?.height(),
+        // A row that old is listed for good, and a receipt takes up to three requests.
+        let old_millis = row
+            .timestamp_millis()
+            .filter(|millis| *millis < tip.timestamp_millis.saturating_sub(INDEXER_LAG_MILLIS));
+        let named = row.height().or_else(|| self.heights.get(row.txid()).copied());
+        let height = match (named, old_millis) {
+            (Some(height), _) => TxHeight::Block(height),
+            (None, Some(millis)) => TxHeight::StandIn(tip.height_near(millis)),
+            (None, None) => {
+                let receipt = self.receipt(stream, row, is_forward).await?;
+                receipt.height().map_or(TxHeight::Unknown, TxHeight::Block)
+            }
         };
-        if height.is_none() {
+        if height == TxHeight::Unknown {
             self.unplaced_txids.insert(row.txid().to_owned());
         }
-        if let Some(height) = height
+        if let Some(height) = height.value()
             && let Some(timestamp_millis) = row.timestamp_millis()
         {
             let txid = row.txid().to_owned();

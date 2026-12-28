@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
+    Amount, AssetId, Token, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxRecordBuilder,
+    TxSource,
 };
 use serde::Deserialize;
 
@@ -57,16 +58,18 @@ pub(crate) trait Recorded: Row {
 
 pub(crate) fn place(
     record: TxRecordBuilder,
-    height: Option<u64>,
+    height: TxHeight,
     timestamp_millis: Option<i64>,
     tip_height: u64,
 ) -> TxRecord {
-    match (height, timestamp_millis) {
-        (Some(height), _) => {
-            record.confirmed_at(height, timestamp_millis.map(millis_to_secs), tip_height)
-        }
-        (None, Some(seen)) => record.seen_at(millis_to_secs(seen)),
-        (None, None) => record,
+    let unix_secs = timestamp_millis.map(millis_to_secs);
+    match height {
+        TxHeight::Block(height) => record.confirmed_at(height, unix_secs, tip_height),
+        TxHeight::StandIn(height) => record.confirmed_near(height, unix_secs, tip_height),
+        TxHeight::Unknown => match unix_secs {
+            Some(seen) => record.seen_at(seen),
+            None => record,
+        },
     }
     .build()
 }
@@ -637,7 +640,8 @@ mod tests {
         tip_height: u64,
     ) -> Option<TxRecord> {
         let record = row.records(address_id, watched, &TokenTable::new(&[])).into_iter().next()?;
-        Some(place(record, row.height(), row.timestamp_millis(), tip_height))
+        let height = row.height().map_or(TxHeight::Unknown, TxHeight::Block);
+        Some(place(record, height, row.timestamp_millis(), tip_height))
     }
 
     fn token_call(selector: &str, trailing: &str, contract_ret: &str) -> NativeRow {

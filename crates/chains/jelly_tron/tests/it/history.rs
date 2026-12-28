@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _,
+    ChainAdapter as _, Clock as _, TxHeight,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, endpoint,
         records,
@@ -125,6 +125,37 @@ async fn a_token_balance_change_is_read_in_the_pass_that_sees_it() {
 
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), [0, 0, 0], "reported news is not read again");
+}
+
+/// `TronGrid` lists a row up to an hour late, and its list of token transfers names no block. A block
+/// comes every three seconds.
+#[tokio::test]
+async fn an_old_token_transfer_is_placed_by_its_time_and_costs_no_lookup() {
+    const HEAD: u64 = 85_304_913;
+    const MONTHS_SECS: u32 = 15_000_000;
+    for (age_secs, expected, lookups) in [
+        (MONTHS_SECS, TxHeight::StandIn(HEAD - u64::from(MONTHS_SECS / 3)), 0),
+        (3_601, TxHeight::StandIn(HEAD - 1_200), 0),
+        (3_600, TxHeight::Block(80_000_000), 1),
+    ] {
+        let millis = HEAD_MILLIS - i64::from(age_secs) * 1_000;
+        let row = format!(
+            r#"{{"transaction_id":"{}","token_info":{{"address":"{USDT}"}},
+                "block_timestamp":{millis},
+                "from":"{TRX_RECIPIENT}","to":"{TRX_OWNER}","type":"Transfer","value":"5"}}"#,
+            txid_of(1)
+        );
+        let fake = quiet_history(&balances_only(TRX_OWNER))
+            .always(Route::TokenHistory, history_page(&[row.as_str()], None))
+            .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":80000000}"#));
+        let harness = watching_owner(&fake, TronConfig::default()).await;
+        let sink = FakeEventSink::new();
+        pass(&harness, &sink).await;
+        let reported = records(&sink.drain());
+        let heights: Vec<TxHeight> = reported.iter().map(|record| record.height).collect();
+        assert_eq!(heights, [expected], "{age_secs} seconds old");
+        assert_eq!(fake.count(Route::TransactionInfoById), lookups, "{age_secs} seconds old");
+    }
 }
 
 #[tokio::test]
