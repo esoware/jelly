@@ -386,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn relay_is_asked_about_the_chain_the_wallet_sends_on() {
+        let table = jelly_chains::chains();
+        let evm: Vec<(ChainId, u64)> = ChainId::ALL
+            .into_iter()
+            .filter(|&chain| chain != ChainId::Solana)
+            .filter_map(|chain| match Index::of(chain)? {
+                Index::Relay { chain_id } => Some((chain, chain_id)),
+                Index::StonFi | Index::GeckoTerminal { .. } => None,
+            })
+            .collect();
+        assert_eq!(evm.len(), 7);
+        for &(chain, _) in &evm {
+            for &(named, chain_id) in &evm {
+                let request = format!("ethereum:{PEPE}@{chain_id}");
+                let is_taken = table.entry(chain).validate_address(&request).is_ok();
+                assert_eq!(is_taken, chain == named, "{chain:?} on chain id {chain_id}");
+            }
+        }
+    }
+
+    #[test]
     fn every_chain_with_tokens_has_an_index() {
         for entry in jelly_chains::chains().entries() {
             let spec = entry.spec();
