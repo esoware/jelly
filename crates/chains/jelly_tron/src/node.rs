@@ -9,16 +9,15 @@ use jelly_net::{
     BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool,
     Standing,
 };
-use serde::{
-    Deserialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::broadcast::BroadcastReply;
 use crate::error::TronError;
 use crate::route::{Request, Route, Wanted};
-use crate::rpc::{ConstantCall, NowBlock};
+use crate::rpc::{ConstantCall, NowBlock, is_readable};
+
+const MAX_REFUSAL_CHARS: usize = 300;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -55,13 +54,15 @@ const fn classify_unbounded(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
+/// Whether an endpoint refused with this HTTP status, with a reason in the body or without one.
+pub(crate) fn has_status(error: &NetError, status: u16) -> bool {
+    matches!(*error, NetError::Status { status: refused, .. } if refused == status)
+        || matches!(*error, NetError::Rpc { code, .. } if code == i64::from(status))
+}
+
 /// `TronGrid` answers HTTP 400 for a fingerprint it doesn't take, and nothing is wrong with it.
-const fn classify_indexer(error: &NetError) -> Outcome {
-    if matches!(error, NetError::Status { status: 400, .. }) {
-        Outcome::Fail
-    } else {
-        classify_unbounded(error)
-    }
+fn classify_indexer(error: &NetError) -> Outcome {
+    if has_status(error, 400) { Outcome::Fail } else { classify_unbounded(error) }
 }
 
 /// A call answers `{}` to `Wanted::Transaction` only when an endpoint that keeps every block
@@ -105,7 +106,7 @@ impl Answered {
     }
 
     fn fault(&self) -> Option<String> {
-        serde_json::from_str::<Fault>(&self.body).ok()?.message()
+        Fault::read(&self.body)
     }
 
     fn is_busy(&self) -> bool {
@@ -116,31 +117,23 @@ impl Answered {
         NetError::rate_limited(&self.endpoint)
     }
 
-    /// After [`NetError::PassedOver`], this answer is still one to settle for.
-    fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
-        let detail = match self.fault() {
-            Some(fault) if fault.contains(BUSY_FAULT) => return Some(self.turned_away()),
-            Some(_) => "the request was refused",
-            None if serde_json::from_str::<IgnoredAny>(&self.body).is_err() => {
-                return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
-            }
-            None => match wanted {
-                Wanted::Anything if self.is_call_not_run() => "it did not run the contract call",
-                Wanted::Head { oldest_millis, newest_millis } => {
-                    let block: NowBlock = serde_json::from_str(&self.body).ok()?;
-                    if block.timestamp_millis() < oldest_millis {
-                        "the newest block is old"
-                    } else if block.timestamp_millis() > newest_millis {
-                        "the newest block is ahead of the clock"
-                    } else {
-                        return None;
-                    }
+    /// Another endpoint may have a better answer, and this one is still one to settle for.
+    fn shortfall(&self, wanted: Wanted) -> Option<&'static str> {
+        match wanted {
+            Wanted::Anything if self.is_call_not_run() => Some("it did not run the contract call"),
+            Wanted::Head { oldest_millis, newest_millis } => {
+                let block: NowBlock = serde_json::from_str(&self.body).ok()?;
+                if block.timestamp_millis() < oldest_millis {
+                    Some("the newest block is old")
+                } else if block.timestamp_millis() > newest_millis {
+                    Some("the newest block is ahead of the clock")
+                } else {
+                    None
                 }
-                Wanted::Transaction if self.is_empty() => "there is no such transaction",
-                Wanted::Anything | Wanted::Transaction => return None,
-            },
-        };
-        Some(NetError::passed_over(&self.endpoint, detail))
+            }
+            Wanted::Transaction if self.is_empty() => Some("there is no such transaction"),
+            Wanted::Anything | Wanted::Transaction => None,
+        }
     }
 
     /// The newest of the heads that are too old. One ahead of the clock comes last, since its endpoint
@@ -192,8 +185,20 @@ struct Fault {
 }
 
 impl Fault {
+    fn read(body: &str) -> Option<String> {
+        serde_json::from_str::<Self>(body).ok()?.message()
+    }
+
     fn message(self) -> Option<String> {
         self.upper.or(self.error).filter(|text| !text.trim().is_empty())
+    }
+}
+
+fn refusal(label: &EndpointLabel, status: u16, reason: &str) -> NetError {
+    NetError::Rpc {
+        endpoint: label.clone(),
+        code: status.into(),
+        message: reason.chars().take(MAX_REFUSAL_CHARS).collect(),
     }
 }
 
@@ -235,7 +240,7 @@ impl PooledNode {
             None => HttpRequest::get(REQUEST_TIMEOUT),
         };
         // The only form that keeps a query already in the endpoint's URL.
-        let body = endpoint
+        let (status, body) = endpoint
             .send_query(
                 request.path(),
                 request.query(),
@@ -243,8 +248,15 @@ impl PooledNode {
                     .with_max_bytes(request.max_response_bytes()),
             )
             .await?
-            .into_body()?;
-        Ok(Answered::new(endpoint.label().clone(), route, body))
+            .into_answer()?;
+        let label = endpoint.label();
+        if !(200..300).contains(&status) {
+            return Err(Fault::read(&body).map_or_else(
+                || NetError::Status { endpoint: label.clone(), status },
+                |reason| refusal(label, status, &reason),
+            ));
+        }
+        Ok(Answered::new(label.clone(), route, body))
     }
 }
 
@@ -271,18 +283,27 @@ impl TronNode for PooledNode {
             .pool
             .call_ranked(route.as_str(), classify, standing, async |endpoint: Arc<HttpEndpoint>| {
                 let answer = self.exchange(&endpoint, request).await?;
-                let Some(shortfall) = answer.shortfall(request.wanted()) else {
+                let label = endpoint.label();
+                if answer.is_busy() {
+                    return Err(answer.turned_away());
+                }
+                if let Some(reason) = answer.fault() {
+                    return Err(refusal(label, 200, &reason));
+                }
+                if !is_readable(request, &answer.body) {
+                    return Err(NetError::protocol(label, "the answer lacks what was asked for"));
+                }
+                let Some(detail) = answer.shortfall(request.wanted()) else {
                     return Ok(answer);
                 };
                 let is_empty = answer.is_empty();
                 // Any other node may have dropped the block.
-                let can_settle_for = !is_empty || is_trongrid(endpoint.label());
-                if !can_settle_for || !matches!(shortfall, NetError::PassedOver { .. }) {
-                    return Err(shortfall);
+                if is_empty && !is_trongrid(label) {
+                    return Err(NetError::passed_over(label, detail));
                 }
                 let rank =
                     answer.head_rank(request.wanted()).unwrap_or_else(|| u64::from(is_empty));
-                Err(best.set_aside(endpoint.label(), rank, answer))
+                Err(best.set_aside(label, rank, answer))
             })
             .await;
         best.settle(called).map_err(TronError::Net)
@@ -304,7 +325,7 @@ impl TronNode for PooledNode {
                 wallet_standing,
                 async |endpoint: Arc<HttpEndpoint>| {
                     let exchanged = match self.exchange(&endpoint, preferred).await {
-                        Err(NetError::Status { status: 404 | 405, .. }) => {
+                        Err(error) if has_status(&error, 404) || has_status(&error, 405) => {
                             self.exchange(&endpoint, fallback).await
                         }
                         other => other,
@@ -340,11 +361,12 @@ impl TronNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Transport, test_util::FakeClock};
+    use jelly_core::{ChainId, TokenId, Transport, test_util::FakeClock};
     use jelly_net::test_util::{LoopbackHttp, ServedRequest, http_pool, http_pool_over};
 
     use super::*;
     use crate::client::TronClient;
+    use crate::cursor::{Position, Stream};
     use crate::fixtures::{answered, body, header};
     use crate::test_util::{OWNER, RECIPIENT};
     use crate::{broadcast, raw};
@@ -409,10 +431,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_opinion_comes_from_another_endpoint_unless_there_is_none_or_one_is_pinned() {
+        const RECEIPT: &str = r#"{"id":"aa","blockNumber":7}"#;
         for (count, is_pinned, asked) in
             [(2, false, &[1, 1][..]), (1, false, &[2]), (2, true, &[2, 0])]
         {
-            let (node, servers) = node_over(&[TAKEN; 2][..count], is_pinned).await;
+            let (node, servers) = node_over(&[RECEIPT; 2][..count], is_pinned).await;
             let request = Request::transaction_info_by_id("aa");
             let first = node.call(&request).await.unwrap();
             node.call(&request.but(first.endpoint())).await.unwrap();
@@ -441,6 +464,85 @@ mod tests {
         }
         let pinned = offer(&[TAPOS, TAKEN], true).await;
         assert_eq!(pinned, (Offer::Refused, vec![1, 0]), "no other host learns of the payment");
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_endpoint() {
+        const HEAD: &str = include_str!("../tests/fixtures/now_block.json");
+        const PARAMETERS: &str = include_str!("../tests/fixtures/chain_parameters.json");
+        const BALANCE: &str = include_str!("../tests/fixtures/constant_balance_of.json");
+        const RECEIPT: &str = r#"{"id":"aa","blockNumber":7,"receipt":{"result":"SUCCESS"}}"#;
+        const FAULT: &str = r#"{"Error":"class java.lang.NullPointerException : null"}"#;
+        let usdt = TokenId::UsdtTrc20.contract();
+        let account = format!(r#"{{"address":"{OWNER}","balance":7}}"#);
+        let of_another = format!(r#"{{"address":"{RECIPIENT}","balance":7}}"#);
+        let contract = format!(r#"{{"origin_address":"{RECIPIENT}"}}"#);
+        let balance_of = || Request::balance_of(&body(OWNER), usdt);
+        let measured = Request::measure_transfer(&body(OWNER), usdt, &body(RECIPIENT), 5);
+        let receipt = || Request::transaction_info_by_id("aa");
+        for (request, right, wrong) in [
+            (Request::now_block(), HEAD, "{}"),
+            (Request::now_block(), HEAD, r#"{"blockID":"00ff","block_header":{}}"#),
+            (Request::account(OWNER), &account, r#"{"balance":7}"#),
+            (Request::account(OWNER), &account, &of_another),
+            (Request::account(OWNER), &account, "<html>"),
+            (Request::account(OWNER), &account, FAULT),
+            (Request::account_resource(OWNER), "{}", r#"{"freeNetLimit":"600"}"#),
+            (Request::chain_parameters(), PARAMETERS, r#"{"chainParameter":[]}"#),
+            (balance_of(), BALANCE, r#"{"result":{"result":true}}"#),
+            (measured, BALANCE, r#"{"result":{"result":true},"constant_result":["01"]}"#),
+            (Request::contract(usdt), &contract, "{}"),
+            (Request::transaction_by_id("aa"), r#"{"txID":"aa"}"#, r#"{"txID":"bb"}"#),
+            (receipt(), RECEIPT, r#"{"id":"bb","blockNumber":7}"#),
+            (receipt(), RECEIPT, r#"{"id":"aa","fee":5}"#),
+        ] {
+            let answering = async |answer: &str| {
+                let answer = answer.to_owned();
+                LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+            };
+            let (first, second) = (answering(wrong).await, answering(right).await);
+            let urls = [first.url(), second.url()];
+            let clock = Arc::new(FakeClock::default());
+            let node =
+                PooledNode::new(http_pool(ChainId::Tron, Transport::TronHttp, clock, &urls), None);
+            for _ in 0..2 {
+                assert_eq!(node.call(&request).await.unwrap().body, right, "{wrong}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{request:?}: the first loses its place, after {wrong}");
+        }
+    }
+
+    #[test]
+    fn a_page_without_a_list_is_no_page_and_one_with_an_odd_row_is() {
+        for stream in Stream::ALL {
+            let request = Request::history(stream, OWNER, &Position::default());
+            for (body, is_page) in [
+                (r#"{"success":true}"#, false),
+                (r#"{"data":null}"#, false),
+                (r#"{"data":[]}"#, true),
+                (r#"{"data":[7]}"#, true),
+            ] {
+                assert_eq!(is_readable(&request, body), is_page, "{stream:?}: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_gets_the_reason_an_endpoint_gives_under_any_status() {
+        for (status, answer, reason) in [
+            ("403 Forbidden", r#"{"Error":"exceeded the allowed_rps(3)"}"#, "allowed_rps(3)"),
+            ("400 Bad Request", r#"{"success":false,"error":"Invalid address"}"#, "Invalid"),
+            ("200 OK", r#"{"Error":"class java.lang.Exception : null"}"#, "java.lang.Exception"),
+            ("500 Internal Server Error", "<html>", "500"),
+        ] {
+            let server = LoopbackHttp::start(move |_| (status, answer.to_owned())).await.unwrap();
+            let clock = Arc::new(FakeClock::default());
+            let pool = http_pool(ChainId::Tron, Transport::TronHttp, clock, &[server.url()]);
+            let node = PooledNode::new(pool, None);
+            let error = node.call(&Request::account(OWNER)).await.expect_err("a refusal");
+            assert!(format!("{error:?}").contains(reason), "{status}: {error:?}");
+        }
     }
 
     #[tokio::test]

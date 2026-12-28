@@ -12,7 +12,7 @@ use crate::cursor::{Position, Stream};
 use crate::error::TronError;
 use crate::fee::{EnergyReading, OriginShare};
 use crate::history::{NativeRow, Page, Row};
-use crate::node::{Answered, TronNode};
+use crate::node::{Answered, TronNode, has_status};
 use crate::params::ChainParams;
 use crate::route::{Request, Wanted};
 use crate::rpc::{
@@ -341,8 +341,8 @@ impl TronClient {
                     position = position.narrowed().ok_or(error)?;
                     continue;
                 }
-                Err(error @ TronError::Net(NetError::Status { status: 400, .. })) => {
-                    position = position.by_time().ok_or(error)?;
+                Err(TronError::Net(error)) if has_status(&error, 400) => {
+                    position = position.by_time().ok_or(TronError::Net(error))?;
                     continue;
                 }
                 other => other?,
