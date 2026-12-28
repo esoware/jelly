@@ -295,7 +295,7 @@ export function CommentField({ chain, value, onValueChange }: CommentFieldProps)
     return (
         <Field
             label="Comment"
-            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it."
+            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it. Comments are public."
         >
             <Input
                 autoComplete="off"
