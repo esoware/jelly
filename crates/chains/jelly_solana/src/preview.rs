@@ -46,7 +46,6 @@ pub(crate) fn of(
 fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, SolanaError> {
     let unit_source = match plan.units.source() {
         UnitSource::Simulated => "Measured by simulation",
-        UnitSource::Cached => "Measured earlier this session",
         UnitSource::Compiled => "Fallback estimate",
     };
     let mut details = vec![
@@ -135,6 +134,12 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
         warnings.push(TxWarning::new(
             TxWarningKind::Estimated,
             "Rent could not be checked. This estimate uses Jelly's fallback ceiling.",
+        ));
+    }
+    if plan.has_failed_simulation {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "A test run of this transfer failed, so the network may refuse it. If funds arrived just now, wait a moment and review it again.",
         ));
     }
     if plan.units.is_fallback() {

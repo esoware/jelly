@@ -12,9 +12,6 @@ use crate::common::{
     token_program_account, usdc, wallet_account, warns, watched,
 };
 
-/// 450 simulated units plus the 20% margin.
-const SIMULATED_LIMIT: u32 = 540;
-
 mod native_transfers {
     use super::*;
 
@@ -65,23 +62,17 @@ mod native_transfers {
     }
 
     #[tokio::test]
-    async fn a_first_build_costs_three_round_trips_and_the_next_costs_two() {
+    async fn every_build_costs_three_round_trips() {
         let harness = Harness::priced().await;
-        harness.node.forget_calls();
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            harness.node.documents(),
-            vec![4, 2, 1],
-            "the build reads, the optional reads, and one simulation"
-        );
-
-        harness.node.forget_calls();
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            harness.node.documents(),
-            vec![4, 2],
-            "the measurement and the rent figures are already known"
-        );
+        for _ in 0..2 {
+            harness.node.forget_calls();
+            harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+            assert_eq!(
+                harness.node.documents(),
+                vec![4, 2, 1],
+                "the build reads, the optional reads, and one simulation"
+            );
+        }
     }
 
     #[tokio::test]
@@ -415,7 +406,7 @@ mod rent_and_warnings {
     }
 
     #[tokio::test]
-    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate_and_not_cached() {
+    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate() {
         let failed =
             common::contextual(&json!({ "err": "AccountNotFound", "unitsConsumed": null }));
         for simulation in [failed, common::simulation(0), common::simulation(u64::MAX)] {
@@ -439,45 +430,54 @@ mod rent_and_warnings {
     }
 
     #[tokio::test]
-    async fn a_custom_fee_after_a_quote_reuses_its_measurement() {
+    async fn bug_a_simulation_that_fails_is_told_in_the_review_of_every_build() {
+        const WARNING: &str = "A test run of this transfer failed, so the network may refuse it. If \
+                               funds arrived just now, wait a moment and review it again.";
         let harness = Harness::priced().await;
-        let quote = harness.adapter.quote_fee(&request(PEER, native(), 1_000)).await.unwrap();
-        let mut chosen = request(PEER, native(), 1_000);
-        chosen.fee = quote.custom.expect("a solana quote names its priority fee");
-
-        let unsigned = harness.adapter.build_tx(&chosen).await.unwrap();
-        assert!(
-            !warns(&unsigned.preview.warnings, TxWarningKind::Estimated),
-            "{:?}",
-            unsigned.preview.warnings
-        );
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 1);
+        stock_usdc(&harness.node, 50_000_000, false);
+        for asset in [native(), usdc()] {
+            for wanted in [request(PEER, asset, 1_000_000), send_max(PEER, asset)] {
+                let build = async || {
+                    let unsigned = harness.adapter.build_tx(&wanted).await.expect("no refusal");
+                    let warnings = unsigned.preview.warnings.into_iter();
+                    warnings.filter(|warning| warning.message == WARNING).count()
+                };
+                harness
+                    .node
+                    .always(Method::SimulateTransaction, Answer::ok(&common::simulation(450)));
+                assert_eq!(build().await, 0, "{asset:?}");
+                let refused = json!({ "err": { "InstructionError": [2, { "Custom": 1 }] },
+                    "unitsConsumed": 300, "logs": [] });
+                harness
+                    .node
+                    .always(Method::SimulateTransaction, Answer::ok(&common::contextual(&refused)));
+                assert_eq!(build().await, 1, "{asset:?}, after one that went well");
+                harness.node.always(Method::SimulateTransaction, Answer::Unreachable);
+                assert_eq!(build().await, 0, "{asset:?}, no answer is no failure");
+            }
+        }
     }
 
     #[tokio::test]
-    async fn a_measured_limit_carries_the_margin_and_is_reused() {
+    async fn a_measured_limit_carries_the_margin() {
         let harness = Harness::priced().await;
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit"),
-            Some(SIMULATED_LIMIT.to_string()),
-            "450 units plus the configured margin"
-        );
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
-            Some("Measured by simulation")
-        );
-
-        let again = harness.adapter.build_tx(&request(PEER, native(), 2_000)).await.unwrap();
-        assert_eq!(
-            detail(&again.preview.details, "Compute unit limit"),
-            Some(SIMULATED_LIMIT.to_string())
-        );
-        assert_eq!(
-            detail(&again.preview.details, "Compute unit limit source").as_deref(),
-            Some("Measured earlier this session")
-        );
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 1);
+        for consumed in [450, 900] {
+            harness
+                .node
+                .always(Method::SimulateTransaction, Answer::ok(&common::simulation(consumed)));
+            let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+            let details = &unsigned.preview.details;
+            assert_eq!(
+                detail(details, "Compute unit limit"),
+                Some((consumed * 6 / 5).to_string()),
+                "each build has a measurement of its own"
+            );
+            assert_eq!(
+                detail(details, "Compute unit limit source").as_deref(),
+                Some("Measured by simulation")
+            );
+            assert!(!warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
+        }
     }
 }
 
@@ -544,7 +544,7 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn usdg_rechecks_its_mint_after_a_successful_cached_build() {
+    async fn usdg_rechecks_its_mint_on_every_build() {
         let harness = Harness::priced().await;
         common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
         let request = request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000);
@@ -578,29 +578,6 @@ mod token_transfers {
             error,
             ChainError::InsufficientFunds { asset: AssetId::Native(ChainId::Solana), .. }
         ));
-    }
-
-    #[tokio::test]
-    async fn a_classic_token_measurement_is_not_reused_for_usdg() {
-        let harness = Harness::priced().await;
-        common::stock_token(&harness.node, TokenId::UsdsSpl, 10_000_000, false);
-        harness
-            .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdsSpl.into()), 1_000_000))
-            .await
-            .unwrap();
-        common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
-        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(30_000)));
-        let unsigned = harness
-            .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000))
-            .await
-            .unwrap();
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 2);
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
-            Some("36000")
-        );
     }
 
     #[tokio::test]

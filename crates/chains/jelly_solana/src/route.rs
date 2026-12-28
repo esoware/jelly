@@ -63,9 +63,7 @@ impl Route {
     pub(crate) const fn shape(&self) -> Shape {
         let kind = match self.leg {
             Leg::Native => TransferKind::Native,
-            Leg::Token { token, .. } if token.is_token_2022() => {
-                TransferKind::Token2022 { mint: token.mint() }
-            }
+            Leg::Token { token, .. } if token.is_token_2022() => TransferKind::Token2022,
             Leg::Token { .. } => TransferKind::Token,
         };
         Shape { kind, is_account_creation: self.is_account_creation() }
@@ -160,10 +158,7 @@ impl Route {
 pub(crate) enum TransferKind {
     Native,
     Token,
-    /// What a transfer runs depends on the mint's extensions.
-    Token2022 {
-        mint: Pubkey,
-    },
+    Token2022,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,14 +214,8 @@ mod tests {
         let mut route = Route::token(OWNER, PEER, token);
         assert_eq!(
             route.shape(),
-            Shape {
-                kind: TransferKind::Token2022 { mint: token.mint() },
-                is_account_creation: true
-            }
+            Shape { kind: TransferKind::Token2022, is_account_creation: true }
         );
-        assert_ne!(route.shape(), Route::token(OWNER, PEER, usdc()).shape());
-        let other = listed(TokenId::PyusdSpl);
-        assert_ne!(route.shape(), Route::token(OWNER, PEER, other).shape(), "each mint is its own");
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
             let instructions = route.instructions(2_500_000, units(80_000), 0);

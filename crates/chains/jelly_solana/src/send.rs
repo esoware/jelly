@@ -4,10 +4,10 @@ use jelly_core::{
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
 
-use crate::client::{Balances, SolanaClient};
+use crate::client::{Balances, Simulated, SolanaClient};
 use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::{self, ComputeUnits, Pricing, UnitCache};
+use crate::fee::{self, ComputeUnits, Pricing};
 use crate::payload::SolanaPayload;
 use crate::rent::{RentCache, RentQuote};
 use crate::route::{Leg, Route};
@@ -51,7 +51,6 @@ pub(crate) struct Inputs<'a> {
     pub(crate) watched: &'a [Watched],
     pub(crate) tokens: &'a TokenTable,
     pub(crate) rent: &'a RentCache,
-    pub(crate) units: &'a UnitCache,
 }
 
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
@@ -96,7 +95,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         .map(|token| rent.minimum(token.account_bytes()));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    let units = compute_units(inputs, &route, probe).await?;
+    let Measured { units, has_failed } = measure(inputs.client, &route, probe).await;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
             &optional.fee_samples,
@@ -121,6 +120,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         amount,
         should_send_max: request.amount == SendAmount::Max,
         units,
+        has_failed_simulation: has_failed,
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
@@ -162,49 +162,36 @@ fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
         .ok_or(SolanaError::NotWatched { address_id })
 }
 
-async fn compute_units(
-    inputs: &Inputs<'_>,
-    route: &Route,
-    probe: u64,
-) -> Result<ComputeUnits, SolanaError> {
-    let shape = route.shape();
-    if let Some(cached) = inputs.units.get(shape) {
-        return Ok(cached);
-    }
-    let compiled = ComputeUnits::compiled(shape);
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    units: ComputeUnits,
+    has_failed: bool,
+}
+
+/// A failure is told and not acted on, since the node may not have seen money that just arrived.
+async fn measure(client: &SolanaClient, route: &Route, probe: u64) -> Measured {
+    let compiled = ComputeUnits::compiled(route.shape());
     // The simulation replaces the blockhash, so the probe carries none.
-    let message = route.compile(probe, compiled, 0, Hash::default());
-    match inputs
-        .client
-        .simulate(&message)
-        .await
-        .and_then(|consumed| consumed.map(ComputeUnits::measured).transpose())
-    {
-        Ok(Some(measured)) => {
-            inputs.units.put(shape, measured);
-            Ok(measured)
-        }
-        Ok(None) => {
-            tracing::debug!(
-                target: TARGET,
-                "the simulation failed or reported no units; the compiled limit is used"
-            );
-            Ok(compiled)
-        }
+    let message = route.compile(probe, ComputeUnits::MAXIMUM, 0, Hash::default());
+    let (units, has_failed) = match client.simulate(&message).await {
+        Ok(Simulated::Ran { units }) => (units, false),
+        Ok(Simulated::Failed) => (None, true),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
                 %error,
-                "a compute unit measurement failed; the compiled limit is used and the \
-                 preview says so"
+                "no endpoint simulated a transfer; the compiled limit is used and the preview \
+                 says so"
             );
-            Ok(compiled)
+            (None, false)
         }
-    }
+    };
+    let units = units.and_then(|units| ComputeUnits::measured(units).ok()).unwrap_or(compiled);
+    Measured { units, has_failed }
 }
 
-/// A simulation that overdraws an account or leaves one below the rent minimum fails and loses
-/// the measurement.
+/// The amount of the payment, so that a failure is about the payment. One that overdraws an account or
+/// leaves one below the rent minimum fails too, and the build says so by itself.
 ///
 /// Pending sends haven't landed in it, so a native send-max is simulated at the whole balance.
 fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) -> u64 {
@@ -213,7 +200,7 @@ fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) ->
             u64::try_from(value.base_units()).unwrap_or(u64::MAX).min(spendable)
         }
         (SendAmount::Max, Leg::Native) => lamports.saturating_sub(fee::LAMPORTS_PER_SIGNATURE),
-        (SendAmount::Max, Leg::Token { .. }) => 1,
+        (SendAmount::Max, Leg::Token { .. }) => spendable,
     };
     wanted.max(1)
 }
@@ -224,6 +211,7 @@ pub(crate) struct Plan {
     pub(crate) amount: u64,
     pub(crate) should_send_max: bool,
     pub(crate) units: ComputeUnits,
+    pub(crate) has_failed_simulation: bool,
     pub(crate) pricing: Pricing,
     /// In [`FeeLevel::ALL`] order.
     pub(crate) market: [Pricing; 3],

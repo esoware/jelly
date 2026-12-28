@@ -2,7 +2,6 @@
 //! consumed, so the limit is measured rather than guessed generously.
 
 use jelly_core::FeeLevel;
-use parking_lot::Mutex;
 
 use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
@@ -103,7 +102,6 @@ impl Pricing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitSource {
     Simulated,
-    Cached,
     Compiled,
 }
 
@@ -131,21 +129,19 @@ impl ComputeUnits {
         Ok(Self::new(limit, UnitSource::Simulated))
     }
 
+    /// For the simulation itself, so that it can't fail by a limit of ours.
+    pub(crate) const MAXIMUM: Self = Self::new(MAX_COMPUTE_UNIT_LIMIT, UnitSource::Compiled);
+
     /// Each is a ceiling over what the shape consumes on mainnet.
     pub(crate) const fn compiled(shape: Shape) -> Self {
         let limit = match (shape.kind, shape.is_account_creation) {
             (TransferKind::Native, _) => 1_000,
             (TransferKind::Token, false) => 20_000,
             (TransferKind::Token, true) => 45_000,
-            (TransferKind::Token2022 { .. }, false) => 30_000,
-            (TransferKind::Token2022 { .. }, true) => 80_000,
+            (TransferKind::Token2022, false) => 30_000,
+            (TransferKind::Token2022, true) => 80_000,
         };
         Self { limit, source: UnitSource::Compiled }
-    }
-
-    #[must_use]
-    const fn cached(self) -> Self {
-        Self { source: UnitSource::Cached, ..self }
     }
 
     #[must_use]
@@ -163,33 +159,6 @@ impl ComputeUnits {
 
     pub(crate) const fn is_fallback(self) -> bool {
         matches!(self.source, UnitSource::Compiled)
-    }
-}
-
-/// Consumption depends on which instructions run, not on the amount or counterparty, so
-/// one measurement serves the shape.
-///
-/// Opening a token account is the exception, since the runtime charges 1,500 units for each bump
-/// seed it tries.
-#[derive(Debug, Default)]
-pub(crate) struct UnitCache {
-    entries: Mutex<Vec<(Shape, ComputeUnits)>>,
-}
-
-impl UnitCache {
-    pub(crate) fn get(&self, shape: Shape) -> Option<ComputeUnits> {
-        self.entries.lock().iter().find(|(seen, _)| *seen == shape).map(|(_, units)| units.cached())
-    }
-
-    pub(crate) fn put(&self, shape: Shape, units: ComputeUnits) {
-        if shape.is_account_creation {
-            return;
-        }
-        let mut entries = self.entries.lock();
-        if entries.iter().any(|(seen, _)| *seen == shape) {
-            return;
-        }
-        entries.push((shape, units));
     }
 }
 
@@ -296,20 +265,5 @@ mod tests {
     #[should_panic(expected = "a compute unit limit of zero")]
     fn zero_compute_units_are_never_a_usable_limit() {
         ComputeUnits::new(0, UnitSource::Simulated);
-    }
-
-    #[test]
-    fn the_cache_answers_the_second_time_and_keeps_the_first_measurement_per_shape() {
-        let cache = UnitCache::default();
-        let native = Shape { kind: TransferKind::Native, is_account_creation: false };
-        let token = Shape { kind: TransferKind::Token, is_account_creation: false };
-        assert_eq!(cache.get(native), None);
-
-        cache.put(native, ComputeUnits::new(500, UnitSource::Simulated));
-        cache.put(native, ComputeUnits::new(900, UnitSource::Simulated));
-        let cached = cache.get(native).expect("a measurement");
-        assert_eq!(cached.limit(), 500, "the first measurement stands");
-        assert_eq!(cached.source(), UnitSource::Cached);
-        assert_eq!(cache.get(token), None);
     }
 }

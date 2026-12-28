@@ -121,6 +121,15 @@ pub(crate) struct BuildReads {
     pub(crate) destination: Option<Destination>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Simulated {
+    /// With what it used, so far as the node says.
+    Ran {
+        units: Option<u64>,
+    },
+    Failed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OptionalReads {
     /// The minimum for an account without data.
@@ -358,7 +367,7 @@ impl SolanaClient {
     pub(crate) async fn simulate(
         &self,
         message: &VersionedMessage,
-    ) -> Result<Option<u64>, SolanaError> {
+    ) -> Result<Simulated, SolanaError> {
         let encoded = BASE64.encode(unsigned_wire(message));
         let call = RpcCall::new(
             Method::SimulateTransaction,
@@ -375,9 +384,9 @@ impl SolanaClient {
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
         if result.value.err.is_some() {
-            return Ok(None);
+            return Ok(Simulated::Failed);
         }
-        Ok(result.value.units_consumed.filter(|units| *units > 0))
+        Ok(Simulated::Ran { units: result.value.units_consumed.filter(|units| *units > 0) })
     }
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
