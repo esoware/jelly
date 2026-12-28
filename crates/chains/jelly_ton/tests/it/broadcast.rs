@@ -80,7 +80,11 @@ async fn bug_a_payment_leaves_while_a_pass_waits_on_a_request() {
     let (progress, sent) = tokio::join!(adapter.sync(Deadline::NEVER, &events), paying);
     sent.expect("the pass holds nothing a payment needs").unwrap();
     progress.unwrap();
-    assert_eq!(node.state.lock().submissions.len(), 1);
+    {
+        // The pass came to the address after the payment left, and sent it again.
+        let submissions = &node.state.lock().submissions;
+        assert!(submissions.iter().all(|boc| *boc == submissions[0]), "{submissions:?}");
+    }
     assert_refused(
         &adapter.build_tx(&request()).await.unwrap_err(),
         "Wait for the pending TON payment to finish before sending again.",

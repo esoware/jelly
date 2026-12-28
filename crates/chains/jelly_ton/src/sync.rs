@@ -1,8 +1,7 @@
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind,
-    HeldSend, SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
+    SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
-use jelly_net::NetError;
 
 use crate::client::{Account, AccountState, Position, TonClient};
 use crate::config::CHAIN;
@@ -24,7 +23,8 @@ struct Pass<'a> {
     clock: &'a dyn Clock,
     deadline: Deadline,
     events: &'a dyn EventSink,
-    number: usize,
+    /// Counts the reads of this address, so its jettons take turns.
+    turn: usize,
 }
 
 pub(crate) async fn run(
@@ -36,28 +36,55 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TonError> {
     states.ensure_readable()?;
-    let number = states.begin_pass();
+    let mut cursors = states.cursors(watched).await?;
+    let first = watched.iter().position(|entry| states.is_next(entry.address_id)).unwrap_or(0);
     let mut tip = None;
     let mut failure = None;
-    for index in turns(watched.len(), number) {
+    let mut accounts = Vec::with_capacity(watched.len());
+    // Every balance first, since a history can take many passes.
+    for index in turns(watched.len(), first) {
+        let entry = &watched[index];
         if deadline.is_expired(clock) {
+            states.begin_next_at(entry.address_id);
             break;
         }
-        let entry = &watched[index];
-        let cursor = states.cursor(entry.address_id).await?;
+        let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
         // Every address of a pass is read at one block.
-        let (height, account) = if let Some(height) = tip {
-            (height, client.account(&entry.address, height).await?)
+        let answered = if let Some(height) = tip {
+            client.account(&entry.address, height).await.map(|account| (height, account))
         } else {
             let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
-            client.head(&entry.address, is_usable).await?
+            client.head(&entry.address, is_usable).await
+        };
+        let (height, account) = match answered {
+            Ok(answered) => answered,
+            Err(error) if is_answer(&error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         tip = Some(height);
         if cursor.is_ahead_of(height, &account) {
             tracing::debug!(target: TARGET, height, "a node answered from an older block");
             continue;
         }
-        let pass = Pass { client, states, entry, clock, deadline, events, number };
+        events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+            address_id: entry.address_id,
+            asset: AssetId::Native(CHAIN),
+            balance: Amount::from(account.balance_nanogram()),
+        }));
+        accounts.push((index, cursor, height, account));
+    }
+    for (index, cursor, height, account) in accounts {
+        if deadline.is_expired(clock) {
+            break;
+        }
+        let entry = &watched[index];
+        // Moved on before the read, so an address that uses up a pass can't starve the others.
+        states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
+        let turn = states.next_turn(entry.address_id);
+        let pass = Pass { client, states, entry, clock, deadline, events, turn };
         match pass.sync_address(cursor, height, &account).await {
             Ok(is_read) => states.mark_read(entry.address_id, is_read),
             Err(error) if is_answer(&error) => {
@@ -80,17 +107,11 @@ pub(crate) async fn run(
 /// The node answered, so it can still answer something else.
 fn is_answer(error: &TonError) -> bool {
     match error {
-        TonError::Net(NetError::AllFailed { attempts, .. }) => attempts.iter().any(|attempt| {
-            !attempt.kind.is_unreachable()
-                && !matches!(attempt.kind, FailureKind::RateLimited | FailureKind::Unavailable)
-        }),
-        TonError::Net(NetError::TooLarge { .. })
-        | TonError::Protocol
-        | TonError::MethodFailed
-        | TonError::Cell(_)
-        | TonError::Message(_) => true,
-        TonError::Net(_)
-        | TonError::Invalid(_)
+        TonError::Net(error) => error.has_answer(),
+        TonError::Protocol | TonError::MethodFailed | TonError::Cell(_) | TonError::Message(_) => {
+            true
+        }
+        TonError::Invalid(_)
         | TonError::Busy
         | TonError::Funds { .. }
         | TonError::Key(_)
@@ -119,11 +140,6 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
-        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(account.balance_nanogram()),
-        }));
         cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
@@ -183,10 +199,8 @@ impl Pass<'_> {
         let is_idle =
             |index: &usize| self.states.is_idle(address_id, cursor.jettons[*index].wallet());
         let idle: Vec<usize> = (0..count).filter(is_idle).collect();
-        let in_turn = turns(idle.len(), self.number).next().map(|turn| idle[turn]);
-        turns(count, self.number)
-            .filter(|index| !is_idle(index) || Some(*index) == in_turn)
-            .collect()
+        let in_turn = turns(idle.len(), self.turn).next().map(|turn| idle[turn]);
+        turns(count, self.turn).filter(|index| !is_idle(index) || Some(*index) == in_turn).collect()
     }
 
     async fn find_jettons(&self, cursor: &mut Cursor, tip: u64) -> Result<bool, TonError> {
@@ -532,7 +546,10 @@ impl Pass<'_> {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, CustomToken, EndpointAttempt, TokenId, test_util::endpoint};
+    use jelly_core::{
+        ChainId, CustomToken, EndpointAttempt, FailureKind, TokenId, test_util::endpoint,
+    };
+    use jelly_net::NetError;
 
     use super::*;
 

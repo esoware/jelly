@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::slice::from_ref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
@@ -18,6 +19,7 @@ use crate::error::TonError;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
 use crate::sign;
+use crate::watched::Watched;
 
 const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
@@ -74,7 +76,9 @@ pub(crate) struct States {
     /// What the last pass stored of each address. The engine takes a read of the stored cursor as
     /// the start of a pass, so a payment reads this instead.
     known: Mutex<BTreeMap<i64, Known>>,
-    passes: AtomicUsize,
+    /// Where the next pass begins.
+    next_address_id: AtomicI64,
+    turns: Mutex<BTreeMap<i64, usize>>,
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
@@ -92,7 +96,8 @@ impl States {
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
             known: Mutex::default(),
-            passes: AtomicUsize::new(0),
+            next_address_id: AtomicI64::new(0),
+            turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
             idle: Mutex::default(),
@@ -100,10 +105,19 @@ impl States {
         }
     }
 
-    /// Each pass starts one further on, so one that runs out of time doesn't always leave out the
-    /// same addresses and jettons.
-    pub(crate) fn begin_pass(&self) -> usize {
-        self.passes.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn begin_next_at(&self, address_id: i64) {
+        self.next_address_id.store(address_id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_next(&self, address_id: i64) -> bool {
+        self.next_address_id.load(Ordering::Relaxed) == address_id
+    }
+
+    pub(crate) fn next_turn(&self, address_id: i64) -> usize {
+        let mut turns = self.turns.lock();
+        let turn = turns.entry(address_id).or_default();
+        *turn = turn.wrapping_add(1);
+        turn.wrapping_sub(1)
     }
 
     pub(crate) fn mark_read(&self, address_id: i64, is_read: bool) {
@@ -158,8 +172,7 @@ impl States {
         Ok(())
     }
 
-    pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), TonError> {
-        self.ensure_readable()?;
+    pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), TonError> {
         let scopes: Vec<CursorScope> =
             address_ids.iter().copied().map(CursorScope::Address).collect();
         let _writing = self.write.lock().await;
@@ -168,37 +181,49 @@ impl States {
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         for (address_id, stored) in restored {
-            if admitted.contains(&address_id) {
-                pending.entry(address_id).or_insert(stored);
-            }
+            pending.entry(address_id).or_insert(stored);
         }
         Ok(())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::TonTransactions)
-            .await?;
-        let mut cursor = match stored.map(|stored| stored.with_bytes(Cursor::decode)) {
-            Some(Ok(cursor)) => cursor,
-            Some(Err(error)) => {
-                tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
-                Cursor::default()
-            }
-            None => Cursor::default(),
-        };
-        cursor.keep(&self.custom);
-        self.known.lock().insert(address_id, cursor.known());
-        Ok(cursor)
+    pub(crate) fn retain(&self, address_ids: &[i64]) {
+        self.pending.write().retain(|address_id, _| address_ids.contains(address_id));
     }
 
-    pub(crate) async fn known(&self, address_id: i64) -> Result<Known, TonError> {
-        let known = self.known.lock().get(&address_id).cloned();
-        match known {
-            Some(known) => Ok(known),
-            None => Ok(self.cursor(address_id).await?.known()),
+    pub(crate) async fn cursors(
+        &self,
+        watched: &[Watched],
+    ) -> Result<BTreeMap<i64, Cursor>, TonError> {
+        let scopes: Vec<CursorScope> =
+            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
+        let stored = self.cursors.load_scans(&scopes, &[ScanStream::TonTransactions]).await?;
+        let mut stored: BTreeMap<CursorScope, CursorBytes> =
+            stored.into_iter().map(|row| (row.scope, row.cursor)).collect();
+        let mut cursors = BTreeMap::new();
+        for Watched { address_id, .. } in watched {
+            let bytes = stored.remove(&CursorScope::Address(*address_id));
+            let mut cursor = match bytes.map(|bytes| bytes.with_bytes(Cursor::decode)) {
+                Some(Ok(cursor)) => cursor,
+                Some(Err(error)) => {
+                    tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+                    Cursor::default()
+                }
+                None => Cursor::default(),
+            };
+            cursor.keep(&self.custom);
+            self.known.lock().insert(*address_id, cursor.known());
+            cursors.insert(*address_id, cursor);
         }
+        Ok(cursors)
+    }
+
+    pub(crate) async fn known(&self, source: &Watched) -> Result<Known, TonError> {
+        let known = self.known.lock().get(&source.address_id).cloned();
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let mut cursors = self.cursors(from_ref(source)).await?;
+        Ok(cursors.remove(&source.address_id).unwrap_or_default().known())
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {

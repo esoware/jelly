@@ -117,7 +117,7 @@ pub(crate) async fn resolve(
             }
         }
     }
-    let known = states.known(source_id).await?;
+    let known = states.known(source).await?;
     // A state from before the last send would hand out its sequence number again.
     let is_usable =
         |tip: u64, account: &Account| account.is_timely(clock) && !known.is_ahead_of(tip, account);

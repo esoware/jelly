@@ -98,6 +98,8 @@ pub(crate) struct State {
     pub(crate) used: Vec<TonAddress>,
     /// Accounts no endpoint answers about.
     pub(crate) unreadable: Vec<TonAddress>,
+    /// Accounts whose answers lack a balance.
+    pub(crate) malformed: Vec<TonAddress>,
     /// The code of other active accounts.
     pub(crate) contracts: Vec<(TonAddress, String)>,
     pub(crate) calls: Vec<(Method, Value)>,
@@ -131,6 +133,7 @@ impl Default for State {
             jettons,
             used: Vec::new(),
             unreadable: Vec::new(),
+            malformed: Vec::new(),
             contracts: Vec::new(),
             calls: Vec::new(),
             submissions: Vec::new(),
@@ -508,6 +511,9 @@ impl TonNode for Node {
             Method::GetAddressInformation => {
                 let address = address_param(&params, "address");
                 let sync_utime = self.clock.now_secs()? - if state.is_stale { 1000 } else { 0 };
+                if state.malformed.contains(&address) {
+                    return Ok(json!({"state": "active", "block_id": {"seqno": state.tip}}));
+                }
                 if state.unreadable.contains(&address) {
                     let operation = method.as_str();
                     return Err(NetError::NoneReady { chain: ChainId::Ton, operation }.into());

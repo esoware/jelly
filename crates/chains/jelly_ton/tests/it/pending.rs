@@ -44,6 +44,20 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
 }
 
 #[tokio::test]
+async fn bug_refreshing_an_unchanged_watch_set_reads_nothing() {
+    let node = Node::new();
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    cursors.scan_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&[watched()]).await.expect("nothing is read");
+    let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    other.id = 2;
+    adapter.set_watch_set(&[watched(), other]).await.expect_err("a new address has to be");
+}
+
+#[tokio::test]
 async fn setting_the_watch_set_reads_no_stored_history() {
     let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
@@ -61,7 +75,7 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     for is_watched in [false, true] {
         cursors.reservation_failure().store(true, Ordering::SeqCst);
-        adapter.set_watch_set(&[watched()]).await.unwrap_err();
+        assert_eq!(adapter.set_watch_set(&[watched()]).await.is_ok(), is_watched);
         cursors.reservation_failure().store(false, Ordering::SeqCst);
         assert_eq!(adapter.quote_fee(&request()).await.is_ok(), is_watched);
         adapter.set_watch_set(&[watched()]).await.unwrap();
@@ -450,6 +464,7 @@ async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_
             .await
             .unwrap();
         let writes = node.cursors.reserve_count();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
         for _ in 0..2 {
             adapter.set_watch_set(&[watched()]).await.unwrap_err();
             adapter.build_tx(&request()).await.unwrap_err();
