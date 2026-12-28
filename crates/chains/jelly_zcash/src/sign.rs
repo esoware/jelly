@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+use std::convert::identity;
+
 use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use zcash_primitives::transaction::{
@@ -6,6 +9,7 @@ use zcash_primitives::transaction::{
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId},
+    constants::MAX_BLOCK_BYTES,
     value::Zatoshis,
 };
 use zcash_script::{pv, script::Component};
@@ -22,8 +26,6 @@ use crate::payload::Payment;
 use crate::preview;
 use crate::zat::zatoshis;
 
-// Zcash's maximum block size, which also bounds a transaction.
-const MAX_TX_BYTES: usize = 2_000_000;
 const FOREIGN_KEY: &str = "The signing key does not own these Zcash inputs.";
 
 #[derive(Debug)]
@@ -36,7 +38,7 @@ impl Authorization for Signing {
 }
 
 pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
-    if raw.len() > MAX_TX_BYTES {
+    if raw.len() > MAX_BLOCK_BYTES {
         return Err(ZcashError::Protocol);
     }
     let mut remaining = raw;
@@ -151,21 +153,20 @@ pub(crate) fn sign(
         .iter()
         .map(|(outpoint, _)| TxIn::from_parts(outpoint.clone(), (), u32::MAX))
         .collect();
-    let outputs = payment.outputs();
     let data = TransactionData::<Signing>::from_parts(
         TxVersion::V5,
         payment.branch(),
         0,
         BlockHeight::from_u32(payment.expiry_height),
-        Some(Bundle::from_legacy_parts(inputs, outputs.clone(), EffectsOnly)),
+        Some(Bundle::from_legacy_parts(inputs, payment.outputs(), EffectsOnly)),
         None,
         None,
         None,
     )
     .expect("a transparent transaction has no shielded balance");
     let hasher = sighash_data(data, &spent);
-    let mut signed_inputs = Vec::with_capacity(spent.len());
-    for (index, ((outpoint, coin), owner)) in spent.iter().zip(&owners).enumerate() {
+    let mut unlocks = VecDeque::with_capacity(spent.len());
+    for (index, ((_, coin), owner)) in spent.iter().zip(&owners).enumerate() {
         let digest = sighash_of(&hasher, index, coin);
         let mut signature = owner.key.sign_prehash_der(&digest);
         signature.push(SighashType::ALL.encode());
@@ -173,21 +174,20 @@ pub(crate) fn sign(
             pv::push_value(&signature).expect("a signature fits in one push"),
             pv::push_value(&owner.pubkey).expect("a public key fits in one push"),
         ]);
-        signed_inputs.push(TxIn::from_parts(outpoint.clone(), Script::from(unlock), u32::MAX));
+        unlocks.push_back(Script::from(unlock));
     }
-    let signed = TransactionData::<Authorized>::from_parts(
-        TxVersion::V5,
-        payment.branch(),
-        0,
-        BlockHeight::from_u32(payment.expiry_height),
-        Some(Bundle::from_legacy_parts(signed_inputs, outputs, bundle::Authorized)),
-        None,
-        None,
-        None,
-    )
-    .expect("a transparent transaction has no shielded balance")
-    .freeze()
-    .expect("a signed payment is a valid transaction");
+    let unlock = |()| unlocks.pop_front().expect("every input was signed");
+    let signed = hasher
+        .into_tx()
+        .map_bundles::<Authorized>(
+            |unsigned| {
+                unsigned.map(|bundle| bundle.map_authorization_with(unlock, |_| bundle::Authorized))
+            },
+            identity,
+            identity,
+        )
+        .freeze()
+        .expect("a signed payment is a valid transaction");
     let mut raw = Vec::new();
     signed.write(&mut raw).expect("a transaction writes to a vector");
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signed.txid().to_string()) })
@@ -264,16 +264,16 @@ mod tests {
                 Source { address_id: 2, address: second_address.clone() },
             ],
             to: RECIPIENT.to_owned(),
-            target_height: 3_514_159,
-            expiry_height: expiry_at(3_514_159).unwrap(),
+            target_height: 3_700_000,
+            expiry_height: expiry_at(3_700_000).unwrap(),
             inputs: vec![
                 coin("22", 2, 200_000, &second_address),
                 coin("11", 0, 100_000, &first_address),
                 coin("33", 1, 50_000, &second_address),
             ],
             amount_zat: 300_000,
-            change_zat: 35_000,
-            fee_zat: 15_000,
+            change_zat: 47_000,
+            fee_zat: 3_000,
             dropped_change_zat: 0,
             left_out: LeftOut::default(),
         };

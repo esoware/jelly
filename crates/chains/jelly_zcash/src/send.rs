@@ -5,7 +5,6 @@ use zcash_protocol::{
     value::MAX_MONEY,
 };
 
-use crate::address::script;
 use crate::client::ZcashClient;
 use crate::coins::{Coin, Coins};
 use crate::config::{CHAIN, DUST_ZAT, MAX_INPUTS, expiry_at};
@@ -66,14 +65,14 @@ pub(crate) async fn resolve(
     let chosen_zat = chosen_fee_zat(&request.fee)?;
     let amount = wanted(request.amount)?;
     let sources = sources(watched, &request.from_address_ids)?;
-    let Some(change) = sources.first() else {
+    if sources.is_empty() {
         return Err(ZcashError::Invalid(CHOOSE_SOURCE));
-    };
+    }
     let to = ENTRY.validate_address(&request.to)?.into_value();
     let tip = client.signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
     let mut coins = Coins::read(client, states, &sources).await?;
-    let choice = Choice { amount, target_height, to: &to, change_address: &change.address };
+    let choice = Choice { amount, target_height };
     let selection = loop {
         let selected = choice.select(coins.spendable()?, chosen_zat);
         let selection = selected.map_err(|error| explained(error, &coins))?;
@@ -157,15 +156,13 @@ fn explained(error: ZcashError, coins: &Coins<'_>) -> ZcashError {
     }
 }
 
-struct Choice<'a> {
+struct Choice {
     /// `None` for the maximum.
     amount: Option<u64>,
     target_height: u32,
-    to: &'a str,
-    change_address: &'a str,
 }
 
-impl Choice<'_> {
+impl Choice {
     fn select(&self, coins: &[Coin], chosen_zat: Option<u64>) -> Result<Selection, ZcashError> {
         let largest_first = largest_first(coins);
         let Some(wanted_zat) = self.amount else {
@@ -198,10 +195,9 @@ impl Choice<'_> {
         wanted_zat: u64,
         chosen_zat: Option<u64>,
     ) -> Result<Option<Selection>, ZcashError> {
-        let outputs = [&script(self.to), &script(self.change_address)];
         let mut inputs = Vec::new();
         let mut total_zat = 0;
-        let mut conventional_zat = conventional_fee(self.target_height, &inputs, &outputs)?;
+        let mut conventional_zat = conventional_fee(self.target_height, 0);
         for coin in ordered {
             if total_zat >= wanted_zat + chosen_zat.unwrap_or_default().max(conventional_zat) {
                 break;
@@ -214,9 +210,9 @@ impl Choice<'_> {
             }
             total_zat = add(total_zat, coin.utxo.value_zat)?;
             inputs.push(coin.utxo.clone());
-            conventional_zat = conventional_fee(self.target_height, &inputs, &outputs)?;
+            conventional_zat = conventional_fee(self.target_height, inputs.len());
         }
-        let fee_zat = paid_fee(self.target_height, conventional_zat, chosen_zat)?;
+        let fee_zat = paid_fee(conventional_zat, chosen_zat)?;
         let needed_zat = wanted_zat + fee_zat;
         let change_zat = total_zat
             .checked_sub(needed_zat)
@@ -249,8 +245,8 @@ impl Choice<'_> {
             coins.iter().try_fold(0, |total_zat, coin| add(total_zat, coin.value_zat))
         };
         let inputs: Vec<Utxo> = spent.iter().copied().cloned().collect();
-        let conventional_zat = conventional_fee(self.target_height, &inputs, &[&script(self.to)])?;
-        let fee_zat = paid_fee(self.target_height, conventional_zat, chosen_zat)?;
+        let conventional_zat = conventional_fee(self.target_height, inputs.len());
+        let fee_zat = paid_fee(conventional_zat, chosen_zat)?;
         let needed_zat = DUST_ZAT + fee_zat;
         let total_zat = total(spent)?;
         if total_zat < needed_zat {

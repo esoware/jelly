@@ -294,13 +294,13 @@ async fn bug_an_incoming_payment_that_expires_unmined_is_reported_as_never_landi
     assert!(sink.records().iter().any(|record| record.txid.value() == txid));
     {
         let mut state = node.state.lock();
-        state.height += 60;
+        state.height += 180;
         state.history.clear();
         state.balance = String::from("0");
     }
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let outcome = sink.records().last().map(|record| record.outcome);
-    // ZIP 203: a transaction can't be mined after its expiry height, here twenty blocks back.
+    // ZIP 203: a transaction can't be mined after its expiry height, here sixty blocks back.
     assert!(
         matches!(outcome, Some(TxOutcome::Failed | TxOutcome::Replaced)),
         "expected a payment that expired in the mempool to be reported as ended, because an \

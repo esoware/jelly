@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     use crate::fixtures::key_address;
 
-    const HEIGHT: u32 = 3_514_158;
+    const HEIGHT: u32 = 3_700_000;
 
     fn output(address: &str, value_zat: u64) -> TxOut<Zatoshis> {
         TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
@@ -270,7 +270,7 @@ mod tests {
             TxVersion::V5,
             BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
             0,
-            BlockHeight::from_u32(HEIGHT + 40),
+            BlockHeight::from_u32(HEIGHT + 120),
             Some(Bundle::from_legacy_parts(vin, outputs, bundle::Authorized)),
             None,
             None,
@@ -340,7 +340,7 @@ mod tests {
         let tx = TransactionData::<Authorized>::from_parts_v7(
             BranchId::Nu8,
             0,
-            BlockHeight::from_u32(3_700_000),
+            BlockHeight::from_u32(HEIGHT + 120),
             ZatBalance::const_from_i64(62_000),
             |point| previous.get(point).map(TxOut::value),
             Zatoshis::const_from_u64(60_000),

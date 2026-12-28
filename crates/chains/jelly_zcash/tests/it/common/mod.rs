@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
 use zcash_protocol::{
     TxId,
-    consensus::{BlockHeight, BranchId, MAIN_NETWORK},
+    consensus::{BlockHeight, BranchId, MAIN_NETWORK, default_tx_expiry_delta},
     value::Zatoshis,
 };
 use zcash_script::script::Code;
@@ -33,18 +33,19 @@ pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
 /// The TEX address of the same key hash as `RECIPIENT`.
 pub(crate) const TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
 pub(crate) const SCRIPT_HASH: &str = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
-pub(crate) const HEIGHT: u32 = 3_514_158;
+pub(crate) const HEIGHT: u32 = 3_700_000;
 
 pub(crate) fn key() -> KeyMaterial {
     ENTRY.import_key(SECRET, None).expect("the fixture key imports").material
 }
 
-fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {
+fn spending(height: u32, inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {
+    let branch = BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(height));
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
-        BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
+        branch,
         0,
-        BlockHeight::from_u32(HEIGHT + 40),
+        BlockHeight::from_u32(height + default_tx_expiry_delta(branch)),
         Some(Bundle::from_legacy_parts(
             inputs
                 .into_iter()
@@ -71,7 +72,7 @@ pub(crate) fn transaction(input: OutPoint, address: &str, value_zat: u64) -> Tra
 
 pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64) -> Transaction {
     let script = ENTRY.codec().script_pubkey(address).expect("a fixture address has a script");
-    spending(inputs, script, value_zat)
+    spending(HEIGHT, inputs, script, value_zat)
 }
 
 pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transaction {
@@ -81,7 +82,7 @@ pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transactio
     let mut script = vec![33];
     script.extend_from_slice(&pubkey);
     script.push(0xac);
-    spending(vec![input], script, value_zat)
+    spending(HEIGHT, vec![input], script, value_zat)
 }
 
 pub(crate) fn document(tx: &Transaction, height: Option<u32>) -> Value {
@@ -156,12 +157,20 @@ pub(crate) struct Node {
 
 impl Node {
     pub(crate) fn new() -> Arc<Self> {
-        let parent = transaction(OutPoint::NULL, RECIPIENT, 1_010_000);
-        let funding = transaction(OutPoint::new(*parent.txid().as_ref(), 0), OWNER, 1_000_000);
+        Self::at(HEIGHT)
+    }
+
+    pub(crate) fn at(height: u32) -> Arc<Self> {
+        let paying = |input: OutPoint, address: &str, value_zat: u64| {
+            let script = ENTRY.codec().script_pubkey(address).expect("the address has a script");
+            spending(height, vec![input], script, value_zat)
+        };
+        let parent = paying(OutPoint::NULL, RECIPIENT, 1_010_000);
+        let funding = paying(OutPoint::new(*parent.txid().as_ref(), 0), OWNER, 1_000_000);
         let txid = funding.txid().to_string();
         Arc::new(Self {
             state: Mutex::new(State {
-                height: HEIGHT,
+                height,
                 backend_lead_blocks: 0,
                 hash: "ab".repeat(32),
                 branch: None,
@@ -170,8 +179,8 @@ impl Node {
                 coins: json!([{"txid":txid,"vout":0,"value":"1000000","confirmations":6}]),
                 address_coins: BTreeMap::new(),
                 transactions: BTreeMap::from([
-                    (parent.txid().to_string(), document(&parent, Some(HEIGHT - 10))),
-                    (txid.clone(), document(&funding, Some(HEIGHT - 5))),
+                    (parent.txid().to_string(), document(&parent, Some(height - 10))),
+                    (txid.clone(), document(&funding, Some(height - 5))),
                 ]),
                 history: vec![txid],
                 address_history: BTreeMap::new(),

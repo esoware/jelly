@@ -1,28 +1,19 @@
+use std::iter;
+
 use zcash_primitives::transaction::fees::{
     FeeRule as _,
-    transparent::{InputSize, OutputView},
-    zip317::FeeRule,
+    transparent::InputSize,
+    zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
 };
-use zcash_protocol::{
-    consensus::{BlockHeight, MAIN_NETWORK},
-    value::Zatoshis,
-};
-use zcash_transparent::{address::Script, bundle::TxOut};
+use zcash_protocol::consensus::{BlockHeight, MAIN_NETWORK};
 
 use crate::error::ZcashError;
-use crate::payload::{INVALID_PAYMENT, Utxo};
-
-/// Where ZIP 317 Revision 2 applies from, as ZIP 2009 sets it for mainnet.
-const FEE_REDUCTION_HEIGHT: u32 = 3_590_000;
 
 /// ZIP 317's `weight_ratio_cap`. A block template credits a fee only up to this multiple of the
 /// conventional fee, so more confirms no sooner.
-pub(crate) const fn max_fee_multiple(target_height: u32) -> u64 {
-    if target_height < FEE_REDUCTION_HEIGHT { 4 } else { 10 }
-}
+pub(crate) const MAX_FEE_MULTIPLE: u64 = 10;
 
 pub(crate) const fn paid_fee(
-    target_height: u32,
     conventional_zat: u64,
     chosen_zat: Option<u64>,
 ) -> Result<u64, ZcashError> {
@@ -35,99 +26,62 @@ pub(crate) const fn paid_fee(
             minimum_zat: conventional_zat,
         });
     }
-    let maximum_zat = conventional_zat * max_fee_multiple(target_height);
+    let maximum_zat = conventional_zat * MAX_FEE_MULTIPLE;
     if chosen_zat > maximum_zat {
         return Err(ZcashError::FeeAboveMaximum { maximum_zat });
     }
     Ok(chosen_zat)
 }
 
-pub(crate) fn conventional_fee(
-    target_height: u32,
-    inputs: &[Utxo],
-    outputs: &[&Script],
-) -> Result<u64, ZcashError> {
-    let spent = inputs.iter().map(|_| InputSize::STANDARD_P2PKH);
-    let sized: Vec<TxOut<Zatoshis>> =
-        outputs.iter().map(|script| TxOut::new(Zatoshis::ZERO, (*script).clone())).collect();
+/// The same with one output as with two, since ZIP 317 charges for two actions at least.
+pub(crate) fn conventional_fee(target_height: u32, input_count: usize) -> u64 {
     FeeRule::standard()
         .fee_required(
             &MAIN_NETWORK,
             BlockHeight::from_u32(target_height),
-            spent,
-            sized.iter().map(OutputView::serialized_size),
+            iter::repeat_n(InputSize::STANDARD_P2PKH, input_count),
+            [P2PKH_STANDARD_OUTPUT_SIZE; 2],
             0,
             0,
             0,
             0,
         )
         .map(u64::from)
-        .map_err(|_| INVALID_PAYMENT)
+        .expect("a payment of at most 600 inputs has a fee")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::script;
-    use crate::fixtures::{OWNER, RECIPIENT, SCRIPT_HASH};
-
-    const HEIGHT: u32 = 3_514_159;
-
-    fn coins(count: u8) -> Vec<Utxo> {
-        (1..=count)
-            .map(|seed| Utxo {
-                txid: format!("{seed:02x}").repeat(32),
-                index: 0,
-                value_zat: 10_000,
-                address: OWNER.to_owned(),
-            })
-            .collect()
-    }
-
-    /// ZIP 317 charges 5,000 zatoshis per logical action, at least two. Transparent actions
-    /// are the larger of inputs in 150-byte units and outputs in 34-byte units.
-    #[test]
-    fn the_fee_is_zip_317s_for_the_inputs_and_outputs_it_is_given() {
-        let recipient = script(RECIPIENT);
-        let change = script(OWNER);
-        for (count, fee_zat) in [(1, 10_000), (2, 10_000), (3, 15_000), (7, 35_000)] {
-            let inputs = coins(count);
-            assert_eq!(
-                conventional_fee(HEIGHT, &inputs, &[&recipient, &change]).unwrap(),
-                fee_zat,
-                "{count} inputs"
-            );
-        }
-        assert_eq!(conventional_fee(HEIGHT, &coins(1), &[&recipient; 3]).unwrap(), 15_000);
-        let p2sh = script(SCRIPT_HASH);
-        assert_eq!(conventional_fee(HEIGHT, &coins(1), &[&p2sh]).unwrap(), 10_000);
-    }
 
     #[test]
-    fn a_marginal_fee_and_the_bytes_it_covers_change_with_the_height() {
-        let recipient = script(RECIPIENT);
-        // ZIP 2009 lowers the fee at 3590000, and NU8 raises the bytes at 3685000.
-        for (target_height, count, fee_zat) in [
-            (HEIGHT, 16, 80_000),
+    fn a_fee_is_zip_317s_for_the_inputs_and_the_height() {
+        // ZIP 2009 lowers the marginal fee at 3590000, and NU8 raises the bytes it covers from 150
+        // to 160 at 3685000.
+        for (target_height, input_count, fee_zat) in [
+            (3_589_999, 1, 10_000),
+            (3_589_999, 2, 10_000),
+            (3_589_999, 3, 15_000),
             (3_589_999, 16, 80_000),
             (3_590_000, 16, 16_000),
             (3_684_999, 16, 16_000),
             (3_685_000, 16, 15_000),
             (3_684_999, 2, 2_000),
             (3_685_000, 2, 2_000),
+            (3_685_000, 3, 3_000),
         ] {
             assert_eq!(
-                conventional_fee(target_height, &coins(count), &[&recipient]).unwrap(),
+                conventional_fee(target_height, input_count),
                 fee_zat,
-                "{count} inputs at height {target_height}"
+                "{input_count} inputs at height {target_height}"
             );
         }
     }
 
     #[test]
-    fn a_custom_fee_of_exactly_the_zip_317_fee_or_four_times_it_is_accepted() {
-        assert_eq!(paid_fee(HEIGHT, 10_000, None).unwrap(), 10_000);
-        assert_eq!(paid_fee(HEIGHT, 10_000, Some(10_000)).unwrap(), 10_000);
-        assert_eq!(paid_fee(HEIGHT, 10_000, Some(40_000)).unwrap(), 40_000);
+    fn a_custom_fee_of_exactly_the_zip_317_fee_or_ten_times_it_is_accepted() {
+        assert_eq!(paid_fee(2_000, None).unwrap(), 2_000);
+        assert_eq!(paid_fee(2_000, Some(2_000)).unwrap(), 2_000);
+        assert_eq!(paid_fee(2_000, Some(20_000)).unwrap(), 20_000);
     }
 }

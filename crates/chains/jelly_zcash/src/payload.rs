@@ -10,7 +10,7 @@ use crate::address::{CODEC, is_key_address, script};
 use crate::config::{DUST_ZAT, MAX_INPUTS, branch_at, expiry_at};
 use crate::entry::ENTRY;
 use crate::error::ZcashError;
-use crate::fee::{conventional_fee, max_fee_multiple};
+use crate::fee::{MAX_FEE_MULTIPLE, conventional_fee};
 use crate::zat::{add, zatoshis};
 
 pub(crate) const INVALID_PAYMENT: ZcashError =
@@ -128,19 +128,19 @@ impl Payment {
         if !addresses.iter().all(|address| is_moved(address)) {
             return Err(INVALID_PAYMENT);
         }
-        let recipient = script(&self.to);
-        let change = script(change_address);
-        let plain_zat = conventional_fee(self.target_height, &self.inputs, &[&recipient])?;
-        let with_change_zat =
-            conventional_fee(self.target_height, &self.inputs, &[&recipient, &change])?;
+        let conventional_zat = conventional_fee(self.target_height, self.inputs.len());
         let paid_zat = self.fee_zat.checked_sub(self.dropped_change_zat).ok_or(INVALID_PAYMENT)?;
-        let maximum_zat = with_change_zat * max_fee_multiple(self.target_height);
-        let is_fee_valid = if self.change_zat > 0 {
-            self.dropped_change_zat == 0 && paid_zat >= with_change_zat && paid_zat <= maximum_zat
+        let is_dropped_change_valid = if self.change_zat > 0 {
+            self.dropped_change_zat == 0
         } else {
-            self.dropped_change_zat < DUST_ZAT && paid_zat >= plain_zat && paid_zat <= maximum_zat
+            self.dropped_change_zat < DUST_ZAT
         };
-        is_fee_valid.then_some(()).ok_or(INVALID_PAYMENT)
+        if !is_dropped_change_valid
+            || !(conventional_zat..=conventional_zat * MAX_FEE_MULTIPLE).contains(&paid_zat)
+        {
+            return Err(INVALID_PAYMENT);
+        }
+        Ok(())
     }
 
     /// Holds a sent payment only to its own numbers. The release that built it can have known other

@@ -1,5 +1,4 @@
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
-use zcash_transparent::{address::Script, bundle::TxOut};
 
 use crate::config::CHAIN;
 use crate::fee::conventional_fee;
@@ -62,7 +61,10 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     let details = vec![
         TxDetail::new("Payment type", "Transparent"),
         TxDetail::new("Inputs", payment.inputs.len().to_string()),
-        TxDetail::new("ZIP 317 fee", zec(conventional_zat(payment))),
+        TxDetail::new(
+            "ZIP 317 fee",
+            zec(conventional_fee(payment.target_height, payment.inputs.len())),
+        ),
         TxDetail::new("Expires after block", payment.expiry_height.to_string()),
         TxDetail::new("Change", zec(payment.change_zat)),
     ];
@@ -78,11 +80,4 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
         details,
         warnings,
     }
-}
-
-fn conventional_zat(payment: &Payment) -> u64 {
-    let outputs = payment.outputs();
-    let scripts: Vec<&Script> = outputs.iter().map(TxOut::script_pubkey).collect();
-    conventional_fee(payment.target_height, &payment.inputs, &scripts)
-        .expect("a valid payment has a ZIP 317 fee")
 }

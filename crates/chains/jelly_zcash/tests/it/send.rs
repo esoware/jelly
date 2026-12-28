@@ -31,7 +31,7 @@ async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
     let adapter = node.adapter().await;
     let request = request();
     let quote = adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(quote.fee.base_units(), 10_000);
+    assert_eq!(quote.fee.base_units(), 2_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.amount.base_units(), 500_000);
     assert_eq!(unsigned.preview.fee, quote.fee);
@@ -39,14 +39,14 @@ async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     assert_eq!(decoded.version(), TxVersion::V5);
     assert_eq!(decoded.txid().to_string(), signed.txid.value());
-    assert_eq!(u32::from(decoded.expiry_height()), HEIGHT + 41);
+    assert_eq!(u32::from(decoded.expiry_height()), HEIGHT + 121);
     assert!(decoded.sapling_bundle().is_none());
     assert!(decoded.orchard_bundle().is_none());
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin().len(), 1);
     assert_eq!(bundle.vout().len(), 2);
     assert_eq!(u64::from(bundle.vout()[0].value()), 500_000);
-    assert_eq!(u64::from(bundle.vout()[1].value()), 490_000);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 498_000);
     assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
     assert_eq!(node.state.lock().submissions.len(), 1);
 }
@@ -60,7 +60,7 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
     request.to = String::from(SCRIPT_HASH);
     assert_eq!(
         adapter.quote_fee(&request).await.unwrap().max_amount.unwrap().base_units(),
-        990_000
+        998_000
     );
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
@@ -68,9 +68,9 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
     assert_eq!(decoded.transparent_bundle().unwrap().vout().len(), 1);
     assert_eq!(decoded.transparent_bundle().unwrap().vout()[0].script_pubkey().0.0.len(), 23);
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
-    request.amount = SendAmount::Exact { value: Amount::from_base_units(989_700) };
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(997_700) };
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.fee.base_units(), 10_300);
+    assert_eq!(unsigned.preview.fee.base_units(), 2_300);
     assert!(
         unsigned
             .preview
@@ -81,46 +81,46 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
 }
 
 #[tokio::test]
-async fn a_custom_fee_is_paid_as_given_between_the_zip_317_fee_and_four_times_it() {
+async fn a_custom_fee_is_paid_as_given_between_the_zip_317_fee_and_ten_times_it() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let mut request = request();
     let quote = adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(quote.custom, Some(FeeSelection::Total { fee: Amount::from_base_units(10_000) }));
+    assert_eq!(quote.custom, Some(FeeSelection::Total { fee: Amount::from_base_units(2_000) }));
     let levels: Vec<(FeeLevel, u128)> =
         quote.levels.iter().map(|row| (row.level, row.fee.base_units())).collect();
-    assert_eq!(levels, [(FeeLevel::Normal, 10_000)]);
+    assert_eq!(levels, [(FeeLevel::Normal, 2_000)]);
 
-    request.fee = FeeSelection::Total { fee: Amount::from_base_units(9_999) };
+    request.fee = FeeSelection::Total { fee: Amount::from_base_units(1_999) };
     assert_refused(
         &adapter.quote_fee(&request).await.unwrap_err(),
-        "The fee of 0.00009999 ZEC is below the ZIP 317 fee of 0.0001 ZEC for this payment.",
+        "The fee of 0.00001999 ZEC is below the ZIP 317 fee of 0.00002 ZEC for this payment.",
     );
-    request.fee = FeeSelection::Total { fee: Amount::from_base_units(40_001) };
+    request.fee = FeeSelection::Total { fee: Amount::from_base_units(20_001) };
     assert_refused(
         &adapter.quote_fee(&request).await.unwrap_err(),
-        "The fee can be at most 0.0004 ZEC for this payment. A higher fee confirms no sooner.",
+        "The fee can be at most 0.0002 ZEC for this payment. A higher fee confirms no sooner.",
     );
 
-    request.fee = FeeSelection::Total { fee: Amount::from_base_units(25_000) };
+    request.fee = FeeSelection::Total { fee: Amount::from_base_units(20_000) };
     let quote = adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(quote.fee.base_units(), 25_000);
-    assert_eq!(quote.levels[0].fee.base_units(), 10_000);
+    assert_eq!(quote.fee.base_units(), 20_000);
+    assert_eq!(quote.levels[0].fee.base_units(), 2_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.fee.base_units(), 25_000);
+    assert_eq!(unsigned.preview.fee.base_units(), 20_000);
     assert!(
         unsigned
             .preview
             .details
             .iter()
-            .any(|row| row.label == "ZIP 317 fee" && row.value == "0.0001 ZEC"),
+            .any(|row| row.label == "ZIP 317 fee" && row.value == "0.00002 ZEC"),
         "{:?}",
         unsigned.preview.details
     );
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
-    assert_eq!(u64::from(bundle.vout()[1].value()), 475_000, "the change pays the custom fee");
+    assert_eq!(u64::from(bundle.vout()[1].value()), 480_000, "the change pays the custom fee");
 }
 
 #[tokio::test]
@@ -159,8 +159,8 @@ async fn fee_scales_with_inputs_and_never_uses_coinbase_outputs() {
     let mut request = request();
     request.amount = SendAmount::Max;
     let quote = adapter.quote_fee(&request).await.unwrap();
-    assert_eq!(quote.fee.base_units(), 15_000);
-    assert_eq!(quote.max_amount.unwrap().base_units(), 15_000);
+    assert_eq!(quote.fee.base_units(), 3_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 27_000);
     let reward = transaction(OutPoint::NULL, OWNER, 1_000_000);
     let txid = reward.txid().to_string();
     node.state.lock().transactions.insert(txid.clone(), document(&reward, Some(1)));
@@ -187,7 +187,7 @@ async fn a_pay_to_pubkey_output_listed_for_the_address_is_not_spent_and_does_not
     let quote = adapter.quote_fee(&request).await;
     assert!(
         quote.as_ref().is_ok_and(|quote| {
-            quote.max_amount == Some(Amount::from_base_units(1_000_000 - 10_000))
+            quote.max_amount == Some(Amount::from_base_units(1_000_000 - 2_000))
         }),
         "expected only the 1000000 zatoshi key-hash coin to be spent when Blockbook also lists a \
          pay-to-pubkey output for the address, got {quote:?}"
@@ -250,7 +250,7 @@ async fn a_false_coin_value_is_corrected_and_a_duplicate_outpoint_is_refused() {
     let adapter = node.adapter().await;
     node.state.lock().coins[0]["value"] = "1000001".into();
     let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
-    assert_eq!(quote.max_amount.unwrap().base_units(), 990_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 998_000);
     {
         let mut state = node.state.lock();
         state.coins[0]["value"] = "1000000".into();
@@ -266,11 +266,11 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
     let node = Node::new();
     node.state.lock().backend_lead_blocks = 3;
     let adapter = node.adapter().await;
-    assert_eq!(adapter.quote_fee(&request()).await.unwrap().fee.base_units(), 10_000);
+    assert_eq!(adapter.quote_fee(&request()).await.unwrap().fee.base_units(), 2_000);
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
     assert_eq!(payload["target_height"], HEIGHT + 1);
-    assert_eq!(payload["expiry_height"], HEIGHT + 41);
+    assert_eq!(payload["expiry_height"], HEIGHT + 121);
     node.state.lock().backend_lead_blocks = 11;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
@@ -383,23 +383,6 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
 }
 
 #[tokio::test]
-async fn bug_a_custom_fee_can_reach_ten_times_the_zip_317_fee_once_revision_2_applies() {
-    let node = Node::new();
-    // ZIP 2009: from height 3590000 the marginal fee is 1000 and weight_ratio_cap is 10.
-    node.state.lock().height = 3_590_000;
-    let adapter = node.adapter().await;
-    let mut request = request();
-    assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 2_000);
-    request.fee = FeeSelection::Total { fee: Amount::from_base_units(20_000) };
-    let quote = adapter.quote_fee(&request).await;
-    assert!(
-        quote.as_ref().is_ok_and(|quote| quote.fee.base_units() == 20_000),
-        "expected a fee of ten times the conventional 2000 zatoshis, which a block template still \
-         weighs in full, to be accepted, got {quote:?}"
-    );
-}
-
-#[tokio::test]
 async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_named_as_short() {
     let node = Node::new();
     let adapter = node.adapter().await;
@@ -418,13 +401,16 @@ async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_na
         let txid = signed.txid.value().to_owned();
         let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
         state.transactions.insert(txid.clone(), document(&sent, None));
-        state.coins = json!([{"txid":txid,"vout":1,"value":"490000","confirmations":0}]);
+        state.coins = json!([{"txid":txid,"vout":1,"value":"498000","confirmations":0}]);
     }
     let mut request = request();
     request.amount = SendAmount::Max;
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    assert_eq!(unsigned.preview.amount.base_units(), 480_000);
+    assert_eq!(unsigned.preview.amount.base_units(), 496_000);
 }
+
+/// Before ZIP 2009 cut the marginal fee from 5000 zatoshis to 1000.
+const FIVE_THOUSAND_ZAT_HEIGHT: u32 = 3_589_000;
 
 /// Coins of these values, each paid to the owner by a transaction of its own.
 fn seed_coins(node: &Node, values_zat: &[u64]) {
@@ -506,6 +492,7 @@ async fn sixteen_mainnet_coins_send_the_maximum_the_network_mined() {
             8_001, 8_002, 8_003, 8_004,
         ],
     );
+    node.state.lock().height = FIVE_THOUSAND_ZAT_HEIGHT;
     let adapter = node.adapter().await;
     let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
     assert_eq!(quote.fee.base_units(), 80_000);
@@ -516,6 +503,7 @@ async fn sixteen_mainnet_coins_send_the_maximum_the_network_mined() {
 async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
     let node = Node::new();
     seed_coins(&node, &[1_000_000, 600, 600, 600, 600, 600]);
+    node.state.lock().height = FIVE_THOUSAND_ZAT_HEIGHT;
     let adapter = node.adapter().await;
     // ZIP 317 charges for two actions at least, so a second coin costs nothing.
     for (amount, amount_zat, inputs, fee_zat, change_zat) in [
@@ -584,11 +572,11 @@ async fn bug_unconfirmed_change_is_spent_last() {
         let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
         state.transactions.insert(txid.clone(), document(&sent, None));
         state.coins[0]["confirmations"] = 1.into();
-        let change = json!({"txid":txid,"vout":1,"value":"490000","confirmations":0});
+        let change = json!({"txid":txid,"vout":1,"value":"498000","confirmations":0});
         state.coins.as_array_mut().unwrap().push(change);
     }
     assert_eq!(spent(&adapter, 100_000).await, [200_000]);
-    assert_eq!(spent(&adapter, 300_000).await, [200_000, 490_000]);
+    assert_eq!(spent(&adapter, 300_000).await, [200_000, 498_000]);
 }
 
 #[tokio::test]
@@ -635,7 +623,7 @@ async fn mining_rewards_a_sync_found_are_named_and_never_read_for_a_payment() {
     let refused = adapter.build_tx(&paying(exactly(300_000_000))).await.unwrap_err();
     assert!(matches!(refused, ChainError::InsufficientFunds { .. }), "{refused:?}");
     let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
-    assert_eq!(unsigned.preview.amount.base_units(), 990_000);
+    assert_eq!(unsigned.preview.amount.base_units(), 998_000);
     assert!(
         unsigned.preview.warnings.iter().any(|warning| warning.message
             == "This leaves out 2.4000714 ZEC of mining rewards, which Jelly cannot send. To move \
@@ -674,7 +662,7 @@ async fn a_payment_of_the_maximum_names_what_is_not_confirmed_yet() {
     node.state.lock().coins[1]["confirmations"] = 0.into();
     let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
-    assert_eq!(unsigned.preview.amount.base_units(), 990_000);
+    assert_eq!(unsigned.preview.amount.base_units(), 998_000);
     let expected = "This leaves out 0.003 ZEC from payments that are not confirmed yet. Send it \
                     once they confirm.";
     assert!(unsigned.preview.warnings.iter().any(|warning| warning.message == expected));
@@ -697,9 +685,9 @@ async fn bug_a_payment_of_the_maximum_spends_the_largest_coins_one_payment_can_h
     );
 
     let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
-    // 600 inputs of 5000 zatoshis each.
-    assert_eq!(quote.fee.base_units(), 3_000_000);
-    assert_eq!(quote.max_amount.unwrap().base_units(), u128::from(largest_zat) - 3_000_000);
+    // 600 inputs of 150 bytes, and an action covers 160.
+    assert_eq!(quote.fee.base_units(), 563_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), u128::from(largest_zat) - 563_000);
     let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
     let expected = "One transaction can't spend every coin, so this leaves out 7 coins holding \
                     0.00700021 ZEC. Send the maximum again to move them.";
@@ -712,5 +700,5 @@ async fn bug_a_payment_of_the_maximum_spends_the_largest_coins_one_payment_can_h
     adapter.broadcast(&signed).await.unwrap();
     let restarted = node.adapter().await;
     let rest = restarted.quote_fee(&paying(SendAmount::Max)).await.unwrap();
-    assert_eq!(rest.max_amount.unwrap().base_units(), 700_021 - 35_000);
+    assert_eq!(rest.max_amount.unwrap().base_units(), 700_021 - 7_000);
 }

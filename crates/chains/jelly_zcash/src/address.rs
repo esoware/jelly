@@ -133,15 +133,6 @@ fn parse(value: &str) -> Result<Destination, AddressError> {
     if value.len() > MAX_ADDRESS_LENGTH {
         return Err(AddressError::WrongLength { chain: CHAIN });
     }
-    // Bech32 allows all uppercase, but `zcash_address` reads only lowercase. A Zcash
-    // Base58Check address always has a lowercase letter, so it's never lowered.
-    let lowered;
-    let value = if value.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        value
-    } else {
-        lowered = value.to_ascii_lowercase();
-        lowered.as_str()
-    };
     let parsed = ZcashAddress::try_from_encoded(value).map_err(|error| match error {
         ParseError::InvalidEncoding => AddressError::WrongLength { chain: CHAIN },
         ParseError::NotZcash | ParseError::Unified(_) => AddressError::Invalid { chain: CHAIN },

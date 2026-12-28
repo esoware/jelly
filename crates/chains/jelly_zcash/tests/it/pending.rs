@@ -43,7 +43,7 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
         .unwrap();
     {
         let mut state = node.state.lock();
-        state.height += 42;
+        state.height += 122;
     }
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     node.cursors
@@ -143,7 +143,7 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     {
         let mut state = node.state.lock();
-        state.height += 42;
+        state.height += 122;
     }
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
@@ -204,7 +204,8 @@ async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
     for sends in stored {
         let send = &sends["pending"][0];
         let expiry_height = send["payment"]["expiry_height"].as_u64().unwrap();
-        let node = Node::new();
+        // The height that release's own fixtures had, so the coin the send spends is the node's.
+        let node = Node::at(3_514_158);
         node.state.lock().height = u32::try_from(expiry_height).unwrap();
         let payload = CursorBytes::new(serde_json::to_vec(&sends).unwrap());
         node.cursors
@@ -443,7 +444,7 @@ async fn bug_an_unreadable_history_is_read_again_and_stops_no_send() {
             assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
             assert!(!sink.records().is_empty());
         }
-        node.state.lock().height += 42;
+        node.state.lock().height += 122;
         let adapter = node.adapter().await;
         adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
         adapter.build_tx(&request()).await.unwrap();
@@ -521,7 +522,7 @@ async fn bug_a_send_a_reorg_removes_after_one_confirmation_is_failed_once_it_exp
         state.history.remove(0);
     }
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    node.state.lock().height += 60;
+    node.state.lock().height += 180;
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let outcomes: Vec<TxOutcome> = sink
         .records()
