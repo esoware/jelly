@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
+use crate::adapter::ChainAdapter;
 use crate::address::{Address, DerivationPath, KeySource, WatchedAddress};
 use crate::amount::Amount;
 use crate::asset::AssetId;
@@ -478,6 +479,23 @@ impl CursorStore for MemoryCursorStore {
         }
         Ok(())
     }
+}
+
+/// Those of `addresses` that `adapter` finds in use, as it hands them out, and how it ends.
+pub async fn search_for(
+    adapter: &dyn ChainAdapter,
+    chain: ChainId,
+    addresses: &[&str],
+) -> (Vec<String>, Result<(), ChainError>) {
+    let addresses: Vec<Address> = addresses
+        .iter()
+        .map(|address| Address::assume_canonical(chain, (*address).to_owned()))
+        .collect();
+    let found = Mutex::new(Vec::new());
+    let hand_over = |address: Address| found.lock().push(address.into_value());
+    let search = adapter.address_search().expect("the chain can be searched");
+    let outcome = search.search(&addresses, &hand_over).await;
+    (found.into_inner(), outcome)
 }
 
 pub fn key_material(kind: KeyKind, fill: u8) -> KeyMaterial {

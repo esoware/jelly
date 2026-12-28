@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -16,6 +16,10 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 3,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/3'/0'/0/{index}",
+    search_paths: &[SearchPath::new(
+        "m/44'/3'/{account}'/{change}/{index}",
+        Some(ScriptKind::P2pkh),
+    )],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     settled_confirmations: 6,

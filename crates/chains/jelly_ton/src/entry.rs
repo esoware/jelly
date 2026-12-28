@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SecretText, Transport, phrase_words,
+    KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -20,6 +20,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 607,
     key_kind: KeyKind::Ed25519Seed,
     default_path: "m/44'/607'/{index}'",
+    search_paths: &[
+        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV5r1)),
+        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV4r2)),
+        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV3r2)),
+    ],
     script_kinds: &[ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonV3r2],
     default_script: Some(ScriptKind::TonV5r1),
     settled_confirmations: 1,

@@ -36,7 +36,8 @@ mod wire;
 pub mod test_util;
 
 pub use crate::adapter::{
-    ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel, sole_key,
+    AddressSearch, ChainAdapter, FeeBump, PendingTracker, ScriptProbe, Subaddresses, TxCancel,
+    sole_key,
 };
 pub use crate::address::{Address, AddressError, DerivationPath, KeySource, WatchedAddress};
 pub use crate::amount::{Amount, DecimalError, FeeRate};
@@ -77,7 +78,7 @@ pub use crate::send::{
     FirstAttempt, FirstAttempts, HeldSend, RawTx, SendAmount, SendStage, SignedTx, TxDetail,
     TxPayload, TxPreview, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
 };
-pub use crate::spec::ChainSpec;
+pub use crate::spec::{ChainSpec, SearchPath};
 pub use crate::table::ChainTable;
 pub use crate::token::{
     CustomToken, Token, TokenFacts, TokenId, TokenLogo, TokenReader, clean_label,

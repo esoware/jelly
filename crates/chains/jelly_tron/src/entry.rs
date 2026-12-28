@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
@@ -13,6 +13,11 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 195,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/195'/0'/0/{index}",
+    search_paths: &[
+        SearchPath::new("m/44'/195'/0'/0/{index}", None),
+        // Ledger's accounts.
+        SearchPath::new("m/44'/195'/{index}'/0/0", None),
+    ],
     script_kinds: &[],
     default_script: None,
     // Solidified once 19 of the 27 super representatives confirm it, about 57 seconds.

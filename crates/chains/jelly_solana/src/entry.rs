@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -18,6 +18,13 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 501,
     key_kind: KeyKind::Ed25519Seed,
     default_path: "m/44'/501'/{index}'/0'",
+    search_paths: &[
+        SearchPath::new("m/44'/501'/{index}'/0'", None),
+        // Trust Wallet's, and two more that MyTonWallet restores from.
+        SearchPath::new("m/44'/501'/{index}'", None),
+        SearchPath::new("m/501'/{index}'/0'/0'", None),
+        SearchPath::new("m/44'/501'", None),
+    ],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 1,

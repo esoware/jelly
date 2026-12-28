@@ -15,6 +15,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 128,
     key_kind: KeyKind::MoneroSpend,
     default_path: "m/44'/128'/{index}'",
+    search_paths: &[],
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 10,

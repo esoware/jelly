@@ -74,6 +74,11 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
         None
     }
 
+    /// `Some` exactly where the spec has search paths.
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        None
+    }
+
     /// `Some` exactly where the spec has tokens.
     fn token_reader(&self) -> Option<&dyn TokenReader> {
         None
@@ -145,6 +150,26 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
     fn should_check_derived_keys(&self) -> bool {
         true
     }
+}
+
+/// Tells which addresses of a phrase another wallet used, once the user asks for them.
+///
+/// It isn't a [`ScriptProbe`], which looks on its own after every address the wallet adds.
+#[async_trait]
+pub trait AddressSearch: Send + Sync + fmt::Debug {
+    /// How many addresses in a row have to be unused before nothing more is expected after them,
+    /// which is also the most one call asks about. BIP-44's figure, unless servers answer slowly.
+    fn gap_limit(&self) -> u32 {
+        20
+    }
+
+    /// Hands out each address that holds or ever held something as it is found, so a caller that
+    /// stops waiting keeps those. After an error the rest are unknown.
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError>;
 }
 
 #[async_trait]

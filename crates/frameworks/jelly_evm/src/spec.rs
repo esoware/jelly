@@ -1,4 +1,11 @@
-use jelly_core::{Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, Transport};
+use jelly_core::{Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, SearchPath, Transport};
+
+const SEARCH_PATHS: &[SearchPath] = &[
+    SearchPath::new("m/44'/60'/0'/0/{index}", None),
+    // Ledger's accounts, now and before.
+    SearchPath::new("m/44'/60'/{index}'/0/0", None),
+    SearchPath::new("m/44'/60'/0'/{index}", None),
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct EvmSpec {
@@ -29,6 +36,7 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         slip44: 60,
         key_kind: KeyKind::Secp256k1,
         default_path: "m/44'/60'/0'/0/{index}",
+        search_paths: SEARCH_PATHS,
         script_kinds: &[],
         default_script: None,
         settled_confirmations,

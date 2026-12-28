@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SearchPath, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::{
     HEX_KEY_FORMAT, Secp256k1Key, decode_secret_hex, is_secret_hex, wif_decode, wif_encode,
@@ -21,6 +21,10 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 133,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/133'/0'/0/{index}",
+    search_paths: &[SearchPath::new(
+        "m/44'/133'/{account}'/{scope}/{index}",
+        Some(ScriptKind::P2pkh),
+    )],
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
     // ZIP 315 waits ten blocks before trusting funds someone else sent.

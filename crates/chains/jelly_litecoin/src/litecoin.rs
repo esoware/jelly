@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, SearchPath, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
@@ -18,6 +18,18 @@ pub const SPEC: ChainSpec = ChainSpec {
     slip44: 2,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/84'/2'/0'/0/{index}",
+    search_paths: &[
+        SearchPath::new("m/84'/2'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/49'/2'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/44'/2'/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        // The rest are the others in Electrum-LTC's `bip39_wallet_formats.json`, but for Samourai's,
+        // which never had Litecoin.
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2pkh)),
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+        SearchPath::new("m/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/44'/2'/{account}'/{change}/{index}", Some(ScriptKind::P2wpkh)),
+        SearchPath::new("m/44'/2'/{account}'/{change}/{index}", Some(ScriptKind::P2shP2wpkh)),
+    ],
     script_kinds: &[
         ScriptKind::P2wpkh,
         ScriptKind::P2tr,
