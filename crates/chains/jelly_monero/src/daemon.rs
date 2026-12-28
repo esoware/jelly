@@ -522,6 +522,10 @@ impl MoneroConnector {
 
 #[async_trait]
 impl Connect<DaemonEndpoint> for MoneroConnector {
+    fn connect_timeout(&self) -> Duration {
+        self.client.connect_timeout()
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<DaemonEndpoint>, NetError> {
         DaemonEndpoint::open(self.client.clone(), endpoint, self.request_timeout)
             .await
