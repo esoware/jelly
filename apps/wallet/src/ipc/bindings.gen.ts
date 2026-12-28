@@ -7,7 +7,8 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 export const commands = {
 	listWallets: () => typedError<WalletRecord[], IpcError>(__TAURI_INVOKE("list_wallets")),
 	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput) => typedError<CreatedWallet, IpcError>(__TAURI_INVOKE("create_seed_wallet", { name, color, password, words, passphrase })),
-	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput) => typedError<null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase })),
+	/**  Answers with the chain whose own wallets could have made the phrase too. */
+	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput) => typedError<"bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase })),
 	/**  Locks any wallet already open first, since the engine holds one session. */
 	unlockWallet: (walletId: number, password: string, passphrase: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("unlock_wallet", { walletId, password, passphrase })),
 	lockWallet: () => typedError<null, IpcError>(__TAURI_INVOKE("lock_wallet")),
@@ -15,6 +16,11 @@ export const commands = {
 	updateWallet: (walletId: number, name: string, color: WalletColor) => typedError<null, IpcError>(__TAURI_INVOKE("update_wallet", { walletId, name, color })),
 	/**  `confirmation` is the wallet's own name. */
 	deleteWallet: (walletId: number, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_wallet", { walletId, confirmation })),
+	/**
+	 *  Only for a wallet whose vault file is missing or unreadable. Deletes no file and no key.
+	 *  `confirmation` is the wallet's own name.
+	 */
+	forgetWallet: (walletId: number, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("forget_wallet", { walletId, confirmation })),
 	/**  Advisory only. Anything irreversible checks the real state itself. */
 	getLockState: () => typedError<LockState, IpcError>(__TAURI_INVOKE("get_lock_state")),
 	/**
@@ -23,6 +29,15 @@ export const commands = {
 	 */
 	touchSession: () => typedError<null, IpcError>(__TAURI_INVOKE("touch_session")),
 	listAddresses: (chain: ChainId) => typedError<AddressRecord[], IpcError>(__TAURI_INVOKE("list_addresses", { chain })),
+	/**
+	 *  Those the wallet has no key for, on every chain. They're left out of `list_addresses`, and no
+	 *  money should be sent to one. `delete_address` removes one.
+	 */
+	listMismatchedAddresses: () => typedError<AddressRecord[], IpcError>(__TAURI_INVOKE("list_mismatched_addresses")),
+	listUnlistedKeys: () => typedError<UnlistedKey[], IpcError>(__TAURI_INVOKE("list_unlisted_keys")),
+	/**  Lists an unlisted key's address on one of its chains. */
+	adoptKey: (vaultEntry: string, chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("adopt_key", { vaultEntry, chain, script, label })),
+	deleteUnlistedKey: (vaultEntry: string, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_unlisted_key", { vaultEntry, password, confirmation })),
 	openAddressExplorer: (chain: ChainId, address: string) => typedError<null, IpcError>(__TAURI_INVOKE("open_address_explorer", { chain, address })),
 	/**  Derives the lowest free index on the script's path. */
 	addAddress: (chain: ChainId, script: "p2tr" | "p2wpkh" | "p2sh_p2wpkh" | "p2pkh" | "ton_v5r1" | "ton_v4r2" | "ton_v3r2" | null, label: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_address", { chain, script, label })),
@@ -44,6 +59,11 @@ export const commands = {
 	/**  The contact keeps its chain. */
 	updateContact: (contactId: number, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_contact", { contactId, address, name, note })),
 	deleteContact: (contactId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_contact", { contactId })),
+	/**
+	 *  Writes the contacts and address labels to the downloads folder, shows the file in the file
+	 *  manager, and returns its name.
+	 */
+	saveContactsFile: () => typedError<string, IpcError>(__TAURI_INVOKE("save_contacts_file")),
 	listTokens: () => typedError<WalletTokens, IpcError>(__TAURI_INVOKE("list_tokens")),
 	/**  `term` is a name, a ticker, or a contract. */
 	searchTokens: (chain: ChainId, term: string) => typedError<TokenHit[], IpcError>(__TAURI_INVOKE("search_tokens", { chain, term })),
@@ -114,6 +134,8 @@ export const commands = {
 	listEnabledChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_enabled_chains")),
 	/**  The chains whose history isn't all read yet. */
 	listLoadingChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_loading_chains")),
+	/**  The chains that keep failing to sync, or whose results the database refuses. */
+	listStaleChains: () => typedError<StaleChain[], IpcError>(__TAURI_INVOKE("list_stale_chains")),
 	setChainEnabled: (chain: ChainId, isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_chain_enabled", { chain, isEnabled })),
 	/**  `None` restores the shipped interval for the chain. */
 	setPollInterval: (chain: ChainId, pollSecs: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_poll_interval", { chain, pollSecs })),
@@ -177,6 +199,7 @@ export const events = {
 	lockChanged: makeEvent<LockChanged>("lock-changed"),
 	priceHistoryChanged: makeEvent<PriceHistoryChanged>("price-history-changed"),
 	pricesChanged: makeEvent<PricesChanged>("prices-changed"),
+	staleChainsChanged: makeEvent<StaleChainsChanged>("stale-chains-changed"),
 	startupChanged: makeEvent<StartupChanged>("startup-changed"),
 	txConfirmed: makeEvent<TxConfirmed>("tx-confirmed"),
 	txDetected: makeEvent<TxDetected>("tx-detected"),
@@ -357,13 +380,20 @@ export type DailyPrice = {
 	price: Price,
 };
 
+/**  What a rebuilt database can lack. Balances and history sync again and aren't named. */
+export type DatabasePart = "wallets" | "addresses" | "contacts" | "tokens" | "endpoints" | 
+/**  The record of payments in flight. They may still go through. */
+"sends";
+
 /**
- *  The vault files survive, but their wallets are no longer listed, so the user has to be
- *  told.
+ *  Most of the old file is copied, and a vault file without a row gets one, so the user has to be
+ *  told what is still missing.
  */
 export type DatabaseRebuilt = {
 	/**  Inside the data directory, which the app already shows. */
 	movedTo: string,
+	/**  The parts of which something couldn't be copied. */
+	lost: DatabasePart[],
 };
 
 /**  Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use. */
@@ -386,7 +416,7 @@ export type EndpointRecord = {
 	isEnabled: boolean,
 };
 
-export type ErrorCode = "locked" | "wrong_password" | "wrong_passphrase" | "passphrase_required" | "not_found" | "already_exists" | "invalid_input" | "invalid_address" | "insufficient_funds" | "endpoints_down" | "rpc" | "no_adapter" | "unsupported" | "confirmation_required" | "unknown_pending_tx" | "rebuild_required" | "rejected" | "unresolved" | "signing" | "protocol_too_new" | "address_mismatch" | "storage" | "keychain" | "internal";
+export type ErrorCode = "locked" | "wrong_password" | "wrong_passphrase" | "passphrase_required" | "not_found" | "already_exists" | "invalid_input" | "invalid_address" | "insufficient_funds" | "endpoints_down" | "rpc" | "no_adapter" | "unsupported" | "confirmation_required" | "unknown_pending_tx" | "rebuild_required" | "rejected" | "unresolved" | "signing" | "protocol_too_new" | "address_mismatch" | "storage" | "keychain" | "vault_missing" | "vault_unreadable" | "vault_too_new" | "master_key_missing" | "internal";
 
 /**  Never reclassify from an error message. */
 export type FailureKind = "connect" | "tls" | "timeout" | "transport" | "protocol" | "missing_data" | "rate_limited" | "unavailable" | "server" | "client";
@@ -449,7 +479,9 @@ export type LockChanged = LockState;
 
 export type LockReason = 
 /**  Nothing is open, or the user locked it. */
-"requested" | "idle";
+"requested" | "idle" | 
+/**  Jelly can't store what it syncs until it restarts, so no wallet opens before. */
+"failed";
 
 /**
  *  Advisory, so anything irreversible re-reads the real state instead of trusting a stale
@@ -554,6 +586,16 @@ export type SkipReason = "no_endpoints" |
 "no_keys" | 
 /**  The next rebuild retries. */
 "build_failed";
+
+/**  A chain whose balances and history may be out of date. */
+export type StaleChain = {
+	chain: ChainId,
+	code: ErrorCode,
+	/**  `None` when no pass has finished since the wallet was opened. */
+	lastSyncedUnixSecs: number | null,
+};
+
+export type StaleChainsChanged = null;
 
 export type StartupChanged = StartupStatus;
 
@@ -742,7 +784,19 @@ export type TxWarning = {
 	message: string,
 };
 
-export type TxWarningKind = "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "remote_decoys" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | "other";
+export type TxWarningKind = "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "remote_decoys" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | 
+/**  Another payment of the same amount to the same recipient is still pending. */
+"repeated_payment" | "other";
+
+/**
+ *  A standalone key in the vault that no address names, as after the database was lost or a crash
+ *  came between storing the key and its address.
+ */
+export type UnlistedKey = {
+	vaultEntry: string,
+	/**  Those a key of its kind works on. The vault doesn't say which one it was for. */
+	chains: ChainId[],
+};
 
 export type WalletColor = string;
 
