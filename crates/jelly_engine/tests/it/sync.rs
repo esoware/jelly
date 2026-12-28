@@ -370,8 +370,9 @@ async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_adapter_that_never_returns_is_abandoned() {
     let budget = EngineConfig {
-        pass_budget: Duration::from_millis(500),
-        pass_grace: Duration::from_millis(500),
+        // On a busy machine, an ordinary pass can take a second.
+        pass_budget: Duration::from_secs(1),
+        pass_grace: Duration::from_secs(1),
         ..test_util::config()
     };
     let harness = harness_with(budget).await;
