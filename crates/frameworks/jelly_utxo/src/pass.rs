@@ -76,7 +76,7 @@ pub(crate) struct PassOutcome {
     pub(crate) is_caught_up: bool,
     has_refused: bool,
     /// What this round read that spends the wallet's coins without its signature.
-    pub(crate) unsigned: Vec<Txid>,
+    pub(crate) failed: Vec<Txid>,
     /// Everything read so far that a history lists in the mempool.
     pub(crate) decoded: BTreeMap<Txid, Arc<Decoded>>,
 }
@@ -112,6 +112,11 @@ pub(crate) struct Snapshot {
     /// history gives. The next pass reads it again, since another server can have the right
     /// witness.
     unsigned: BTreeMap<Txid, Option<u32>>,
+    /// Read without the signature too, but an earlier pass saw it with one, so a server damaged the
+    /// witness. The txid covers all the rest.
+    damaged: BTreeSet<Txid>,
+    /// What the wallet signed, by the cursors before the pass.
+    signed: BTreeSet<Txid>,
     /// Listed at the height it had, but in another block.
     remined: BTreeSet<Txid>,
     /// The cursors [`Self::forget_reshared`] took transactions from, until a round reads those
@@ -191,6 +196,10 @@ impl Snapshot {
                 (!missing.is_empty()).then_some((index, missing))
             })
             .collect();
+        let mut known = Unsettled::default();
+        known.extend(
+            watched.iter().filter_map(|entry| entry.cursor.as_ref()).flat_map(SyncCursor::pending),
+        );
 
         Ok(Self {
             server: client.label().clone(),
@@ -201,6 +210,8 @@ impl Snapshot {
             taken_back,
             shared,
             unsigned: BTreeMap::new(),
+            damaged: BTreeSet::new(),
+            signed: known.signed(),
             remined,
             remembered: BTreeMap::new(),
         })
@@ -265,6 +276,10 @@ impl Snapshot {
         self.unspents.remove(&index);
         self.histories[index] = watched[index].known_history();
         self.refused.insert(index);
+    }
+
+    fn has_failed(&self, txid: &Txid) -> bool {
+        self.unsigned.contains_key(txid) || self.damaged.contains(txid)
     }
 
     pub(crate) fn takes_back_settled(&self) -> bool {
@@ -373,10 +388,10 @@ impl Snapshot {
                     .iter()
                     .filter(|unspent| !verified.contains(&unspent.outpoint))
                     .map(|unspent| unspent.outpoint.txid)
-                    .filter(|txid| !self.unsigned.contains_key(txid)),
+                    .filter(|txid| !self.has_failed(txid)),
             );
             for item in &self.histories[index] {
-                if !fetched.has_read(entry, item) && !self.unsigned.contains_key(&item.txid) {
+                if !fetched.has_read(entry, item) && !self.has_failed(&item.txid) {
                     undecoded.insert(item.txid, item.height);
                 }
             }
@@ -412,7 +427,7 @@ impl Snapshot {
 
 /// A forged transaction can spend any coin a server knows of, so without this check it could
 /// settle a real payment as replaced and pay the wallet coins that don't exist.
-fn unsigned_among(
+fn failed_among(
     params: &UtxoParams,
     round: &Round,
     txs: &BTreeMap<Txid, &Transaction>,
@@ -703,9 +718,14 @@ pub(crate) fn reconcile(
     let heights = heights_of(&snapshot.histories);
     let own_scripts: Vec<&Script> =
         watched.iter().map(|entry| entry.script.script_pubkey()).collect();
-    let unsigned = unsigned_among(params, round, &txs, &prevouts, &own_scripts);
-    let height_of = |txid: &Txid| heights.get(txid).copied().flatten();
-    snapshot.unsigned.extend(unsigned.iter().map(|txid| (*txid, height_of(txid))));
+    let failed = failed_among(params, round, &txs, &prevouts, &own_scripts);
+    for txid in &failed {
+        if snapshot.signed.contains(txid) {
+            snapshot.damaged.insert(*txid);
+        } else {
+            snapshot.unsigned.insert(*txid, heights.get(txid).copied().flatten());
+        }
+    }
     snapshot.remembered.clear();
     let snapshot = &*snapshot;
     let funding = Funding {
@@ -727,6 +747,7 @@ pub(crate) fn reconcile(
         fetched,
         funding: &funding,
         settled: &settled,
+        damaged: &snapshot.damaged,
         checked: &checked,
         forgotten: &forgotten,
         heights: &heights,
@@ -754,9 +775,8 @@ pub(crate) fn reconcile(
         .iter()
         .filter(|address| !snapshot.refused.contains(&address.index))
         .all(|address| !address.cursor.is_partial());
-    let waiting = heights
-        .iter()
-        .filter(|(txid, height)| height.is_none() && !snapshot.unsigned.contains_key(*txid));
+    let waiting =
+        heights.iter().filter(|(txid, height)| height.is_none() && !snapshot.has_failed(txid));
     let decoded = waiting.filter_map(|(txid, _)| {
         let known = fetched.decoded.get(txid).cloned();
         let read = known.or_else(|| {
@@ -770,7 +790,7 @@ pub(crate) fn reconcile(
         addresses,
         is_caught_up,
         has_refused: !snapshot.refused.is_empty(),
-        unsigned,
+        failed,
         decoded: decoded.collect(),
     }
 }
@@ -826,6 +846,8 @@ struct Read<'a> {
     fetched: &'a Fetched,
     funding: &'a Funding<'a>,
     settled: &'a BTreeSet<Txid>,
+    /// As in [`Snapshot`].
+    damaged: &'a BTreeSet<Txid>,
     /// Of [`Round::doubted`], what the wallet signed after all, and the rest.
     checked: &'a BTreeSet<Txid>,
     forgotten: &'a BTreeSet<Txid>,
@@ -857,8 +879,10 @@ fn refreshed(
     let mut remembered: Vec<CursorPending> = Vec::new();
     let mut read_history = Vec::with_capacity(history.len());
     for item in history {
-        if fetched.has_read(entry, item) {
-            remembered.extend(known().filter(|tx| tx.txid == item.txid).cloned());
+        let kept = known().find(|tx| tx.txid == item.txid);
+        let is_known = kept.is_some_and(|tx| tx.height == item.height);
+        if fetched.has_read(entry, item) || (is_known && read.damaged.contains(&item.txid)) {
+            remembered.extend(kept.cloned());
         } else if item.height.is_none() && unsigned.contains_key(&item.txid) {
             // Counts as read, or the pass would ask for it again until its deadline.
         } else if round.txids.contains(&item.txid) {

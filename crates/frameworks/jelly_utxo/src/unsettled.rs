@@ -71,6 +71,13 @@ impl Unsettled {
         unlisted.filter(|tx| !tx.is_checked && !tx.is_from_strangers()).map(|tx| tx.txid)
     }
 
+    /// Leaves out what strangers sent, even if checked. An address the user adds can turn out to
+    /// have paid for one, and nobody looked for its signature.
+    pub(crate) fn signed(&self) -> BTreeSet<Txid> {
+        let signed = self.txs.values().filter(|tx| tx.is_checked && !tx.is_from_strangers());
+        signed.map(|tx| tx.txid).collect()
+    }
+
     pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
         self.txs
             .values()

@@ -469,6 +469,52 @@ async fn bug_a_real_send_served_with_a_damaged_witness_waits_for_a_server_that_h
     assert_eq!(balance_in(&emitted), Some(units(change_of(&sent.original))));
 }
 
+/// A pass had read the send with its signature, so a later copy without one says nothing.
+#[tokio::test]
+async fn bug_a_damaged_witness_never_makes_the_wallet_forget_a_pending_send() {
+    for kind in [ScriptKind::P2tr, ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh] {
+        for is_restarted in [false, true] {
+            let context = format!("{kind:?}, restarted: {is_restarted}");
+            let sent = sent_from(&BITCOIN, kind).await;
+            let mut damaged = sent.original.clone();
+            damaged.input[0].witness = Witness::new();
+            sent.listing(&sent.original).serve(&sent.harness);
+            sent.harness.sync().await.unwrap();
+            // Either way the session no longer holds the good copy.
+            let restarted;
+            let harness = if is_restarted {
+                let cursors = Arc::clone(&sent.harness.cursors);
+                restarted = Harness::over(Setup::on(&BITCOIN), cursors);
+                restarted.watch(&[sent.wallet.address()]).await.unwrap();
+                &restarted
+            } else {
+                sent.wallet.ledger().serve(&sent.harness);
+                sent.harness.sync().await.unwrap();
+                &sent.harness
+            };
+            harness.drain();
+
+            sent.listing(&damaged).serve(harness);
+            for _ in 0..2 {
+                assert!(harness.sync().await.unwrap().is_history_complete, "{context}");
+                let emitted = harness.drain();
+                assert!(records(&emitted).is_empty(), "{context}: {:?}", records(&emitted));
+                let change = units(change_of(&sent.original));
+                assert_eq!(balance_in(&emitted), Some(change), "{context}");
+            }
+            let warnings = sent.conflicts_on(harness).await;
+            assert!(names(&warnings, &sent.original), "{context}: {warnings:?}");
+
+            let outputs = [(sent.wallet.theirs.script_pubkey(), FUNDING_SAT - 9_000)];
+            let rival = sent.wallet.spending(&sent.wallet.payment, 0, &outputs);
+            sent.ledger().confirmed(&rival, TIP).serve(harness);
+            harness.sync().await.unwrap();
+            let ended = outcomes_of(harness, sent.signed.txid.value());
+            assert_eq!(ended, [TxOutcome::Replaced], "{context}");
+        }
+    }
+}
+
 /// A txid doesn't commit to a witness, so any server can serve the real one with another.
 #[tokio::test]
 async fn bug_a_real_send_served_with_a_damaged_witness_cannot_be_replaced() {

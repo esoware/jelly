@@ -87,7 +87,7 @@ impl UtxoAdapter {
             }
             round.leave_out(&unread);
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
-            for txid in &outcome.unsigned {
+            for txid in &outcome.failed {
                 tracing::warn!(
                     target: TARGET,
                     chain = params.chain.as_str(),

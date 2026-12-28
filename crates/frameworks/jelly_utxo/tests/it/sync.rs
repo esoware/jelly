@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::pending;
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -2208,6 +2209,79 @@ async fn an_upgrade_reads_on_from_the_cursor_a_released_version_wrote() {
         harness.sync().await.unwrap();
         let seen = outcomes_at(&harness, TIP + 6, &wallet.payment).await;
         assert_eq!(seen, [TxOutcome::Replaced], "{version}: it vanished before the upgrade");
+    }
+}
+
+fn without_witness(tx: &Transaction) -> Transaction {
+    let mut stripped = tx.clone();
+    for txin in &mut stripped.input {
+        txin.witness = Witness::new();
+    }
+    assert_eq!(stripped.compute_txid(), tx.compute_txid(), "a txid doesn't cover it");
+    stripped
+}
+
+/// Adding the change address has the next pass read the send again for both of them.
+#[tokio::test]
+async fn bug_a_send_read_before_keeps_its_change_when_its_address_is_added_from_a_damaged_copy() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+    let change = harness.key(ScriptKind::P2wpkh, 3);
+    let outputs = [(wallet.theirs.script_pubkey(), 50_000), (change.script_pubkey(), 130_000)];
+    let send = wallet.spending(&wallet.payment, 0, &outputs);
+    let keys = [&wallet.ours, &change];
+    let listed = |tx: &Transaction| {
+        ScriptLedger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT, &[&wallet.ours])
+            .pending(tx, &keys)
+            .unspent(tx, 1, 0)
+    };
+    harness.watch(&[wallet.address()]).await.unwrap();
+    listed(&send).serve(&harness, &keys);
+    harness.sync().await.unwrap();
+
+    let harness = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+    let both = [wallet.address(), watched(&BITCOIN, 8, change.address())];
+    harness.watch(&both).await.unwrap();
+    listed(&without_witness(&send)).serve(&harness, &keys);
+    for is_first in [true, false] {
+        harness.sync().await.unwrap();
+        let emitted = harness.drain();
+        let (seen, _) = sightings(&emitted, &send);
+        let directions: Vec<TxDirection> = seen.iter().map(|record| record.direction).collect();
+        let expected = [TxDirection::Outgoing, TxDirection::Incoming];
+        assert_eq!(directions, if is_first { &expected[..] } else { &[] });
+        let held: Vec<Amount> =
+            balances(&emitted).into_iter().map(|(_, _, balance)| balance).collect();
+        assert_eq!(held, [Amount::ZERO, units(130_000)]);
+    }
+}
+
+/// While the wallet didn't have the address this spends from, it was a stranger's payment.
+#[tokio::test]
+async fn a_payment_from_an_address_added_later_still_needs_its_signature() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+    let other = harness.key(ScriptKind::P2wpkh, 3);
+    let forged = tx_spending(&wallet.payment, 0, &[(other.script_pubkey(), 150_000)]);
+    let keys = [&wallet.ours, &other];
+    ScriptLedger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT, &[&wallet.ours])
+        .pending(&forged, &keys)
+        .unspent(&forged, 0, 0)
+        .serve(&harness, &keys);
+    let paid = watched(&BITCOIN, 8, other.address());
+    harness.watch(from_ref(&paid)).await.unwrap();
+    assert_eq!(outcomes_at(&harness, TIP, &forged).await, [TxOutcome::Success]);
+
+    harness.watch(&[wallet.address(), paid]).await.unwrap();
+    for _ in 0..2 {
+        harness.sync().await.unwrap();
+        let emitted = harness.drain();
+        assert_eq!(sightings(&emitted, &forged).0, []);
+        assert!(balances(&emitted).iter().all(|(_, _, balance)| balance.is_zero()));
     }
 }
 
