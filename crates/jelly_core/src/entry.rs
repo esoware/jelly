@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use zeroize::Zeroizing;
 
 use crate::address::{Address, AddressError};
+use crate::amount::Amount;
 use crate::cursor::CursorBytes;
 use crate::error::KeyError;
 use crate::request::{PaymentRequest, RequestedAsset};
@@ -53,6 +54,12 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// Accepts a bare address or a payment link, and refuses a link that asks for something Jelly
     /// can't do.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError>;
+
+    /// The link that [`Self::payment_request`] reads as `amount` of the coin for `address`, on a chain
+    /// with [`ChainSpec::has_payment_links`]. Refuses an amount that no payment can have.
+    fn payment_link(&self, _address: &str, _amount: Amount) -> Result<String, AddressError> {
+        Err(AddressError::UnsupportedRequest { chain: self.spec().chain })
+    }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let chain = self.spec().chain;

@@ -92,5 +92,5 @@ pub use crate::token::{
 };
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
-pub use crate::uri::{PaymentUri, payment_uri, requested_units};
+pub use crate::uri::{PaymentUri, check_requestable, payment_uri, requested_units};
 pub use crate::wallet::{DatabasePart, PassphrasePolicy, WalletColor};

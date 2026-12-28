@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::amount::Amount;
 use crate::chain::ChainId;
 
 /// Not serializable. IPC and storage carry the string beside an existing chain field.
@@ -74,6 +75,8 @@ pub enum AddressError {
         chain.display_name()
     )]
     RequestedAmount { chain: ChainId },
+    #[error("Enter an amount from {} to {}.", chain.format_amount(*least), chain.format_amount(*most))]
+    AmountOutOfRange { chain: ChainId, least: Amount, most: Amount },
     #[error(
         "Jelly sends only to transparent Zcash addresses. Ask the recipient for one that starts \
          with t1, t3, or tex1."

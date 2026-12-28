@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind, KeyMaterial,
-    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, phrase_words,
+    PaymentRequest, ScriptKind, SearchPath, SecretText, Transport, check_requestable, phrase_words,
 };
 use jelly_keypair::{
     Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
@@ -58,6 +58,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: true,
+    has_payment_links: true,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -79,6 +80,11 @@ impl ChainEntry for TonEntry {
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         TonDestination::parse(value).map(TonDestination::request)
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::ZERO, Amount::from(u64::MAX))?;
+        Ok(format!("ton://transfer/{address}?amount={amount}"))
     }
 
     fn listed_spelling(&self, address: &str) -> String {

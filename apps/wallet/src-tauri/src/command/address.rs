@@ -1,4 +1,6 @@
-use jelly_core::{ChainId, CoreError, DerivationPath, PaymentRequest, ScriptKind, SecretText};
+use jelly_core::{
+    Amount, ChainId, CoreError, DerivationPath, PaymentRequest, ScriptKind, SecretText,
+};
 use jelly_engine::{AddressRecord, SearchOutcome, SearchProgress, UnlistedKey};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -194,6 +196,17 @@ pub(crate) async fn read_payment_request(
     value: String,
 ) -> Result<PaymentRequest, IpcError> {
     Ok(jelly_chains::chains().payment_request(chain, &value).map_err(CoreError::from)?)
+}
+
+/// The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn write_payment_link(
+    chain: ChainId,
+    address: String,
+    amount: Amount,
+) -> Result<String, IpcError> {
+    Ok(jelly_chains::chains().payment_link(chain, &address, amount).map_err(CoreError::from)?)
 }
 
 #[tauri::command]

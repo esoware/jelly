@@ -62,6 +62,7 @@ pub const fn chain_spec(network: EvmSpec) -> ChainSpec {
         can_delete_account: false,
         has_destination_tags: false,
         has_comments: false,
+        has_payment_links: false,
         has_subaddresses: false,
         has_tokens: true,
         needs_account_key: false,

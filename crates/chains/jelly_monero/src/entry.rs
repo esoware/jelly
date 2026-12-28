@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use jelly_core::{
     AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount, KeyError,
-    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport,
+    KeyKind, KeyMaterial, PaymentRequest, ScriptKind, SecretText, Transport, check_requestable,
 };
 use zeroize::Zeroizing;
 
@@ -42,6 +42,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
+    has_payment_links: true,
     has_subaddresses: true,
     has_tokens: false,
     needs_account_key: true,
@@ -63,6 +64,11 @@ impl ChainEntry for MoneroEntry {
 
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         address::request(value)
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        check_requestable(CHAIN, amount, Amount::ZERO, Amount::from(u64::MAX))?;
+        Ok(format!("monero:{address}?tx_amount={}", amount.format(CHAIN.native_decimals())))
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {

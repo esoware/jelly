@@ -3,6 +3,7 @@ mod common;
 mod bitcoin_payment;
 mod defaults;
 mod factory;
+mod links;
 mod live;
 mod probe;
 mod published;

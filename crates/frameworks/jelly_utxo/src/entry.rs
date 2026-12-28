@@ -1,8 +1,8 @@
 use std::fmt;
 
 use jelly_core::{
-    AccountKeyFormat, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
-    KeyMaterial, PaymentRequest, ScriptKind, SecretText, payment_uri,
+    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
@@ -12,6 +12,7 @@ use crate::message;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
 use crate::wif::WifFormat;
+use bitcoin::ScriptBuf;
 
 /// SLIP-132 registers both for Bitcoin and Litecoin.
 const ZPUB_VERSION: [u8; 4] = [0x04, 0xb2, 0x47, 0x46];
@@ -68,6 +69,17 @@ impl ChainEntry for UtxoEntry {
             self.params.codec.validate(target)?
         };
         Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
+    }
+
+    fn payment_link(&self, address: &str, amount: Amount) -> Result<String, AddressError> {
+        let ChainSpec { chain, uri_scheme, .. } = *self.spec;
+        let script = self.params.codec.script_pubkey(address);
+        let script = ScriptBuf::from(script.ok_or(AddressError::Invalid { chain })?);
+        let least = self.params.dust_threshold(&script);
+        check_requestable(chain, amount, least, self.params.max_money)?;
+        let scheme = format!("{uri_scheme}:");
+        let target = address.strip_prefix(&scheme).unwrap_or(address);
+        Ok(format!("{scheme}{target}?amount={}", amount.format(chain.native_decimals())))
     }
 
     fn script_pubkey(&self, address: &str) -> Option<Vec<u8>> {

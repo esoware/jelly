@@ -3976,6 +3976,7 @@ dependencies = [
  "jelly_xrp",
  "jelly_zcash",
  "parking_lot",
+ "proptest",
  "serde_json",
  "tempfile",
  "tokio",

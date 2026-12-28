@@ -76,6 +76,8 @@ pub struct ChainSpec {
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
     pub has_comments: bool,
+    /// Wallets agree on a link that asks for an amount of the coin.
+    pub has_payment_links: bool,
     pub has_subaddresses: bool,
     /// Anyone can deploy a token on the chain, and an address needs no setup to receive one.
     pub has_tokens: bool,

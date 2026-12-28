@@ -77,6 +77,8 @@ export const commands = {
 	deleteAddress: (addressId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_address", { addressId })),
 	deleteKey: (addressId: number, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_key", { addressId, password, confirmation })),
 	readPaymentRequest: (chain: ChainId, value: string) => typedError<PaymentRequest, IpcError>(__TAURI_INVOKE("read_payment_request", { chain, value })),
+	/**  The link that asks for `amount` of the coin, for a chain with `hasPaymentLinks`. */
+	writePaymentLink: (chain: ChainId, address: string, amount: Amount) => typedError<string, IpcError>(__TAURI_INVOKE("write_payment_link", { chain, address, amount })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
 	/**
@@ -426,6 +428,8 @@ export type ChainSpec = {
 	canDeleteAccount: boolean,
 	hasDestinationTags: boolean,
 	hasComments: boolean,
+	/**  Wallets agree on a link that asks for an amount of the coin. */
+	hasPaymentLinks: boolean,
 	hasSubaddresses: boolean,
 	/**  Anyone can deploy a token on the chain, and an address needs no setup to receive one. */
 	hasTokens: boolean,
