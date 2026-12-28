@@ -35,8 +35,11 @@ async-trait = { workspace = true }
 tracing     = { workspace = true }
 
 [dev-dependencies]
-jelly_core    = { workspace = true, features = ["test-util"] }
-jelly_keypair = { workspace = true, features = ["test-util"] }
-jelly_net     = { workspace = true, features = ["test-util"] }
+jelly_core     = { workspace = true, features = ["test-util"] }
+jelly_keypair  = { workspace = true, features = ["test-util"] }
+jelly_mnemonic = { workspace = true }
+jelly_net      = { workspace = true, features = ["test-util"] }
 
+bs58  = { workspace = true }
+hex   = { workspace = true }
 tokio = { workspace = true }
