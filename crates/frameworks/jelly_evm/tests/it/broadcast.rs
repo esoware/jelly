@@ -42,25 +42,6 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
-#[tokio::test]
-async fn bug_a_send_that_was_reported_as_failed_never_goes_out_after_a_restart() {
-    let store = Arc::new(MemoryCursorStore::new());
-    let node = FakeNode::new();
-    let clock = Arc::new(FakeClock::default());
-    let cursors = || Arc::<MemoryCursorStore>::clone(&store);
-    let (adapter, signed) =
-        signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors(), &clock).await;
-    store.lost_answer().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.expect_err("the write before sending failed");
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-
-    let node = Arc::<FakeNode>::clone(&node);
-    let clock = Arc::<FakeClock>::clone(&clock);
-    let reopened = EvmAdapter::builder(ETHEREUM, node, cursors(), clock).build();
-    reopened.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    assert_eq!(reopened.in_flight(), 0);
-}
-
 #[derive(Debug)]
 struct StoreFailsOnSend {
     inner: Arc<FakeNode>,
@@ -98,17 +79,6 @@ async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() 
     node.on(Method::SendRawTransaction, Answer::refused("transaction underpriced"));
     let refused = adapter.broadcast(&signed).await;
     assert!(matches!(refused, Err(ChainError::Unresolved(_))), "{refused:?}");
-    assert_eq!(adapter.in_flight(), 1);
-}
-
-#[tokio::test]
-async fn a_retry_that_cannot_be_stored_leaves_the_earlier_attempt_unresolved() {
-    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
-    node.on(Method::SendRawTransaction, Answer::Lost);
-    adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
-    let retried = adapter.broadcast(&signed).await;
-    assert!(matches!(retried, Err(ChainError::Unresolved(_))), "{retried:?}");
-    assert_eq!(node.calls_to(Method::SendRawTransaction).len(), 1);
     assert_eq!(adapter.in_flight(), 1);
 }
 
@@ -377,17 +347,6 @@ async fn bug_a_payment_no_endpoint_was_offered_frees_its_nonce_and_is_never_sent
     restored.seed_sent_set(stored).await;
     restored.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
-}
-
-#[tokio::test]
-async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
-    let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::Lost);
-    harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
-    harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
-    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
-    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    assert_eq!(harness.adapter.in_flight(), 1);
 }
 
 #[tokio::test]

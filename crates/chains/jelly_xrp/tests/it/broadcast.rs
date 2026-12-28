@@ -1,10 +1,9 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, Deadline, ErrorCode,
+    ChainAdapter as _, Deadline,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
@@ -70,64 +69,4 @@ async fn bug_a_payment_leaves_while_a_pass_waits_on_a_request() {
     progress.unwrap();
     assert_eq!(node.state.lock().submissions.len(), 1);
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
-}
-
-#[tokio::test]
-async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
-    let node = Node::new();
-    let cursors = Arc::new(MemoryCursorStore::default());
-    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let refusal = adapter.broadcast(&signed).await.unwrap_err();
-    assert_eq!(refusal.code(), ErrorCode::Storage, "{refusal:?}");
-    cursors.reservation_refusal().store(false, Ordering::SeqCst);
-    assert!(node.state.lock().submissions.is_empty());
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    let submissions = node.state.lock().submissions.len();
-    assert_eq!(
-        submissions, 0,
-        "expected a payment whose broadcast failed with {refusal:?} before reaching the network \
-         to stay unsent, but the next sync submitted it {submissions} time(s)"
-    );
-}
-
-#[tokio::test]
-async fn bug_a_send_stored_by_a_write_that_reported_a_failure_never_goes_out() {
-    let node = Node::new();
-    let cursors = Arc::new(MemoryCursorStore::default());
-    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    cursors.lost_answer().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-
-    let restarted = node.adapter_over(cursors);
-    restarted.set_watch_set(&[watched()]).await.unwrap();
-    restarted.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    assert!(node.state.lock().submissions.is_empty(), "the user was told that nothing was sent");
-}
-
-#[tokio::test]
-async fn bug_a_broadcast_stopped_by_a_failed_write_stops_blocking_the_account() {
-    let node = Node::new();
-    let cursors = Arc::new(MemoryCursorStore::default());
-    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(!matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    cursors.reservation_refusal().store(false, Ordering::SeqCst);
-    let next = adapter.build_tx(&request()).await;
-    assert!(
-        next.is_ok(),
-        "expected a payment that was never submitted to stop blocking the account after \
-         {error:?}, but building it again failed with {next:?}"
-    );
 }

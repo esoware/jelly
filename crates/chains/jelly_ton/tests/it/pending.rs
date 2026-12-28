@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, Deadline, ErrorCode, ReservationSlot, ScanStream, ScriptKind, SendAmount,
-    SignedTx, Token, TokenId, TxDirection, TxOutcome, TxRequest,
+    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SendAmount, SignedTx,
+    Token, TokenId, TxOutcome, TxRequest,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -22,25 +22,6 @@ use super::common::{
 };
 
 const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
-
-#[tokio::test]
-async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    let saved = node.saved_sends().await.unwrap();
-    node.clock.advance(Duration::from_secs(301));
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    node.cursors.reserve(CursorScope::Address(1), ReservationSlot::TonSends, saved).await.unwrap();
-    let watched = [watched()];
-    let (first, second) =
-        tokio::join!(adapter.set_watch_set(&watched), adapter.set_watch_set(&watched));
-    first.unwrap();
-    second.unwrap();
-    adapter.build_tx(&request()).await.unwrap();
-}
 
 #[tokio::test]
 async fn bug_refreshing_an_unchanged_watch_set_reads_nothing() {
@@ -68,17 +49,9 @@ async fn setting_the_watch_set_reads_no_stored_history() {
 }
 
 #[tokio::test]
-async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
+async fn a_payment_needs_the_last_block_seen_to_have_been_read_once() {
     let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
-    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
-    for is_watched in [false, true] {
-        cursors.reservation_failure().store(true, Ordering::SeqCst);
-        assert_eq!(adapter.set_watch_set(&[watched()]).await.is_ok(), is_watched);
-        cursors.reservation_failure().store(false, Ordering::SeqCst);
-        assert_eq!(adapter.quote_fee(&request()).await.is_ok(), is_watched);
-        adapter.set_watch_set(&[watched()]).await.unwrap();
-    }
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     adapter.set_watch_set(&[watched()]).await.unwrap();
     cursors.scan_failure().store(true, Ordering::SeqCst);
@@ -88,27 +61,6 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     cursors.scan_failure().store(true, Ordering::SeqCst);
     adapter.build_tx(&request()).await.expect("a pass has read it");
-}
-
-#[tokio::test]
-async fn ambiguous_broadcast_survives_restart_and_retries_identical_bytes() {
-    let node = Node::new();
-    node.state.lock().has_submission_error = true;
-    let adapter = node.adapter().await;
-    let tx = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
-    assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
-    drop(adapter);
-    let restored = node.adapter().await;
-    assert_refused(&restored.build_tx(&request()).await.unwrap_err(), BUSY);
-    let events = FakeEventSink::new();
-    restored.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    let state = node.state.lock();
-    assert_eq!(state.submissions.len(), 2);
-    assert_eq!(state.submissions[0], state.submissions[1]);
 }
 
 #[tokio::test]
@@ -434,11 +386,9 @@ async fn bug_a_stored_token_send_with_another_attachment_is_followed_to_its_end(
 }
 
 #[tokio::test]
-async fn discard_releases_an_unsent_reservation_and_signing_refuses_an_expired_payment() {
+async fn signing_refuses_an_expired_payment() {
     let node = Node::new();
     let adapter = node.adapter().await;
-    let tx = adapter.build_tx(&request()).await.unwrap();
-    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     let tx = adapter.build_tx(&request()).await.unwrap();
     node.clock.advance(Duration::from_secs(300));
     let refused = adapter.sign_tx(&tx, &[key()]);
@@ -471,34 +421,6 @@ async fn a_link_that_expires_during_the_review_sends_nothing_and_says_so_at_the_
         );
         // Nothing is left that would block another payment.
         adapter.build_tx(&request()).await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_left_as_it_was() {
-    for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":null}"#, br#"{"version":1}"#]
-    {
-        let node = Node::new();
-        let adapter = node.adapter().await;
-        let unsigned = adapter.build_tx(&request()).await.unwrap();
-        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-        adapter.broadcast(&signed).await.unwrap();
-        node.cursors
-            .reserve(CursorScope::Address(1), ReservationSlot::TonSends, CursorBytes::copied(bytes))
-            .await
-            .unwrap();
-        let writes = node.cursors.reserve_count();
-        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
-        for _ in 0..2 {
-            adapter.set_watch_set(&[watched()]).await.unwrap_err();
-            adapter.build_tx(&request()).await.unwrap_err();
-            adapter.broadcast(&signed).await.unwrap_err();
-            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-            node.try_adapter().await.unwrap_err();
-        }
-        assert!(node.saved_sends().await.unwrap().with_bytes(|stored| stored == bytes));
-        assert_eq!(node.cursors.reserve_count(), writes);
-        assert_eq!(node.state.lock().submissions.len(), 1);
     }
 }
 
@@ -564,24 +486,6 @@ async fn a_payment_that_already_left_stays_unresolved_when_sending_it_again_fail
 }
 
 #[tokio::test]
-async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_address() {
-    let node = Node::new();
-    let cursors = Arc::new(MemoryCursorStore::default());
-    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
-    let tx = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
-    cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    // The engine discards a payment only after a rejection.
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-    cursors.reservation_refusal().store(false, Ordering::SeqCst);
-    assert!(node.state.lock().submissions.is_empty());
-    let rebuilt = adapter.build_tx(&request()).await;
-    assert!(rebuilt.is_ok(), "the payment never left, yet it blocks the next one: {rebuilt:?}");
-}
-
-#[tokio::test]
 async fn bug_a_send_settles_while_an_older_page_of_history_cannot_be_read() {
     let node = Node::new();
     let (adapter, signed) = send_before_a_long_walk(&node).await;
@@ -629,40 +533,6 @@ async fn bug_a_send_is_never_built_on_a_state_older_than_the_last_send() {
     );
 }
 
-#[tokio::test]
-async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    node.state.lock().is_unreachable = true;
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
-
-    node.state.lock().is_unreachable = false;
-    adapter.build_tx(&request()).await.expect("the address is free");
-    let restored = node.adapter().await;
-    restored.build_tx(&request()).await.expect("and stays free after a restart");
-    for adapter in [adapter, restored] {
-        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    }
-    assert!(node.state.lock().submissions.is_empty(), "no pass sends it");
-}
-
-#[tokio::test]
-async fn a_payment_that_may_have_left_stays_followed_once_no_endpoint_is_up() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    node.state.lock().has_submission_error = true;
-    adapter.broadcast(&signed).await.unwrap_err();
-    node.state.lock().is_unreachable = true;
-    let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    adapter.build_tx(&request()).await.expect_err("it can still land");
-}
-
 /// An endpoint that takes it from the pass would have a payment the attempt calls unsent.
 #[tokio::test]
 async fn a_pass_leaves_a_payment_alone_until_its_first_attempt_is_over() {
@@ -682,54 +552,4 @@ async fn a_pass_leaves_a_payment_alone_until_its_first_attempt_is_over() {
     };
     let (sent, ()) = tokio::join!(adapter.broadcast(&signed), overlapping);
     assert!(matches!(sent, Err(ChainError::EndpointsDown { .. })), "{sent:?}");
-}
-
-/// The store refuses to drop a payment whose last row it lost.
-#[tokio::test]
-async fn a_payment_whose_end_was_lost_is_reported_again() {
-    for has_restarted in [false, true] {
-        let node = Node::new();
-        let mut adapter = node.adapter().await;
-        let unsigned = adapter.build_tx(&request()).await.unwrap();
-        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-        adapter.broadcast(&signed).await.unwrap();
-        node.clock.advance(Duration::from_secs(301));
-        let failures = async |adapter: &TonAdapter| {
-            let sink = FakeEventSink::new();
-            let passed = adapter.sync(Deadline::NEVER, &sink).await;
-            let records = sink.records().into_iter();
-            let failed = records.filter(|record| record.outcome == TxOutcome::Failed);
-            (passed.is_ok(), failed.map(|record| record.txid).collect::<Vec<_>>())
-        };
-        let txid = signed.txid;
-        node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
-        assert_eq!(failures(&adapter).await, (false, vec![txid.clone()]));
-        node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
-        if has_restarted {
-            adapter = node.adapter().await;
-        }
-        assert_eq!(failures(&adapter).await, (true, vec![txid]));
-        assert_eq!(failures(&adapter).await, (true, Vec::new()));
-    }
-}
-
-/// The app can stop between the broadcast and the row the engine writes after it.
-#[tokio::test]
-async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    let sink = FakeEventSink::new();
-    let restarted = node.adapter().await;
-    restarted.sync(Deadline::NEVER, &sink).await.unwrap();
-    let records = sink.detected().into_iter();
-    let sent: Vec<_> = records.filter(|record| record.txid == signed.txid).collect();
-    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
-    let preview = unsigned.preview;
-    assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::Outgoing));
-    assert_eq!((record.asset, record.amount), (preview.asset, preview.amount));
-    assert_eq!((record.fee, record.timestamp), (Some(preview.fee), None));
-    assert_eq!(record.counterparty, Some(preview.to));
 }

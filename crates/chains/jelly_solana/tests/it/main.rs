@@ -6,6 +6,7 @@ mod fee;
 mod pending;
 mod search;
 mod send;
+mod send_rules;
 mod sign;
 mod stored;
 mod sync;

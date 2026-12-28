@@ -8,7 +8,7 @@ use jelly_core::{
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_tron::{
-    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
+    Answered, Request, Route, TronAdapter, TronError, TronNode,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 use serde_json::Value;
@@ -16,8 +16,8 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, pass,
-    quiet_history, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, body_of, clock_at_head, funded, key_material, ready, request,
+    sender, watched,
 };
 
 async fn signed(harness: &Harness) -> SignedTx {
@@ -121,24 +121,6 @@ async fn bug_a_balance_that_fell_short_is_what_the_refusal_says() {
         let ChainError::Rejected(rejection) = error else { panic!("{error:?}") };
         assert_eq!((rejection.kind, rejection.retry), (kind, RetryPolicy::FinalEverywhere));
     }
-}
-
-#[tokio::test]
-async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
-    let fake = quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::Transport);
-    let harness = ready(&fake).await;
-    let signed = signed(&harness).await;
-    let error = harness.adapter.broadcast(&signed).await.expect_err("no endpoint is up");
-    assert!(!matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    assert_eq!(harness.adapter.in_flight(), 0);
-
-    let attempts = fake.count(Route::BroadcastHex);
-    let cursors = Arc::clone(&harness.cursors);
-    let restored = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
-    restored.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
-    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
-    pass(&harness, &FakeEventSink::new()).await;
-    assert_eq!(fake.count(Route::BroadcastHex), attempts, "and no pass does");
 }
 
 #[tokio::test]
@@ -288,19 +270,6 @@ async fn a_send_is_written_out_at_broadcast_and_not_at_signing() {
         1,
         "the send is written before the bytes leave, so a crash still leaves a record"
     );
-}
-
-#[tokio::test]
-async fn a_build_that_is_abandoned_is_forgotten() {
-    let harness = ready(&funded(100_000_000)).await;
-    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
-    let _ = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
-    assert_eq!(harness.adapter.in_flight(), 1);
-
-    let tracker = harness.adapter.pending_tracker().expect("tron tracks its sends");
-    tracker.discard(&unsigned).await.unwrap();
-    assert_eq!(harness.adapter.in_flight(), 0);
-    assert_eq!(harness.cursors.len(), 0, "an abandoned build was never written out");
 }
 
 #[tokio::test]

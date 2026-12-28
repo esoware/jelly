@@ -10,6 +10,7 @@ mod network;
 mod pending;
 mod search;
 mod send;
+mod send_rules;
 mod sign;
 mod spec;
 mod stored;

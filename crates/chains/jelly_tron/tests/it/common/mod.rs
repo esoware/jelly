@@ -143,6 +143,8 @@ pub(crate) enum Answer {
     Body(String),
     Status(u16),
     Transport,
+    /// No endpoint is up.
+    Unreachable,
     /// The bytes left, and no answer came back.
     Lost,
 }
@@ -163,6 +165,9 @@ impl Answer {
                 FailureKind::Connect,
                 io::Error::other("refused"),
             ))),
+            Self::Unreachable => {
+                Err(TronError::Net(NetError::NoEndpoints { chain: ChainId::Tron }))
+            }
             Self::Lost => Err(TronError::Net(NetError::Timeout {
                 endpoint: endpoint(),
                 elapsed_millis: 15_000,

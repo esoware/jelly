@@ -4,14 +4,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, ErrorCode,
-    RawTx, RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, RawTx,
+    RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_net::NetError;
-use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaNode,
-};
+use jelly_solana::{Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaNode};
 use serde_json::json;
 
 use crate::common::{
@@ -157,24 +155,6 @@ async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
 }
 
 #[tokio::test]
-async fn bug_a_payment_no_endpoint_was_offered_is_dropped_and_never_sent() {
-    let harness = Harness::priced().await;
-    harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    let error = deliver(&harness).await.expect_err("no endpoint is up");
-    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
-    assert_eq!(harness.adapter.in_flight(), 0);
-    let attempts = harness.node.count(Method::SendTransaction);
-
-    let restored = Harness::over(SolanaConfig::default(), Arc::clone(&harness.cursors));
-    restored.node.priced();
-    restored.watch_owner().await.unwrap();
-    assert_eq!(restored.adapter.in_flight(), 0, "no later session sends it");
-    harness.sync().await.unwrap();
-    assert_eq!(harness.node.count(Method::SendTransaction), attempts, "and no pass does");
-    assert!(harness.records().is_empty());
-}
-
-#[tokio::test]
 async fn a_node_that_is_behind_is_a_host_failure_rather_than_a_refusal() {
     let harness = Harness::priced().await;
     harness
@@ -208,64 +188,9 @@ async fn a_first_attempt_asks_the_node_to_simulate_it() {
     assert!(!call.contains("maxRetries"), "the node keeps forwarding: {}", call.params);
 }
 
-/// The caller was told the send failed, so a payment the user makes in its place would land
-/// beside it.
-#[tokio::test]
-async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
-    let node = FakeNode::new();
-    node.priced();
-    let clock = Arc::new(FakeClock::default());
-    let store = Arc::new(MemoryCursorStore::default());
-    let adapter = SolanaAdapter::new(
-        Arc::<FakeNode>::clone(&node),
-        Arc::<MemoryCursorStore>::clone(&store),
-        Arc::<FakeClock>::clone(&clock),
-        Vec::new(),
-    );
-    adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
-    let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
-
-    store.reservation_refusal().store(true, Ordering::SeqCst);
-    let error = adapter.broadcast(&signed).await.expect_err("the send could not be recorded");
-    assert_eq!(error.code(), ErrorCode::Storage, "{error:?}");
-    assert_eq!(node.count(Method::SendTransaction), 0, "the bytes did not leave");
-
-    node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    adapter.sync(clock.deadline_in(Duration::from_secs(60)), &FakeEventSink::new()).await.unwrap();
-    assert_eq!(
-        node.count(Method::SendTransaction),
-        0,
-        "a send the caller was told failed was broadcast by a later pass"
-    );
-}
-
 /// A plain error frees the coins of a send, so it has to mean that no node has it.
 mod after_an_earlier_attempt {
     use super::*;
-
-    #[tokio::test]
-    async fn a_retry_that_cannot_be_recorded_is_unresolved() {
-        let node = FakeNode::new();
-        node.priced();
-        let store = Arc::new(MemoryCursorStore::default());
-        let adapter = SolanaAdapter::new(
-            Arc::<FakeNode>::clone(&node),
-            Arc::<MemoryCursorStore>::clone(&store),
-            Arc::new(FakeClock::default()),
-            Vec::new(),
-        );
-        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
-        let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-        node.always(Method::SendTransaction, Answer::Lost);
-        adapter.broadcast(&signed).await.unwrap_err();
-
-        store.reservation_refusal().store(true, Ordering::SeqCst);
-        let error = adapter.broadcast(&signed).await.unwrap_err();
-        assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
-    }
 
     #[tokio::test]
     async fn a_retry_of_a_send_that_has_settled_is_unresolved() {
