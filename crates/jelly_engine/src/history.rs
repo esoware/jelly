@@ -196,7 +196,10 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
 
 /// A spending row records what it sent away and a receiving row what arrived, so what
 /// reached others is the first total less the second.
-fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
+pub(crate) fn entry_of_group(
+    group: TxGroup,
+    tips: &BTreeMap<ChainId, u64>,
+) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
     let lead = &members[0].row;
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };

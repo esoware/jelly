@@ -16,7 +16,7 @@ use crate::batch::{SyncBatch, SyncWrites};
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
-use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
+use crate::history::{TxFilter, TxGroup, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
 use crate::token::{TokenLabel, TokenRow};
 use crate::tx::TxNoteRow;
@@ -84,6 +84,8 @@ forward! { read =>
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
         |reader| reader.list_tx_groups(filter);
+    fn list_mined_groups(wallet_id: i64) -> Vec<TxGroup> =
+        |reader| reader.list_mined_groups(wallet_id);
 
     fn has_pending_send(wallet_id: i64, asset: AssetId, recipient: String, amount: Amount) -> bool =
         |reader| reader.has_pending_send(wallet_id, asset, &recipient, amount);

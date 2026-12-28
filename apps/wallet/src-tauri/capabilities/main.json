@@ -66,6 +66,7 @@
         "allow-prepare-change",
         "allow-delete-pending-tx",
         "allow-list-txs",
+        "allow-save-history-file",
         "allow-open-tx-explorer",
         "allow-list-balances",
         "allow-list-balance-totals",

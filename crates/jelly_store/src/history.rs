@@ -50,6 +50,8 @@ macro_rules! group_direction {
     };
 }
 
+pub(crate) use group_direction;
+
 statements! {
     /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
     /// taking a page's slots.
@@ -260,11 +262,23 @@ impl PageCursor {
     }
 }
 
-struct Lead {
+/// Which group a transaction's rows make up, as a list of groups finds it.
+pub(crate) struct Lead {
     chain: ChainId,
     asset: AssetId,
     txid: String,
     direction: TxDirection,
+}
+
+impl Lead {
+    pub(crate) fn map(row: &Row<'_>) -> Result<Self, StoreError> {
+        Ok(Self {
+            chain: codec::wire(row, CHAIN, ChainId::parse)?,
+            asset: codec::wire(row, ASSET, AssetId::parse_key)?,
+            txid: row.get("txid")?,
+            direction: codec::wire(row, DIRECTION, TxDirection::parse)?,
+        })
+    }
 }
 
 const CHAIN: Column = Column::new(TX, "chain");
@@ -326,15 +340,15 @@ impl Reader<'_> {
             direction.map(TxDirection::as_str),
             search.map(|text| text.to_ascii_lowercase()),
         ];
-        let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, |row| {
-            Ok(Lead {
-                chain: codec::wire(row, CHAIN, ChainId::parse)?,
-                asset: codec::wire(row, ASSET, AssetId::parse_key)?,
-                txid: row.get("txid")?,
-                direction: codec::wire(row, DIRECTION, TxDirection::parse)?,
-            })
-        })?;
+        let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, Lead::map)?;
+        Ok(TxGroupPage { groups: self.groups(wallet_id, leads)?, next_cursor })
+    }
 
+    pub(crate) fn groups(
+        &self,
+        wallet_id: i64,
+        leads: Vec<Lead>,
+    ) -> Result<Vec<TxGroup>, StoreError> {
         let mut groups = Vec::with_capacity(leads.len());
         for lead in leads {
             let members = sql::all(
@@ -350,7 +364,7 @@ impl Reader<'_> {
             )?;
             groups.push(TxGroup { direction: lead.direction, members });
         }
-        Ok(TxGroupPage { groups, next_cursor })
+        Ok(groups)
     }
 
     pub(crate) fn has_pending_send(

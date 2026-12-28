@@ -1,8 +1,8 @@
 use jelly_core::{FeeQuote, FeeSelection, PendingTxId, SecretText, TxId, TxRequest};
 use jelly_engine::{PendingChange, PreparedTx, TxPage, TxQuery};
-use tauri::State;
+use tauri::{AppHandle, State};
 
-use crate::command::{open_in_browser, with_engine};
+use crate::command::{open_in_browser, save_file, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -84,6 +84,20 @@ pub(crate) async fn list_txs(
     query: TxQuery,
 ) -> Result<TxPage, IpcError> {
     with_engine(&state, async move |engine| engine.list_txs(query).await).await
+}
+
+/// Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
+/// file manager, and returns its name.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn save_history_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, IpcError> {
+    save_file(&app, &state, async move |engine, directory| {
+        engine.save_history_file(directory).await
+    })
+    .await
 }
 
 #[tauri::command]

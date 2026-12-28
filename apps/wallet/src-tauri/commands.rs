@@ -67,6 +67,7 @@ jelly_commands! {
         prepare_change,
         delete_pending_tx,
         list_txs,
+        save_history_file,
         open_tx_explorer,
     ],
     money: [

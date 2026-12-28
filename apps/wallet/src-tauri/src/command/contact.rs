@@ -1,9 +1,8 @@
 use jelly_core::ChainId;
 use jelly_engine::ContactRecord;
-use tauri::{AppHandle, Manager as _, State};
-use tokio::task::spawn_blocking;
+use tauri::{AppHandle, State};
 
-use crate::command::{TARGET, with_engine};
+use crate::command::{save_file, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -64,19 +63,8 @@ pub(crate) async fn save_contacts_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, IpcError> {
-    // Linux names no downloads folder without an XDG configuration.
-    let directory =
-        app.path().download_dir().or_else(|_| app.path().home_dir()).map_err(|_| {
-            IpcError::internal("Jelly could not find a folder to save the file in.")
-        })?;
-    let path =
-        with_engine(&state, async move |engine| engine.save_contacts_file(directory).await).await?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    spawn_blocking(move || {
-        if tauri_plugin_opener::reveal_item_in_dir(&path).is_err() {
-            tracing::warn!(target: TARGET, "the file manager could not show the exported contacts");
-        }
+    save_file(&app, &state, async move |engine, directory| {
+        engine.save_contacts_file(directory).await
     })
-    .await?;
-    Ok(name)
+    .await
 }

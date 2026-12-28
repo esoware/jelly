@@ -115,6 +115,11 @@ export const commands = {
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
 	listTxs: (query: TxQuery) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query })),
+	/**
+	 *  Writes every mined transaction to a CSV file in the downloads folder, shows the file in the
+	 *  file manager, and returns its name.
+	 */
+	saveHistoryFile: () => typedError<string, IpcError>(__TAURI_INVOKE("save_history_file")),
 	openTxExplorer: (txid: TxId) => typedError<null, IpcError>(__TAURI_INVOKE("open_tx_explorer", { txid })),
 	listBalances: () => typedError<BalanceRecord[], IpcError>(__TAURI_INVOKE("list_balances")),
 	listBalanceTotals: () => typedError<AssetTotal[], IpcError>(__TAURI_INVOKE("list_balance_totals")),

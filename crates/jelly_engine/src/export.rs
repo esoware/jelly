@@ -135,7 +135,7 @@ impl WalletEngine {
         let json = serde_json::to_vec_pretty(&exported)
             .map_err(|error| CoreError::internal("the contact export", error))?;
         blocking(move || {
-            write_new(&directory, &json)
+            write_new(&directory, "jelly-contacts", "json", &json)
                 .map_err(|error| CoreError::storage("the contact export", error))
         })
         .await
@@ -153,12 +153,17 @@ impl WalletEngine {
     }
 }
 
-fn write_new(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+pub(crate) fn write_new(
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
     fs::create_dir_all(directory)?;
     for number in 1..=u16::MAX {
         let name = match number {
-            1 => "jelly-contacts.json".to_owned(),
-            _ => format!("jelly-contacts-{number}.json"),
+            1 => format!("{stem}.{extension}"),
+            _ => format!("{stem}-{number}.{extension}"),
         };
         let path = directory.join(name);
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
