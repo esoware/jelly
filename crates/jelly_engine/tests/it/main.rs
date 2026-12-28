@@ -10,6 +10,7 @@ mod endpoints;
 mod events;
 mod export;
 mod flavors;
+mod history;
 mod imports;
 mod passphrase;
 mod shutdown;

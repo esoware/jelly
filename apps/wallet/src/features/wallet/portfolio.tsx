@@ -32,6 +32,7 @@ import { Segmented } from "@/ui/segmented.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
 import { AssetLogo, ChainLogo } from "@/widgets/logos.tsx"
+import { SearchInput } from "@/widgets/search-input.tsx"
 
 const LONG_FIGURE_CHARS = 15
 
@@ -384,6 +385,7 @@ export function PortfolioView() {
     const saveShownAsset = useSetShownAsset()
     const [activeKey, setActiveKey] = useState<string | null>(null)
     const [board, setBoard] = useState<Board>("allocation")
+    const [search, setSearch] = useState("")
 
     function handleSelect(asset: AssetId): void {
         saveShownAsset.mutate(asset)
@@ -408,7 +410,13 @@ export function PortfolioView() {
                 />
             </div>
             <Panel className="min-w-0 flex-1">
-                <PanelHeader>
+                <PanelHeader
+                    actions={
+                        board === "activity" ? (
+                            <SearchInput value={search} onValueChange={setSearch} />
+                        ) : undefined
+                    }
+                >
                     <Segmented value={board} onValueChange={setBoard} items={BOARDS} />
                 </PanelHeader>
                 {board === "allocation" ? (
@@ -421,7 +429,7 @@ export function PortfolioView() {
                         isPriceFeedEnabled={isPriceFeedEnabled}
                     />
                 ) : (
-                    <ActivityList chain={null} />
+                    <ActivityList chain={null} search={search} />
                 )}
             </Panel>
         </>

@@ -793,6 +793,11 @@ export type TxQuery = {
 	addressId: number | null,
 	txid: string | null,
 	direction: TxDirection | null,
+	/**
+	 *  Any part of a txid or a counterparty's address, or a whole address in any spelling its
+	 *  chain reads.
+	 */
+	search: string | null,
 	cursor: string | null,
 };
 

@@ -70,9 +70,11 @@ statements! {
                AND (?4 IS NULL OR t.address_id = ?4) \
                AND (?5 IS NULL OR t.txid = ?5) \
                AND (?6 IS NULL OR t.direction = ?6) \
-               AND (t.sort_time, t.id) < (?7, ?8) \
+               AND (?7 IS NULL OR instr(lower(t.txid), ?7) > 0 \
+                 OR instr(lower(t.counterparty), ?7) > 0) \
+               AND (t.sort_time, t.id) < (?8, ?9) \
              ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?9",
+             LIMIT ?10",
         );
 
     /// The lead row is the earliest, so a group keeps its place as later rows arrive.
@@ -99,9 +101,13 @@ statements! {
                AND (?5 IS NULL OR ",
             group_direction!(),
             " = ?5) \
-               AND (t.sort_time, t.id) < (?6, ?7) \
+               AND (?6 IS NULL OR instr(lower(t.txid), ?6) > 0 \
+                 OR EXISTS (SELECT 1 FROM txs m INDEXED BY idx_txs_chain_txid \
+                   WHERE m.chain = t.chain AND m.txid = t.txid AND m.wallet_id = t.wallet_id \
+                     AND m.asset = t.asset AND instr(lower(m.counterparty), ?6) > 0)) \
+               AND (t.sort_time, t.id) < (?7, ?8) \
              ORDER BY t.sort_time DESC, t.id DESC \
-             LIMIT ?8",
+             LIMIT ?9",
         );
 
     MEMBERS =
@@ -166,6 +172,8 @@ pub struct TxFilter {
     pub address_id: Option<i64>,
     pub txid: Option<String>,
     pub direction: Option<TxDirection>,
+    /// Any part of the txid or the counterparty, in either case.
+    pub search: Option<String>,
     pub cursor: Option<PageCursor>,
 }
 
@@ -178,6 +186,7 @@ impl TxFilter {
             address_id: None,
             txid: None,
             direction: None,
+            search: None,
             cursor: None,
         }
     }
@@ -193,6 +202,8 @@ pub struct TxGroupFilter {
     pub txid: Option<String>,
     /// Matches the group's direction, not a row's.
     pub direction: Option<TxDirection>,
+    /// Any part of the txid or of a row's counterparty, in either case.
+    pub search: Option<String>,
     pub cursor: Option<PageCursor>,
 }
 
@@ -290,7 +301,8 @@ fn map(row: &Row<'_>) -> Result<TxRow, StoreError> {
 
 impl Reader<'_> {
     pub(crate) fn list_txs(&self, filter: TxFilter) -> Result<TxPage, StoreError> {
-        let TxFilter { wallet_id, chain, asset, address_id, txid, direction, cursor } = filter;
+        let TxFilter { wallet_id, chain, asset, address_id, txid, direction, search, cursor } =
+            filter;
         let filters = params![
             wallet_id,
             chain.map(ChainId::as_str),
@@ -298,19 +310,21 @@ impl Reader<'_> {
             address_id,
             txid,
             direction.map(TxDirection::as_str),
+            search.map(|text| text.to_ascii_lowercase()),
         ];
         let (rows, next_cursor) = self.page(LIST, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
     }
 
     pub(crate) fn list_tx_groups(&self, filter: TxGroupFilter) -> Result<TxGroupPage, StoreError> {
-        let TxGroupFilter { wallet_id, chain, asset, txid, direction, cursor } = filter;
+        let TxGroupFilter { wallet_id, chain, asset, txid, direction, search, cursor } = filter;
         let filters = params![
             wallet_id,
             chain.map(ChainId::as_str),
             asset.map(AssetId::key),
             txid,
             direction.map(TxDirection::as_str),
+            search.map(|text| text.to_ascii_lowercase()),
         ];
         let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, |row| {
             Ok(Lead {

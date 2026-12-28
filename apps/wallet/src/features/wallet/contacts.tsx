@@ -19,7 +19,7 @@ import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
-import { Input, InputButton } from "@/ui/input.tsx"
+import { Input } from "@/ui/input.tsx"
 import { Menu, MenuGroup, MenuItem, MenuPopup, MenuTrigger } from "@/ui/menu.tsx"
 import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
@@ -29,6 +29,7 @@ import { TooltipText } from "@/ui/tooltip.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
+import { SearchInput } from "@/widgets/search-input.tsx"
 
 const MAX_INITIALS = 2
 
@@ -131,45 +132,6 @@ export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerPro
                 )}
             </MenuPopup>
         </Menu>
-    )
-}
-
-interface ContactSearchProps {
-    value: string
-    onValueChange: (value: string) => void
-}
-
-function ContactSearch({ value, onValueChange }: ContactSearchProps) {
-    return (
-        <Input
-            size="sm"
-            placeholder="Search"
-            autoComplete="off"
-            spellCheck={false}
-            className="w-44"
-            value={value}
-            icon={<Icon name="search" />}
-            attachment={
-                value === "" ? null : (
-                    <InputButton
-                        onClick={() => {
-                            onValueChange("")
-                        }}
-                    >
-                        <Icon name="close" />
-                    </InputButton>
-                )
-            }
-            onChange={(e) => {
-                onValueChange(e.target.value)
-            }}
-            onKeyDown={(e) => {
-                if (e.key === "Escape" && value !== "") {
-                    e.preventDefault()
-                    onValueChange("")
-                }
-            }}
-        />
     )
 }
 
@@ -432,7 +394,7 @@ export function ContactsView() {
                 actions={
                     rows.length === 0 ? undefined : (
                         <>
-                            <ContactSearch value={search} onValueChange={setSearch} />
+                            <SearchInput value={search} onValueChange={setSearch} />
                             {addButton}
                         </>
                     )
