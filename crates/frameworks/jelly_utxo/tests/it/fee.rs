@@ -470,9 +470,9 @@ async fn a_quote_preserves_dust_weight_and_fee_ceiling_refusals() {
         assert!(error.to_string().contains("exceeds Jelly's limit"), "{error}");
 
         let (harness, wallet) =
-            synced(Setup::on(&params), ScriptKind::P2wpkh, &[100_000; 1_500]).await;
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[100_000; 1_600]).await;
         let request =
-            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(147_000_000))
+            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(155_000_000))
                 .build();
         let error = harness.adapter.quote_fee(&request).await.expect_err("too many coins");
         assert!(error.to_string().contains("more than one transaction can spend"), "{error}");

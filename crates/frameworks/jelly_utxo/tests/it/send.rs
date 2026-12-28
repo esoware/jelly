@@ -268,8 +268,8 @@ async fn bug_many_coins_can_be_combined_at_a_busy_rate() {
             ..harness.request(wallet.ours.address(), 1, rate)
         };
         let built = harness.adapter.build_tx(&request).await.expect("a fee Core would pay");
-        // 700 inputs of 68 vB each, one output of 31, and an overhead of 11.
-        assert!(built.preview.fee > units(47_600 * 50), "{}", built.preview.fee);
+        // 700 inputs of 67.75 vB each, besides an output and the overhead.
+        assert!(built.preview.fee > units(47_425 * 50), "{}", built.preview.fee);
     }
 }
 

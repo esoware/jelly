@@ -7,14 +7,14 @@ use crate::script::UtxoScript;
 
 pub(crate) const MAX_STANDARD_WEIGHT: Weight = Weight::from_wu(400_000);
 
-/// Assumes the largest signature encoding, so a prediction never undershoots.
+/// Assumes the largest signature with a low R, so a prediction never undershoots.
 const fn input_prediction(kind: UtxoScript) -> InputWeightPrediction {
     match kind {
         UtxoScript::P2tr => InputWeightPrediction::P2TR_KEY_DEFAULT_SIGHASH,
-        UtxoScript::P2wpkh => InputWeightPrediction::P2WPKH_MAX,
+        UtxoScript::P2wpkh => InputWeightPrediction::ground_p2wpkh(1),
         // A single push of the 22-byte `OP_0 <keyhash>` redeem script.
-        UtxoScript::P2shP2wpkh => InputWeightPrediction::from_slice(23, &[72, 33]),
-        UtxoScript::P2pkh => InputWeightPrediction::P2PKH_COMPRESSED_MAX,
+        UtxoScript::P2shP2wpkh => InputWeightPrediction::from_slice(23, &[71, 33]),
+        UtxoScript::P2pkh => InputWeightPrediction::ground_p2pkh_compressed(1),
     }
 }
 
@@ -81,9 +81,9 @@ mod tests {
         let segwit = predict_weight([UtxoScript::P2wpkh], [recipient.as_script()]);
         // Version, locktime, and two counts make 10 frame bytes. Only segwit pays the
         // 2 wu of marker and flag.
-        assert_eq!(legacy.to_wu(), 10 * 4 + 592 + 34 * 4);
-        assert_eq!(segwit.to_wu(), 10 * 4 + 2 + 272 + 34 * 4);
-        assert_eq!(input_weight(UtxoScript::P2shP2wpkh).to_wu(), 364);
+        assert_eq!(legacy.to_wu(), 10 * 4 + 588 + 34 * 4);
+        assert_eq!(segwit.to_wu(), 10 * 4 + 2 + 271 + 34 * 4);
+        assert_eq!(input_weight(UtxoScript::P2shP2wpkh).to_wu(), 363);
     }
 
     #[test]

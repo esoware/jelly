@@ -1,15 +1,10 @@
-use bitcoin::consensus::{Encodable as _, serialize};
-use bitcoin::hashes::{Hash as _, HashEngine as _, sha256d};
-use bitcoin::key::TapTweak as _;
-use bitcoin::script::{PushBytes, PushBytesBuf};
-use bitcoin::secp256k1::{Keypair, Message, SecretKey};
+use bitcoin::consensus::serialize;
+use bitcoin::hashes::{Hash as _, sha256d};
+use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
-use bitcoin::{
-    CompressedPublicKey, PublicKey, Script, ScriptBuf, Transaction, TxOut, Txid, Witness, ecdsa,
-    io, taproot,
-};
-use jelly_core::{KeyKind, KeyMaterial, random_bytes};
-use jelly_keypair::{signing_context, verification_context};
+use bitcoin::{CompressedPublicKey, Script, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness};
+use jelly_core::KeyMaterial;
+use jelly_keypair::Secp256k1Key;
 
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
@@ -38,181 +33,122 @@ pub(crate) fn sign_tx(
     if keys.len() != sources.len() {
         return Err(UtxoError::WrongKey);
     }
-    if keys.iter().any(|key| key.kind() != KeyKind::Secp256k1) {
-        return Err(UtxoError::signing("the key is not a secp256k1 scalar"));
-    }
-    let scripts: Vec<SpendableScript> =
-        sources.iter().map(|source| params.spendable_script(source)).collect::<Result<_, _>>()?;
-    let owned: Vec<Vec<usize>> = scripts
+    let signers: Vec<Signer> = sources
         .iter()
-        .map(|own| {
-            payload
-                .inputs()
-                .iter()
-                .enumerate()
-                .filter(|(_, input)| input.script == *own)
-                .map(|(index, _)| index)
-                .collect()
-        })
-        .collect();
-    let covered: usize = owned.iter().map(Vec::len).sum();
-    if covered != payload.inputs().len() {
-        return Err(UtxoError::payload(
-            "an input spends from an address the payload does not name",
-        ));
-    }
+        .zip(keys)
+        .map(|(source, key)| Signer::new(params, source, key))
+        .collect::<Result<_, _>>()?;
 
     let prevouts = payload.prevouts();
-    let mut signing = SigningTx::new(payload.unsigned_tx(), &prevouts);
-    for (((source, own), ours), key) in sources.iter().zip(&scripts).zip(&owned).zip(keys) {
-        let signer = Signer { source, own, ours };
-        key.with_bytes(|secret| sign_with(params, &signer, secret, &mut signing))?;
+    let mut cache = SighashCache::new(payload.unsigned_tx());
+    let mut signed = payload.unsigned_tx().clone();
+    for (index, input) in payload.inputs().iter().enumerate() {
+        let signer =
+            signers.iter().find(|signer| signer.script == input.script).ok_or_else(|| {
+                UtxoError::payload("an input spends from an address the payload does not name")
+            })?;
+        let txin = &mut signed.input[index];
+        signer.sign(params.has_fork_id, &mut cache, index, &prevouts, txin)?;
     }
-    let raw = serialize(&signing.signed);
-    let txid = signing.signed.compute_txid();
-    Ok(Signed { raw, txid })
+    Ok(Signed { raw: serialize(&signed), txid: signed.compute_txid() })
 }
 
-struct Signer<'a> {
-    source: &'a str,
-    own: &'a SpendableScript,
-    ours: &'a [usize],
+struct Signer {
+    script: SpendableScript,
+    key: Secp256k1Key,
 }
 
-fn sign_with(
-    params: &UtxoParams,
-    signer: &Signer<'_>,
-    secret: &[u8],
-    signing: &mut SigningTx<'_>,
-) -> Result<(), UtxoError> {
-    let mut key = SecretKey::from_slice(secret)
-        .map_err(|_| UtxoError::signing("the key is not a valid secp256k1 scalar"))?;
-    let mut keypair = Keypair::from_secret_key(signing_context(), &key);
-    // The keypair holds its own copy of the scalar. `fill` wipes each copy it derives,
-    // and the keypair is wiped below on every path out of `Signer::sign`.
-    key.non_secure_erase();
-
-    let outcome = signer.sign(params, &keypair, signing);
-    keypair.non_secure_erase();
-    outcome
-}
-
-impl Signer<'_> {
-    fn sign(
-        &self,
-        params: &UtxoParams,
-        keypair: &Keypair,
-        signing: &mut SigningTx<'_>,
-    ) -> Result<(), UtxoError> {
-        let compressed = keypair.public_key().serialize();
-        if params.key_address(self.own.kind().into(), &compressed)? != self.source {
+impl Signer {
+    fn new(params: &UtxoParams, source: &str, key: &KeyMaterial) -> Result<Self, UtxoError> {
+        let key = Secp256k1Key::try_from(key)
+            .map_err(|_| UtxoError::signing("the key is not a secp256k1 scalar"))?;
+        let script = params.spendable_script(source)?;
+        if params.key_address(script.kind().into(), &key.public_compressed())? != source {
             return Err(UtxoError::WrongKey);
         }
-        signing.fill(
-            self.own.kind(),
-            params.has_fork_id,
-            self.ours,
-            self.own.script_pubkey(),
-            keypair,
-        )
-    }
-}
-
-/// Signatures go into a copy, because the sighash cache borrows the unsigned
-/// transaction.
-struct SigningTx<'a> {
-    unsigned: &'a Transaction,
-    prevouts: &'a [TxOut],
-    signed: Transaction,
-}
-
-impl<'a> SigningTx<'a> {
-    fn new(unsigned: &'a Transaction, prevouts: &'a [TxOut]) -> Self {
-        Self { unsigned, prevouts, signed: unsigned.clone() }
+        Ok(Self { script, key })
     }
 
-    fn fill(
-        &mut self,
-        kind: UtxoScript,
+    fn sign(
+        &self,
         has_fork_id: bool,
-        ours: &[usize],
-        own_script_pubkey: &Script,
-        keypair: &Keypair,
+        cache: &mut SighashCache<&Transaction>,
+        index: usize,
+        prevouts: &[TxOut],
+        txin: &mut TxIn,
     ) -> Result<(), UtxoError> {
-        let tx = self.unsigned;
-        let prevouts = self.prevouts;
-        let mut cache = SighashCache::new(tx);
-        let public = PublicKey::new(keypair.public_key());
-        let compressed = CompressedPublicKey(keypair.public_key());
-
-        for &index in ours {
-            let value = prevouts[index].value;
-            let input = &mut self.signed.input[index];
-            match kind {
-                UtxoScript::P2tr => {
+        let own = self.script.script_pubkey();
+        let value = prevouts[index].value;
+        match self.script.kind() {
+            UtxoScript::P2tr => {
+                let prevouts = Prevouts::All(prevouts);
+                let sighash = cache
+                    .taproot_key_spend_signature_hash(index, &prevouts, TapSighashType::Default)
+                    .map_err(|_| UtxoError::signing("the bip-341 sighash failed"))?;
+                let signature = self
+                    .key
+                    .sign_taproot_key_spend(sighash.as_byte_array())
+                    .map_err(|_| UtxoError::signing("secure random bytes are unavailable"))?;
+                // The default sighash type adds no byte.
+                txin.witness = Witness::from_slice(&[signature]);
+            }
+            UtxoScript::P2wpkh => {
+                txin.witness = self.segwit_v0(cache, index, own, value)?;
+            }
+            UtxoScript::P2shP2wpkh => {
+                // The sighash takes the `OP_0 <keyhash>` redeem script, not the P2SH
+                // output.
+                let public_key = CompressedPublicKey::from_slice(&self.key.public_compressed())
+                    .expect("a key's own point");
+                let redeem = UtxoScript::P2wpkh.script_pubkey(&public_key);
+                txin.witness = self.segwit_v0(cache, index, &redeem, value)?;
+                txin.script_sig = pushes([redeem.into_bytes()]);
+            }
+            UtxoScript::P2pkh => {
+                let (digest, sighash_type) = if has_fork_id {
+                    let digest = fork_id_digest(cache, index, own, value, SIGHASH_ALL_FORKID)?;
+                    (digest, SIGHASH_ALL_FORKID)
+                } else {
                     let sighash = cache
-                        .taproot_key_spend_signature_hash(
-                            index,
-                            &Prevouts::All(prevouts),
-                            TapSighashType::Default,
-                        )
-                        .map_err(|_| UtxoError::signing("the bip-341 sighash failed"))?;
-                    let auxiliary = random_bytes::<32>()
-                        .map_err(|_| UtxoError::signing("secure random bytes are unavailable"))?;
-                    let mut tweaked = keypair.tap_tweak(verification_context(), None).to_keypair();
-                    let signature = signing_context().sign_schnorr_with_aux_rand(
-                        &Message::from_digest(sighash.to_byte_array()),
-                        &tweaked,
-                        &auxiliary,
-                    );
-                    tweaked.non_secure_erase();
-                    input.witness = Witness::p2tr_key_spend(&taproot::Signature {
-                        signature,
-                        sighash_type: TapSighashType::Default,
-                    });
-                }
-                UtxoScript::P2wpkh => {
-                    let signature =
-                        segwit_v0(&mut cache, index, own_script_pubkey, value, keypair)?;
-                    input.witness = Witness::p2wpkh(&signature, &public.inner);
-                }
-                UtxoScript::P2shP2wpkh => {
-                    // The sighash takes the `OP_0 <keyhash>` redeem script, not the P2SH
-                    // output.
-                    let redeem = ScriptBuf::new_p2wpkh(&compressed.wpubkey_hash());
-                    let signature =
-                        segwit_v0(&mut cache, index, redeem.as_script(), value, keypair)?;
-                    input.witness = Witness::p2wpkh(&signature, &public.inner);
-                    let push: &PushBytes =
-                        redeem.as_bytes().try_into().expect("a 22-byte redeem script is pushable");
-                    input.script_sig = ScriptBuf::builder().push_slice(push).into_script();
-                }
-                UtxoScript::P2pkh => {
-                    let (digest, sighash_type) = if has_fork_id {
-                        let digest =
-                            fork_id_digest(tx, index, own_script_pubkey, value, SIGHASH_ALL_FORKID);
-                        (digest, SIGHASH_ALL_FORKID)
-                    } else {
-                        let sighash = cache
-                            .legacy_signature_hash(index, own_script_pubkey, SIGHASH_ALL)
-                            .map_err(|_| UtxoError::signing("the legacy sighash failed"))?;
-                        (sighash.to_byte_array(), SIGHASH_ALL)
-                    };
-                    let mut secret = keypair.secret_key();
-                    let signed =
-                        signing_context().sign_ecdsa(&Message::from_digest(digest), &secret);
-                    secret.non_secure_erase();
-                    let mut encoded = signed.serialize_der().to_vec();
-                    encoded.push(sighash_type.to_le_bytes()[0]);
-                    let signature = PushBytesBuf::try_from(encoded)
-                        .expect("a signature is short enough to push");
-                    input.script_sig =
-                        ScriptBuf::builder().push_slice(signature).push_key(&public).into_script();
-                }
+                        .legacy_signature_hash(index, own, SIGHASH_ALL)
+                        .map_err(|_| UtxoError::signing("the legacy sighash failed"))?;
+                    (sighash.to_byte_array(), SIGHASH_ALL)
+                };
+                txin.script_sig = pushes(self.signature_and_key(&digest, sighash_type));
             }
         }
         Ok(())
     }
+
+    fn segwit_v0(
+        &self,
+        cache: &mut SighashCache<&Transaction>,
+        index: usize,
+        script_code: &Script,
+        value: bitcoin::Amount,
+    ) -> Result<Witness, UtxoError> {
+        let sighash = cache
+            .p2wpkh_signature_hash(index, script_code, value, EcdsaSighashType::All)
+            .map_err(|_| UtxoError::signing("the bip-143 sighash failed"))?;
+        Ok(Witness::from_slice(&self.signature_and_key(sighash.as_byte_array(), SIGHASH_ALL)))
+    }
+
+    fn signature_and_key(&self, digest: &[u8; 32], sighash_type: u32) -> [Vec<u8>; 2] {
+        let mut signature = self.key.sign_prehash_low_r_der(digest);
+        signature.push(sighash_type.to_le_bytes()[0]);
+        [signature, self.key.public_compressed().to_vec()]
+    }
+}
+
+fn pushes<const N: usize>(items: [Vec<u8>; N]) -> ScriptBuf {
+    items
+        .into_iter()
+        .fold(Builder::new(), |script, item| {
+            script.push_slice(
+                PushBytesBuf::try_from(item).expect("a signature, a key, and a hash are short"),
+            )
+        })
+        .into_script()
 }
 
 /// BIP-143 over a legacy input, committing to all of `sighash_type`.
@@ -220,64 +156,35 @@ impl<'a> SigningTx<'a> {
 /// Only `SIGHASH_ALL` is built, so every input, sequence, and output is hashed. The
 /// spent output carries no token prefix, because a coin with tokens is never spent.
 fn fork_id_digest(
-    tx: &Transaction,
-    index: usize,
-    script_code: &Script,
-    value: bitcoin::Amount,
-    sighash_type: u32,
-) -> [u8; 32] {
-    let txin = &tx.input[index];
-    let encode = || -> Result<[u8; 32], io::Error> {
-        let mut prevouts = sha256d::Hash::engine();
-        let mut sequences = sha256d::Hash::engine();
-        for input in &tx.input {
-            input.previous_output.consensus_encode(&mut prevouts)?;
-            input.sequence.consensus_encode(&mut sequences)?;
-        }
-        let mut outputs = sha256d::Hash::engine();
-        for output in &tx.output {
-            output.consensus_encode(&mut outputs)?;
-        }
-        let mut preimage = sha256d::Hash::engine();
-        tx.version.consensus_encode(&mut preimage)?;
-        preimage.input(sha256d::Hash::from_engine(prevouts).as_byte_array());
-        preimage.input(sha256d::Hash::from_engine(sequences).as_byte_array());
-        txin.previous_output.consensus_encode(&mut preimage)?;
-        script_code.consensus_encode(&mut preimage)?;
-        value.consensus_encode(&mut preimage)?;
-        txin.sequence.consensus_encode(&mut preimage)?;
-        preimage.input(sha256d::Hash::from_engine(outputs).as_byte_array());
-        tx.lock_time.consensus_encode(&mut preimage)?;
-        sighash_type.consensus_encode(&mut preimage)?;
-        Ok(sha256d::Hash::from_engine(preimage).to_byte_array())
-    };
-    encode().expect("a hash engine never fails to write")
-}
-
-/// `secp256k1` signs with RFC 6979 nonces and low S, so this is deterministic.
-fn segwit_v0(
     cache: &mut SighashCache<&Transaction>,
     index: usize,
     script_code: &Script,
     value: bitcoin::Amount,
-    keypair: &Keypair,
-) -> Result<ecdsa::Signature, UtxoError> {
-    let sighash = cache
-        .p2wpkh_signature_hash(index, script_code, value, EcdsaSighashType::All)
-        .map_err(|_| UtxoError::signing("the bip-143 sighash failed"))?;
-    let mut secret = keypair.secret_key();
-    let signature =
-        signing_context().sign_ecdsa(&Message::from_digest(sighash.to_byte_array()), &secret);
-    secret.non_secure_erase();
-    Ok(ecdsa::Signature::sighash_all(signature))
+    sighash_type: u32,
+) -> Result<[u8; 32], UtxoError> {
+    let mut preimage = Vec::new();
+    cache
+        .segwit_v0_encode_signing_data_to(
+            &mut preimage,
+            index,
+            script_code,
+            value,
+            EcdsaSighashType::All,
+        )
+        .map_err(|_| UtxoError::signing("the fork id sighash failed"))?;
+    // `EcdsaSighashType` can't hold a fork id, and the type is the last field.
+    let start = preimage.len() - 4;
+    preimage[start..].copy_from_slice(&sighash_type.to_le_bytes());
+    Ok(sha256d::Hash::hash(&preimage).to_byte_array())
 }
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::Amount as BtcAmount;
     use bitcoin::consensus::deserialize;
-    use bitcoin::secp256k1::{Parity, XOnlyPublicKey, ecdsa as ecdsa_sig, schnorr};
-    use jelly_core::{FeeRate, ScriptKind, test_util::key_material};
+    use bitcoin::secp256k1::{Message, Parity, XOnlyPublicKey, ecdsa as ecdsa_sig, schnorr};
+    use bitcoin::{Amount as BtcAmount, PublicKey, ecdsa};
+    use jelly_core::{FeeRate, KeyKind, ScriptKind, test_util::key_material};
+    use jelly_keypair::verification_context;
     use serde::Deserialize;
 
     use super::*;
@@ -572,12 +479,13 @@ mod tests {
                 let tx: Transaction = deserialize(&hex::decode(&case.tx).unwrap()).unwrap();
                 let script_code = ScriptBuf::from(hex::decode(&case.script_code).unwrap());
                 let mut digest = fork_id_digest(
-                    &tx,
+                    &mut SighashCache::new(&tx),
                     case.input,
                     &script_code,
                     BtcAmount::ZERO,
                     case.sighash_type,
-                );
+                )
+                .unwrap();
                 digest.reverse();
                 assert_eq!(hex::encode(digest), case.digest, "{}", case.sighash_type);
             }
@@ -588,10 +496,36 @@ mod tests {
             let (tx, script, value) = file().mainnet.parts();
             let (signature, sighash_byte, key) = p2pkh_parts(&tx);
             assert_eq!(sighash_byte, 0x41);
-            let digest = fork_id_digest(&tx, 0, &script, value, SIGHASH_ALL_FORKID);
+            let mut cache = SighashCache::new(&tx);
+            let digest = fork_id_digest(&mut cache, 0, &script, value, SIGHASH_ALL_FORKID).unwrap();
             verification_context()
                 .verify_ecdsa(&Message::from_digest(digest), &signature, &key.inner)
                 .unwrap();
+        }
+
+        /// Signed once with an RFC 6979 nonce, so its high R is one that Jelly grinds away.
+        #[test]
+        fn a_known_key_gives_the_digest_and_the_signature_of_a_mined_transaction() {
+            let case = published::file().transactions.remove(0);
+            assert!(case.has_fork_id, "{}", case.name);
+            let tx = transaction_of(&case.tx);
+            let spent = case.inputs[0].prevout.tx_out();
+            let digest = fork_id_digest(
+                &mut SighashCache::new(&tx),
+                0,
+                &spent.script_pubkey,
+                spent.value,
+                SIGHASH_ALL_FORKID,
+            )
+            .unwrap();
+            assert_eq!(
+                hex::encode(digest),
+                "1136d4975aee4ff6ccf0b8a9c640532f563b48d9856fdc9682c37a071702937c"
+            );
+            let (signature, sighash_byte, _) = p2pkh_parts(&tx);
+            assert_eq!(sighash_byte, 0x41);
+            let signed = secret_key(&case.inputs[0].key).sign_prehash_der(&digest);
+            assert_eq!(signed, signature.serialize_der().to_vec());
         }
 
         #[test]
@@ -610,7 +544,9 @@ mod tests {
                     p2pkh_parts(&Transaction { input: vec![input.clone()], ..tx.clone() });
                 assert_eq!(sighash_byte, 0x41, "SIGHASH_ALL with SIGHASH_FORKID");
                 assert!(input.witness.is_empty());
-                let digest = fork_id_digest(unsigned, index, script, prevout.value, 0x41);
+                let mut cache = SighashCache::new(unsigned);
+                let digest =
+                    fork_id_digest(&mut cache, index, script, prevout.value, 0x41).unwrap();
                 verification_context()
                     .verify_ecdsa(&Message::from_digest(digest), &signature, &key.inner)
                     .unwrap();
@@ -685,9 +621,6 @@ mod tests {
             let file: File = serde_json::from_str(BIP143).unwrap();
             assert_eq!(file.cases.len(), 2);
             for case in &file.cases {
-                let secret =
-                    SecretKey::from_slice(&hex::decode(&case.private_key).unwrap()).unwrap();
-                let keypair = Keypair::from_secret_key(signing_context(), &secret);
                 let kind = UtxoScript::of(ScriptKind::parse(&case.script_kind).unwrap()).unwrap();
                 let tx: Transaction =
                     deserialize(&hex::decode(&case.unsigned_tx).unwrap()).unwrap();
@@ -701,24 +634,18 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(hex::encode(sighash.to_byte_array()), case.sighash, "{}", case.name);
-                let prevouts: Vec<TxOut> = (0..tx.input.len())
-                    .map(|index| TxOut {
-                        value: BtcAmount::from_sat(if index == case.input_index {
-                            case.value
-                        } else {
-                            0
-                        }),
-                        script_pubkey: script_code.clone(),
-                    })
-                    .collect();
-
-                let mut signing = SigningTx::new(&tx, &prevouts);
-                signing.fill(kind, false, &[case.input_index], &script_code, &keypair).unwrap();
-                let items: Vec<String> = signing.signed.input[case.input_index]
-                    .witness
-                    .iter()
-                    .map(hex::encode)
-                    .collect();
+                let public_key =
+                    CompressedPublicKey::from_slice(&hex::decode(&case.public_key).unwrap())
+                        .unwrap();
+                let spent = TxOut {
+                    value: BtcAmount::from_sat(case.value),
+                    script_pubkey: kind.script_pubkey(&public_key),
+                };
+                let prevouts = vec![spent; tx.input.len()];
+                let keys = [(case.input_index, &case.private_key)];
+                let signed = sign_inputs(&tx, &prevouts, false, &keys);
+                let items: Vec<String> =
+                    signed.input[case.input_index].witness.iter().map(hex::encode).collect();
                 assert_eq!(
                     items,
                     vec![format!("{}01", case.signature), case.public_key.clone()],
@@ -816,56 +743,91 @@ mod tests {
 
         const SIGNED: &str = include_str!("../tests/vectors/signed_transactions.json");
 
+        const ELECTRUM: &str = include_str!("../tests/vectors/electrum_mixed_inputs.json");
+
         #[derive(Deserialize)]
-        struct File {
-            transactions: Vec<Published>,
+        pub(super) struct File {
+            pub(super) transactions: Vec<Published>,
         }
 
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Published {
-            name: String,
-            has_fork_id: bool,
+        pub(super) struct Published {
+            pub(super) name: String,
+            pub(super) has_fork_id: bool,
             txid: String,
-            tx: String,
-            inputs: Vec<Input>,
+            pub(super) tx: String,
+            pub(super) inputs: Vec<Input>,
         }
 
         #[derive(Deserialize)]
-        struct Input {
-            key: String,
+        pub(super) struct Input {
+            pub(super) key: String,
             #[serde(flatten)]
-            prevout: Prevout,
+            pub(super) prevout: Prevout,
+        }
+
+        #[derive(Deserialize)]
+        struct Electrum {
+            tx: String,
+            spent: Vec<Input>,
+        }
+
+        pub(super) fn file() -> File {
+            serde_json::from_str(SIGNED).unwrap()
+        }
+
+        /// Its R fills 33 bytes, which Jelly grinds away and most of this software doesn't.
+        fn has_high_r(txin: &TxIn) -> bool {
+            let script = [txin.script_sig.to_bytes(), txin.witness.to_vec().concat()].concat();
+            script.windows(5).any(|bytes| bytes == [0x30, 0x45, 0x02, 0x21, 0x00])
+        }
+
+        /// Electrum grinds a low R too.
+        #[test]
+        fn every_kind_of_input_signs_as_electrum_signs_it() {
+            let vector: Electrum = serde_json::from_str(ELECTRUM).unwrap();
+            let published = transaction_of(&vector.tx);
+            let prevouts: Vec<TxOut> =
+                vector.spent.iter().map(|input| input.prevout.tx_out()).collect();
+            let keys: Vec<(usize, &String)> =
+                vector.spent.iter().map(|input| &input.key).enumerate().collect();
+            let signed = sign_inputs(&without_signatures(&published), &prevouts, false, &keys);
+            assert_eq!(hex::encode(serialize(&signed)), vector.tx);
         }
 
         #[test]
         fn known_keys_sign_the_transactions_other_software_signed() {
-            let file: File = serde_json::from_str(SIGNED).unwrap();
+            let file = file();
             assert_eq!(file.transactions.len(), 8);
+            let mut high_r = 0;
             for case in &file.transactions {
                 let published = transaction_of(&case.tx);
                 assert_eq!(published.compute_txid().to_string(), case.txid, "{}", case.name);
-                let mut unsigned = published.clone();
-                for txin in &mut unsigned.input {
-                    txin.script_sig = ScriptBuf::new();
-                    txin.witness = Witness::new();
-                }
                 let prevouts: Vec<TxOut> =
                     case.inputs.iter().map(|input| input.prevout.tx_out()).collect();
                 let keys: Vec<(usize, &String)> =
                     case.inputs.iter().map(|input| &input.key).enumerate().collect();
+                let unsigned = without_signatures(&published);
                 let signed = sign_inputs(&unsigned, &prevouts, case.has_fork_id, &keys);
-                assert_eq!(hex::encode(serialize(&signed)), case.tx, "{}", case.name);
-                if !case.has_fork_id {
-                    for index in 0..prevouts.len() {
-                        assert!(
-                            is_signed_at(&published, &prevouts, index, Commitment::Whole),
-                            "{}",
-                            case.name
-                        );
+                for (index, (ours, theirs)) in signed.input.iter().zip(&published.input).enumerate()
+                {
+                    let name = format!("input {index} of {}", case.name);
+                    assert!(!has_high_r(ours), "{name}");
+                    if has_high_r(theirs) {
+                        high_r += 1;
+                    } else {
+                        assert_eq!(ours, theirs, "{name}");
+                    }
+                    if !case.has_fork_id {
+                        for tx in [&published, &signed] {
+                            let is_valid = is_signed_at(tx, &prevouts, index, Commitment::Whole);
+                            assert!(is_valid, "{name}");
+                        }
                     }
                 }
             }
+            assert_eq!(high_r, 5, "of the 11 inputs");
         }
     }
 
@@ -899,18 +861,31 @@ mod tests {
         has_fork_id: bool,
         keys: &[(usize, &String)],
     ) -> Transaction {
-        let mut signing = SigningTx::new(unsigned, prevouts);
+        let mut cache = SighashCache::new(unsigned);
+        let mut signed = unsigned.clone();
         for &(index, key) in keys {
-            let secret = SecretKey::from_slice(&hex::decode(key).expect("a vector's key is hex"))
-                .expect("a vector's key is a scalar");
-            let keypair = Keypair::from_secret_key(signing_context(), &secret);
             let script = SpendableScript::new(prevouts[index].script_pubkey.clone())
                 .expect("a kind Jelly signs");
-            signing
-                .fill(script.kind(), has_fork_id, &[index], script.script_pubkey(), &keypair)
+            Signer { script, key: secret_key(key) }
+                .sign(has_fork_id, &mut cache, index, prevouts, &mut signed.input[index])
                 .expect("the key signs");
         }
-        signing.signed
+        signed
+    }
+
+    fn secret_key(text: &str) -> Secp256k1Key {
+        let mut secret = [0; 32];
+        hex::decode_to_slice(text, &mut secret).expect("a vector's key is hex");
+        Secp256k1Key::from_secret_bytes(&secret).expect("a vector's key is a scalar")
+    }
+
+    fn without_signatures(tx: &Transaction) -> Transaction {
+        let mut unsigned = tx.clone();
+        for txin in &mut unsigned.input {
+            txin.script_sig = ScriptBuf::new();
+            txin.witness = Witness::new();
+        }
+        unsigned
     }
 
     fn is_signed_at(
@@ -930,8 +905,8 @@ mod tests {
         let predicted = payload.predicted_weight();
         let slack = |kind| match kind {
             UtxoScript::P2tr => 0,
-            UtxoScript::P2wpkh | UtxoScript::P2shP2wpkh => 5,
-            UtxoScript::P2pkh => 20,
+            UtxoScript::P2wpkh | UtxoScript::P2shP2wpkh => 4,
+            UtxoScript::P2pkh => 16,
         };
         let most: u64 = payload.inputs().iter().map(|input| slack(input.script.kind())).sum();
         assert!(weight <= predicted, "{weight} is priced as {predicted}");

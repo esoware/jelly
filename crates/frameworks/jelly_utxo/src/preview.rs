@@ -590,7 +590,7 @@ mod tests {
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let rendered = preview(&scene.params, &built.payload, FLOOR_QUOTE).unwrap();
         let size = rendered.details.iter().find(|detail| detail.label == "Size").unwrap();
-        assert_eq!(size.value, "226 bytes");
+        assert_eq!(size.value, "225 bytes");
         assert!(rendered.details.iter().all(|detail| detail.label != "Virtual size"));
     }
 

@@ -306,7 +306,8 @@ fn changeless(
         if priced.change.is_some() || priced.weight > weight::MAX_STANDARD_WEIGHT {
             return None;
         }
-        Some(priced.spending(inputs, target))
+        let selection = priced.spending(inputs, target);
+        Some((cost_milli(request, &selection), selection))
     })
 }
 
@@ -326,11 +327,11 @@ struct Bounds {
 }
 
 /// After Bitcoin Core's `SelectCoinsBnB`. The model only sums effective values, so
-/// `settle` checks each set against [`price`].
+/// `settle` checks each set against [`price`] and gives what it really costs.
 fn search(
     coins: &[Modeled],
     bounds: &Bounds,
-    mut settle: impl FnMut(&[usize]) -> Option<Selection>,
+    mut settle: impl FnMut(&[usize]) -> Option<(i128, Selection)>,
 ) -> Option<Selection> {
     let mut available_milli: i128 = coins.iter().map(|coin| coin.effective_milli).sum();
     let mut selected: Vec<usize> = Vec::new();
@@ -349,9 +350,9 @@ fn search(
         {
             true
         } else if excess_milli >= 0 {
-            let cost_milli = fee_milli + excess_milli;
-            if cost_milli < least_milli
-                && let Some(settled) = settle(&selected)
+            if fee_milli + excess_milli < least_milli
+                && let Some((cost_milli, settled)) = settle(&selected)
+                && cost_milli < least_milli
             {
                 least_milli = cost_milli;
                 best = Some(settled);
@@ -581,8 +582,8 @@ mod tests {
     #[test]
     fn a_coin_with_no_positive_effective_value_is_not_a_candidate() {
         let scene = bitcoin_scene();
-        // A P2WPKH input costs 680 at ten per virtual byte.
-        let coins = scene.coins(&[300, 680, 681]);
+        // A P2WPKH input costs 677.5 at ten per virtual byte.
+        let coins = scene.coins(&[300, 677, 678]);
         assert_eq!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted), coins[2..]);
         assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 3);
     }
@@ -846,10 +847,11 @@ mod tests {
         let one_more = predict_weight(vec![UtxoScript::P2wpkh; spent + 1], [recipient]);
         assert!(selection.weight <= weight::MAX_STANDARD_WEIGHT, "{:?}", selection.weight);
         assert!(one_more > weight::MAX_STANDARD_WEIGHT, "{spent} coins left room for another");
-        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + 131)));
         let left_out = selection.left_out;
         assert_eq!(left_out.overflow_count, 1_600 - spent);
-        let expected: u64 = (0..(1_600 - spent) as u64).map(|vout| 10_000 + vout).sum();
+        let smallest = 0..(1_600 - spent) as u64;
+        assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + smallest.end)));
+        let expected: u64 = smallest.map(|vout| 10_000 + vout).sum();
         assert_eq!(left_out.overflow, units(expected));
         assert_eq!(left_out.held, HeldCoins::default());
     }
@@ -1058,9 +1060,10 @@ mod tests {
                 (Ok(selection), Some(least)) => {
                     let count = selection.inputs.len();
                     let paid = cost(count, selection.change, selection.donated);
-                    // The search models fees to the thousandth of a base unit and a node
-                    // rounds them up, so it can miss the least cost by under one unit.
-                    prop_assert!(paid < least + 1000, "{} against {}", paid, least);
+                    // The search charges every weight unit, and a node rounds the weight up to a
+                    // virtual byte and the fee to a base unit. It can miss the least cost by that.
+                    let rounding = 3 * i128::from(rate) + 1000;
+                    prop_assert!(paid < least + rounding, "{} against {}", paid, least);
                     prop_assert!(paid <= fewest.unwrap(), "{} against {:?}", paid, fewest);
                 }
                 (Err(UtxoError::InsufficientFunds { .. }), None) => {}

@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(back.intent().sources, [scene.ours.address()]);
         assert_eq!(back.intent().to, scene.theirs.address());
         assert_eq!(back.fee(), units(141));
-        assert_eq!(back.predicted_weight(), Weight::from_wu(562));
+        assert_eq!(back.predicted_weight(), Weight::from_wu(561));
         assert_eq!(back.encode(), bytes, "the encoding is canonical");
     }
 
