@@ -18,6 +18,7 @@ use crate::payload::UnsignedPayload;
 use crate::preview;
 use crate::select::LeftOut;
 use crate::subaddress::Subaddress;
+use crate::tx_key::TxKey;
 use crate::watched::Watched;
 
 /// A quote and a build share this parse, so a bad request fails at the quote.
@@ -72,6 +73,7 @@ pub(crate) struct Plan {
 /// No `Debug`, because the signable transaction carries the outgoing view key.
 pub(crate) struct Built {
     pub signable: SignableTransaction,
+    pub tx_key: TxKey,
     pub input_count: usize,
     pub input_sum_piconero: u64,
     pub sent_piconero: u64,
@@ -90,6 +92,7 @@ pub(crate) async fn build(
     let preview = preview::of(plan, &built, distribution.height());
     let payload = TxPayload::new(UnsignedPayload {
         signable: built.signable,
+        tx_key: built.tx_key,
         public_spend: account.public_spend(),
         build_height: distribution.height(),
         subaddress: plan.subaddress,
@@ -127,6 +130,7 @@ async fn assemble(
                 let sent = plan.target_piconero.unwrap_or(input_sum - fee);
                 return Ok(Built {
                     signable,
+                    tx_key: TxKey::derive(&outgoing_view_key, &inputs[..wanted]),
                     input_count: wanted,
                     input_sum_piconero: input_sum,
                     sent_piconero: sent,

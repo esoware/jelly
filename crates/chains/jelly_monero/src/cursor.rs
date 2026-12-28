@@ -5,14 +5,16 @@ use jelly_core::{CursorBytes, CursorScope, CursorStore};
 use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use zeroize::Zeroizing;
 
 use crate::error::MoneroError;
 use crate::frame::{ByteCount, Reader, write_text};
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
-use crate::pending::{InFlight, TerminalSend};
+use crate::pending::{InFlight, Sender, TerminalSend};
 use crate::pool::Unmined;
 use crate::state::{BlockRef, OwnedOutput, ScanState, Sends, Spend};
 use crate::subaddress::Subaddress;
+use crate::tx_key::TxKey;
 
 const TARGET: &str = "jelly::monero::cursor";
 
@@ -28,7 +30,7 @@ const OLDEST_SCAN_VERSION: u16 = 2;
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
 const SENDS_VERSION: u16 = 3;
 
-/// Without the height a send was first offered to another node at.
+/// Without the height a send was first offered to another node at, and without its key.
 const SENDS_VERSION_WITHOUT_OFFERS: u16 = 2;
 
 const SENDS_VERSION_WITHOUT_SENDERS: u16 = 1;
@@ -62,14 +64,14 @@ const IS_REPORTED: u8 = 1 << 2;
 //   account public spend key (32), in-flight count (4), then per send:
 //     transaction id (32), send height (8), height another node was first offered it
 //     at (8), or zero, amount (8), subaddress major (4) and minor (4),
-//     key-image count (4) and 32 bytes each, recipient length (2) and its utf-8
-//     bytes, ring endpoint length (2) and its utf-8 bytes, signed transaction
-//     length (4) and its bytes.
+//     key-image count (4) and 32 bytes each, transaction key (32), or zeros, recipient
+//     length (2) and its utf-8 bytes, ring endpoint length (2) and its utf-8 bytes,
+//     signed transaction length (4) and its bytes.
 //   terminal count (4), then per terminal send: transaction id (32), checkpoint (8),
-//     subaddress major (4) and minor (4), amount (8), failure flag (1),
-//     recipient length (2) and its utf-8 bytes.
+//     subaddress major (4) and minor (4), amount (8), failure flag (1), transaction
+//     key (32), or zeros, recipient length (2) and its utf-8 bytes.
 //   sender count (4), then per settled send: transaction id (32), subaddress major (4)
-//     and minor (4).
+//     and minor (4), transaction key (32), or zeros.
 //   ring count (4), then per ring: the spent output's key image (32), member
 //     count (1), and each member's position on the blockchain (8), ascending.
 
@@ -79,9 +81,9 @@ const BLOCK_REF_BYTES: usize = 40;
 const OUTPUT_BOOKKEEPING_BYTES: usize = 49;
 const UNMINED_FIXED_BYTES: usize = 52;
 const SENDS_HEADER_BYTES: usize = 46;
-const SEND_FIXED_BYTES: usize = 76;
-const TERMINAL_FIXED_BYTES: usize = 59;
-const SENDER_BYTES: usize = 40;
+const SEND_FIXED_BYTES: usize = 108;
+const TERMINAL_FIXED_BYTES: usize = 91;
+const SENDER_BYTES: usize = 72;
 const RING_FIXED_BYTES: usize = 33;
 
 /// Carries every output's key offset, so it's sized up front.
@@ -227,6 +229,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Vec<u8> {
         for image in &send.key_images {
             encoded.extend_from_slice(image);
         }
+        persist_tx_key(&mut encoded, send.tx_key.as_ref());
         persist_text(&mut encoded, &send.recipient);
         persist_text(&mut encoded, &send.endpoint);
         let raw_length = persisted_count(send.raw.len());
@@ -241,13 +244,15 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Vec<u8> {
         encoded.extend_from_slice(&send.subaddress.minor.to_le_bytes());
         encoded.extend_from_slice(&send.amount_piconero.to_le_bytes());
         encoded.push(u8::from(send.is_failed));
+        persist_tx_key(&mut encoded, send.tx_key.as_ref());
         persist_text(&mut encoded, &send.recipient);
     }
     encoded.extend_from_slice(&persisted_count(sends.senders().len()).to_le_bytes());
     for (txid, sender) in sends.senders() {
         encoded.extend_from_slice(txid);
-        encoded.extend_from_slice(&sender.major.to_le_bytes());
-        encoded.extend_from_slice(&sender.minor.to_le_bytes());
+        encoded.extend_from_slice(&sender.subaddress.major.to_le_bytes());
+        encoded.extend_from_slice(&sender.subaddress.minor.to_le_bytes());
+        persist_tx_key(&mut encoded, sender.tx_key.as_ref());
     }
     encoded.extend_from_slice(&persisted_count(sends.rings().len()).to_le_bytes());
     for (key_image, positions) in sends.rings() {
@@ -373,6 +378,13 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     if reader.array32()? != public_spend {
         return Err(MoneroError::Blob { what: "it belongs to a different monero account" });
     }
+    let read_tx_key = |reader: &mut Reader<'_>| {
+        if version > SENDS_VERSION_WITHOUT_OFFERS {
+            reader.array32().map(|bytes| TxKey::from_stored(&Zeroizing::new(bytes)))
+        } else {
+            Ok(None)
+        }
+    };
     // Grown rather than sized, so a damaged count can't allocate more than the blob holds.
     let mut in_flight = Vec::new();
     for _ in 0..reader.u32()? {
@@ -389,6 +401,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         for _ in 0..reader.u32()? {
             key_images.push(reader.array32()?);
         }
+        let tx_key = read_tx_key(&mut reader)?;
         let recipient = reader.text(MoneroError::Blob { what: "a recipient is not text" })?;
         let endpoint = reader.text(MoneroError::Blob { what: "a ring endpoint is not text" })?;
         let raw_length = reader.u32()? as usize;
@@ -401,6 +414,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             amount_piconero,
             recipient,
             subaddress,
+            tx_key,
             endpoint,
             offered_at_height,
         });
@@ -416,6 +430,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             1 => true,
             _ => return Err(MoneroError::Blob { what: "a terminal outcome is invalid" }),
         };
+        let tx_key = read_tx_key(&mut reader)?;
         let recipient = reader.text(MoneroError::Blob { what: "a recipient is not text" })?;
         if checkpoint == 0 {
             return Err(MoneroError::Blob { what: "a terminal checkpoint is invalid" });
@@ -425,6 +440,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             subaddress,
             amount_piconero,
             recipient,
+            tx_key,
             checkpoint,
             is_failed,
         });
@@ -433,7 +449,9 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     if version != SENDS_VERSION_WITHOUT_SENDERS {
         for _ in 0..reader.u32()? {
             let txid = reader.array32()?;
-            senders.insert(txid, Subaddress::new(reader.u32()?, reader.u32()?));
+            let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
+            let tx_key = read_tx_key(&mut reader)?;
+            senders.insert(txid, Sender { subaddress, tx_key });
         }
     }
     let mut rings = BTreeMap::new();
@@ -568,6 +586,13 @@ fn persist_text(encoded: &mut Vec<u8>, text: &str) {
     write_text(encoded, text, ends_early()).expect("the text is short");
 }
 
+fn persist_tx_key(encoded: &mut Vec<u8>, key: Option<&TxKey>) {
+    match key {
+        Some(key) => key.with_bytes(|bytes| encoded.extend_from_slice(bytes)),
+        None => encoded.extend_from_slice(&[0; 32]),
+    }
+}
+
 const fn ends_early() -> MoneroError {
     MoneroError::Blob { what: "it ends early" }
 }
@@ -578,6 +603,10 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, recorded_outputs};
+
+    fn tx_key(fill: u8) -> TxKey {
+        TxKey::from_stored(&Zeroizing::new([fill; 32])).expect("a key that isn't zero")
+    }
 
     fn state() -> ScanState {
         let mut state = ScanState::new(PUBLIC_SPEND, 2_400_000, (3, 7));
@@ -604,6 +633,7 @@ mod tests {
             amount_piconero: 600,
             recipient: "4BBB".to_owned(),
             subaddress: Subaddress::new(0, 3),
+            tx_key: Some(tx_key(0x5e)),
             endpoint: "https://node.invalid:18081".to_owned(),
             offered_at_height: None,
         });
@@ -618,6 +648,7 @@ mod tests {
             amount_piconero: 12_345,
             recipient: "4AAA".to_owned(),
             subaddress: Subaddress::new(1, 2),
+            tx_key: Some(tx_key(0x5f)),
             endpoint: "https://node.invalid:18081".to_owned(),
             offered_at_height: Some(2_400_495),
         });
@@ -760,6 +791,7 @@ mod tests {
                 amount_piconero: 12_345,
                 recipient: "4AAA".to_owned(),
                 subaddress: Subaddress::new(0, 2),
+                tx_key: None,
                 endpoint: "https://user:secret@node.invalid:18081".to_owned(),
                 offered_at_height: None,
             }]
@@ -771,11 +803,13 @@ mod tests {
                 subaddress: Subaddress::new(0, 4),
                 amount_piconero: 600,
                 recipient: "4BBB".to_owned(),
+                tx_key: None,
                 checkpoint: 6,
                 is_failed: true,
             }]
         );
         assert_eq!(sends.sent_from(&[0xc1; 32]), Some(Subaddress::new(0, 3)));
+        assert_eq!(sends.tx_key(&[0xc1; 32]), None, "that release kept none");
         let ring: Vec<u64> = (0..16).map(|member| member * 1_000 + 7).collect();
         assert_eq!(*sends.rings(), BTreeMap::from([(image, ring)]));
     }
@@ -848,6 +882,8 @@ mod tests {
         let sends = decode_sends(&blob, PUBLIC_SPEND).expect("it restores");
         assert!(sends.terminal().is_empty());
         assert_eq!(sends.sent_from(&[0xde; 32]), Some(Subaddress::new(0, 3)));
+        assert_eq!(sends.tx_key(&[0xde; 32]), Some(&tx_key(0x5e)));
+        assert_eq!(sends.tx_key(&[0xcd; 32]), Some(&tx_key(0x5f)), "one still in flight");
     }
 
     #[test]
@@ -871,8 +907,9 @@ mod tests {
         assert_eq!(newer.senders().len(), 1);
         sends[8..10].copy_from_slice(&1u16.to_le_bytes());
         let one_ring_bytes = 4 + RING_FIXED_BYTES + 16 * 8;
-        let sender_count_at = sends.len() - one_ring_bytes - SENDER_BYTES - 4;
-        sends.drain(sender_count_at..sender_count_at + 4 + SENDER_BYTES);
+        let sender_bytes = 32 + 4 + 4;
+        let sender_count_at = sends.len() - one_ring_bytes - sender_bytes - 4;
+        sends.drain(sender_count_at..sender_count_at + 4 + sender_bytes);
         let older = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
         assert!(older.senders().is_empty());
         assert_eq!(older.rings(), newer.rings());

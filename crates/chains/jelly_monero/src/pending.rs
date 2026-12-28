@@ -12,6 +12,7 @@ use crate::sign::parse_signed;
 use crate::state::ScanState;
 use crate::subaddress::Subaddress;
 use crate::sync::Pass;
+use crate::tx_key::TxKey;
 
 const TARGET: &str = "jelly::monero::pending";
 
@@ -31,6 +32,8 @@ pub(crate) struct InFlight {
     pub amount_piconero: u64,
     pub recipient: String,
     pub subaddress: Subaddress,
+    /// `None` for one that release 0.5.0 or an earlier one sent.
+    pub tx_key: Option<TxKey>,
     /// The ring node's URL, which can carry credentials.
     pub endpoint: String,
     /// When a node other than the ring node may have read it. The budget for giving up covers
@@ -107,8 +110,16 @@ pub(crate) struct TerminalSend {
     pub subaddress: Subaddress,
     pub amount_piconero: u64,
     pub recipient: String,
+    pub tx_key: Option<TxKey>,
     pub checkpoint: u64,
     pub is_failed: bool,
+}
+
+/// What is kept of a send for good.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Sender {
+    pub subaddress: Subaddress,
+    pub tx_key: Option<TxKey>,
 }
 
 impl fmt::Debug for TerminalSend {
@@ -376,6 +387,7 @@ mod tests {
             subaddress: Subaddress::PRIMARY,
             amount_piconero: 500,
             recipient: "4AAA".to_owned(),
+            tx_key: None,
             checkpoint: 1,
             is_failed: true,
         }
