@@ -31,6 +31,8 @@ pub(crate) struct Connection {
 struct Registration {
     scripts: Vec<ScriptBuf>,
     seen: u64,
+    /// Nothing before it was announced, so a sync has to cover the gap.
+    is_fresh: bool,
 }
 
 impl Connection {
@@ -75,31 +77,41 @@ impl Connection {
         Ok(Tip { height: wire.height, unix_seconds: header.time })
     }
 
-    /// Waits without the lock so concurrent callers all wake on the next push.
-    pub(crate) async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
+    /// Waits without the lock so concurrent callers all wake on the next push, which stays unread
+    /// until [`Self::mark_read`].
+    pub(crate) async fn wait(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
         let seen = {
             let mut registration = self.registration.lock().await;
             let Some(registered) = registration.as_mut() else {
                 self.tip().await?;
                 self.register_scripts(scripts).await?;
                 let seen = *self.socket.notices().borrow();
-                *registration = Some(Registration { scripts: scripts.to_vec(), seen });
+                *registration =
+                    Some(Registration { scripts: scripts.to_vec(), seen, is_fresh: true });
                 return Ok(());
             };
             if registered.scripts != scripts {
                 self.register_scripts(scripts).await?;
                 registered.scripts = scripts.to_vec();
             }
+            if registered.is_fresh {
+                return Ok(());
+            }
             registered.seen
         };
         let mut notices = self.socket.notices();
-        if notices.wait_for(|count| *count != seen).await.is_err() {
+        let is_closed = notices.wait_for(|count| *count != seen).await.is_err();
+        if is_closed || !self.is_live() {
             return Err(ElectrumError::closed(self.label()));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn mark_read(&self) {
         if let Some(registered) = self.registration.lock().await.as_mut() {
-            registered.seen = *notices.borrow();
+            registered.seen = *self.socket.notices().borrow();
+            registered.is_fresh = false;
         }
-        if self.is_live() { Ok(()) } else { Err(ElectrumError::closed(self.label())) }
     }
 
     /// The statuses go unread because the protocol's status hash isn't our history digest.

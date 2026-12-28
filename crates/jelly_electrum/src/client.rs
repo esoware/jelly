@@ -7,7 +7,7 @@ use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
 use jelly_net::{Identity, NetError, TimeoutPolicy, WsSockets};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
+use tokio::time::{Interval, MissedTickBehavior, interval, timeout};
 
 use crate::chain::ElectrumChain;
 use crate::connection::Connection;
@@ -26,6 +26,8 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Leaves half of [`RECONNECT_TIMEOUT`] to dial the same server again.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
+const WATCH_FLOOR: Duration = Duration::from_secs(2);
+
 const _: () = assert!(
     RECONNECT_TIMEOUT.as_millis()
         < TimeoutPolicy::for_transport(Transport::ElectrumSsl).per_attempt.as_millis(),
@@ -37,6 +39,8 @@ pub struct ElectrumClient {
     chain: ElectrumChain,
     cached: AsyncMutex<Option<Cached>>,
     sockets_opened: AtomicU64,
+    /// Outlives a socket, or a server that keeps hanging up would set the pace.
+    wakes: AsyncMutex<Interval>,
 }
 
 struct Cached {
@@ -61,11 +65,14 @@ impl ElectrumClient {
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
         let connection = Arc::new(Connection::open(sockets.as_ref(), chain).await?);
+        let mut wakes = interval(WATCH_FLOOR);
+        wakes.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Ok(Self {
             sockets,
             chain,
             cached: AsyncMutex::new(Some(Cached { connection, is_proved: false })),
             sockets_opened: AtomicU64::new(1),
+            wakes: AsyncMutex::new(wakes),
         })
     }
 
@@ -148,10 +155,17 @@ impl ElectrumClient {
         self.read(async |connection| connection.mempool_info().await).await
     }
 
-    /// Returns at once on a fresh registration, so the caller also syncs after a
+    /// Doesn't wait for a push on a fresh registration, so the caller also syncs after a
     /// reconnect. Canceling the wait loses no push.
+    ///
+    /// Each wake is a whole sync, so they come no faster than [`WATCH_FLOOR`]. The first after a
+    /// quiet spell is immediate.
     pub async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
-        self.connection().await?.watch(scripts).await
+        let connection = self.connection().await?;
+        connection.wait(scripts).await?;
+        self.wakes.lock().await.tick().await;
+        connection.mark_read().await;
+        Ok(())
     }
 
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
