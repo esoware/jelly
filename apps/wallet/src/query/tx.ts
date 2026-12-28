@@ -68,6 +68,13 @@ export const txQueries = {
                 state.data === undefined ? false : pendingRefresh([state.data]),
         }),
 
+    pendingSends: (addressIds: readonly number[]) =>
+        queryOptions({
+            queryKey: [...txKeys.root, "pending-sends", addressIds] as const,
+            queryFn: () => ipc.hasPendingSends([...addressIds]),
+            staleTime: 0,
+        }),
+
     stream: (query: TxQuery) =>
         infiniteQueryOptions({
             queryKey: [...txKeys.root, "stream", query] as const,
