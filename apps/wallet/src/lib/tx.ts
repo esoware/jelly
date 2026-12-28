@@ -131,6 +131,10 @@ export function hasNotRun(row: TxEntry): boolean {
     return outcomeLabel(row) !== null
 }
 
+export function isBalanceChange(row: TxEntry): boolean {
+    return row.detection === "balance_delta" && row.outcome === "unknown"
+}
+
 export function shownAmount(row: TxEntry): Amount | null {
     return row.paysFor === null ? row.amount : row.fee
 }
@@ -173,6 +177,8 @@ export function describeIncomingTx(row: TxEntry, prices: Prices): string {
     const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
     const value = fiatValue(row.amount, assetDecimals(row.asset), price)
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
-    const txid = truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)
-    return `${formatAssetAmount(row.amount, row.asset)}${fiat} - ${txid}`
+    const amount = `${formatAssetAmount(row.amount, row.asset)}${fiat}`
+    return isBalanceChange(row)
+        ? amount
+        : `${amount} - ${truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)}`
 }

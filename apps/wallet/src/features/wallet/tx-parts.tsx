@@ -1,12 +1,19 @@
 import { Donut } from "@/features/wallet/donut.tsx"
 import type { DonutSlice } from "@/features/wallet/donut.tsx"
-import type { ChainId, FiatCurrency, TxEntry } from "@/ipc/bindings.gen.ts"
+import type { FiatCurrency, TxEntry } from "@/ipc/bindings.gen.ts"
 import { amountToBigInt } from "@/lib/amount.ts"
-import { assetDecimals, chainMeta } from "@/lib/chain.ts"
+import { assetChain, assetDecimals, chainMeta } from "@/lib/chain.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey } from "@/lib/format.ts"
-import { directionSign, hasNotRun, shownAmount, shownDirection, txProgress } from "@/lib/tx.ts"
+import {
+    directionSign,
+    hasNotRun,
+    isBalanceChange,
+    shownAmount,
+    shownDirection,
+    txProgress,
+} from "@/lib/tx.ts"
 import { useHistoricalPrice, usePrices } from "@/store.ts"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount } from "@/widgets/amounts.tsx"
@@ -76,13 +83,14 @@ function progressSlices(confirmations: number, settled: number): DonutSlice[] {
 }
 
 interface ConfirmationMarkProps {
-    chain: ChainId
-    confirmations: number
+    row: TxEntry
 }
 
-export function ConfirmationMark({ chain, confirmations }: ConfirmationMarkProps) {
+export function ConfirmationMark({ row }: ConfirmationMarkProps) {
+    const { confirmations } = row
+    const chain = assetChain(row.asset)
     const progress = txProgress(chain, confirmations)
-    if (progress === "confirmed") {
+    if (progress === "confirmed" || isBalanceChange(row)) {
         return null
     }
     const settled = chainMeta(chain).settledConfirmations

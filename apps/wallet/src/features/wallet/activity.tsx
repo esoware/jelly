@@ -14,7 +14,7 @@ import type {
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
-import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
+import { assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
 import {
@@ -321,10 +321,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}
                         {outcomeText === null ? (
-                            <ConfirmationMark
-                                chain={assetChain(row.asset)}
-                                confirmations={row.confirmations}
-                            />
+                            <ConfirmationMark row={row} />
                         ) : (
                             <span
                                 data-outcome={row.outcome}

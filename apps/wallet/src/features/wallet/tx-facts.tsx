@@ -21,6 +21,7 @@ import {
     UNSEEN_LABEL,
     canBumpFee,
     hasNotRun,
+    isBalanceChange,
     isTakenBack,
     outcomeLabel,
     txProgress,
@@ -302,7 +303,7 @@ export function TxFacts({
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
     const { hasDestinationTags, hasComments } = chainMeta(chain)
-    const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
+    const isPlaceholder = isBalanceChange(row)
     const canResend = row.canResend && !isSuperseded
     const canExportKey =
         chain === "monero" && row.direction === "outgoing" && row.outcome !== "failed"
@@ -345,19 +346,23 @@ export function TxFacts({
                     text={row.reference === "" ? "None" : row.reference}
                 />
             ) : null}
-            <TxFact label="Time">{time}</TxFact>
-            <TxFact label="Status">
-                <span className="flex items-baseline gap-1.5">
-                    {hasNotRun(row) ? null : (
-                        <ConfirmationMark chain={chain} confirmations={row.confirmations} />
+            <TxFact label={isPlaceholder ? "Seen" : "Time"}>{time}</TxFact>
+            {isPlaceholder ? null : (
+                <>
+                    <TxFact label="Status">
+                        <span className="flex items-baseline gap-1.5">
+                            {hasNotRun(row) ? null : <ConfirmationMark row={row} />}
+                            {statusText(row, chain)}
+                        </span>
+                    </TxFact>
+                    {row.confirmations > 0 ? (
+                        <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
+                    ) : null}
+                    {row.height === null ? null : (
+                        <TxFact label="Block">{String(row.height)}</TxFact>
                     )}
-                    {statusText(row, chain)}
-                </span>
-            </TxFact>
-            {row.confirmations > 0 ? (
-                <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
-            ) : null}
-            {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
+                </>
+            )}
             {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxFact label="Network fee">
                     <TxCost row={row} amount={row.fee} />
@@ -397,7 +402,9 @@ export function TxFacts({
                 </>
             )}
             {row.detection === "balance_delta" ? (
-                <TxFact label="Detail">Only the balance change was seen.</TxFact>
+                <TxFact label="Detail">
+                    Jelly saw only that the balance changed. This can add up several payments.
+                </TxFact>
             ) : null}
             {row.isUnseen ? (
                 <TxFact label="Detail">
