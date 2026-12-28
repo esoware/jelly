@@ -133,6 +133,7 @@ fn every_blob_content_survives_a_reopen() {
     ]
     .into_iter()
     .chain(KeyKind::ALL.map(BlobContent::PrivateKey))
+    .chain(KeyKind::ALL.map(BlobContent::AccountKey))
     .map(|content| (vault.insert(blob(content, 0x77, 32)).expect("insert"), content))
     .collect();
     drop(vault);
