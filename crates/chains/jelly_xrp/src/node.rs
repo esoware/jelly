@@ -23,8 +23,8 @@ const LEDGER_WAIT: Duration = Duration::from_secs(1);
 
 #[async_trait]
 pub trait XrpNode: Send + Sync + fmt::Debug {
-    /// Returns the JSON-RPC `result`, with `actNotFound` and `txnNotFound` as `Ok`. An
-    /// `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
+    /// Returns the JSON-RPC `result`, with `actNotFound`, `entryNotFound`, and `txnNotFound` as
+    /// `Ok`. An `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
     /// server keeps the start.
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
     /// Submits once.
@@ -86,6 +86,7 @@ impl PooledNode {
             | Method::AccountObjects
             | Method::DepositAuthorized
             | Method::Fee
+            | Method::LedgerEntry
             | Method::Tx
             | Method::Submit => None,
         }
@@ -207,7 +208,7 @@ fn answer(label: &EndpointLabel, method: Method, mut response: Value) -> Result<
         return Err(malformed("invalid XRP result"));
     }
     match result["error"].as_str() {
-        None | Some("actNotFound" | "txnNotFound") => {}
+        None | Some("actNotFound" | "entryNotFound" | "txnNotFound") => {}
         // It has not got the ledger yet, or none of the range is among those it keeps.
         Some("lgrNotFound" | "lgrIdxsInvalid") => {
             return Err(NetError::passed_over(label, "the XRP ledger is not there"));
@@ -373,6 +374,7 @@ mod tests {
             Method::ServerInfo
             | Method::AccountObjects
             | Method::DepositAuthorized
+            | Method::LedgerEntry
             | Method::Tx
             | Method::Submit => panic!("the test needs no {method} call"),
         })
@@ -416,7 +418,10 @@ mod tests {
                     "ledger_index_max":number("ledger_index_max"),"transactions":[]}),
                 Method::Tx => json!({"error":"txnNotFound","searched_all":false}),
                 Method::Submit => json!({"engine_result":engine_result}),
-                Method::ServerInfo | Method::AccountObjects | Method::DepositAuthorized => {
+                Method::ServerInfo
+                | Method::AccountObjects
+                | Method::DepositAuthorized
+                | Method::LedgerEntry => {
                     panic!("a payment needs no {method} call")
                 }
             }
@@ -510,6 +515,7 @@ mod tests {
             | Method::AccountObjects
             | Method::AccountTx
             | Method::DepositAuthorized
+            | Method::LedgerEntry
             | Method::Tx
             | Method::Submit => panic!("the test needs no {method} call"),
         })

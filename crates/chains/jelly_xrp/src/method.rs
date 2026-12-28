@@ -7,6 +7,7 @@ jelly_core::wire_enum! {
         AccountTx => "account_tx",
         DepositAuthorized => "deposit_authorized",
         Fee => "fee",
+        LedgerEntry => "ledger_entry",
         Tx => "tx",
         Submit => "submit",
     }

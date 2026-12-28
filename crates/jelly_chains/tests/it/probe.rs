@@ -35,22 +35,23 @@ async fn a_bsc_node_answering_for_bsc_is_verified() {
 }
 
 #[tokio::test]
-async fn an_xrp_node_is_held_to_mainnets_network_id_and_cannot_omit_it() {
+async fn an_xrp_node_is_held_to_mainnets_network_id_and_has_to_prove_mainnet_without_one() {
     let network = direct_network();
     let cases = [
-        (r#"{"result":{"info":{"network_id":0}}}"#, ProbeReport::Reachable { latency_ms: 0 }),
-        (r#"{"result":{"info":{"network_id":1}}}"#, ProbeReport::WrongNetwork),
+        (r#"{"result":{"info":{"network_id":0}}}"#, 1, ProbeReport::Reachable { latency_ms: 0 }),
+        (r#"{"result":{"info":{"network_id":1}}}"#, 1, ProbeReport::WrongNetwork),
         (
             r#"{"result":{"info":{}}}"#,
+            2,
             ProbeReport::Unreachable { failure: ProbeFailure::BadAnswer },
         ),
     ];
-    for (body, expected) in cases {
-        let server = serve(vec![("200 OK", body)]).await;
+    for (body, request_count, expected) in cases {
+        let server = serve(vec![("200 OK", body); request_count]).await;
         let endpoint = Endpoint::parse(ChainId::Xrp, Transport::HttpJsonrpc, server.url()).unwrap();
         assert_eq!(probe(&network, &endpoint).await, expected);
         let requests = server.requests();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), request_count);
         assert!(requests.first().unwrap().body.contains(r#""method":"server_info""#));
     }
 }

@@ -326,6 +326,7 @@ impl XrpNode for SwitchingServers {
             | Method::DepositAuthorized
             | Method::Fee
             | Method::Tx
+            | Method::LedgerEntry
             | Method::Submit => panic!("a sync sends no {} call", method.as_str()),
         }
     }

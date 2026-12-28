@@ -211,7 +211,7 @@ impl XrpNode for Node {
                     })
                 }))
             }
-            Method::ServerInfo | Method::Submit => {
+            Method::ServerInfo | Method::LedgerEntry | Method::Submit => {
                 panic!("the adapter sends no {} call", method.as_str())
             }
         }
