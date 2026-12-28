@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, TokenId, TxOutcome,
+    Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
+    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, Token, TokenId,
+    TxOutcome,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -20,6 +21,7 @@ use super::common::{
     three_passes, watched, watched_as,
 };
 
+const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
 const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 
 #[tokio::test]
@@ -268,6 +270,45 @@ async fn a_send_to_the_zero_account_an_older_release_stored_still_settles() {
         assert_eq!((records[0].outcome, records[0].amount.base_units()), (TxOutcome::Failed, 10));
         assert!(node.saved_sends().await.unwrap().with_bytes(|bytes| bytes.ends_with(b":null}")));
     }
+}
+
+#[tokio::test]
+async fn bug_a_stored_token_send_with_another_attachment_is_followed_to_its_end() {
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("../vectors/signing.json")).unwrap();
+    let vector =
+        vectors.iter().find(|vector| vector["name"] == "ton_v5r1_jetton_long_comment").unwrap();
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    let valid_until = vector["valid_until"].as_i64().unwrap();
+    let node = Node::new();
+    node.clock.set_unix_millis(u64::try_from(valid_until - 60).unwrap() * 1_000);
+    let wallet = TonAddress::from_base64_url(vector["to"].as_str().unwrap()).unwrap();
+    let pubkey = hex::decode(vector["pubkey"].as_str().unwrap()).unwrap();
+    let transfer = json!({"kind":"jetton","token":"usdt_jetton","wallet":wallet.to_hex(),
+        "amount":vector["jetton"]["amount"],"query_id":vector["jetton"]["query_id"],
+        "attached_nanogram":vector["amount_nanogram"],"comment":vector["comment"]});
+    let payment = json!({"from":vector["from"],"to":vector["jetton"]["destination"],
+        "pubkey":pubkey,"version":"v5r1","fee_nanogram":481_012,"seqno":vector["seqno"],
+        "before_lt":0,"valid_until":valid_until,"is_deploy":false,"is_max":false,
+        "transfer":transfer});
+    let sends = json!({"version":1,"pending":{"payment":payment,
+        "hash":vector["normalized_hash"],"boc":vector["expected_boc"]}});
+    let bytes = CursorBytes::new(serde_json::to_vec(&sends).unwrap());
+    node.cursors.reserve(CursorScope::Address(1), ReservationSlot::TonSends, bytes).await.unwrap();
+    // The fake's account data names another key, and an undeployed account has none to check.
+    node.state.lock().account_status = String::from("uninitialized");
+    let adapter = node.adapter_watching(watched).await;
+    assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(node.state.lock().submissions, [vector["expected_boc"].as_str().unwrap()]);
+
+    node.clock.advance(Duration::from_secs(61));
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let [failed] = events.records().try_into().unwrap();
+    assert_eq!(failed.txid.value(), vector["normalized_hash"]);
+    assert_eq!((failed.asset, failed.outcome), (USDT, TxOutcome::Failed));
+    adapter.build_tx(&request()).await.unwrap();
 }
 
 #[tokio::test]

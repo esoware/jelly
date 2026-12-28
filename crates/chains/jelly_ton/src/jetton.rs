@@ -31,11 +31,24 @@ const LISTED_WALLET_CODES: [(TokenId, &str, u16); 3] = [
     (TokenId::EnaJetton, "fda348fb56e6fca2cf790dde7878d89739b59d073fc115b88ba829ebb5eab68e", 5),
 ];
 
-/// `MyTonWallet`'s `TINY_TOKEN_TRANSFER_AMOUNT` for USDT and `TOKEN_TRANSFER_AMOUNT` otherwise.
+/// What a jetton transfer carries for the token wallets, which bounce one that carries too little.
+///
+/// USDT's fits the network prices of 2026, config params 18, 21, and 25, at which a transfer spends
+/// under 1,800,000. At the prices before the cut of 2026-04-29 every USDT transfer would bounce.
+/// The rest is `MyTonWallet`'s `TOKEN_TRANSFER_AMOUNT`.
 pub(crate) const fn attached_nanogram(token: Token) -> u64 {
     match token {
-        Token::Listed(TokenId::UsdtJetton) => 18_000_000,
+        Token::Listed(TokenId::UsdtJetton) => 5_000_000,
         Token::Listed(_) | Token::Custom(_) => 50_000_000,
+    }
+}
+
+/// The most a transfer spends of what it carries, as `MyTonWallet` measured it: its budget for
+/// `StablecoinWallet`, and `TOKEN_TRANSFER_REAL_AMOUNT` otherwise.
+pub(crate) const fn spent_nanogram(token: Token) -> u64 {
+    match token {
+        Token::Listed(TokenId::UsdtJetton) => 1_800_000,
+        Token::Listed(_) | Token::Custom(_) => 32_100_000,
     }
 }
 
@@ -161,7 +174,7 @@ mod tests {
 
     #[test]
     fn each_jetton_attaches_what_mytonwallet_attaches() {
-        assert_eq!(attached_nanogram(TokenId::UsdtJetton.into()), 18_000_000);
+        assert_eq!(attached_nanogram(TokenId::UsdtJetton.into()), 5_000_000);
         assert_eq!(attached_nanogram(TokenId::XautJetton.into()), 50_000_000);
         assert_eq!(attached_nanogram(TokenId::EnaJetton.into()), 50_000_000);
     }

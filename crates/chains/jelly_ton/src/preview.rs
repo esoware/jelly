@@ -1,6 +1,7 @@
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::config::CHAIN;
+use crate::jetton::spent_nanogram;
 use crate::payload::{Payment, Transfer};
 
 pub(crate) fn of(payment: &Payment) -> TxPreview {
@@ -31,13 +32,14 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
                 ));
             }
         }
-        Transfer::Jetton { ref token, attached_nanogram, .. } => {
+        Transfer::Jetton { token, attached_nanogram, .. } => {
             details.push(TxDetail::new("Token contract", token.contract()));
             let attached = CHAIN.format_amount(Amount::from(attached_nanogram));
+            let spent = CHAIN.format_amount(Amount::from(spent_nanogram(token)));
             warnings.push(TxWarning::new(
                 TxWarningKind::Estimated,
                 format!(
-                    "The fee includes {attached} for the token wallets. What they do not spend comes back to you."
+                    "The fee includes {attached} for the token wallets. They spend up to about {spent}, and the rest comes back to you."
                 ),
             ));
             details.push(TxDetail::new("Gas for the token wallets", attached));

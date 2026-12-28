@@ -25,7 +25,7 @@ use super::common::{
 };
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
-const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
+const USDT_ATTACHED_NANOGRAM: u128 = 5_000_000;
 
 fn v5_message(raw: &[u8]) -> (Message, u8) {
     let message = Message::from_boc(raw).expect("a signed message parses");
@@ -360,7 +360,7 @@ fn deploy_usdt(node: &Node, balance: u128) -> TonAddress {
 }
 
 #[tokio::test]
-async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches() {
+async fn a_jetton_transfer_follows_tep_74_and_attaches_the_gas_of_the_token_wallets() {
     let node = Node::new();
     let wallet = deploy_usdt(&node, 2_500_000);
     let adapter = node.adapter().await;
@@ -372,6 +372,11 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
     assert_eq!(tx.preview.amount.base_units(), 1_250_000);
     assert_eq!(tx.preview.to, RECIPIENT);
     assert_eq!(tx.preview.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
+    assert_eq!(
+        tx.preview.warnings[1].message,
+        "The fee includes 0.005 GRAM for the token wallets. They spend up to about 0.0018 GRAM, \
+         and the rest comes back to you."
+    );
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let (outgoing, mode) = v5_message(signed.raw.as_bytes());
     assert_eq!(mode, 3, "the wallet pays the forwarding fees on top of the attachment");
@@ -428,7 +433,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
         ),
         "{error:?}"
     );
-    node.state.lock().balance_nanogram = 18_400_000;
+    node.state.lock().balance_nanogram = 5_400_000;
     let error = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 1_000)).await.unwrap_err();
     let ChainError::InsufficientFunds { asset, needed, available } = error else {
         panic!("expected a shortfall of Gram, got {error:?}");
@@ -436,7 +441,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
     assert_eq!(asset, AssetId::Native(ChainId::Ton));
     assert_eq!(
         (needed.base_units(), available.base_units()),
-        (481_012 + USDT_ATTACHED_NANOGRAM, 18_400_000)
+        (481_012 + USDT_ATTACHED_NANOGRAM, 5_400_000)
     );
     node.state.lock().balance_nanogram = 5_000_000_000;
     let mut max = jetton_request(TokenId::UsdtJetton, 0);

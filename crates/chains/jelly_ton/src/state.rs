@@ -53,7 +53,7 @@ impl Sends {
         let Some(StoredSend { payment, hash, boc }) = wire.pending else {
             return Ok(None);
         };
-        payment.validate()?;
+        payment.validate_stored()?;
         let raw = RawTx::from_bytes(STANDARD.decode(boc).map_err(|_| UNREADABLE)?);
         let signed = SignedTx { raw, txid: TxId::new(CHAIN, hash) };
         sign::verify_stored(&payment, &signed)?;
