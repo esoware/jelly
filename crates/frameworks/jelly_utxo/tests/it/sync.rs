@@ -1426,6 +1426,24 @@ async fn a_replaced_send_whose_rival_a_reorg_took_back_is_pending_again() {
     assert_eq!(dropped, 1, "the rival is in no block any more");
 }
 
+#[tokio::test]
+async fn bug_a_payment_listed_both_mined_and_pending_keeps_its_height() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&wallet.payment)
+        .unspent(&wallet.payment, 0, FUNDING_SAT, MINED_AT)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+    let (seen, _) = sightings(&harness.drain(), &wallet.payment);
+    assert!(seen.iter().all(|record| record.height.is_some()), "{seen:?}");
+    let txid = TxId::new(BITCOIN.chain, wallet.payment.compute_txid().to_string());
+    let bump = harness.adapter.fee_bump().unwrap();
+    let error = bump.quote_bump(&txid, &FeeSelection::NORMAL).await.expect_err("it is mined");
+    assert!(error.to_string().contains("already confirmed"), "{error}");
+}
+
 /// As Litecoin Core serves a peg-in that waits in the mempool.
 fn with_mweb_body(tx: &Transaction) -> String {
     let mut bytes = serialize(tx);

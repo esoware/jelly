@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use bitcoin::Txid;
@@ -29,6 +30,20 @@ impl<'de> Deserialize<'de> for HistoryEntry {
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self { txid: wire.tx_hash, height: mined_height(wire.height) })
     }
+}
+
+/// `ElectrumX` can list a transaction that was just mined in its block and still in the mempool.
+/// `None` for any other repeat, which no chain state explains.
+pub(crate) fn without_repeats(mut listed: Vec<HistoryEntry>) -> Option<Vec<HistoryEntry>> {
+    let (mut mined, mut waiting) = (HashSet::new(), HashSet::new());
+    for entry in &listed {
+        let seen = if entry.height.is_some() { &mut mined } else { &mut waiting };
+        if !seen.insert(entry.txid) {
+            return None;
+        }
+    }
+    listed.retain(|entry| entry.height.is_some() || !mined.contains(&entry.txid));
+    Some(listed)
 }
 
 /// Electrum's status hash depends on intra-block and mempool order, which servers

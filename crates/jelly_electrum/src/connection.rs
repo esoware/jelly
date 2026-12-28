@@ -10,7 +10,7 @@ use crate::chain::ElectrumChain;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
 use crate::header::{header_from_hex, is_linked};
-use crate::history::HistoryEntry;
+use crate::history::{HistoryEntry, without_repeats};
 use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
@@ -186,7 +186,19 @@ impl Connection {
         &self,
         scripts: &[ScriptBuf],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
-        self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await
+        let histories: Vec<Result<Vec<HistoryEntry>, ElectrumError>> =
+            self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await?;
+        histories
+            .into_iter()
+            .map(|listed| match listed.map(without_repeats) {
+                Ok(Some(history)) => Ok(Ok(history)),
+                Ok(None) => {
+                    let detail = "it lists a transaction twice in one history";
+                    Err(NetError::passed_over(self.label(), detail).into())
+                }
+                Err(error) => Ok(Err(error)),
+            })
+            .collect()
     }
 
     pub(crate) async fn unspents(

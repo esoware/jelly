@@ -4,6 +4,7 @@ use jelly_electrum::{
     ElectrumError, HistoryDigest, HistoryEntry, Method,
     test_util::{Answer, FakeElectrum},
 };
+use jelly_net::NetError;
 
 use crate::common::{
     BLOCK_HEADER, HISTORY, LISTUNSPENT, SERVER_VERSION, SERVER_VERSION_FAIL, answer_of,
@@ -86,6 +87,36 @@ mod scripts {
                     .expect("a block height")
             )
         );
+    }
+
+    /// `ElectrumX` can list a transaction in the block that just took it and still in the mempool.
+    #[tokio::test]
+    async fn bug_a_transaction_listed_mined_and_waiting_counts_as_mined() {
+        let entry =
+            |height| format!(r#"{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":{height}}}"#);
+        let fake = FakeElectrum::new();
+        let client = fake.client().await.expect("the fake negotiates");
+        let txid = GENESIS_COINBASE_TXID.parse().expect("a txid");
+        for heights in [[900_000, 0], [-1, 900_000]] {
+            let listed = heights.map(entry).join(",");
+            fake.always(Method::GetHistory, Answer::Result(format!("[{listed}]")));
+            let histories = client.histories(&[script()]).await.expect("a history");
+            let history = histories[0].as_ref().expect("one script, one history");
+            assert_eq!(*history, [HistoryEntry { txid, height: Some(900_000) }], "{heights:?}");
+        }
+
+        let repeats: [&[i32]; 4] =
+            [&[900_000, 900_001], &[900_000, 900_000], &[0, 0], &[900_000, 0, 0]];
+        for heights in repeats {
+            let listed: Vec<String> = heights.iter().copied().map(entry).collect();
+            let listed = format!("[{}]", listed.join(","));
+            fake.always(Method::GetHistory, Answer::Result(listed));
+            let error = client.histories(&[script()]).await.expect_err("no block can hold both");
+            assert!(
+                matches!(error, ElectrumError::Net(NetError::PassedOver { .. })),
+                "{heights:?}: {error}"
+            );
+        }
     }
 
     #[tokio::test]
