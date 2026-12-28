@@ -133,8 +133,8 @@ pub(crate) async fn run(
     if watched.is_empty() {
         return Ok(ChainSyncProgress {
             chain,
-            synced_height: None,
             tip_height: None,
+            blocks_left: None,
             is_history_complete: true,
         });
     }
@@ -242,10 +242,7 @@ fn progress(
     indexing_by_address: Option<&HashMap<i64, Indexing>>,
     tip: u64,
 ) -> ChainSyncProgress {
-    let mut lowest: Option<u64> = None;
-    let mut every_address_scanned = true;
-    let mut is_history_complete = true;
-    for entry in watched {
+    let is_read = |entry: &Watched| {
         let cursor = &cursors[&entry.address_id];
         let has_caught_up = if let Some(indexing_by_address) = indexing_by_address {
             indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
@@ -255,19 +252,9 @@ fn progress(
                 .forward_to
                 .is_some_and(|here| tip.saturating_sub(here) <= inputs.params.log_window_blocks)
         };
-        is_history_complete &=
-            has_caught_up && cursor.frontiers.is_backfill_complete(inputs.tokens.first_block());
-        match cursor.frontiers.forward_to {
-            Some(here) => lowest = Some(lowest.map_or(here, |low| low.min(here))),
-            None => every_address_scanned = false,
-        }
-    }
-    ChainSyncProgress {
-        chain: inputs.params.chain,
-        synced_height: lowest.filter(|_| every_address_scanned),
-        tip_height: Some(tip),
-        is_history_complete,
-    }
+        has_caught_up && cursor.frontiers.is_backfill_complete(inputs.tokens.first_block())
+    };
+    ChainSyncProgress::at_tip(inputs.params.chain, tip, watched.iter().all(is_read))
 }
 
 pub(crate) async fn load_cursors(

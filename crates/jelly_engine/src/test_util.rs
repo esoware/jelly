@@ -157,10 +157,6 @@ pub fn last_sync_failure(engine: &WalletEngine, chain: ChainId) -> Option<String
     engine.inner.chains.slot(chain).passes.last_failure()
 }
 
-pub fn synced_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
-    engine.inner.chains.status.heights(chain)?.synced_height
-}
-
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.tip_height
 }

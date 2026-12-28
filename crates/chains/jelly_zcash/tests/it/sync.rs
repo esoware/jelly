@@ -400,10 +400,7 @@ async fn bug_a_wallet_with_many_addresses_still_reads_its_histories_and_settles_
         for _ in 0..10 {
             node.state.lock().height += 2;
             let progress = timed_pass(&node, &adapter, &sink).await.unwrap();
-            if progress.is_history_complete {
-                complete_count += 1;
-                assert!(progress.synced_height < progress.tip_height, "{count}: {progress:?}");
-            }
+            complete_count += usize::from(progress.is_history_complete);
         }
         assert!(complete_count >= 8, "{count}: complete after {complete_count} of 10 passes");
     }
@@ -813,7 +810,7 @@ async fn a_tip_the_chain_never_reached_does_not_stop_later_passes() {
         sink.drain();
         node.state.lock().height -= false_lead_blocks;
         let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-        assert_eq!(progress.synced_height, Some(u64::from(HEIGHT)));
+        assert!(progress.is_history_complete);
         assert_eq!(sink.records().len(), 1);
     }
 }

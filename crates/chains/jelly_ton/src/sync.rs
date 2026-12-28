@@ -66,7 +66,7 @@ pub(crate) async fn run(
             reads.history(entry, read, half).await
         };
         match timeout(three_quarters.remaining(clock), reading).await {
-            Ok(Ok(height)) => states.mark_read(entry.address_id, height),
+            Ok(Ok(is_read)) => states.mark_read(entry.address_id, is_read),
             Ok(Err(error)) if is_answer(&error) => {
                 failure.get_or_insert(error);
             }
@@ -118,14 +118,14 @@ pub(crate) async fn run(
             reads.history(entry, read, deadline).await
         };
         match reading.await {
-            Ok(None) if deadline.is_expired(clock) && !had_its_chance => {
+            Ok(false) if deadline.is_expired(clock) && !had_its_chance => {
                 // It started too late to get far, and could in every pass.
                 states.next_history.store(entry.address_id, Ordering::Relaxed);
                 if is_first {
                     states.next_balance.store(entry.address_id, Ordering::Relaxed);
                 }
             }
-            Ok(height) => states.mark_read(entry.address_id, height),
+            Ok(is_read) => states.mark_read(entry.address_id, is_read),
             Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
             }
@@ -140,14 +140,9 @@ pub(crate) async fn run(
         Some(tip) => tip,
         None => client.tip().await?,
     };
-    // An address this pass left out counts at the block it was last read in.
-    let read_to: Option<Vec<u64>> =
-        watched.iter().map(|entry| states.read_to(entry.address_id)).collect();
-    let synced_height = read_to.map(|heights| heights.into_iter().fold(tip, u64::min));
-    Ok(ChainSyncProgress {
-        synced_height,
-        ..ChainSyncProgress::at_tip(CHAIN, tip, synced_height.is_some())
-    })
+    // An address this pass left out counts as it was last read.
+    let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
+    Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
 }
 
 struct Reads<'a> {
@@ -190,21 +185,20 @@ impl Reads<'_> {
         Ok(Some(Read { cursor, height, account }))
     }
 
-    /// The block the address was read in, if that was all of its history.
+    /// Whether that was all of its history.
     async fn history(
         &self,
         entry: &Watched,
         read: Option<Read>,
         deadline: Deadline,
-    ) -> Result<Option<u64>, TonError> {
+    ) -> Result<bool, TonError> {
         let Some(Read { cursor, height, account }) = read else {
-            return Ok(self.states.read_to(entry.address_id));
+            return Ok(self.states.is_read(entry.address_id));
         };
         let Self { client, states, clock, events, .. } = *self;
         let turn = states.next_turn(entry.address_id);
         let pass = Pass { client, states, entry, clock, deadline, events, turn };
-        let is_read = pass.sync_address(cursor, height, &account).await?;
-        Ok(is_read.then_some(height))
+        pass.sync_address(cursor, height, &account).await
     }
 }
 
@@ -513,7 +507,7 @@ impl Pass<'_> {
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
-            return Ok(self.states.read_to(self.entry.address_id).is_some());
+            return Ok(self.states.is_read(self.entry.address_id));
         }
         cursor.drop_false_head(Stream::Jetton(index), tip, &account);
         let jetton = &mut cursor.jettons[index];

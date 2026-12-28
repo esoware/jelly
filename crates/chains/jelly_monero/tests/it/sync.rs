@@ -20,7 +20,7 @@ use tokio::time::{sleep, timeout};
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_event_count,
     balances_announced, base_chain, config, fixture_adapter, payment, recorded, recorded_block,
-    recorded_height, stored_scan, unowned_point, watched,
+    recorded_height, stored_scan, synced_height, unowned_point, watched,
 };
 
 #[tokio::test]
@@ -82,7 +82,7 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
     let (progress, events) = harness.sync().await;
 
     assert_eq!(progress.chain, ChainId::Monero);
-    assert_eq!(progress.synced_height, Some(harness.tip));
+    assert_eq!(synced_height(progress), Some(harness.tip));
     assert_eq!(progress.tip_height, Some(harness.tip));
     assert!(progress.is_history_complete);
 
@@ -106,7 +106,7 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
 async fn a_second_pass_reports_nothing_new_and_keeps_its_frontier() {
     let harness = Harness::new().await;
     let (progress, events) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(harness.tip));
+    assert_eq!(synced_height(progress), Some(harness.tip));
     assert!(records(&events).is_empty(), "nothing is reported twice");
     assert_eq!(balance_event_count(&events), 0, "an unchanged balance is not an event");
 }
@@ -174,11 +174,11 @@ async fn a_restore_wider_than_one_pass_returns_partial_progress_and_resumes_on_t
         Harness::unsynced(MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() }).await;
 
     let (first, _) = harness.sync().await;
-    assert_eq!(first.synced_height, Some(harness.height + 5));
+    assert_eq!(synced_height(first), Some(harness.height + 5));
     assert!(!first.is_history_complete, "a partial pass says so");
 
     let (second, _) = harness.sync().await;
-    assert_eq!(second.synced_height, Some(harness.height + 11));
+    assert_eq!(synced_height(second), Some(harness.height + 11));
 }
 
 #[tokio::test]
@@ -192,7 +192,7 @@ async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_o
         .await
         .unwrap();
     let (progress, events) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(harness.tip), "the frontier did not move backwards");
+    assert_eq!(synced_height(progress), Some(harness.tip), "the frontier did not move backwards");
     assert!(records(&events).is_empty(), "a rescan would have re-reported the payment");
 
     let outside = harness.account.address(9, 9);
@@ -203,7 +203,7 @@ async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_o
         .unwrap();
 
     let (rescanned, events) = harness.sync().await;
-    assert_eq!(rescanned.synced_height, Some(harness.tip));
+    assert_eq!(synced_height(rescanned), Some(harness.tip));
     assert_eq!(
         records(&events).len(),
         1,
@@ -275,7 +275,7 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
         .sync(deadline, &events)
         .await
         .expect("a pass its deadline stops reports the progress it made");
-    let synced = progress.synced_height.expect("a synced height");
+    let synced = synced_height(progress).expect("a synced height");
     assert!(synced > height && synced < tip, "synced to {synced} of {height}..={tip}");
 }
 
@@ -463,7 +463,7 @@ async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_blocks_it_scanned() {
 
     harness.node.time_out_blocks_when(|_| false);
     let (progress, _) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(tip));
+    assert_eq!(synced_height(progress), Some(tip));
     let read_again = harness.node.blocks_served() as u64 - scanned - BATCH;
     assert!(
         read_again < BATCH,

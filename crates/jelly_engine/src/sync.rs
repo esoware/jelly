@@ -181,7 +181,7 @@ impl ChainLoop {
 
     async fn persist_progress(&self, inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
         let patch = ChainStatePatch {
-            synced_height: progress.synced_height,
+            tip_height: progress.tip_height,
             is_history_complete: Some(progress.is_history_complete),
             ..ChainStatePatch::default()
         };
@@ -193,7 +193,7 @@ impl ChainLoop {
             Err(error) => tracing::warn!(
                 target: TARGET,
                 %error,
-                "could not record how far a chain is synced"
+                "could not record the progress of a chain"
             ),
         }
     }

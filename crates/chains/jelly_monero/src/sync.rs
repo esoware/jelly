@@ -636,13 +636,11 @@ fn links_of(blocks: &[ScannableBlock]) -> Vec<BlockLink> {
 
 /// A wallet made at the tip starts a few blocks past the tip of a node that is behind. Any
 /// further, and the restore height is wrong and nothing is being read.
-fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncProgress {
+const fn progress_of(restore_height: u64, synced: u64, tip: u64) -> ChainSyncProgress {
     let is_restore_reached = restore_height <= tip.saturating_add(BLOCKS_A_DAY);
     ChainSyncProgress {
-        chain: CHAIN,
-        synced_height: Some(synced.min(tip)),
-        tip_height: Some(tip),
-        is_history_complete: synced >= tip && is_restore_reached,
+        blocks_left: Some(tip.saturating_sub(synced)),
+        ..ChainSyncProgress::at_tip(CHAIN, tip, synced >= tip && is_restore_reached)
     }
 }
 
@@ -659,19 +657,19 @@ mod tests {
     use crate::window::Lookahead;
 
     #[test]
-    fn progress_reports_the_synced_height_no_higher_than_the_tip() {
+    fn progress_reports_the_blocks_between_the_scan_and_the_tip() {
         let full = progress_of(500, 1_100, 1_100);
-        assert_eq!(full.synced_height, Some(1_100));
+        assert_eq!(full.blocks_left, Some(0));
         assert_eq!(full.tip_height, Some(1_100));
         assert!(full.is_history_complete);
 
         let partial = progress_of(500, 600, 1_100);
-        assert_eq!(partial.synced_height, Some(600));
+        assert_eq!(partial.blocks_left, Some(500));
         assert_eq!(partial.tip_height, Some(1_100));
         assert!(!partial.is_history_complete);
 
         let ahead = progress_of(500, 1_200, 1_100);
-        assert_eq!(ahead.synced_height, Some(1_100), "a node that's behind caps the claim");
+        assert_eq!(ahead.blocks_left, Some(0), "the node is behind");
         assert_eq!(ahead.tip_height, Some(1_100));
         assert!(ahead.is_history_complete);
 

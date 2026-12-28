@@ -404,12 +404,8 @@ impl ChainAdapter for FakeAdapter {
             .build();
             events.emit(WalletEvent::TxDetected(record)).await;
         }
-        Ok(ChainSyncProgress {
-            chain: self.chain,
-            synced_height: Some(tip),
-            tip_height: Some(tip),
-            is_history_complete: !self.state.is_behind.load(Ordering::SeqCst),
-        })
+        let is_history_complete = !self.state.is_behind.load(Ordering::SeqCst);
+        Ok(ChainSyncProgress::at_tip(self.chain, tip, is_history_complete))
     }
 
     async fn wait_activity(&self) {

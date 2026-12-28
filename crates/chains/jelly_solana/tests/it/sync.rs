@@ -28,7 +28,6 @@ mod balances {
         assert_eq!(progress.chain, ChainId::Solana);
         assert_eq!(progress.tip_height, Some(common::SLOT));
         assert!(progress.is_history_complete);
-        assert_eq!(progress.synced_height, Some(common::SLOT));
 
         let balances = harness.balances();
         assert_eq!(
@@ -586,9 +585,9 @@ mod walking {
 
             let first =
                 restarted.sync().await.expect("the missing frontier does not fail the pass");
-            assert_eq!(first.synced_height, None, "catch-up exceeds the page budget");
+            assert!(!first.is_history_complete, "catch-up exceeds the page budget");
             let last = restarted.sync().await.expect("catch-up resumes across passes");
-            assert_eq!(last.synced_height, Some(common::SLOT));
+            assert!(last.is_history_complete);
             let fetched = restarted.node.first_params(Method::GetTransaction);
             let expected: Vec<String> = (0..11).map(|index| format!("new{index:05}")).collect();
             assert_eq!(fetched, expected);
@@ -618,12 +617,12 @@ mod walking {
 
             let mut progress = harness.sync().await.unwrap();
             for _ in 0..3 {
-                if progress.synced_height.is_some() {
+                if progress.is_history_complete {
                     break;
                 }
                 progress = harness.sync().await.unwrap();
             }
-            assert_eq!(progress.synced_height, Some(common::SLOT));
+            assert!(progress.is_history_complete);
             let fetched = harness.node.first_params(Method::GetTransaction);
             let expected: Vec<String> = (0..count).map(|index| format!("new{index:05}")).collect();
             assert_eq!(fetched, expected, "only new history is fetched");
@@ -920,7 +919,7 @@ mod walking {
         harness.watch(&[watched(7, OWNER), watched(8, RECORDED)]).await.unwrap();
 
         let first = harness.sync().await.unwrap();
-        assert_eq!(first.synced_height, None, "the other has not, so this wallet is not synced");
+        assert!(!first.is_history_complete, "the other has not, so this wallet is not synced");
 
         let mut last = first;
         for _ in 0..20 {
@@ -930,8 +929,7 @@ mod walking {
                 break;
             }
         }
-        assert!(last.is_history_complete);
-        assert_eq!(last.synced_height, Some(common::SLOT), "now every history is covered");
+        assert!(last.is_history_complete, "now every history is covered");
     }
 }
 
@@ -1111,7 +1109,7 @@ mod pruned {
         let harness = pruned(Answer::Unreachable).await;
         for _ in 0..3 {
             let progress = harness.sync().await.unwrap();
-            assert_eq!(progress.synced_height, None, "older history is still unread");
+            assert!(!progress.is_history_complete, "older history is still unread");
             assert_eq!(harness.balances().len(), ACCOUNTS_PER_OWNER);
         }
         assert_eq!(harness.node.archive_calls(), 1, "one refusal pauses the asking");
@@ -1207,7 +1205,7 @@ mod pruned {
         harness.node.prepend_signatures(PEER, 1);
         let progress = harness.sync().await.unwrap();
         assert_eq!(harness.records().len(), 1, "a transaction that arrived later");
-        assert_eq!(progress.synced_height, None, "one transaction is still unread");
+        assert!(!progress.is_history_complete, "one transaction is still unread");
         harness.drain();
 
         harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
@@ -1420,7 +1418,7 @@ mod budget {
                 .sync(deadline, &events)
                 .await
                 .expect("a pass that ran out of time stops with what it has");
-            assert_eq!(progress.synced_height, None, "the history is not covered yet");
+            assert!(!progress.is_history_complete, "the history is not covered yet");
             assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
         }
     }

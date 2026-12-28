@@ -81,8 +81,8 @@ pub(crate) struct States {
     pub(crate) next_balance: AtomicI64,
     pub(crate) next_history: AtomicI64,
     turns: Mutex<BTreeMap<i64, usize>>,
-    /// The block each address was read in, if the last pass to reach it read all of it.
-    read: Mutex<BTreeMap<i64, Option<u64>>>,
+    /// Whether the last pass to reach each address read all of it.
+    read: Mutex<BTreeMap<i64, bool>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
     /// Jetton wallets this run found never deployed.
     idle: Mutex<BTreeSet<(i64, String)>>,
@@ -117,12 +117,12 @@ impl States {
         turn.wrapping_sub(1)
     }
 
-    pub(crate) fn mark_read(&self, address_id: i64, height: Option<u64>) {
-        self.read.lock().insert(address_id, height);
+    pub(crate) fn mark_read(&self, address_id: i64, is_read: bool) {
+        self.read.lock().insert(address_id, is_read);
     }
 
-    pub(crate) fn read_to(&self, address_id: i64) -> Option<u64> {
-        self.read.lock().get(&address_id).copied().flatten()
+    pub(crate) fn is_read(&self, address_id: i64) -> bool {
+        self.read.lock().get(&address_id).copied().unwrap_or_default()
     }
 
     pub(crate) fn ask_once(&self, address_id: i64, token: Token) -> bool {

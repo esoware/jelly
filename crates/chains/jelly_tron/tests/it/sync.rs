@@ -33,12 +33,7 @@ async fn a_pass_reports_every_balance_and_the_tip() {
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.chain, ChainId::Tron);
     assert_eq!(progress.tip_height, Some(85_304_913));
-    assert!(progress.is_history_complete);
-    assert_eq!(
-        progress.synced_height,
-        Some(85_304_913),
-        "an address whose whole history has been read is synced"
-    );
+    assert!(progress.is_history_complete, "an address whose whole history has been read is synced");
 
     let seen = balances(&sink.drain());
     assert!(seen.contains(&(1, TRX, Amount::from_base_units(7_000_000))));
@@ -359,7 +354,7 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 3, "two rows from page one and one from page two");
-    assert!(progress.synced_height.is_none(), "a history still filling in is not synced");
+    assert!(!progress.is_history_complete, "a history still filling in is not synced");
     assert!(
         harness
             .cursors
@@ -372,7 +367,6 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
 
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
-    assert_eq!(progress.synced_height, Some(85_304_913));
     assert!(progress.is_history_complete);
 }
 
@@ -384,7 +378,7 @@ async fn an_empty_forward_page_ends_history_even_with_a_fingerprint() {
     }
     let harness = ready(&fake).await;
     let progress = pass(&harness, &FakeEventSink::new()).await;
-    assert_eq!(progress.synced_height, Some(85_304_913));
+    assert!(progress.is_history_complete);
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
         assert_eq!(fake.count(route), 1, "an empty page must not start backfill");
     }
@@ -459,7 +453,7 @@ async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
     assert_eq!(balances(&events).len(), 3, "every balance still reported");
     assert!(records(&events).is_empty());
     assert!(
-        progress.synced_height.is_none(),
+        !progress.is_history_complete,
         "a wallet whose history could not be read is not synced to the tip"
     );
     assert_eq!(harness.cursors.len(), 0, "no cursor moves over history nobody read");
@@ -640,7 +634,6 @@ async fn an_empty_watch_set_is_a_complete_pass() {
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert!(progress.is_history_complete);
-    assert_eq!(progress.synced_height, Some(85_304_913));
     assert!(sink.is_empty());
 }
 

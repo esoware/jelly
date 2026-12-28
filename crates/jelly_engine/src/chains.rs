@@ -536,8 +536,8 @@ impl WalletEngine {
 
     fn preload_progress(&self, states: &[ChainStateRow]) {
         for state in states {
-            if let Some(height) = state.synced_height {
-                self.inner.chains.status.preload_height(state.chain, height);
+            if let Some(height) = state.tip_height {
+                self.inner.chains.status.preload_tip(state.chain, height);
                 self.inner.chains.slot(state.chain).preload_announced_tip(height);
             }
             if state.is_history_complete {
@@ -604,7 +604,7 @@ mod tests {
             enabled: is_enabled,
             poll_secs: None,
             restore_height: None,
-            synced_height: None,
+            tip_height: None,
             is_history_complete: false,
         }
     }

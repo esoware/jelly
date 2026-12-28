@@ -1263,7 +1263,6 @@ mod tests {
             "one report for every address, with the tip and nothing yet synced"
         );
         assert!(outcome.progress(&BITCOIN).is_history_complete);
-        assert_eq!(outcome.progress(&BITCOIN).synced_height, Some(u64::from(TIP)));
     }
 
     #[tokio::test]
@@ -1604,7 +1603,6 @@ mod tests {
         assert_eq!(address.cursor.balance(), units(RECEIVED_SAT));
         assert_eq!(address.records.len(), 2);
         assert!(!first.progress(&BITCOIN).is_history_complete);
-        assert_eq!(first.progress(&BITCOIN).synced_height, None);
         let stored = SyncCursor::decode(&address.cursor.encode()).expect("a partial cursor");
         assert_eq!(stored, address.cursor);
         assert!(!stored.matches(&stored.history()), "a partial cursor matches no history");

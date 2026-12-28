@@ -55,17 +55,17 @@ statements! {
     UPSERT_CHAIN_STATE =
         "INSERT INTO wallet_chain_state \
            (wallet_id, chain, enabled, is_history_complete, poll_secs, restore_height, \
-            synced_height) \
+            tip_height) \
          VALUES (?1, ?2, COALESCE(?3, 1), COALESCE(?9, 0), ?5, ?7, ?8) \
          ON CONFLICT (wallet_id, chain) DO UPDATE SET \
            enabled = COALESCE(?3, enabled), \
            is_history_complete = COALESCE(?9, is_history_complete), \
            poll_secs = CASE ?4 WHEN 1 THEN ?5 ELSE poll_secs END, \
            restore_height = CASE ?6 WHEN 1 THEN ?7 ELSE restore_height END, \
-           synced_height = COALESCE(?8, synced_height)";
+           tip_height = COALESCE(?8, tip_height)";
 
     LIST_CHAIN_STATE =
-        "SELECT chain, enabled, poll_secs, restore_height, synced_height, is_history_complete \
+        "SELECT chain, enabled, poll_secs, restore_height, tip_height, is_history_complete \
          FROM wallet_chain_state WHERE wallet_id = ?1 ORDER BY chain ASC";
 }
 
@@ -94,7 +94,7 @@ pub struct WalletSettingsRow {
     pub passphrase_policy: PassphrasePolicy,
 }
 
-/// The synced height of an adopted wallet, whose history was lost. A new wallet has none.
+/// The tip of an adopted wallet, whose history was lost. A new wallet has none.
 const LOST_HISTORY: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +103,7 @@ pub struct ChainStateRow {
     pub enabled: bool,
     pub poll_secs: Option<u32>,
     pub restore_height: Option<u64>,
-    pub synced_height: Option<u64>,
+    pub tip_height: Option<u64>,
     pub is_history_complete: bool,
 }
 
@@ -111,7 +111,7 @@ impl ChainStateRow {
     /// Whether the history has to be read again from the start, whatever a scan kept outside the
     /// database says.
     pub fn has_lost_history(&self) -> bool {
-        self.synced_height == Some(LOST_HISTORY)
+        self.tip_height == Some(LOST_HISTORY)
     }
 }
 
@@ -120,7 +120,7 @@ pub struct ChainStatePatch {
     pub enabled: Option<bool>,
     pub poll_secs: Patch<u32>,
     pub restore_height: Patch<u64>,
-    pub synced_height: Option<u64>,
+    pub tip_height: Option<u64>,
     pub is_history_complete: Option<bool>,
 }
 
@@ -129,7 +129,7 @@ const PASSPHRASE_POLICY: Column = Column::new(WALLET_SETTINGS, "passphrase_polic
 const STATE_CHAIN: Column = Column::new(CHAIN_STATE, "chain");
 const POLL_SECS: Column = Column::new(CHAIN_STATE, "poll_secs");
 const RESTORE_HEIGHT: Column = Column::new(CHAIN_STATE, "restore_height");
-const SYNCED_HEIGHT: Column = Column::new(CHAIN_STATE, "synced_height");
+const TIP_HEIGHT: Column = Column::new(CHAIN_STATE, "tip_height");
 
 pub(crate) fn map(row: &Row<'_>) -> Result<WalletRow, StoreError> {
     Ok(WalletRow {
@@ -153,7 +153,7 @@ fn map_state(row: &Row<'_>) -> Result<ChainStateRow, StoreError> {
         enabled: row.get("enabled")?,
         poll_secs: codec::optional_int(row, POLL_SECS)?,
         restore_height: codec::optional_int(row, RESTORE_HEIGHT)?,
-        synced_height: codec::optional_int(row, SYNCED_HEIGHT)?,
+        tip_height: codec::optional_int(row, TIP_HEIGHT)?,
         is_history_complete: row.get("is_history_complete")?,
     })
 }
@@ -208,7 +208,7 @@ impl Writer<'_> {
         sql::run(self.connection, ADOPT, values).constrained(WALLET)?;
         sql::run(self.connection, INSERT_SETTINGS, params![id, passphrase_policy.as_str()])?;
         let state =
-            ChainStatePatch { synced_height: Some(LOST_HISTORY), ..ChainStatePatch::default() };
+            ChainStatePatch { tip_height: Some(LOST_HISTORY), ..ChainStatePatch::default() };
         ChainId::ALL.into_iter().try_for_each(|chain| self.set_chain_state(*id, chain, state))
     }
 
@@ -258,7 +258,7 @@ impl Writer<'_> {
     ) -> Result<(), StoreError> {
         let restore_height =
             codec::optional_u64_to_db(patch.restore_height.value(), RESTORE_HEIGHT)?;
-        let synced_height = codec::optional_u64_to_db(patch.synced_height, SYNCED_HEIGHT)?;
+        let tip_height = codec::optional_u64_to_db(patch.tip_height, TIP_HEIGHT)?;
         sql::run(
             self.connection,
             UPSERT_CHAIN_STATE,
@@ -270,7 +270,7 @@ impl Writer<'_> {
                 patch.poll_secs.value().map(i64::from),
                 patch.restore_height.is_touched(),
                 restore_height,
-                synced_height,
+                tip_height,
                 patch.is_history_complete,
             ],
         )

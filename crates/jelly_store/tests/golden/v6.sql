@@ -148,7 +148,7 @@ CREATE TABLE wallet_chain_state (
   enabled               INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   poll_secs             INTEGER CHECK (poll_secs IS NULL OR poll_secs > 0),
   restore_height INTEGER CHECK (restore_height IS NULL OR restore_height >= 0),
-  synced_height         INTEGER CHECK (synced_height IS NULL OR synced_height >= 0), is_history_complete INTEGER NOT NULL DEFAULT 0
+  tip_height         INTEGER CHECK (tip_height IS NULL OR tip_height >= 0), is_history_complete INTEGER NOT NULL DEFAULT 0
   CHECK (is_history_complete IN (0,1)),
   PRIMARY KEY (wallet_id, chain)
 ) STRICT, WITHOUT ROWID;

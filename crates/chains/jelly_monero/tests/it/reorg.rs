@@ -10,7 +10,7 @@ use monero_wallet::WalletOutput;
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, ENDPOINT, Harness, OTHER_ENDPOINT, PRIMARY_ID, balances_announced,
-    base_chain, config, owned_in, recorded, recorded_block, reopen, rings_in,
+    base_chain, config, owned_in, recorded, recorded_block, reopen, rings_in, synced_height,
 };
 
 /// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
@@ -45,7 +45,7 @@ async fn a_shallow_reorganization_is_located_without_rescanning_the_wallet() {
 
     let before = harness.node.block_calls();
     let (progress, events) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(tip));
+    assert_eq!(synced_height(progress), Some(tip));
     assert!(progress.is_history_complete);
     assert_eq!(
         account_balance(&harness.adapter, 0).total(),
@@ -71,7 +71,7 @@ async fn a_fork_is_found_with_one_request_for_the_ids_of_the_remembered_blocks()
 
     let before = harness.node.blocks_served();
     let (progress, _) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(tip));
+    assert_eq!(synced_height(progress), Some(tip));
     assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     let remembered = harness.tip - 127..=harness.tip;
     assert_eq!(harness.node.hash_calls(), [(ENDPOINT.to_owned(), remembered)]);
@@ -89,7 +89,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
 
     let (gave_up, mut events) = harness.sync().await;
     assert_eq!(
-        gave_up.synced_height,
+        synced_height(gave_up),
         Some(harness.height),
         "a fork it cannot locate rewinds to the wallet birthday"
     );
@@ -100,7 +100,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     );
 
     let (rescanned, rescan_events) = harness.sync().await;
-    assert_eq!(rescanned.synced_height, Some(tip));
+    assert_eq!(synced_height(rescanned), Some(tip));
     assert!(records(&rescan_events).is_empty(), "there is no payment on this chain");
     assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
     events.extend(rescan_events);
@@ -124,7 +124,7 @@ async fn a_chain_that_shrank_resumes_from_its_new_tip() {
     );
 
     let (progress, _) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(shorter));
+    assert_eq!(synced_height(progress), Some(shorter));
     assert_eq!(progress.tip_height, Some(shorter));
     assert!(
         account_balance(&harness.adapter, 0).total() > Amount::ZERO,
@@ -246,7 +246,7 @@ async fn a_payment_below_a_raised_birthday_keeps_its_block_because_no_rescan_rea
     let events = FakeEventSink::new();
     let deadline = harness.clock.deadline_in(Duration::from_secs(30));
     let progress = adapter.sync(deadline, &events).await.unwrap();
-    assert_eq!(progress.synced_height, Some(birthday), "the reorganization forced a rescan");
+    assert_eq!(synced_height(progress), Some(birthday), "the reorganization forced a rescan");
     let events = events.drain();
     assert!(
         !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
@@ -329,7 +329,7 @@ async fn a_reorganization_of_eighteen_blocks_is_followed_without_a_rescan() {
     harness.node.set_tip(tip);
     let before = harness.node.blocks_served();
     let (progress, events) = harness.sync().await;
-    assert_eq!(progress.synced_height, Some(tip));
+    assert_eq!(synced_height(progress), Some(tip));
     assert!(events.iter().all(|event| !matches!(event, WalletEvent::TxDropped(_))), "{events:?}");
     assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     let read = harness.node.blocks_served() - before;
@@ -365,7 +365,7 @@ async fn bug_a_deep_reorganization_only_one_node_knows_of_leaves_the_wallet_alon
 
         let (progress, events) = harness.sync().await;
         assert_eq!(progress.tip_height, Some(grown), "the other node is asked from then on");
-        assert_eq!(progress.synced_height, Some(grown));
+        assert_eq!(synced_height(progress), Some(grown));
         assert!(!dropped(&events), "{events:?}");
         assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     }
@@ -384,7 +384,7 @@ async fn a_deep_reorganization_is_followed_when_no_other_node_denies_it() {
         harness.node.serve(blocks);
         harness.node.set_tip(tip);
         let (progress, _) = harness.sync().await;
-        assert_eq!(progress.synced_height, Some(tip), "another node: {has_other_node}");
+        assert_eq!(synced_height(progress), Some(tip), "another node: {has_other_node}");
         assert_eq!(account_balance(&harness.adapter, 0).total(), held);
         let calls = harness.node.hash_calls();
         let first_replaced = harness.height + 1 + fork;

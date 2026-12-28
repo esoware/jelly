@@ -83,6 +83,11 @@ pub(crate) fn paid_to_stranger(
     scanned_with(&stranger(), STRANGER_VIEW, block, subaddresses)
 }
 
+/// The last block a pass read.
+pub(crate) fn synced_height(progress: ChainSyncProgress) -> Option<u64> {
+    progress.tip_height?.checked_sub(progress.blocks_left?)
+}
+
 pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
     recorded_block(recorded).block.number() as u64
 }

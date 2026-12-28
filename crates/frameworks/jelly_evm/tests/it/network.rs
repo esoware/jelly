@@ -699,12 +699,18 @@ async fn bug_a_window_one_host_finds_too_wide_is_read_from_the_next() {
 
 #[tokio::test]
 async fn a_window_every_host_finds_too_wide_is_narrowed() {
+    let read_to = Arc::new(AtomicU64::new(0));
     let widest = |blocks: u64| {
+        let read_to = Arc::clone(&read_to);
         rpc_service(move |method, params| match method {
             "eth_getLogs" => {
                 let from = quoted_height(params, "fromBlock");
-                let is_too_wide = quoted_height(params, "toBlock") - from >= blocks;
-                if is_too_wide { Err("block range is too large") } else { Ok("[]".into()) }
+                let to = quoted_height(params, "toBlock");
+                if to - from >= blocks {
+                    return Err("block range is too large");
+                }
+                read_to.fetch_max(to, Ordering::Relaxed);
+                Ok("[]".into())
             }
             _ => synced(BASE, TIP, method, params),
         })
@@ -713,8 +719,8 @@ async fn a_window_every_host_finds_too_wide_is_narrowed() {
     let adapter = following(BASE, &[&first, &second]).await;
     let events = FakeEventSink::new();
     let deadline = SystemClock.deadline_in(Duration::from_secs(20));
-    let progress = adapter.sync(deadline, &events).await.expect("the pass completes");
-    assert_eq!(progress.synced_height, Some(TIP), "the second host serves half the width");
+    adapter.sync(deadline, &events).await.expect("the pass completes");
+    assert_eq!(read_to.load(Ordering::Relaxed), TIP, "the second host serves half the width");
 }
 
 /// Reth's full node keeps a transaction for longer than its receipt.

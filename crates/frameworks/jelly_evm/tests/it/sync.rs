@@ -40,7 +40,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     let progress = harness.sync().await.unwrap();
     assert_eq!(progress.chain, ChainId::Ethereum);
     assert_eq!(progress.tip_height, Some(TIP));
-    assert_eq!(progress.synced_height, Some(TIP));
+    assert_eq!(harness.stored_cursor().await["forwardTo"], TIP);
 
     let drained = harness.drain();
     let balances = balances(&drained);
@@ -541,32 +541,26 @@ async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
 }
 
 #[tokio::test]
-async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() {
+async fn history_is_incomplete_while_one_address_has_never_been_scanned() {
     static NARROW_WINDOW: EvmParams = EvmParams { log_window_blocks: 32, ..*ETHEREUM };
     let mut setup = Setup::on(&NARROW_WINDOW).one_window();
     setup.config.min_log_window_blocks = 32;
     let harness = Harness::new(setup);
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(0))));
-    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(ETHEREUM, 2, 0))));
-
+    harness.node.quiet(&sheet(0));
     harness.watch(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    let first = harness.sync().await.unwrap();
-    assert_eq!(first.synced_height, Some(TIP));
+    harness.sync().await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete, "the first address is read");
 
     // The fresh group sorts first and gets the refusal. The caught-up one has nothing
     // to ask for.
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(ETHEREUM, 2, 0))));
     harness
         .watch(&[watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, SECOND)])
         .await
         .unwrap();
     harness.node.on(Method::GetLogs, Answer::refused("block range is too large"));
     let joined = harness.sync().await.unwrap();
-    assert_eq!(
-        joined.synced_height, None,
-        "a wallet is not synced to a height one of its addresses has not reached"
-    );
+    assert!(!joined.is_history_complete, "the second address is not");
     assert_eq!(joined.tip_height, Some(TIP), "the tip is still known");
 }
 
@@ -584,10 +578,9 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
 }
 
 #[tokio::test]
-async fn a_pass_over_no_addresses_reports_no_heights_without_a_round_trip() {
+async fn a_pass_over_no_addresses_reports_no_tip_without_a_round_trip() {
     let harness = Harness::ethereum();
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.synced_height, None);
     assert_eq!(progress.tip_height, None);
     assert!(harness.node.calls().is_empty());
 }
@@ -834,7 +827,8 @@ async fn a_backfill_walks_down_over_successive_passes() {
     let mut reached = u64::MAX;
     while reached > SHORT_HISTORY.backfill_floor {
         let progress = harness.sync().await.unwrap();
-        assert_eq!(progress.synced_height, Some(TIP), "the newest blocks come first");
+        let read_to = harness.stored_cursor().await["forwardTo"].clone();
+        assert_eq!(read_to, TIP, "the newest blocks come first");
         let lowest = lowest_from_block().expect("a pass short of the floor sends a window");
         assert!(lowest < reached, "the backfill moved");
         reached = lowest;

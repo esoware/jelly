@@ -242,6 +242,7 @@ ALTER TABLE wallets DROP COLUMN updated_at;
 ALTER TABLE wallets ADD COLUMN is_backed_up INTEGER NOT NULL DEFAULT 1
   CHECK (is_backed_up IN (0,1));
 ALTER TABLE wallet_settings DROP COLUMN account_index;
+ALTER TABLE wallet_chain_state RENAME COLUMN synced_height TO tip_height;
 ALTER TABLE balances DROP COLUMN updated_at;
 ALTER TABLE scan_cursors DROP COLUMN updated_at;
 ALTER TABLE endpoint_overrides DROP COLUMN display;

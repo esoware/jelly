@@ -110,7 +110,7 @@ impl WalletEngine {
         });
         if is_mined_without_tip {
             for state in self.inner.store.list_chain_states(wallet_id).await? {
-                if let Some(height) = state.synced_height {
+                if let Some(height) = state.tip_height {
                     tips.entry(state.chain).or_insert(height);
                 }
             }

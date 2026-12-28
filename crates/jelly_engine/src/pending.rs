@@ -199,8 +199,8 @@ mod tests {
         ) -> Result<ChainSyncProgress, ChainError> {
             Ok(ChainSyncProgress {
                 chain: ChainId::Bitcoin,
-                synced_height: None,
                 tip_height: None,
+                blocks_left: None,
                 is_history_complete: true,
             })
         }

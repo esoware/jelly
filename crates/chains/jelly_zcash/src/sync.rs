@@ -34,7 +34,8 @@ pub(crate) struct Progress {
     /// Lets a transaction with more inputs than one pass can fetch resume on the next pass.
     previous_outputs: BTreeMap<OutPoint, TxOut<Zatoshis>>,
     histories: BTreeMap<i64, History>,
-    read_to: BTreeMap<i64, u32>,
+    /// The addresses whose whole history was read when a pass last reached them.
+    read: BTreeSet<i64>,
     /// Where the next pass goes on with the balances, and with the histories.
     next_balance: Option<i64>,
     next_history: Option<i64>,
@@ -183,7 +184,7 @@ pub(crate) async fn run(
             }
             Err(error) => return Err(error),
         }
-        let is_read = pass.progress.read_to.contains_key(&entry.address_id);
+        let is_read = pass.progress.read.contains(&entry.address_id);
         if !is_read && !had_its_chance && deadline.is_expired(clock) {
             // It started too late to get far, and could in every pass.
             pass.progress.next_history = Some(entry.address_id);
@@ -196,17 +197,11 @@ pub(crate) async fn run(
     if let Some(error) = failure {
         return Err(error);
     }
-    let read_to: Option<Vec<u32>> =
-        watched.iter().map(|entry| progress.read_to.get(&entry.address_id).copied()).collect();
-    let Some(read_to) = read_to else {
-        return Ok(ChainSyncProgress::at_tip(CHAIN, tip_height, false));
-    };
-    progress.previous_outputs.clear();
-    let synced_height = read_to.into_iter().min().map_or(tip_height, u64::from);
-    Ok(ChainSyncProgress {
-        synced_height: Some(synced_height),
-        ..ChainSyncProgress::at_tip(CHAIN, tip_height, true)
-    })
+    let is_complete = watched.iter().all(|entry| progress.read.contains(&entry.address_id));
+    if is_complete {
+        progress.previous_outputs.clear();
+    }
+    Ok(ChainSyncProgress::at_tip(CHAIN, tip_height, is_complete))
 }
 
 fn from_next(watched: &[Watched], next: Option<i64>) -> impl Iterator<Item = usize> + use<> {
@@ -275,7 +270,7 @@ impl Pass<'_> {
     ) -> Result<bool, ZcashError> {
         let tip = self.tip;
         let is_chain_shorter = previous.tip_height > tip.height;
-        self.progress.read_to.remove(&entry.address_id);
+        self.progress.read.remove(&entry.address_id);
         let is_same_chain = previous.tip_height > 0
             && !is_chain_shorter
             && self.has_block(previous.tip_height, &previous.tip_hash).await?;
@@ -313,7 +308,7 @@ impl Pass<'_> {
             self.commit(entry, previous, draft, &history, is_complete).await?;
         }
         if is_complete {
-            self.progress.read_to.insert(entry.address_id, tip.height);
+            self.progress.read.insert(entry.address_id);
         } else {
             self.progress.histories.insert(entry.address_id, history);
         }

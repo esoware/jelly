@@ -62,6 +62,10 @@ async fn an_upgrade_keeps_every_row_and_drops_only_what_nothing_read() {
         ("endpoint_health", "last_error"),
     ]
     .into();
+    let named_now = |table: &str, name: &str| match (table, name) {
+        ("wallet_chain_state", "synced_height") => String::from("tip_height"),
+        (_, name) => name.to_owned(),
+    };
     for table in [
         "wallets",
         "wallet_settings",
@@ -78,11 +82,13 @@ async fn an_upgrade_keeps_every_row_and_drops_only_what_nothing_read() {
         "hidden_assets",
     ] {
         let kept = columns(&new, table);
-        let (shared, gone): (Vec<_>, Vec<_>) =
-            columns(&old, table).into_iter().partition(|name| kept.contains(name));
+        let (shared, gone): (Vec<_>, Vec<_>) = columns(&old, table)
+            .into_iter()
+            .partition(|name| kept.contains(&named_now(table, name)));
         assert!(gone.iter().all(|name| dropped.contains(&(table, name))), "{table}: {gone:?}");
         let before = rows(&old, table, &shared);
         assert!(!before.is_empty(), "{table} has no row in the fixture");
+        let shared: Vec<String> = shared.iter().map(|name| named_now(table, name)).collect();
         assert_eq!(rows(&new, table, &shared), before, "{table}");
     }
     let ids = |connection: &Connection| {

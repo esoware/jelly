@@ -453,17 +453,26 @@ async fn a_tip_first_reported_in_flight_is_still_announced() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_synced_height_survives_a_lock() {
-    let harness = harness().await;
-    let (wallet_id, _) = watching(&harness).await;
-    record_first_row(&harness).await;
+async fn bug_a_payment_keeps_its_confirmations_after_an_unlock_while_history_still_loads() {
+    for is_behind in [false, true] {
+        let harness = harness().await;
+        let (wallet_id, _) = watching(&harness).await;
+        record_first_row(&harness).await;
+        let state = harness.builder.state(CHAIN);
+        state.stop_emitting();
+        state.is_behind.store(is_behind, Ordering::SeqCst);
+        state.tip.store(TIP + 499, Ordering::SeqCst);
+        run_pass(&harness, CHAIN).await;
 
-    // Locking clears the status board, and with no pass finishing only the store can refill it.
-    harness.engine.lock_wallet().await;
-    harness.builder.state(CHAIN).should_hang_sync.store(true, Ordering::SeqCst);
-    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+        // Locking clears the status board, and with no pass finishing only the store can refill it.
+        harness.engine.lock_wallet().await;
+        state.should_hang_sync.store(true, Ordering::SeqCst);
+        let password = common::secret(common::PASSWORD);
+        harness.engine.unlock_wallet(wallet_id, password, None).await.unwrap();
 
-    assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));
+        let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
+        assert_eq!(page.rows[0].confirmations, 500, "still loading: {is_behind}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

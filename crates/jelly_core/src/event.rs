@@ -11,21 +11,18 @@ use crate::txid::TxId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainSyncProgress {
     pub chain: ChainId,
-    pub synced_height: Option<u64>,
+    /// `None` for a pass that had no address to read.
     pub tip_height: Option<u64>,
-    /// False while any of a watched address's history is still unread. The heights can't say so,
-    /// because some adapters reach the tip before they walk back. Only a finished pass's counts.
+    /// For a chain that is read block by block from the wallet's birthday, which can take hours.
+    pub blocks_left: Option<u64>,
+    /// False while any of a watched address's history is still unread. Only a finished pass's
+    /// counts.
     pub is_history_complete: bool,
 }
 
 impl ChainSyncProgress {
-    pub fn at_tip(chain: ChainId, tip: u64, is_history_complete: bool) -> Self {
-        Self {
-            chain,
-            synced_height: is_history_complete.then_some(tip),
-            tip_height: Some(tip),
-            is_history_complete,
-        }
+    pub const fn at_tip(chain: ChainId, tip: u64, is_history_complete: bool) -> Self {
+        Self { chain, tip_height: Some(tip), blocks_left: None, is_history_complete }
     }
 }
 

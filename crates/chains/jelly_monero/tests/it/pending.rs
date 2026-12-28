@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use crate::common::{
     ENDPOINT, FakeNode, Harness, OTHER_ENDPOINT, PRIMARY_ID, base_chain, bytes32, config, owned_in,
     payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends, stranger,
-    watched,
+    synced_height, watched,
 };
 
 #[tokio::test]
@@ -688,13 +688,13 @@ async fn bug_a_send_is_not_given_up_before_the_blocks_it_could_be_in_are_scanned
 
     let events = FakeEventSink::new();
     let progress = harness.adapter.sync(Deadline::EXPIRED, &events).await.unwrap();
-    assert!(progress.synced_height < Some(landed), "the pass ran out of time below the send");
+    assert!(synced_height(progress) < Some(landed), "the pass ran out of time below the send");
     let reported = records(&events.drain());
     assert!(
         failed(&reported).is_none() && in_flight(&harness.adapter) == 1,
         "expected a send mined in block {landed} to stay in flight until the scan gets there, but \
          a pass that read only to {:?} reported {:?} and left {} sends in flight",
-        progress.synced_height,
+        synced_height(progress),
         failed(&reported).map(|record| record.outcome),
         in_flight(&harness.adapter)
     );

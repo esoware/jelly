@@ -532,7 +532,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     let first = FakeEventSink::new();
     let progress = pass(&harness, &first).await;
     assert_eq!(txids(&records(&first.drain())), [&p2.txid, &p1.txid, &p0.txid]);
-    assert_eq!(progress.synced_height, Some(85_304_913), "every stream is walked back");
+    assert!(progress.is_history_complete, "every stream is walked back");
 
     fake.always(Route::Account, account(TRX_OWNER, 10_000_000))
         .always(

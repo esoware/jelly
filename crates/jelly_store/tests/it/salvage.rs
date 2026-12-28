@@ -52,7 +52,7 @@ impl Irreplaceable {
             // A rebuilt file has a row for every chain, which says that its history is gone.
             states.retain(|state| !state.enabled);
             for state in &mut states {
-                state.synced_height = None;
+                state.tip_height = None;
                 state.is_history_complete = false;
             }
             found.wallets.push((wallet, policy, states));
@@ -97,7 +97,7 @@ async fn populated() -> (Closed, Irreplaceable) {
             enabled: Some(false),
             poll_secs: Patch::Set(45),
             restore_height: Patch::Set(3_000_000),
-            synced_height: Some(3_100_000),
+            tip_height: Some(3_100_000),
             is_history_complete: Some(true),
         };
         store.set_chain_state(id, ChainId::Monero, state).await.expect("the fixture works");

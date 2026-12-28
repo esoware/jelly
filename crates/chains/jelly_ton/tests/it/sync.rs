@@ -313,12 +313,6 @@ async fn bug_a_pass_too_short_for_every_balance_still_reads_them_all_and_every_h
             let deadline = crowd.clock.deadline_in(Duration::from_secs(budget_secs));
             let progress = adapter.sync(deadline, &events).await.unwrap();
             let calls = take(&mut *crowd.calls.lock());
-            let accounts: BTreeSet<&String> = calls
-                .iter()
-                .filter(|(_, address)| crowd.rows.contains_key(address))
-                .map(|(_, address)| address)
-                .collect();
-            let has_reached_all = accounts.len() == 20;
             read.extend(
                 calls
                     .iter()
@@ -328,10 +322,6 @@ async fn bug_a_pass_too_short_for_every_balance_still_reads_them_all_and_every_h
             if progress.is_history_complete {
                 complete_count += 1;
                 assert_eq!(read.len(), 20, "{budget_secs} s");
-                assert!(
-                    has_reached_all || progress.synced_height < progress.tip_height,
-                    "{budget_secs} s: some address was last read in an older block: {progress:?}"
-                );
             }
         }
         let shown: BTreeSet<i64> = gram_address_ids(&events).into_iter().collect();
