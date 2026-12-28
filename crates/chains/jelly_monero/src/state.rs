@@ -9,7 +9,9 @@ use monero_wallet::transaction::Timelock;
 
 use crate::balance::{MoneroBalance, sum};
 use crate::decoys::OutputPlace;
-use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS, UNMINED_GRACE_BLOCKS};
+use crate::params::{
+    LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS, TRUSTED_REORG_BLOCKS, UNMINED_GRACE_BLOCKS,
+};
 use crate::pending::{InFlight, Sender, TerminalSend};
 use crate::pool::Unmined;
 use crate::subaddress::Subaddress;
@@ -518,11 +520,13 @@ impl ScanState {
     pub(crate) fn return_to_pool(&mut self, watched: &Watched, floor: u64) {
         let mut rows: BTreeMap<[u8; 32], BTreeSet<i64>> = BTreeMap::new();
         let mut funding: BTreeMap<[u8; 32], &OwnedOutput> = BTreeMap::new();
+        let mut spent: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
         for output in &self.outputs {
             if output.height >= floor {
                 rows.entry(output.output.transaction()).or_default().extend(output.reported_to);
             }
             if let Some(spend) = output.mined_spend().filter(|spend| spend.height >= floor) {
+                spent.entry(spend.txid).or_default().insert(output.key_image);
                 let largest = funding.entry(spend.txid).or_insert(output);
                 if output.amount() > largest.amount() {
                     *largest = output;
@@ -535,7 +539,7 @@ impl ScanState {
         let seen_at_height = self.tip_height();
         for (txid, address_ids) in rows {
             if self.sends.sent_from(&txid).is_none() {
-                let (spends, pays) = (BTreeSet::new(), BTreeMap::new());
+                let (spends, pays) = (spent.remove(&txid).unwrap_or_default(), BTreeMap::new());
                 self.note_unmined(txid, Unmined { seen_at_height, address_ids, spends, pays });
             }
         }
@@ -552,10 +556,6 @@ impl ScanState {
                 self.unmined.insert(txid, unmined);
                 continue;
             }
-            let is_displaced = unmined
-                .spends
-                .iter()
-                .any(|image| self.spend_of(image).is_some_and(|spend| spend.txid != txid));
             if self.has_mined(&txid) {
                 let has_spent = self.has_mined_spend(&txid);
                 let kept: BTreeSet<i64> = self
@@ -564,19 +564,42 @@ impl ScanState {
                     .filter_map(OwnedOutput::reported_to)
                     .collect();
                 unmined.address_ids.retain(|id| !has_spent && !kept.contains(id));
-            } else if !is_displaced && pooled.contains(&txid) {
+            } else if pooled.contains(&txid) {
                 unmined.seen_at_height = tip;
                 self.unmined.insert(txid, unmined);
                 continue;
-            } else if !is_displaced
-                && tip.saturating_sub(unmined.seen_at_height) < UNMINED_GRACE_BLOCKS
-            {
+            } else if tip.saturating_sub(unmined.seen_at_height) < UNMINED_GRACE_BLOCKS {
                 self.unmined.insert(txid, unmined);
                 continue;
             }
             gone.extend(unmined.address_ids.into_iter().map(|address_id| (txid, address_id)));
         }
         gone
+    }
+
+    /// The unmined transactions that another one ruled out by spending a coin of theirs, in a block
+    /// deeper than any reorganization has reached. Each comes with a block remembered at or above
+    /// that one, whose id covers it.
+    pub(crate) fn displaced_unmined(&self) -> Vec<([u8; 32], BlockRef)> {
+        let Some(last) = self.recent_blocks.back() else { return Vec::new() };
+        let covering = |(txid, unmined): (&[u8; 32], &Unmined)| {
+            let others = unmined
+                .spends
+                .iter()
+                .filter_map(|image| self.spend_of(image))
+                .filter(|spend| spend.txid != *txid);
+            let height = others.map(|spend| spend.height).min()?;
+            let is_deep = last.height.saturating_sub(height) >= TRUSTED_REORG_BLOCKS;
+            let block = self.recent_blocks.iter().find(|block| block.height >= height)?;
+            is_deep.then_some((*txid, *block))
+        };
+        self.unmined.iter().filter_map(covering).collect()
+    }
+
+    /// Frees the coins only it spends. Returns the rows that are left without a transaction.
+    pub(crate) fn give_up_unmined(&mut self, txid: &[u8; 32]) -> BTreeSet<i64> {
+        self.release_spends(|spend| spend.is_orphaned && spend.txid == *txid);
+        self.unmined.remove(txid).map_or_else(BTreeSet::new, |unmined| unmined.address_ids)
     }
 
     fn has_mined_spend(&self, txid: &[u8; 32]) -> bool {
@@ -1383,6 +1406,48 @@ mod tests {
         state.mark_spent(&images[0], [7; 32], 200);
         let balance = state.account_balance(0, 1_000, 0);
         assert_eq!((balance.total(), balance.reserved), (Amount::from(amount), balance.total()));
+    }
+
+    /// The first is what earlier versions stored.
+    #[test]
+    fn a_returned_send_is_ruled_out_only_by_a_deep_spend_of_a_coin_noted_with_it() {
+        let [taken, left]: [OwnedOutput; 2] =
+            recorded_outputs().try_into().expect("two coins of the account");
+        let images = [taken.key_image(), left.key_image()];
+        let (returned, other) = ([9; 32], [7; 32]);
+        let mut state = state();
+        for output in [taken, left] {
+            state.record_output(output);
+        }
+        for image in &images {
+            state.mark_spent(image, returned, 200);
+        }
+        state.rewind_to(200);
+        state.mark_spent(&images[0], other, 200);
+        for (spends, last, is_ruled_out) in [
+            (BTreeSet::new(), 220, false),
+            (BTreeSet::from(images), 219, false),
+            (BTreeSet::from(images), 220, true),
+        ] {
+            state.recent_blocks.clear();
+            for height in 200..=last {
+                state.note_block(BlockRef { height, hash: [1; 32] });
+            }
+            let (address_ids, pays) = (BTreeSet::from([7]), BTreeMap::new());
+            let case = format!("{} coins noted, last block {last}", spends.len());
+            state
+                .note_unmined(returned, Unmined { seen_at_height: 200, address_ids, spends, pays });
+            let stored = encode_scan(&state);
+            let mut restored = decode_scan(&stored, PUBLIC_SPEND).expect("it restores");
+            let block = BlockRef { height: 200, hash: [1; 32] };
+            let expected = if is_ruled_out { vec![(returned, block)] } else { Vec::new() };
+            assert_eq!(restored.displaced_unmined(), expected, "{case}");
+            assert_eq!(restored.settle_unmined(&BTreeSet::new()), [], "{case}: it waits its week");
+            assert!(restored.has_orphaned_spend(&returned), "{case}: the other coin is held");
+        }
+        assert_eq!(state.give_up_unmined(&returned), BTreeSet::from([7]));
+        assert_eq!(state.unspent(&images[1]).map(OwnedOutput::spend), Some(None));
+        assert_eq!(state.spend_of(&images[0]).map(|spend| spend.txid), Some(other));
     }
 
     /// As after a birthday was raised past the coins it spent.
