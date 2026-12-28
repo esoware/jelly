@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::mem::take;
 
 use jelly_core::{ChainId, ChainSyncProgress};
@@ -16,7 +16,17 @@ pub(crate) struct ChainHeights {
 #[derive(Debug, Default)]
 pub(crate) struct StatusBoard {
     chains: Mutex<BTreeMap<ChainId, ChainHeights>>,
-    loading: watch::Sender<BTreeSet<ChainId>>,
+    loading: watch::Sender<LoadingChains>,
+}
+
+/// The chains whose history isn't all read yet, with the blocks left to read where a chain is read
+/// block by block and both of its heights are known.
+pub type LoadingChains = BTreeMap<ChainId, Option<u64>>;
+
+impl ChainHeights {
+    fn blocks_left(&self) -> Option<u64> {
+        Some(self.tip_height?.saturating_sub(self.synced_height?))
+    }
 }
 
 impl StatusBoard {
@@ -42,13 +52,18 @@ impl StatusBoard {
         self.chains.lock().get(&chain)?.tip_height
     }
 
-    pub(crate) fn loading(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+    pub(crate) fn loading(&self) -> watch::Receiver<LoadingChains> {
         self.loading.subscribe()
     }
 
     pub(crate) fn set_loading(&self, chain: ChainId, is_loading: bool) {
+        let blocks_left = self.chains.lock().get(&chain).and_then(ChainHeights::blocks_left);
         self.loading.send_if_modified(|chains| {
-            if is_loading { chains.insert(chain) } else { chains.remove(&chain) }
+            if is_loading {
+                chains.insert(chain, blocks_left) != Some(blocks_left)
+            } else {
+                chains.remove(&chain).is_some()
+            }
         });
     }
 
@@ -95,6 +110,9 @@ impl StatusBoard {
                 heights.tip_height = progress.tip_height;
             }
         });
+        if self.loading.borrow().contains_key(&progress.chain) {
+            self.set_loading(progress.chain, true);
+        }
     }
 
     fn update(&self, chain: ChainId, change: impl FnOnce(&mut ChainHeights)) {
@@ -158,7 +176,7 @@ mod tests {
         assert!(!loading.has_changed().unwrap(), "an earlier session finished a pass");
 
         board.expect_first_pass(ChainId::Bitcoin);
-        assert_eq!(*loading.borrow_and_update(), BTreeSet::from([ChainId::Bitcoin]));
+        assert_eq!(*loading.borrow_and_update(), BTreeMap::from([(ChainId::Bitcoin, None)]));
 
         let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, false);
         board.record_success(ChainId::Bitcoin, partway);
@@ -169,6 +187,29 @@ mod tests {
         assert!(!loading.has_changed().unwrap(), "the pass is still running");
         board.record_success(ChainId::Bitcoin, finished);
         assert!(loading.borrow_and_update().is_empty());
+    }
+
+    #[test]
+    fn a_long_scan_counts_down_the_blocks_it_has_left() {
+        let board = StatusBoard::default();
+        let mut loading = board.loading();
+        let at = |synced_height, is_history_complete| ChainSyncProgress {
+            chain: ChainId::Monero,
+            synced_height: Some(synced_height),
+            tip_height: Some(3_000_000),
+            is_history_complete,
+        };
+        board.record_progress(at(2_000_000, false));
+        assert!(!loading.has_changed().unwrap(), "nothing is loading yet");
+        board.expect_first_pass(ChainId::Monero);
+        let mut left = || loading.borrow_and_update().get(&ChainId::Monero).copied();
+        assert_eq!(left(), Some(Some(1_000_000)));
+        board.record_progress(at(2_000_200, false));
+        assert_eq!(left(), Some(Some(999_800)));
+        board.record_success(ChainId::Monero, at(2_020_000, false));
+        assert_eq!(left(), Some(Some(980_000)));
+        board.record_success(ChainId::Monero, at(3_000_000, true));
+        assert_eq!(left(), None);
     }
 
     #[test]

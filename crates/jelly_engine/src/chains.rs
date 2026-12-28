@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::status::StatusBoard;
+use crate::status::{LoadingChains, StatusBoard};
 use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
@@ -185,8 +185,8 @@ impl WalletEngine {
         Ok(enabled_chains(&states))
     }
 
-    /// The chains whose history isn't all read yet. Empty while locked.
-    pub fn loading_chains(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+    /// Empty while locked.
+    pub fn loading_chains(&self) -> watch::Receiver<LoadingChains> {
         self.inner.chains.status.loading()
     }
 
