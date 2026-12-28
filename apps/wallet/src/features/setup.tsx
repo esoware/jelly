@@ -413,7 +413,8 @@ function SetupForm({ onCreated }: SetupFormProps) {
             const passphrase = toPassphraseInput(form)
             if (submittedFlow === "restore") {
                 const phrase = phraseWords(form.phrase).join(" ")
-                return ipc.importSeedWallet(name, color, password, phrase, passphrase)
+                await ipc.importSeedWallet(name, color, password, phrase, passphrase)
+                return null
             }
             const created = await ipc.createSeedWallet(name, color, password, words, passphrase)
             await setSecretScreen(true)

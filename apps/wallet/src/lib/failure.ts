@@ -13,6 +13,9 @@ const MAX_LISTED_ATTEMPTS = 3
 
 const INTERNAL_FAILURE = "Jelly encountered an internal error."
 
+export const UNRESOLVED_MESSAGE =
+    "The transaction may still go through. Check Activity before you send it again."
+
 const CODE_MESSAGES: Record<IpcError["code"], string> = {
     starting: "Jelly is still starting.",
     locked: "The wallet is locked.",
@@ -32,12 +35,17 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     unknown_pending_tx: "This transaction is no longer ready to send. Review it again.",
     rebuild_required: "The transaction expired. Review it again before sending.",
     rejected: "The network refused the transaction.",
-    unresolved: "The transaction may still go through. Check Activity before you send it again.",
+    unresolved: UNRESOLVED_MESSAGE,
     signing: "The transaction could not be signed.",
     protocol_too_new: "Update Jelly to use this endpoint's protocol.",
     address_mismatch: "The key does not match the saved address.",
     storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
+    vault_missing: "This wallet's key file is missing. Restore the wallet from its seed phrase.",
+    vault_unreadable: "This wallet's key file is damaged. Restore the wallet from its seed phrase.",
+    vault_too_new: "A newer version of Jelly saved this wallet. Update Jelly to open it.",
+    master_key_missing:
+        "The system keychain no longer has this wallet's key, so no password opens it. Restore the wallet from its seed phrase.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,

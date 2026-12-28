@@ -23,7 +23,7 @@ import {
     chainMeta,
     isSameAsset,
 } from "@/lib/chain.ts"
-import { describeFailure } from "@/lib/failure.ts"
+import { UNRESOLVED_MESSAGE, describeFailure } from "@/lib/failure.ts"
 import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
@@ -404,8 +404,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         try {
             return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
         } catch (error) {
-            if (hasCode(error, "unresolved")) {
-                dispatch({ type: "unresolved", message: describeFailure(error) })
+            if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
+                dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {
