@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
 use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel};
 use jelly_net::{
@@ -16,7 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
-use crate::abi::{self, MULTICALL3};
+use crate::abi::{self, IMulticall3, MULTICALL3};
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
@@ -68,10 +69,14 @@ impl RpcCall {
         }
     }
 
+    pub(crate) fn contract<C: SolCall>(to: Address, call: &C, block: BlockNumberOrTag) -> Self {
+        Self::new(Method::Call, &(CallObject::read(to, call.abi_encode()), block))
+    }
+
     /// The time of the block the node is at.
     pub(crate) fn block_time() -> Self {
-        let read = CallObject::read(MULTICALL3, abi::block_time_calldata());
-        let call = Self::new(Method::Call, &(read, BlockNumberOrTag::Latest));
+        let time = IMulticall3::getCurrentBlockTimestampCall {};
+        let call = Self::contract(MULTICALL3, &time, BlockNumberOrTag::Latest);
         Self { bar: Bar::RecentBlock, ..call }
     }
 

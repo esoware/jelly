@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, Bytes, U256};
+use alloy::sol_types::SolCall;
 use jelly_core::{FailureKind, TokenFacts};
 use jelly_net::NetError;
 
-use crate::abi::{self, MULTICALL3};
+use crate::abi::IGasPriceOracle::getL1FeeUpperBoundCall;
+use crate::abi::{self, Call3, Call3Result, GAS_PRICE_ORACLE, IERC20, IMulticall3, MULTICALL3};
 use crate::error::EvmError;
 use crate::fee;
 use crate::ledger::Counts;
@@ -34,10 +36,9 @@ impl BalanceRead {
     fn call(self, block: BlockNumberOrTag) -> RpcCall {
         match self {
             Self::Native { owner } => RpcCall::new(Method::GetBalance, &(owner, block)),
-            Self::Token { owner, token } => RpcCall::new(
-                Method::Call,
-                &(CallObject::read(token.address(), abi::balance_of_calldata(owner)), block),
-            ),
+            Self::Token { owner, token } => {
+                RpcCall::contract(token.address(), &IERC20::balanceOfCall { owner }, block)
+            }
             Self::Nonce { owner } => RpcCall::new(Method::GetTransactionCount, &(owner, block)),
         }
     }
@@ -47,7 +48,7 @@ impl BalanceRead {
             Self::Native { .. } => answered.decode_at(index, Method::GetBalance),
             Self::Token { .. } => {
                 let word: Bytes = answered.decode_at(index, Method::Call)?;
-                abi::decode_balance(word.as_ref())
+                abi::decode::<IERC20::balanceOfCall>(word.as_ref())
             }
             Self::Nonce { .. } => answered.decode_at(index, Method::GetTransactionCount),
         }
@@ -295,25 +296,23 @@ impl EvmClient {
         &self,
         contract: Address,
     ) -> Result<Option<TokenFacts>, EvmError> {
-        let calls = [
-            abi::decimals_calldata(),
-            abi::balance_of_calldata(MULTICALL3),
-            abi::name_calldata(),
-            abi::symbol_calldata(),
-        ]
-        .map(|calldata| abi::call3(contract, calldata));
+        let calls = vec![
+            abi::call3(contract, &IERC20::decimalsCall {}),
+            abi::call3(contract, &IERC20::balanceOfCall { owner: MULTICALL3 }),
+            abi::call3(contract, &IERC20::nameCall {}),
+            abi::call3(contract, &IERC20::symbolCall {}),
+        ];
         let asked = calls.len();
-        let answered =
-            self.node.call(&aggregate_call(calls.to_vec(), BlockNumberOrTag::Latest)).await?;
+        let answered = self.node.call(&aggregate_call(calls, BlockNumberOrTag::Latest)).await?;
         let rows = self.aggregated(&answered, 0, asked)?;
         let [decimals, balance, name, symbol] = rows.as_slice() else {
             unreachable!("one row comes back for each call")
         };
         let is_token = decimals.success
             && balance.success
-            && abi::decode_balance(balance.returnData.as_ref()).is_ok();
+            && abi::decode::<IERC20::balanceOfCall>(balance.returnData.as_ref()).is_ok();
         let decimals = abi::decode_decimals(decimals.returnData.as_ref()).filter(|_| is_token);
-        let label = |row: &abi::Call3Result| {
+        let label = |row: &Call3Result| {
             row.success.then(|| abi::decode_label(row.returnData.as_ref())).flatten()
         };
         Ok(decimals.map(|decimals| {
@@ -327,9 +326,8 @@ impl EvmClient {
         answered: &Answered,
         index: usize,
         asked: usize,
-    ) -> Result<Vec<abi::Call3Result>, EvmError> {
-        let returned = self.returned(answered, index, MULTICALL3)?;
-        let rows = abi::decode_aggregate3(returned.as_ref())?;
+    ) -> Result<Vec<Call3Result>, EvmError> {
+        let rows = self.returned::<IMulticall3::aggregate3Call>(answered, index, MULTICALL3)?;
         if rows.len() != asked {
             return Err(EvmError::answer(
                 answered.endpoint(),
@@ -340,17 +338,17 @@ impl EvmClient {
         Ok(rows)
     }
 
-    fn returned(
+    fn returned<C: SolCall>(
         &self,
         answered: &Answered,
         index: usize,
         contract: Address,
-    ) -> Result<Bytes, EvmError> {
+    ) -> Result<C::Return, EvmError> {
         let returned: Bytes = answered.decode_at(index, Method::Call)?;
         if returned.is_empty() {
             return Err(EvmError::NoContract { address: contract, chain: self.params.chain });
         }
-        Ok(returned)
+        abi::decode::<C>(returned.as_ref())
     }
 
     async fn balances_by_multicall(
@@ -363,10 +361,13 @@ impl EvmClient {
         for read in reads {
             match *read {
                 BalanceRead::Native { owner } => {
-                    calls.push(abi::call3(MULTICALL3, abi::eth_balance_calldata(owner)));
+                    calls.push(abi::call3(
+                        MULTICALL3,
+                        &IMulticall3::getEthBalanceCall { addr: owner },
+                    ));
                 }
                 BalanceRead::Token { owner, token } => {
-                    calls.push(abi::call3(token.address(), abi::balance_of_calldata(owner)));
+                    calls.push(abi::call3(token.address(), &IERC20::balanceOfCall { owner }));
                 }
                 BalanceRead::Nonce { .. } => nonces.push(read.call(block_of(at))),
             }
@@ -380,10 +381,11 @@ impl EvmClient {
         let mut rows = Vec::with_capacity(reads.len());
         for read in reads {
             let row = match *read {
-                BalanceRead::Native { .. } | BalanceRead::Token { .. } => balances
-                    .next()
-                    .filter(|row| row.success)
-                    .and_then(|row| abi::decode_balance(row.returnData.as_ref()).ok()),
+                BalanceRead::Native { .. } | BalanceRead::Token { .. } => {
+                    balances.next().filter(|row| row.success).and_then(|row| {
+                        abi::decode::<IERC20::balanceOfCall>(row.returnData.as_ref()).ok()
+                    })
+                }
                 BalanceRead::Nonce { .. } => {
                     position += 1;
                     read.decode(&answered, position).ok()
@@ -491,7 +493,7 @@ impl EvmClient {
                 .map(|token| BalanceRead::Token { owner, token }.call(BlockNumberOrTag::Latest));
         }
         let balance =
-            token.map(|token| abi::call3(token.address(), abi::balance_of_calldata(owner)));
+            token.map(|token| abi::call3(token.address(), &IERC20::balanceOfCall { owner }));
         let calls = balance.into_iter().chain(abi::operator_fee_calls()).collect();
         Some(aggregate_call(calls, BlockNumberOrTag::Latest))
     }
@@ -514,7 +516,7 @@ impl EvmClient {
             None => Ok((None, OperatorFee::default())),
             Some(token) if self.params.has_l1_data_fee => {
                 let rows = self.aggregated(answered, index, 3)?;
-                let balance = abi::decode_balance(rows[0].returnData.as_ref())?;
+                let balance = abi::decode::<IERC20::balanceOfCall>(rows[0].returnData.as_ref())?;
                 Ok((holding(token, balance)?, abi::decode_operator_fee(&rows[1..])))
             }
             Some(token) => {
@@ -552,8 +554,8 @@ impl EvmClient {
     }
 
     fn l1_fee_of(&self, answered: &Answered, index: usize) -> Result<u128, EvmError> {
-        let returned = self.returned(answered, index, abi::GAS_PRICE_ORACLE)?;
-        units::to_u128("L1 data fee", abi::decode_l1_fee(returned.as_ref())?)
+        let fee_wei = self.returned::<getL1FeeUpperBoundCall>(answered, index, GAS_PRICE_ORACLE)?;
+        units::to_u128("L1 data fee", fee_wei)
     }
 
     pub(crate) async fn send_raw(&self, raw: &[u8]) -> Result<B256, EvmError> {
@@ -574,15 +576,13 @@ fn has_refused_the_aggregate(error: &EvmError) -> bool {
     !matches!(error, EvmError::Net(_))
 }
 
-fn aggregate_call(calls: Vec<abi::Call3>, block: BlockNumberOrTag) -> RpcCall {
-    let read = CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls));
-    RpcCall::new(Method::Call, &(read, block))
+fn aggregate_call(calls: Vec<Call3>, block: BlockNumberOrTag) -> RpcCall {
+    RpcCall::contract(MULTICALL3, &IMulticall3::aggregate3Call { calls }, block)
 }
 
 fn l1_fee_call(unsigned_tx_size: usize) -> RpcCall {
-    let calldata = abi::l1_fee_upper_bound_calldata(unsigned_tx_size);
-    let read = CallObject::read(abi::GAS_PRICE_ORACLE, calldata);
-    RpcCall::new(Method::Call, &(read, BlockNumberOrTag::Latest))
+    let call = getL1FeeUpperBoundCall { unsignedTxSize: U256::from(unsigned_tx_size) };
+    RpcCall::contract(GAS_PRICE_ORACLE, &call, BlockNumberOrTag::Latest)
 }
 
 fn fee_history_call(blocks: u64) -> RpcCall {

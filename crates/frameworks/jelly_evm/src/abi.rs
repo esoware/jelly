@@ -1,6 +1,6 @@
 use std::str;
 
-use alloy::primitives::{Address, B256, Bytes, U256, address};
+use alloy::primitives::{Address, B256, U256, address};
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent as _};
 
@@ -85,6 +85,7 @@ sol! {
 
 sol! {
     interface IGasPriceOracle {
+        /// The oracle adds the signature's size itself.
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
     }
 }
@@ -116,10 +117,6 @@ pub(crate) struct Transfer {
     pub(crate) from: Address,
     pub(crate) to: Address,
     pub(crate) value: U256,
-}
-
-pub(crate) fn balance_of_calldata(owner: Address) -> Vec<u8> {
-    IERC20::balanceOfCall { owner }.abi_encode()
 }
 
 /// The wallet never builds an approval, because an allowance outlives the send.
@@ -165,18 +162,6 @@ pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
     Some(TokenCall::ApprovalForAll { operator: call.operator, is_approved: call.approved })
 }
 
-pub(crate) fn decimals_calldata() -> Vec<u8> {
-    IERC20::decimalsCall {}.abi_encode()
-}
-
-pub(crate) fn name_calldata() -> Vec<u8> {
-    IERC20::nameCall {}.abi_encode()
-}
-
-pub(crate) fn symbol_calldata() -> Vec<u8> {
-    IERC20::symbolCall {}.abi_encode()
-}
-
 /// Read as a full word, so a contract that answers more than a `uint8` is refused rather than
 /// truncated.
 pub(crate) fn decode_decimals(returned: &[u8]) -> Option<u8> {
@@ -193,14 +178,6 @@ pub(crate) fn decode_label(returned: &[u8]) -> Option<String> {
     str::from_utf8(&word[..end]).ok().map(str::to_owned)
 }
 
-pub(crate) fn eth_balance_calldata(owner: Address) -> Vec<u8> {
-    IMulticall3::getEthBalanceCall { addr: owner }.abi_encode()
-}
-
-pub(crate) fn block_time_calldata() -> Vec<u8> {
-    IMulticall3::getCurrentBlockTimestampCall {}.abi_encode()
-}
-
 /// A node still at a block from before the contract was deployed answers nothing, which reads as
 /// the oldest time there is.
 pub(crate) fn decode_block_time(returned: &[u8]) -> u64 {
@@ -208,37 +185,21 @@ pub(crate) fn decode_block_time(returned: &[u8]) -> u64 {
         .map_or(0, |unix_secs| unix_secs.saturating_to())
 }
 
-pub(crate) fn aggregate3_calldata(calls: Vec<Call3>) -> Vec<u8> {
-    IMulticall3::aggregate3Call { calls }.abi_encode()
-}
-
 /// A failed entry is an unknown balance, not a zero one.
-pub(crate) fn call3(target: Address, call_data: Vec<u8>) -> Call3 {
-    Call3 { target, allowFailure: true, callData: Bytes::from(call_data) }
+pub(crate) fn call3<C: SolCall>(target: Address, call: &C) -> Call3 {
+    Call3 { target, allowFailure: true, callData: call.abi_encode().into() }
 }
 
-pub(crate) fn decode_balance(returned: &[u8]) -> Result<U256, EvmError> {
-    IERC20::balanceOfCall::abi_decode_returns(returned)
-        .map_err(|source| EvmError::AbiDecode { what: "balanceOf", source })
-}
-
-/// The oracle adds the signature's size itself.
-pub(crate) fn l1_fee_upper_bound_calldata(unsigned_tx_size: usize) -> Vec<u8> {
-    IGasPriceOracle::getL1FeeUpperBoundCall { unsignedTxSize: U256::from(unsigned_tx_size) }
-        .abi_encode()
-}
-
-pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
-    IGasPriceOracle::getL1FeeUpperBoundCall::abi_decode_returns(returned)
-        .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
+pub(crate) fn decode<C: SolCall>(returned: &[u8]) -> Result<C::Return, EvmError> {
+    C::abi_decode_returns(returned)
+        .map_err(|source| EvmError::AbiDecode { what: C::SIGNATURE, source })
 }
 
 pub(crate) fn operator_fee_calls() -> [Call3; 2] {
     [
-        IL1Block::operatorFeeScalarCall {}.abi_encode(),
-        IL1Block::operatorFeeConstantCall {}.abi_encode(),
+        call3(L1_BLOCK, &IL1Block::operatorFeeScalarCall {}),
+        call3(L1_BLOCK, &IL1Block::operatorFeeConstantCall {}),
     ]
-    .map(|calldata| call3(L1_BLOCK, calldata))
 }
 
 /// Neither function exists before Isthmus, and a value nobody can read charges nothing.
@@ -248,11 +209,6 @@ pub(crate) fn decode_operator_fee(rows: &[Call3Result]) -> OperatorFee {
         IL1Block::operatorFeeScalarCall::abi_decode_returns(&row.returnData).ok()?.try_into().ok()
     };
     OperatorFee { scalar: value(0).unwrap_or(0), constant_wei: value(1).unwrap_or(0) }
-}
-
-pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {
-    IMulticall3::aggregate3Call::abi_decode_returns(returned)
-        .map_err(|source| EvmError::AbiDecode { what: "aggregate3", source })
 }
 
 /// `None` for a malformed log or another event with the same topic zero.
@@ -290,7 +246,7 @@ mod tests {
         assert_eq!(hex::encode(IERC20::transferCall::SELECTOR), "a9059cbb");
         assert_eq!(hex::encode(IMulticall3::aggregate3Call::SELECTOR), "82ad56cb");
         assert_eq!(hex::encode(IMulticall3::getEthBalanceCall::SELECTOR), "4d2301cc");
-        assert_eq!(hex::encode(block_time_calldata()), "0f28c97d");
+        assert_eq!(hex::encode(IMulticall3::getCurrentBlockTimestampCall::SELECTOR), "0f28c97d");
         assert_eq!(
             hex::encode(TRANSFER_TOPIC),
             "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -447,14 +403,23 @@ mod tests {
     #[test]
     fn the_oracle_is_asked_for_the_l1_fee_of_an_unsigned_transaction_by_its_size() {
         assert_eq!(
-            hex::encode(l1_fee_upper_bound_calldata(120)),
+            hex::encode(
+                IGasPriceOracle::getL1FeeUpperBoundCall { unsignedTxSize: U256::from(120) }
+                    .abi_encode()
+            ),
             format!("f1c7a58b{:064x}", 120),
             "getL1FeeUpperBound(uint256)"
         );
         let answered =
             hex::decode("000000000000000000000000000000000000000000000000000000003a0752bb")
                 .unwrap();
-        assert_eq!(decode_l1_fee(&answered).unwrap(), U256::from(973_558_459u64));
-        assert!(decode_l1_fee(&[]).is_err(), "an empty answer is no fee");
+        assert_eq!(
+            decode::<IGasPriceOracle::getL1FeeUpperBoundCall>(&answered).unwrap(),
+            U256::from(973_558_459u64)
+        );
+        assert!(
+            decode::<IGasPriceOracle::getL1FeeUpperBoundCall>(&[]).is_err(),
+            "an empty answer is no fee"
+        );
     }
 }
