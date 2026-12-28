@@ -6,6 +6,7 @@ use jelly_net::{NetError, PublicLink};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
+use tonlib_core::TonHash;
 use tonlib_core::cell::{ArcCell, CellBuilder};
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
@@ -32,6 +33,24 @@ const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
+
+/// What a jetton wallet says of itself.
+#[derive(Debug)]
+pub(crate) struct JettonData {
+    pub(crate) balance: Amount,
+    code_hash: Option<TonHash>,
+}
+
+impl JettonData {
+    /// Whether `account` is another wallet of the same jetton.
+    pub(crate) fn has_code_of(&self, account: &Account) -> bool {
+        let code_hash = || {
+            let code = boc::root(&base64_bytes(&account.code).ok()?).ok()?;
+            Some(code.as_ref().cell_hash())
+        };
+        self.code_hash.is_some() && self.code_hash == code_hash()
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct TonClient {
@@ -82,27 +101,31 @@ jelly_core::wire_enum! {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Nanogram(u64);
+
 /// TON Center's own servers disagree on whether an amount is a string or a number.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Nanogram {
+enum WireAmount {
     Text(String),
     Number(u64),
 }
 
-fn deserialize_nanogram<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    match Nanogram::deserialize(deserializer)? {
-        Nanogram::Text(text) => {
-            decimal_u64(&text).map_err(|_| D::Error::custom("an amount is not a decimal u64"))
+impl<'de> Deserialize<'de> for Nanogram {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match WireAmount::deserialize(deserializer)? {
+            WireAmount::Text(text) => decimal_u64(&text)
+                .map(Self)
+                .map_err(|_| D::Error::custom("an amount is not a decimal u64")),
+            WireAmount::Number(nanogram) => Ok(Self(nanogram)),
         }
-        Nanogram::Number(nanogram) => Ok(nanogram),
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Account {
-    #[serde(rename = "balance", deserialize_with = "deserialize_nanogram")]
-    pub(crate) balance_nanogram: u64,
+    balance: Nanogram,
     code: String,
     data: String,
     pub(crate) state: AccountState,
@@ -123,6 +146,10 @@ impl Account {
             u32::try_from(now_unix_secs.saturating_add(MAX_NODE_LEAD_SECONDS)).ok()
         });
         latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
+    }
+
+    pub(crate) const fn balance_nanogram(&self) -> u64 {
+        self.balance.0
     }
 
     /// The next seqno, and whether the payment deploys the wallet.
@@ -174,14 +201,14 @@ impl Account {
 /// tonlib's `fees`, for the account that sends the message.
 #[derive(Debug, Deserialize)]
 struct SourceFees {
-    #[serde(rename = "in_fwd_fee", deserialize_with = "deserialize_nanogram")]
-    delivery_nanogram: u64,
-    #[serde(rename = "storage_fee", deserialize_with = "deserialize_nanogram")]
-    storage_nanogram: u64,
-    #[serde(rename = "gas_fee", deserialize_with = "deserialize_nanogram")]
-    gas_nanogram: u64,
-    #[serde(rename = "fwd_fee", deserialize_with = "deserialize_nanogram")]
-    forward_nanogram: u64,
+    #[serde(rename = "in_fwd_fee")]
+    delivery: Nanogram,
+    #[serde(rename = "storage_fee")]
+    storage: Nanogram,
+    #[serde(rename = "gas_fee")]
+    gas: Nanogram,
+    #[serde(rename = "fwd_fee")]
+    forward: Nanogram,
 }
 
 pub(crate) fn base64_bytes(text: &str) -> Result<Vec<u8>, TonError> {
@@ -278,7 +305,7 @@ impl TonClient {
         let params = json!({"address": non_bounceable(address)});
         let account: Account =
             decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(account.balance_nanogram > 0
+        Ok(account.balance_nanogram() > 0
             || account.state != AccountState::Uninitialized
             || account.last_transaction_id.lt > 0)
     }
@@ -378,13 +405,13 @@ impl TonClient {
         stack_address(result.first()).map_err(|_| TonError::MethodFailed)
     }
 
-    pub(crate) async fn jetton_balance(
+    pub(crate) async fn jetton_data(
         &self,
         wallet: &TonAddress,
         owner: &TonAddress,
         token: Token,
         tip: u64,
-    ) -> Result<Amount, TonError> {
+    ) -> Result<JettonData, TonError> {
         let master = master(token)?;
         let result = self.run_get_method(wallet, "get_wallet_data", json!([]), Some(tip)).await?;
         let read = || {
@@ -393,7 +420,11 @@ impl TonClient {
                 stack_address(result.get(1))? == *owner && stack_address(result.get(2))? == master;
             is_named.then_some(balance).ok_or(TonError::Protocol)
         };
-        read().map(Amount::from_base_units).map_err(|_| TonError::MethodFailed)
+        let balance = read().map_err(|_| TonError::MethodFailed)?;
+        Ok(JettonData {
+            balance: Amount::from_base_units(balance),
+            code_hash: stack_cell(result.get(3)).ok().map(|code| code.as_ref().cell_hash()),
+        })
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
@@ -420,11 +451,10 @@ impl TonClient {
         });
         let mut result = self.node.call(Method::EstimateFee, params).await?;
         let fees: SourceFees = decode(result["source_fees"].take())?;
-        let SourceFees { delivery_nanogram, storage_nanogram, gas_nanogram, forward_nanogram } =
-            fees;
-        [delivery_nanogram, storage_nanogram, gas_nanogram, forward_nanogram]
+        let SourceFees { delivery, storage, gas, forward } = fees;
+        [delivery, storage, gas, forward]
             .into_iter()
-            .try_fold(0u64, u64::checked_add)
+            .try_fold(0u64, |total, Nanogram(fee)| total.checked_add(fee))
             .ok_or(TonError::Protocol)
     }
 

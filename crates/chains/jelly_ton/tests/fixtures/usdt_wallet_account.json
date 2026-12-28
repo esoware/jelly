@@ -1,0 +1,20 @@
+{
+    "balance": "6094412",
+    "code": "te6cckEBAQEAIwAIQgKPRS16Tf10BmtoI2UXclntBXNENb52tf1L1divK3w9aCBrv3Y=",
+    "data": "te6cckEBAQEARgAAhwCAFDxrAgfqBwRpLOBP1kA/FaGAQxSuN0oKQvU8lnqmriaQAsROplLUCShZxn2kTkyjrdZWWw4ol9ZAosUb+zcNiHf6wdk0uA==",
+    "state": "active",
+    "last_transaction_id": {
+        "@type": "internal.transactionId",
+        "lt": "70036281000009",
+        "hash": "hPyNPFJdkgWApKWn6ghiNmxRNwUoWtIIhrVcEV+xEpY="
+    },
+    "block_id": {
+        "@type": "ton.blockIdExt",
+        "workchain": -1,
+        "shard": "-9223372036854775808",
+        "seqno": 114671290,
+        "root_hash": "T5KoaZOLZxFrW8fpMTMuHqNsTIPZ27WKU/KG8NSjAQM=",
+        "file_hash": "0+W3DpG/4lnwGhB30AZxuc6KxaS5erM0R/gJubqk5FA="
+    },
+    "sync_utime": 1798428829
+}

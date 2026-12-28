@@ -62,6 +62,8 @@ pub(crate) struct FakeJetton {
     pub(crate) owner: Option<TonAddress>,
     pub(crate) position: Value,
     pub(crate) pages: VecDeque<Value>,
+    /// Of its wallets.
+    pub(crate) code: String,
 }
 
 #[derive(Debug)]
@@ -86,6 +88,8 @@ pub(crate) struct State {
     pub(crate) oldest_lt: u64,
     pub(crate) jettons: Vec<FakeJetton>,
     pub(crate) used: Vec<TonAddress>,
+    /// The code of other active accounts.
+    pub(crate) contracts: Vec<(TonAddress, String)>,
     pub(crate) calls: Vec<(Method, Value)>,
     pub(crate) submissions: Vec<String>,
     pub(crate) content: Option<String>,
@@ -115,6 +119,7 @@ impl Default for State {
             oldest_lt: 0,
             jettons,
             used: Vec::new(),
+            contracts: Vec::new(),
             calls: Vec::new(),
             submissions: Vec::new(),
             content: None,
@@ -135,6 +140,7 @@ impl FakeJetton {
             owner: None,
             position: json!({"lt":"0","hash":ZERO_HASH}),
             pages: VecDeque::new(),
+            code: encoded(CellBuilder::new().store_byte(seed).expect("a byte fits")),
         }
     }
 }
@@ -455,16 +461,20 @@ impl TonNode for Node {
                 }
                 let recipient =
                     TonAddress::from_base64_url(RECIPIENT).expect("the recipient is user-friendly");
-                let (status, nanogram, lt) = if state.used.contains(&address) {
+                let code = state.contracts.iter().find(|(contract, _)| *contract == address);
+                let code = code.map(|(_, code)| code.as_str());
+                let (status, nanogram, lt) = if code.is_some() || state.used.contains(&address) {
                     ("active", 1, "5")
                 } else if address == recipient {
                     (state.recipient_status.as_str(), 0, "0")
                 } else {
                     ("uninitialized", 0, "0")
                 };
-                Ok(json!({"balance":state.balance(nanogram),"state":status,"code":"","data":"",
+                Ok(
+                    json!({"balance":state.balance(nanogram),"state":status,"code":code.unwrap_or_default(),"data":"",
                     "block_id":{"seqno":state.tip},"sync_utime":sync_utime,
-                    "last_transaction_id":{"lt":lt,"hash":ZERO_HASH}}))
+                    "last_transaction_id":{"lt":lt,"hash":ZERO_HASH}}),
+                )
             }
             Method::RunGet => {
                 let address = address_param(&params, "address");
@@ -508,7 +518,7 @@ impl TonNode for Node {
                             ["num", format!("0x{:x}", jetton.balance)],
                             cell(&owner),
                             cell(&master),
-                            cell(&jetton.wallet)
+                            ["cell", {"bytes": jetton.code}],
                         ]);
                         Ok(run_result(&stack, state.tip))
                     }

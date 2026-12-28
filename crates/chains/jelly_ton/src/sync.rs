@@ -120,7 +120,7 @@ impl Pass<'_> {
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: entry.address_id,
             asset: AssetId::Native(CHAIN),
-            balance: Amount::from(account.balance_nanogram),
+            balance: Amount::from(account.balance_nanogram()),
         }));
         cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
@@ -217,8 +217,8 @@ impl Pass<'_> {
         let answered = match token {
             Token::Listed(_) => None,
             Token::Custom(_) => {
-                match self.client.jetton_balance(&wallet, owner, token, tip).await {
-                    Ok(balance) => Some(balance),
+                match self.client.jetton_data(&wallet, owner, token, tip).await {
+                    Ok(data) => Some(data.balance),
                     // Nor does a wallet that isn't deployed yet answer.
                     Err(error) if is_refusal(token, &error) => None,
                     Err(error) => return Err(error),
@@ -341,8 +341,8 @@ impl Pass<'_> {
             AccountState::Active if jetton.is_confirmed_at(head.lt) => {}
             AccountState::Active => {
                 let owner = &self.entry.address;
-                match self.client.jetton_balance(&wallet, owner, token, tip).await {
-                    Ok(balance) => cursor.confirm(index, balance, head.lt),
+                match self.client.jetton_data(&wallet, owner, token, tip).await {
+                    Ok(data) => cursor.confirm(index, data.balance, head.lt),
                     Err(error) => {
                         // The master may have named someone else's wallet.
                         self.states.ask_again(self.entry.address_id, token);

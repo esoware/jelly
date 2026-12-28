@@ -7,7 +7,7 @@ use crate::client::{Account, AccountState, TonClient};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::cursor::Cursor;
 use crate::error::TonError;
-use crate::jetton::attached_nanogram;
+use crate::jetton::{attached_nanogram, master};
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
@@ -15,6 +15,11 @@ use crate::watched::Watched;
 const VALIDITY_SECONDS: u32 = 300;
 
 const CHOOSE_SOURCE: &str = "Choose a TON source address.";
+/// A jetton wallet or a master has no way to send on the tokens it owns.
+const TOKEN_CONTRACT: TonError = TonError::Invalid(
+    "This is the address of a token contract, and tokens sent to it are lost. Enter the \
+     recipient's wallet address.",
+);
 
 pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a TonClient,
@@ -106,6 +111,13 @@ pub(crate) async fn resolve(
             "A masterchain address cannot receive tokens. Choose another recipient.",
         ));
     }
+    if jetton.is_some() {
+        for token in states.tokens() {
+            if master(token)? == destination.address {
+                return Err(TOKEN_CONTRACT);
+            }
+        }
+    }
     let cursor = states.cursor(source_id).await?;
     // A state from before the last send would hand out its sequence number again.
     let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
@@ -121,7 +133,7 @@ pub(crate) async fn resolve(
         .ok_or(TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
         source,
-        balance_nanogram: account.balance_nanogram,
+        balance_nanogram: account.balance_nanogram(),
         before_lt: account.last_transaction_id.lt,
         seqno,
         is_deploy,
@@ -212,11 +224,15 @@ async fn jetton_payment(
         Some(known) if known.is_confirmed() => known.address()?,
         Some(_) | None => client.jetton_wallet_address(token, owner, Some(sender.tip)).await?,
     };
-    let balance = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
-        client.jetton_balance(&wallet, owner, token, sender.tip).await?
+    if destination.address == wallet {
+        return Err(TOKEN_CONTRACT);
+    }
+    let data = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
+        Some(client.jetton_data(&wallet, owner, token, sender.tip).await?)
     } else {
-        Amount::ZERO
+        None
     };
+    let balance = data.as_ref().map_or(Amount::ZERO, |data| data.balance);
     let value = match amount {
         SendAmount::Exact { value } => value,
         SendAmount::Max => balance,
@@ -227,6 +243,11 @@ async fn jetton_payment(
             needed: value.max(Amount::from_base_units(1)),
             available: balance,
         });
+    }
+    if let Some(data) = data
+        && data.has_code_of(&client.account(&destination.address, sender.tip).await?)
+    {
+        return Err(TOKEN_CONTRACT);
     }
     let query_id = u64::from_be_bytes(
         *random_bytes::<8>()

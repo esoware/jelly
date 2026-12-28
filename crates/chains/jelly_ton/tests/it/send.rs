@@ -19,7 +19,10 @@ use tonlib_core::wallet::versioned::v3::WalletExtMsgBodyV3;
 use tonlib_core::wallet::versioned::v4::WalletExtMsgBodyV4;
 use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
-use super::common::{Node, RECIPIENT, SECRET, ZERO_HASH, jetton_request, key, request, watched_as};
+use super::common::{
+    Node, RECIPIENT, SECRET, USDT_WALLET, ZERO_HASH, encoded, jetton_request, key, request,
+    watched_as,
+};
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
 const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
@@ -534,6 +537,54 @@ async fn bug_a_send_to_the_zero_address_never_signs_a_message_without_a_recipien
         "the signed message doesn't pay {}, which the preview names",
         tx.preview.to
     );
+}
+
+#[tokio::test]
+async fn bug_a_token_send_to_a_jetton_contract_is_refused() {
+    let node = Node::new();
+    let own_wallet = deploy_usdt(&node, 1_000);
+    // toncenter's answers for the same mainnet USDT wallet.
+    let account: Value =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet_account.json")).unwrap();
+    let data: Value =
+        serde_json::from_str(include_str!("../fixtures/usdt_wallet_data.json")).unwrap();
+    let someones_wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.jetton(TokenId::UsdtJetton).code =
+            data["stack"][3][1]["bytes"].as_str().unwrap().to_owned();
+        let code = account["code"].as_str().unwrap().to_owned();
+        state.contracts.push((someones_wallet.clone(), code));
+    }
+    let adapter = node.adapter().await;
+    let master = |token: TokenId| TonAddress::from_base64_url(token.contract()).unwrap();
+    for (contract, name) in [
+        (master(TokenId::UsdtJetton), "the token's own master"),
+        (master(TokenId::XautJetton), "another token's master"),
+        (own_wallet, "the sender's jetton wallet"),
+        (someones_wallet, "someone else's jetton wallet"),
+    ] {
+        let mut request = jetton_request(TokenId::UsdtJetton, 10);
+        for is_non_bounceable in [false, true] {
+            request.to = contract.to_base64_url_flags(is_non_bounceable, false);
+            for refused in [
+                adapter.quote_fee(&request).await.map(|_| ()),
+                adapter.build_tx(&request).await.map(|_| ()),
+            ] {
+                assert_refused(
+                    &refused.expect_err(name),
+                    "This is the address of a token contract, and tokens sent to it are lost. \
+                     Enter the recipient's wallet address.",
+                );
+            }
+        }
+    }
+    // Any other contract can hold tokens.
+    node.state.lock().contracts.push((
+        TonAddress::from_base64_url(RECIPIENT).unwrap(),
+        encoded(CellBuilder::new().store_byte(99).unwrap()),
+    ));
+    adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
 }
 
 #[tokio::test]
