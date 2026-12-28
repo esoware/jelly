@@ -1,6 +1,6 @@
 use std::fmt;
 
-use alloy::primitives::Address as EvmAddress;
+use alloy::primitives::{Address as EvmAddress, eip191_hash_message, hex};
 use jelly_core::{
     Address, AddressError, ChainEntry, ChainSpec, CursorBytes, ImportedKey, KeyError, KeyKind,
     KeyMaterial, PaymentUri, ScriptKind, SecretText, payment_uri,
@@ -77,11 +77,7 @@ impl ChainEntry for EvmEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        let chain = self.params.chain;
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain });
-        }
-        Ok(EvmAddress::from(Secp256k1Key::try_from(key)?.keccak_address()).to_checksum(None))
+        Ok(EvmAddress::from(self.secp256k1_key(key)?.keccak_address()).to_checksum(None))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
@@ -98,6 +94,28 @@ impl ChainEntry for EvmEntry {
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         export_web3_key(key, self.params.chain)
+    }
+
+    /// EIP-191, as `personal_sign` returns it.
+    fn sign_message(
+        &self,
+        key: &KeyMaterial,
+        _script: Option<ScriptKind>,
+        text: &str,
+    ) -> Result<String, KeyError> {
+        let digest = eip191_hash_message(text);
+        let [signature @ .., recovery_id] =
+            self.secp256k1_key(key)?.sign_prehash_recoverable(&digest);
+        Ok(format!("0x{}{:02x}", hex::encode(signature), recovery_id + 27))
+    }
+}
+
+impl EvmEntry {
+    fn secp256k1_key(&self, key: &KeyMaterial) -> Result<Secp256k1Key, KeyError> {
+        if key.kind() != KeyKind::Secp256k1 {
+            return Err(KeyError::WrongKeyKind { chain: self.params.chain });
+        }
+        Secp256k1Key::try_from(key)
     }
 }
 

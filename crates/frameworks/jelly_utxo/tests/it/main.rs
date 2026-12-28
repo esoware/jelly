@@ -10,6 +10,7 @@ mod dogecoin;
 mod entries;
 mod fee;
 mod fee_api;
+mod message;
 mod pending;
 mod probe;
 mod replacement;

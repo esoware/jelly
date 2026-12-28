@@ -53,6 +53,11 @@ export const commands = {
 	validateAddress: (chain: ChainId, value: string) => typedError<string, IpcError>(__TAURI_INVOKE("validate_address", { chain, value })),
 	getXpub: (path: DerivationPath) => typedError<string, IpcError>(__TAURI_INVOKE("get_xpub", { path })),
 	getXpubForAddress: (addressId: number) => typedError<string | null, IpcError>(__TAURI_INVOKE("get_xpub_for_address", { addressId })),
+	/**
+	 *  Proves control of the address and moves nothing. Takes the wallet password even while the wallet
+	 *  is open.
+	 */
+	signMessage: (addressId: number, text: string, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("sign_message", { addressId, text, password })),
 	/**  Sorted by chain, then address. */
 	listContacts: () => typedError<ContactRecord[], IpcError>(__TAURI_INVOKE("list_contacts")),
 	addContact: (chain: ChainId, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_contact", { chain, address, name, note })),
@@ -350,6 +355,8 @@ export type ChainSpec = {
 	explorerAddressUrl: string | null,
 	canBumpFee: boolean,
 	canCancel: boolean,
+	/**  A signed message proves control of an address. Never of a taproot one. */
+	canSignMessages: boolean,
 	/**
 	 *  The user can have the history read again, which adds what was missed and deletes nothing.
 	 *  False when passes check the whole history anyway or the scan has a restore height.

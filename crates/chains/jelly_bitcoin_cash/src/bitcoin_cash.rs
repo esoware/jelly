@@ -38,6 +38,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: false,
+    can_sign_messages: true,
     can_reread_history: false,
     can_delete_account: false,
     has_destination_tags: false,
@@ -107,6 +108,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // A plain spend leaves SLP coins alone, as Electron Cash does, so a wallet on the same
     // keys keeps its tokens.
     has_slp_tokens: true,
+    message_magic: "Bitcoin Signed Message:\n",
     // The proposal for the upgrade of 15 May 2027. It is ten minutes until then.
     block_interval_seconds: 60,
     coinbase_maturity: 100,

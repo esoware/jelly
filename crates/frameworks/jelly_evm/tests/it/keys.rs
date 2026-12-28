@@ -340,3 +340,28 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
     let refused = ETHEREUM.import_key(&hex_key, None).unwrap_err();
     assert_redacted("import_key", &hex_key, &refused);
 }
+
+/// The signatures are from metamask-core's `personal-sign.test.ts`. Its other cases sign bytes that
+/// are no text.
+#[test]
+fn a_message_signs_as_personal_sign_does() {
+    for (secret, text, expected) in [
+        (
+            "4af1bceebf7f3634ec3cff8a2c38e51178d5d4ce585c52d6043e5e2cc3418bb0",
+            "Hello, world!",
+            "0x90a938f7457df6e8f741264c32697fc52f9a8f867c52dd70713d9d2d472f2e415d9c94148991bbe1f4a1818d1dff09165782749c877f5cf1eff4ef126e55714d1c",
+        ),
+        (
+            "6969696969696969696969696969696969696969696969696969696969696969",
+            "hello world",
+            "0xce909e8ea6851bc36c007a0072d0524b07a3ff8d4e623aca4c71ca8e57250c4d0a3fc38fa8fbaaa81ead4b9f6bd03356b6f8bf18bccad167d78891636e1d69561b",
+        ),
+    ] {
+        for entry in ENTRIES {
+            let key = entry.import_key(secret, None).unwrap().material;
+            assert_eq!(entry.sign_message(&key, None, text).unwrap(), expected);
+            let hex = format!("0x{}", hex::encode(text));
+            assert_ne!(entry.sign_message(&key, None, &hex).unwrap(), expected, "hex is text");
+        }
+    }
+}

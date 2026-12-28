@@ -124,6 +124,18 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         Err(KeyError::NoViewKey { chain: self.spec().chain })
     }
 
+    /// Signs `text` behind the prefix that keeps it from being a transaction. It takes no bytes and
+    /// reads no hex, since a hash passed off as a message can be a payment. `script` comes resolved
+    /// as in [`Self::address`].
+    fn sign_message(
+        &self,
+        _key: &KeyMaterial,
+        _script: Option<ScriptKind>,
+        _text: &str,
+    ) -> Result<String, KeyError> {
+        Err(KeyError::NoMessages { chain: self.spec().chain })
+    }
+
     /// The scan cursor to read the history again with, where passes need more of the old one than
     /// how far it got. `None` keeps nothing.
     fn rewind_scan(&self, _cursor: &CursorBytes) -> Option<CursorBytes> {

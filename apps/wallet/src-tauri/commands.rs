@@ -30,6 +30,7 @@ jelly_commands! {
         validate_address,
         get_xpub,
         get_xpub_for_address,
+        sign_message,
     ],
     contact: [
         list_contacts,

@@ -240,3 +240,17 @@ mod tests {
         assert_eq!(error, IpcError::invalid_input("This chain does not have an address explorer."));
     }
 }
+
+/// Proves control of the address and moves nothing. Takes the wallet password even while the wallet
+/// is open.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn sign_message(
+    state: State<'_, AppState>,
+    address_id: i64,
+    text: String,
+    password: SecretText,
+) -> Result<String, IpcError> {
+    with_engine(&state, async move |engine| engine.sign_message(address_id, text, password).await)
+        .await
+}

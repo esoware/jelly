@@ -44,6 +44,7 @@
         "allow-validate-address",
         "allow-get-xpub",
         "allow-get-xpub-for-address",
+        "allow-sign-message",
         "allow-list-contacts",
         "allow-add-contact",
         "allow-update-contact",

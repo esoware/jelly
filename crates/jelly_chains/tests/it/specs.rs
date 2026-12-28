@@ -124,6 +124,7 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
         assert_eq!(spec.can_track_sends, !is_bitcoin_family, "{}", chain.as_str());
         let is_rechecked = is_bitcoin_family || matches!(chain, ChainId::Zcash | ChainId::Monero);
         assert_eq!(spec.can_reread_history, !is_rechecked, "{}", chain.as_str());
+        assert_eq!(spec.can_sign_messages, is_bitcoin_family || can_cancel, "{}", chain.as_str());
         let rewound = chains().entry(chain).rewind_scan(&CursorBytes::copied(b"unreadable"));
         assert_eq!(rewound.is_some(), can_cancel, "{}", chain.as_str());
         let is_xrp = chain == ChainId::Xrp;

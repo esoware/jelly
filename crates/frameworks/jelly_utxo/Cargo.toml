@@ -19,6 +19,7 @@ jelly_keypair  = { workspace = true }
 jelly_net      = { workspace = true }
 
 async-trait = { workspace = true }
+base64      = { workspace = true }
 bitcoin     = { workspace = true }
 hex         = { workspace = true, optional = true }
 parking_lot = { workspace = true }

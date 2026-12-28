@@ -12,6 +12,7 @@ mod export;
 mod flavors;
 mod history;
 mod imports;
+mod message;
 mod passphrase;
 mod shutdown;
 mod sources;

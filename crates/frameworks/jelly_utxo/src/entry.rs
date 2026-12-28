@@ -8,6 +8,7 @@ use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
 
 use crate::legacy::is_legacy;
+use crate::message;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
 use crate::wif::WifFormat;
@@ -93,6 +94,18 @@ impl ChainEntry for UtxoEntry {
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
         Ok(self.wif.export(&self.secp256k1_key(key)?))
+    }
+
+    fn sign_message(
+        &self,
+        key: &KeyMaterial,
+        script: Option<ScriptKind>,
+        text: &str,
+    ) -> Result<String, KeyError> {
+        let resolved = script
+            .and_then(UtxoScript::of)
+            .ok_or(KeyError::NoMessages { chain: self.spec.chain })?;
+        message::sign(self.params.message_magic, &self.secp256k1_key(key)?, resolved, text)
     }
 }
 

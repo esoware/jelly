@@ -112,6 +112,7 @@ export const ipc = {
     validateAddress: unwrapped(commands.validateAddress),
     getXpub: unwrapped(commands.getXpub),
     getXpubForAddress: unwrapped(commands.getXpubForAddress),
+    signMessage: unwrapped(commands.signMessage),
     listContacts: unwrapped(commands.listContacts),
     addContact: unwrapped(commands.addContact),
     updateContact: unwrapped(commands.updateContact),
