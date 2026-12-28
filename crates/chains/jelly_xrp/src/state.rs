@@ -14,7 +14,7 @@ use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::XrpError;
 use crate::node::NewestLedger;
-use crate::payload::Payment;
+use crate::payload::{Payment, SendKind};
 use crate::sign;
 
 const TARGET: &str = "jelly::xrp::state";
@@ -195,7 +195,7 @@ impl States {
     }
 
     /// Persists before returning, so a failed write keeps the payment from leaving.
-    pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<(), XrpError> {
+    pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<SendKind, XrpError> {
         self.ensure_readable()?;
         if tx.chain() != CHAIN || sign::txid(tx.raw.as_bytes()) != tx.txid.value() {
             return Err(XrpError::Invalid("The signed XRP payment is not valid."));
@@ -213,10 +213,11 @@ impl States {
             self.release_unsent(&payment);
             return Err(error);
         }
+        let kind = payment.kind;
         self.pending
             .write()
             .insert(address_id, HeldSend { payment, stage: SendStage::Sent(signed) });
-        Ok(())
+        Ok(kind)
     }
 
     pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {

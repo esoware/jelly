@@ -192,7 +192,7 @@ impl Pass<'_> {
                 TxLookup::Validated(row) => Verdict::Applied(row),
                 TxLookup::NotFound => {
                     states.persist_sent(entry.address_id, &payment, &signed).await?;
-                    let _ = client.submit(&signed.raw).await;
+                    let _ = client.submit(&signed.raw, payment.kind).await;
                     return Ok(());
                 }
                 TxLookup::Unvalidated => return Ok(()),

@@ -11,7 +11,7 @@ use crate::config::MAX_DROPS;
 use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
 use crate::node::{NewestLedger, XrpNode};
-use crate::payload::Payment;
+use crate::payload::{Payment, SendKind};
 use crate::record::{ledger_index, transaction_hash};
 
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
@@ -148,12 +148,12 @@ pub(crate) enum Submission {
 }
 
 impl Submission {
-    fn classify(engine_result: &str) -> Self {
-        // tec results apply and charge only the fee.
+    fn classify(engine_result: &str, kind: SendKind) -> Self {
+        // tec results apply and charge only the fee. A deletion is submitted with `fail_hard`,
+        // under which the server drops it instead.
         // tefALREADY means rippled already holds this payment.
-        if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY")
-            || engine_result.starts_with("tec")
-        {
+        let is_charged = engine_result.starts_with("tec") && matches!(kind, SendKind::Payment);
+        if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY") || is_charged {
             Self::Accepted
         } else {
             Self::Unresolved
@@ -386,10 +386,13 @@ impl XrpClient {
         Ok(TxLookup::Unvalidated)
     }
 
-    pub(crate) async fn submit(&self, raw: &RawTx) -> Result<Submission, XrpError> {
-        let result = self.node.broadcast(&hex::encode_upper(raw.as_bytes())).await?;
+    pub(crate) async fn submit(&self, raw: &RawTx, kind: SendKind) -> Result<Submission, XrpError> {
+        // A failed deletion burns the owner reserve once it is passed on.
+        let should_fail_hard = matches!(kind, SendKind::AccountDelete);
+        let blob = hex::encode_upper(raw.as_bytes());
+        let result = self.node.broadcast(&blob, should_fail_hard).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
-        Ok(Submission::classify(engine_result))
+        Ok(Submission::classify(engine_result, kind))
     }
 }
 
@@ -426,17 +429,22 @@ mod tests {
     fn a_submission_applied_queued_or_already_held_is_accepted_and_any_other_is_unresolved() {
         for engine_result in ["tesSUCCESS", "tecHAS_OBLIGATIONS", "terQUEUED", "tefALREADY"] {
             assert_eq!(
-                Submission::classify(engine_result),
+                Submission::classify(engine_result, SendKind::Payment),
                 Submission::Accepted,
                 "{engine_result}"
             );
         }
         for engine_result in ["telINSUF_FEE_P", "terPRE_SEQ", "tefPAST_SEQ"] {
             assert_eq!(
-                Submission::classify(engine_result),
+                Submission::classify(engine_result, SendKind::Payment),
                 Submission::Unresolved,
                 "{engine_result}"
             );
+        }
+        for (engine_result, expected) in
+            [("tesSUCCESS", Submission::Accepted), ("tecHAS_OBLIGATIONS", Submission::Unresolved)]
+        {
+            assert_eq!(Submission::classify(engine_result, SendKind::AccountDelete), expected);
         }
     }
 }

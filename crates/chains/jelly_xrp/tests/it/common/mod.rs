@@ -217,7 +217,7 @@ impl XrpNode for Node {
         }
     }
 
-    async fn broadcast(&self, blob: &str) -> Result<Value, XrpError> {
+    async fn broadcast(&self, blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
         self.state.lock().submissions.push(blob.to_owned());
         let saved = self
             .cursors

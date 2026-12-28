@@ -331,7 +331,7 @@ impl XrpNode for SwitchingServers {
         }
     }
 
-    async fn broadcast(&self, _blob: &str) -> Result<Value, XrpError> {
+    async fn broadcast(&self, _blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
         panic!("a sync submits nothing")
     }
 }

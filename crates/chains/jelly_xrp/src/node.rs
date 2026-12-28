@@ -27,8 +27,9 @@ pub trait XrpNode: Send + Sync + fmt::Debug {
     /// `Ok`. An `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
     /// server keeps the start.
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
-    /// Submits once.
-    async fn broadcast(&self, blob: &str) -> Result<Value, XrpError>;
+    /// Submits once. With `should_fail_hard`, a server drops a transaction it can't apply instead of
+    /// passing it on.
+    async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError>;
 }
 
 #[derive(Debug)]
@@ -248,8 +249,8 @@ impl XrpNode for PooledNode {
         Ok(result)
     }
 
-    async fn broadcast(&self, blob: &str) -> Result<Value, XrpError> {
-        let params = json!({"tx_blob": blob, "fail_hard": false});
+    async fn broadcast(&self, blob: &str, should_fail_hard: bool) -> Result<Value, XrpError> {
+        let params = json!({"tx_blob": blob, "fail_hard": should_fail_hard});
         Ok(self
             .pool
             .broadcast_once(
@@ -269,8 +270,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SystemClock, Transport, TxId,
-        TxOutcome, TxRecord, TxRequest,
+        Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SendAmount, SystemClock,
+        Transport, TxId, TxOutcome, TxRecord, TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
             assert_refused, balances, key_material_of,
@@ -418,10 +419,10 @@ mod tests {
                     "ledger_index_max":number("ledger_index_max"),"transactions":[]}),
                 Method::Tx => json!({"error":"txnNotFound","searched_all":false}),
                 Method::Submit => json!({"engine_result":engine_result}),
-                Method::ServerInfo
-                | Method::AccountObjects
-                | Method::DepositAuthorized
-                | Method::LedgerEntry => {
+                Method::AccountObjects => {
+                    json!({"account":params["account"],"account_objects":[],"validated":true})
+                }
+                Method::ServerInfo | Method::DepositAuthorized | Method::LedgerEntry => {
                     panic!("a payment needs no {method} call")
                 }
             }
@@ -434,8 +435,12 @@ mod tests {
     }
 
     async fn send(adapter: &XrpAdapter) -> Result<TxId, ChainError> {
+        submit(adapter, &payment()).await
+    }
+
+    async fn submit(adapter: &XrpAdapter, request: &TxRequest) -> Result<TxId, ChainError> {
         let key = key_material_of(KeyKind::Secp256k1, hex::decode(OWNER_SECRET).unwrap());
-        let unsigned = adapter.build_tx(&payment()).await.unwrap();
+        let unsigned = adapter.build_tx(request).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[key]).unwrap();
         adapter.broadcast(&signed).await
     }
@@ -631,6 +636,27 @@ mod tests {
             server.requests().iter().filter(|request| request.body.contains(&submit)).count()
         };
         assert_eq!((submissions(&busy), submissions(&idle)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn bug_a_deletion_the_server_cannot_apply_is_kept_from_the_others_each_time_it_is_sent() {
+        let deletion =
+            TxRequest { should_delete_account: true, amount: SendAmount::Max, ..payment() };
+        for (request, should_fail_hard) in [(payment(), false), (deletion, true)] {
+            let server = following(&Arc::new(AtomicU64::new(TIP)), TIP, "tesSUCCESS").await;
+            let adapter = adapter(&[&server], Arc::new(FakeClock::default())).await;
+            submit(&adapter, &request).await.unwrap();
+            // The server doesn't know it yet, so the pass sends it again.
+            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+            let flags: Vec<Value> = server
+                .requests()
+                .iter()
+                .map(|request| serde_json::from_str::<Value>(&request.body).unwrap())
+                .filter(|call| call["method"] == "submit")
+                .map(|call| call["params"][0]["fail_hard"].clone())
+                .collect();
+            assert_eq!(flags, [should_fail_hard, should_fail_hard]);
+        }
     }
 
     #[tokio::test]

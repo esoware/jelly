@@ -193,13 +193,15 @@ async fn bug_an_account_that_owns_over_a_thousand_objects_cannot_be_deleted() {
 }
 
 #[tokio::test]
-async fn a_deletion_refused_with_a_tec_result_records_failed_with_the_fee_charged() {
+async fn a_deletion_refused_with_a_tec_result_can_still_be_charged_and_records_the_fee() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let tx = adapter.build_tx(&deletion()).await.unwrap();
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     node.state.lock().engine_result = String::from("tecHAS_OBLIGATIONS");
-    adapter.broadcast(&signed).await.unwrap();
+    // The server drops it, but one it reached before may have passed it on.
+    let refused = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(refused, ChainError::Unresolved(_)), "{refused:?}");
     let mut applied = transaction(signed.txid.value(), "tecHAS_OBLIGATIONS", 10_000_000, 9_800_000);
     applied["TransactionType"] = "AccountDelete".into();
     applied["Fee"] = "200000".into();
