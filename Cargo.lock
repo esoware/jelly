@@ -4459,6 +4459,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "zcash_address",
  "zcash_primitives",
  "zcash_protocol",

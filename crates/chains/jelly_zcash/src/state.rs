@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jelly_core::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
-    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
+    ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::sign;
 
+const TARGET: &str = "jelly::zcash::state";
 const MISMATCH: ZcashError =
     ZcashError::Internal("a stored Zcash send does not match its transaction");
 const NOT_SIGNED: ZcashError = ZcashError::Internal("a Zcash send is not signed");
@@ -78,7 +79,7 @@ impl Sends {
     }
 }
 
-/// Once any stored state proves unreadable, every send is refused.
+/// Once a stored send proves unreadable, every send is refused.
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -91,10 +92,6 @@ impl States {
         Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
     }
 
-    fn block_spending(&self) {
-        self.is_blocked.store(true, Ordering::Release);
-    }
-
     pub(crate) fn ensure_readable(&self) -> Result<(), ZcashError> {
         if self.is_blocked.load(Ordering::Acquire) {
             return Err(ZcashError::Internal("stored zcash state is unreadable"));
@@ -102,24 +99,18 @@ impl States {
         Ok(())
     }
 
-    /// `admitted` are the addresses new to the watch set. Their cursors are read only to
-    /// check that they decode.
+    /// `admitted` are the addresses new to the watch set.
     pub(crate) async fn load(
         &self,
         address_ids: &[i64],
         admitted: &[i64],
     ) -> Result<(), ZcashError> {
         self.ensure_readable()?;
-        let scans = if admitted.is_empty() {
-            Vec::new()
-        } else {
-            self.cursors.load_scans(&scopes(admitted), &[ScanStream::ZcashTransactions]).await?
-        };
-        let rows = self
-            .cursors
-            .load_reservations(&scopes(address_ids), &[ReservationSlot::ZcashSends])
-            .await?;
-        let restored = restore(&scans, &rows).inspect_err(|_| self.block_spending())?;
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::ZcashSends]).await?;
+        let restored =
+            restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         pending.retain(|address_id, _| address_ids.contains(address_id));
         for (address_id, stored) in restored {
@@ -135,10 +126,11 @@ impl States {
             .cursors
             .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
             .await?;
-        let cursor = stored
-            .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
-            .transpose()?;
-        Ok(cursor.unwrap_or_default())
+        let Some(stored) = stored else { return Ok(Cursor::default()) };
+        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+            tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
+            Cursor::default()
+        }))
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {
@@ -309,17 +301,7 @@ impl States {
     }
 }
 
-fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
-    address_ids.iter().copied().map(CursorScope::Address).collect()
-}
-
-fn restore(
-    scans: &[ScanAdvance],
-    rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, Vec<HeldSend<Payment>>>, ZcashError> {
-    for row in scans {
-        row.cursor.with_bytes(Cursor::decode)?;
-    }
+fn restore(rows: &[HeldReservation]) -> Result<BTreeMap<i64, Vec<HeldSend<Payment>>>, ZcashError> {
     let mut restored = BTreeMap::new();
     for row in rows {
         let address_id = row

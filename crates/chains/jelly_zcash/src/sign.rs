@@ -56,7 +56,6 @@ pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
         return false;
     };
     tx.version() == TxVersion::V5
-        && tx.consensus_branch_id() == payment.branch()
         && tx.lock_time() == 0
         && u32::from(tx.expiry_height()) == payment.expiry_height
         && tx.sprout_bundle().is_none()

@@ -6,10 +6,20 @@ use jelly_core::{
     ReservationSlot, ScanStream, SendAmount, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _};
+use jelly_zcash::ENTRY;
+use serde_json::json;
+use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _},
+    value::Zatoshis,
+};
+use zcash_script::script::Code;
+use zcash_transparent::{
+    address::Script,
+    bundle::{self, Bundle, OutPoint, TxIn, TxOut},
+};
 
-use super::common::{Node, document, key, request, watched};
+use super::common::{Node, OWNER, RECIPIENT, document, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(
@@ -55,20 +65,16 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     let watched = [watched()];
     adapter.set_watch_set(&watched).await.unwrap();
-    assert_eq!(cursors.scan_read_count(), 1, "admission validates durable coverage");
+    assert_eq!(cursors.scan_read_count(), 0);
     adapter.set_watch_set(&watched).await.unwrap();
     adapter.set_watch_set(&watched).await.unwrap();
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    assert_eq!(
-        cursors.scan_read_count(),
-        2,
-        "unchanged watches must not duplicate the sync scan read"
-    );
+    assert_eq!(cursors.scan_read_count(), 1, "only the pass reads it");
     let (first, second) =
         tokio::join!(adapter.set_watch_set(&watched), adapter.set_watch_set(&watched));
     first.unwrap();
     second.unwrap();
-    assert_eq!(cursors.scan_read_count(), 2);
+    assert_eq!(cursors.scan_read_count(), 1);
 }
 
 #[tokio::test]
@@ -84,11 +90,8 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
             let failure =
                 if is_scan { cursors.scan_failure() } else { cursors.reservation_failure() };
             failure.store(true, Ordering::SeqCst);
-            if is_scan && !is_initial {
-                adapter
-                    .set_watch_set(&[watched()])
-                    .await
-                    .expect("an unchanged watch set reads no scan");
+            if is_scan {
+                adapter.set_watch_set(&[watched()]).await.expect("a watch set reads no scan");
                 adapter
                     .sync(Deadline::NEVER, &FakeEventSink::new())
                     .await
@@ -99,7 +102,7 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
                     .await
                     .expect_err("the watch set reads the failing state");
             }
-            if is_initial {
+            if is_initial && !is_scan {
                 assert!(
                     adapter.build_tx(&request()).await.is_err(),
                     "failed admission must not publish a watch"
@@ -231,6 +234,73 @@ async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
     }
 }
 
+/// As a release that knows other upgrades and fees than this one stored it.
+fn stored_send(node: &Node, branch: BranchId, target_height: u32, fee_zat: u64) -> CursorBytes {
+    let expiry_height = target_height + 120;
+    let point = OutPoint::new(*node.funding.txid().as_ref(), 0);
+    let amount_zat = 1_000_000 - fee_zat;
+    let script = ENTRY.codec().script_pubkey(RECIPIENT).expect("the recipient has a script");
+    let paid = Zatoshis::from_u64(amount_zat).expect("the amount is within the supply");
+    let tx = TransactionData::<Authorized>::from_parts(
+        TxVersion::V5,
+        branch,
+        0,
+        BlockHeight::from_u32(expiry_height),
+        Some(Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(point, Script(Code(vec![0, 0])), u32::MAX)],
+            vec![TxOut::new(paid, Script(Code(script)))],
+            bundle::Authorized,
+        )),
+        None,
+        None,
+        None,
+    )
+    .expect("a transparent transaction has no shielded balance")
+    .freeze()
+    .expect("the transaction is valid");
+    let mut raw = Vec::new();
+    tx.write(&mut raw).expect("a transaction writes to a vector");
+    let payment = json!({"sources":[{"address_id":1,"address":OWNER}],"to":RECIPIENT,
+        "target_height":target_height,"expiry_height":expiry_height,
+        "inputs":[{"txid":node.funding.txid().to_string(),"index":0,"value_zat":1_000_000,
+            "address":OWNER}],
+        "amount_zat":amount_zat,"change_zat":0,"fee_zat":fee_zat,"dropped_change_zat":0});
+    let send = json!({"payment":payment,"txid":tx.txid().to_string(),"raw_hex":hex::encode(raw)});
+    let sends = json!({"version":1,"pending":[send]});
+    CursorBytes::new(serde_json::to_vec(&sends).expect("the sends serialize"))
+}
+
+#[tokio::test]
+async fn bug_a_stored_send_built_under_other_rules_is_followed_to_its_end() {
+    // One built just before NU8 by a release that didn't know its height, and one that paid more
+    // than ten times the fee.
+    for (target_height, fee_zat) in [(3_684_950, 2_000), (3_600_000, 40_000)] {
+        let node = Node::new();
+        node.state.lock().height = target_height + 60;
+        let stored = stored_send(&node, BranchId::Nu7, target_height, fee_zat);
+        node.cursors
+            .reserve(CursorScope::Address(1), ReservationSlot::ZcashSends, stored)
+            .await
+            .unwrap();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
+        let restored = adapter.set_watch_set(&[watched()]).await;
+        assert!(restored.is_ok(), "expected the send to be read back, got {restored:?}");
+        assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        node.state.lock().height = target_height + 121;
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        let outcomes: Vec<TxOutcome> = sink
+            .records()
+            .into_iter()
+            .filter(|record| record.txid.value() != node.funding.txid().to_string())
+            .map(|record| record.outcome)
+            .collect();
+        assert_eq!(outcomes, [TxOutcome::Unknown, TxOutcome::Failed]);
+        adapter.build_tx(&request()).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_broadcast_refused_before_submission_releases_its_coins() {
     let node = Node::new();
@@ -270,76 +340,60 @@ async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
 }
 
 #[tokio::test]
-async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_left_as_it_was() {
-    for is_scan in [false, true] {
-        for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":[]}"#] {
-            let node = Node::new();
-            let adapter = node.adapter().await;
-            let unsigned = adapter.build_tx(&request()).await.unwrap();
-            let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-            adapter.broadcast(&signed).await.unwrap();
-            let saved = node
-                .cursors
-                .load_reservation(CursorScope::Address(1), ReservationSlot::ZcashSends)
+async fn unreadable_stored_sends_block_every_build_broadcast_and_pass_and_are_left_as_they_were() {
+    for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":[]}"#] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        let scope = CursorScope::Address(1);
+        node.cursors
+            .reserve(scope, ReservationSlot::ZcashSends, CursorBytes::copied(bytes))
+            .await
+            .unwrap();
+        let writes = node.cursors.reserve_count();
+        for _ in 0..2 {
+            assert!(adapter.set_watch_set(&[watched()]).await.is_err());
+            adapter.build_tx(&request()).await.unwrap_err();
+            adapter.broadcast(&signed).await.unwrap_err();
+            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
+            node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors))
+                .set_watch_set(&[watched()])
                 .await
-                .unwrap();
-            if is_scan {
-                node.cursors
-                    .advance(
-                        CursorScope::Address(1),
-                        ScanStream::ZcashTransactions,
-                        CursorBytes::copied(bytes),
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                node.cursors
-                    .reserve(
-                        CursorScope::Address(1),
-                        ReservationSlot::ZcashSends,
-                        CursorBytes::copied(bytes),
-                    )
-                    .await
-                    .unwrap();
-            }
-            let writes = node.cursors.reserve_count();
-            if is_scan {
-                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-                adapter.build_tx(&request()).await.unwrap_err();
-                adapter.broadcast(&signed).await.unwrap_err();
-            }
-            for _ in 0..2 {
-                assert!(adapter.set_watch_set(&[watched()]).await.is_err());
-                adapter.build_tx(&request()).await.unwrap_err();
-                adapter.broadcast(&signed).await.unwrap_err();
-                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-                node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors))
-                    .set_watch_set(&[watched()])
-                    .await
-                    .unwrap_err();
-            }
-            let stored = if is_scan {
-                assert_eq!(
-                    node.cursors
-                        .load_reservation(CursorScope::Address(1), ReservationSlot::ZcashSends)
-                        .await
-                        .unwrap(),
-                    saved
-                );
-                node.cursors
-                    .load_scan(CursorScope::Address(1), ScanStream::ZcashTransactions)
-                    .await
-                    .unwrap()
-            } else {
-                node.cursors
-                    .load_reservation(CursorScope::Address(1), ReservationSlot::ZcashSends)
-                    .await
-                    .unwrap()
-            };
-            assert!(stored.unwrap().with_bytes(|stored| stored == bytes));
-            assert_eq!(node.cursors.reserve_count(), writes);
-            assert_eq!(node.state.lock().submissions.len(), 1);
+                .unwrap_err();
         }
+        let stored =
+            node.cursors.load_reservation(scope, ReservationSlot::ZcashSends).await.unwrap();
+        assert!(stored.unwrap().with_bytes(|stored| stored == bytes));
+        assert_eq!(node.cursors.reserve_count(), writes);
+        assert_eq!(node.state.lock().submissions.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn bug_an_unreadable_history_is_read_again_and_stops_no_send() {
+    for bytes in [b"not json".as_slice(), br#"{"version":99}"#] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        let scope = CursorScope::Address(1);
+        node.cursors
+            .advance(scope, ScanStream::ZcashTransactions, CursorBytes::copied(bytes))
+            .await
+            .unwrap();
+        for adapter in [adapter, node.adapter().await] {
+            assert_held(&adapter.build_tx(&request()).await.unwrap_err());
+            let sink = FakeEventSink::new();
+            assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+            assert!(!sink.records().is_empty());
+        }
+        node.state.lock().height += 42;
+        let adapter = node.adapter().await;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        adapter.build_tx(&request()).await.unwrap();
     }
 }
 
