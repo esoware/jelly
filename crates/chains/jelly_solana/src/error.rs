@@ -397,7 +397,10 @@ mod tests {
             ChainError::from(SolanaError::PayerNotWatched),
             ChainError::InvalidInput { .. }
         ));
-        assert!(matches!(ChainError::from(unreadable(Method::GetSlot, 1, 1)), ChainError::Rpc(_)));
+        assert!(matches!(
+            ChainError::from(unreadable(Method::GetBlockHeight, 1, 1)),
+            ChainError::Rpc(_)
+        ));
         assert!(matches!(
             ChainError::from(SolanaError::ForeignFeeSelection),
             ChainError::Unsupported(_)
@@ -439,12 +442,15 @@ mod tests {
     fn a_failure_with_no_endpoint_still_survives_the_round_trip() {
         let net = NetError::from(SolanaError::AmountZero);
         assert!(matches!(net, NetError::Config { .. }));
-        assert!(matches!(SolanaError::from_net(Method::GetSlot, net), SolanaError::AmountZero));
+        assert!(matches!(
+            SolanaError::from_net(Method::GetBlockHeight, net),
+            SolanaError::AmountZero
+        ));
     }
 
     #[test]
     fn an_unreadable_answer_rotates_and_a_request_this_build_will_not_make_does_not() {
-        assert_eq!(unreadable(Method::GetSlot, 1, 1).outcome(), Outcome::Rotate);
+        assert_eq!(unreadable(Method::GetBlockHeight, 1, 1).outcome(), Outcome::Rotate);
         assert_eq!(SolanaError::AmountZero.outcome(), Outcome::Fail);
     }
 }

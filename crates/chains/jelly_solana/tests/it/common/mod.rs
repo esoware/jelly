@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -218,6 +219,10 @@ pub(crate) struct FakeNode {
     archived: Mutex<Option<Answer>>,
     archive_documents: Mutex<Vec<Vec<Method>>>,
     archive_listed: Mutex<Vec<String>>,
+    slot: AtomicU64,
+    block_height: AtomicU64,
+    /// Up to where the nodes that list signatures have their history, if not up to the tip.
+    history_slot: Mutex<Option<u64>>,
 }
 
 impl FakeNode {
@@ -227,8 +232,8 @@ impl FakeNode {
 
     /// Answers a pass needs when no fixture address has history or token accounts.
     pub(crate) fn quiet(&self) -> &Self {
-        self.always(Method::GetSlot, Answer::ok(&json!(SLOT)));
-        self.always(Method::GetBlockHeight, Answer::ok(&json!(BLOCK_HEIGHT)));
+        self.set_slot(SLOT);
+        self.set_block_height(BLOCK_HEIGHT);
         self.always(Method::GetBalance, Answer::ok(&contextual(&json!(BALANCE_LAMPORTS))));
         self.always(Method::GetSignaturesForAddress, Answer::ok(&json!([])));
         for owner in [OWNER, RECORDED, PEER] {
@@ -258,6 +263,21 @@ impl FakeNode {
         );
         self.always(Method::SimulateTransaction, Answer::ok(&simulation(450)));
         self.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+        self
+    }
+
+    pub(crate) fn set_slot(&self, slot: u64) -> &Self {
+        self.slot.store(slot, Ordering::SeqCst);
+        self
+    }
+
+    pub(crate) fn set_block_height(&self, block_height: u64) -> &Self {
+        self.block_height.store(block_height, Ordering::SeqCst);
+        self
+    }
+
+    pub(crate) fn reach(&self, history_slot: u64) -> &Self {
+        *self.history_slot.lock() = Some(history_slot);
         self
     }
 
@@ -382,6 +402,21 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
 
+        if let Some(reached) = *self.history_slot.lock()
+            && call.method() == Method::GetSignaturesForAddress
+            && let Ok(Value::Array(params)) = serde_json::from_str(call.params().get())
+            && params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > reached)
+        {
+            return Err(SolanaError::from_net(
+                call.method(),
+                NetError::Rpc {
+                    endpoint: endpoint(),
+                    code: -32016,
+                    message: String::from("Minimum context slot has not been reached"),
+                },
+            ));
+        }
+
         if call.method() == Method::GetSignaturesForAddress
             && let Some(address) = Self::selector(call)
             && let Some(ledger) = self.ledgers.lock().get(&address).cloned()
@@ -396,6 +431,16 @@ impl FakeNode {
                     .extend(listed.filter_map(|row| row["signature"].as_str()).map(str::to_owned));
             }
             return Ok(raw(&page.to_string()));
+        }
+
+        let block_height = self.block_height.load(Ordering::SeqCst);
+        if call.method() == Method::GetBlockHeight {
+            return Ok(raw(&block_height.to_string()));
+        }
+        if call.method() == Method::GetEpochInfo {
+            let slot = self.slot.load(Ordering::SeqCst);
+            let info = json!({ "absoluteSlot": slot, "blockHeight": block_height });
+            return Ok(raw(&info.to_string()));
         }
 
         let archived = self

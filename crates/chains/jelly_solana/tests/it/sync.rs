@@ -56,7 +56,7 @@ mod balances {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER + 1],
+            vec![1, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER + 1],
             "the tip, a balance read for each owner and each of its token accounts, then one \
              signature page for each and the first block the node keeps"
         );
@@ -725,7 +725,7 @@ mod walking {
         harness.sync().await.unwrap();
         assert_eq!(recorded(&harness), ["sig00000"], "rooted after the account closed");
 
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT + 2_000)));
+        harness.node.set_slot(common::SLOT + 2_000);
         harness.sync().await.unwrap();
         harness.node.forget_calls();
         harness.sync().await.unwrap();
@@ -761,7 +761,7 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 3);
         assert_eq!(
             harness.node.documents(),
-            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
+            vec![1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
             "the tip, the balances, one signature page for the owner and each of its token \
              accounts with the first block the node keeps, then one request per transaction"
         );
@@ -872,12 +872,12 @@ mod pruned {
         harness.node.quiet();
         harness.node.seed_signatures(PEER, 1);
         harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(ANOTHER_NETWORKS_TIP)));
+        harness.node.set_slot(ANOTHER_NETWORKS_TIP);
         harness.watch(&[watched(9, PEER)]).await.unwrap();
         harness.sync().await.unwrap();
         harness.drain();
 
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT)));
+        harness.node.set_slot(common::SLOT);
         harness.node.prepend_signatures(PEER, 1);
         harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
         for _ in 0..3 {
@@ -1269,7 +1269,7 @@ mod budget {
         let observe = async {
             held.entered.notified().await;
             yield_now().await;
-            let tips_while_held = node.count(Method::GetSlot);
+            let tips_while_held = node.count(Method::GetEpochInfo);
             held.release.notify_one();
             tips_while_held
         };
@@ -1278,6 +1278,6 @@ mod budget {
         first.unwrap();
         second.unwrap();
         assert_eq!(tips_while_held, 1, "the second pass started while the first was running");
-        assert_eq!(node.count(Method::GetSlot), 2, "each call still runs a pass of its own");
+        assert_eq!(node.count(Method::GetEpochInfo), 2, "each call still runs a pass of its own");
     }
 }

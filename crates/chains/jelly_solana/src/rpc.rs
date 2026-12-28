@@ -49,6 +49,9 @@ pub(crate) struct PageQuery<'a> {
     pub(crate) commitment: Commitment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<&'a str>,
+    /// A node whose history isn't complete up to this slot refuses.
+    #[serde(rename = "minContextSlot", skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 /// Without `searchTransactionHistory`, `getSignatureStatuses` checks only a recent cache.
@@ -97,6 +100,13 @@ pub(crate) struct Contextual<T> {
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub(crate) struct ReadContext {
     pub(crate) slot: u64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EpochInfo {
+    pub(crate) absolute_slot: u64,
+    pub(crate) block_height: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -393,15 +403,20 @@ mod tests {
 
     #[test]
     fn a_page_omits_the_anchors_it_does_not_have() {
-        let bare = PageQuery { limit: 10, commitment: Commitment::Finalized, before: None };
+        let bare = PageQuery {
+            limit: 10,
+            commitment: Commitment::Finalized,
+            before: None,
+            min_context_slot: None,
+        };
         assert_eq!(
             serde_json::to_string(&bare).expect("it serializes"),
             r#"{"limit":10,"commitment":"finalized"}"#
         );
-        let anchored = PageQuery { before: Some("a"), ..bare };
+        let anchored = PageQuery { before: Some("a"), min_context_slot: Some(7), ..bare };
         assert_eq!(
             serde_json::to_string(&anchored).expect("it serializes"),
-            r#"{"limit":10,"commitment":"finalized","before":"a"}"#
+            r#"{"limit":10,"commitment":"finalized","before":"a","minContextSlot":7}"#
         );
     }
 

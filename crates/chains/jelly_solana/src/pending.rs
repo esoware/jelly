@@ -3,9 +3,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::client::Tip;
+use crate::client::{StatusReading, Tip};
 use crate::config::{NATIVE, SolanaConfig};
-use crate::rpc::{ListedSend, SignatureStatus};
+use crate::rpc::ListedSend;
 use crate::sign;
 
 /// Agave's `MAX_PROCESSING_AGE`.
@@ -129,19 +129,17 @@ pub(crate) enum Verdict {
     Expired,
 }
 
-pub(crate) fn verdict(
-    status: Option<&SignatureStatus>,
-    block_height: u64,
-    expiry_height: u64,
-) -> Verdict {
-    match status {
-        Some(status) => Verdict::Landed {
+pub(crate) fn verdict(reading: &StatusReading, tip: Tip, expiry_height: u64) -> Verdict {
+    match reading.status {
+        Some(ref status) => Verdict::Landed {
             slot: status.slot,
             is_failed: status.err.is_some(),
             is_settled: status.is_settled(),
         },
-        None if block_height <= expiry_height => Verdict::InFlight,
-        None => Verdict::Expired,
+        None if tip.slot_past(expiry_height).is_some_and(|past| past <= reading.slot) => {
+            Verdict::Expired
+        }
+        None => Verdict::InFlight,
     }
 }
 
@@ -179,44 +177,56 @@ mod tests {
 
     use super::*;
     use crate::fixtures;
-    use crate::rpc::{Commitment, TransactionFailure};
+    use crate::rpc::{Commitment, SignatureStatus, TransactionFailure};
 
     fn tracked() -> Tracked {
         fixtures::tracked("sig", 7)
     }
 
-    fn status(slot: u64, is_failed: bool, level: Option<Commitment>) -> SignatureStatus {
-        SignatureStatus {
+    const TIP: Tip = Tip { slot: 1_000, block_height: 331 };
+
+    fn landed(slot: u64, is_failed: bool, level: Commitment) -> StatusReading {
+        let status = SignatureStatus {
             slot,
             err: is_failed.then(|| TransactionFailure::new("InstructionError")),
-            confirmation_status: level,
-        }
+            confirmation_status: Some(level),
+        };
+        StatusReading { status: Some(status), slot: 100 }
     }
 
     #[test]
     fn a_status_means_it_landed_and_settles_only_on_a_vote() {
-        let seen = status(100, false, Some(Commitment::Processed));
+        let seen = landed(100, false, Commitment::Processed);
         assert_eq!(
-            verdict(Some(&seen), 1, 330),
+            verdict(&seen, TIP, 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: false }
         );
-        let voted = status(100, false, Some(Commitment::Confirmed));
+        let voted = landed(100, false, Commitment::Confirmed);
         assert_eq!(
-            verdict(Some(&voted), 1, 330),
+            verdict(&voted, TIP, 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: true }
         );
-        let reverted = status(100, true, Some(Commitment::Finalized));
+        let reverted = landed(100, true, Commitment::Finalized);
         assert_eq!(
-            verdict(Some(&reverted), 1, 330),
+            verdict(&reverted, TIP, 330),
             Verdict::Landed { slot: 100, is_failed: true, is_settled: true }
         );
     }
 
     #[test]
-    fn no_status_is_in_flight_until_the_block_height_passes_the_window() {
-        assert_eq!(verdict(None, 1, 330), Verdict::InFlight);
-        assert_eq!(verdict(None, 330, 330), Verdict::InFlight, "the last valid height still is");
-        assert_eq!(verdict(None, 331, 330), Verdict::Expired);
+    fn no_status_is_in_flight_until_the_answers_own_slot_is_past_the_window() {
+        let silent_at = |slot| StatusReading { status: None, slot };
+        for (block_height, slot, expected) in [
+            (1, 1_000, Verdict::InFlight),
+            (330, 1_000, Verdict::InFlight),
+            (331, 999, Verdict::InFlight),
+            (331, 1_000, Verdict::Expired),
+            (340, 990, Verdict::InFlight),
+            (340, 991, Verdict::Expired),
+        ] {
+            let tip = Tip { block_height, ..TIP };
+            assert_eq!(verdict(&silent_at(slot), tip, 330), expected, "{block_height} at {slot}");
+        }
     }
 
     #[test]

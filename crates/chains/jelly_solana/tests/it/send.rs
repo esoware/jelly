@@ -151,7 +151,7 @@ mod native_transfers {
         assert!(available < Amount::from(common::BALANCE_LAMPORTS - PAID), "{available}");
 
         harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-        harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(DAYS_LATER)));
+        harness.node.set_block_height(DAYS_LATER);
         harness.node.archive_answers(Answer::Unreachable);
         harness.node.always(
             Method::GetLatestBlockhash,
@@ -860,8 +860,8 @@ mod construction {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            [2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 2, ACCOUNTS_PER_OWNER],
-            "the tip pair, one document per address, then a signature page for each owner and \
+            [1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 2, ACCOUNTS_PER_OWNER],
+            "the tip, one document per address, then a signature page for each owner and \
              each of its token accounts, with the first block the node keeps"
         );
     }

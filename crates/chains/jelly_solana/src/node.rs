@@ -20,8 +20,8 @@ use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaE
 use crate::method::Method;
 use crate::pending::BLOCKHASH_BLOCKS;
 use crate::rpc::{
-    BlockhashInfo, Commitment, CommitmentQuery, Contextual, PrioritizationFee, RawAccount,
-    SignatureRow, SignatureStatus, Simulation, TransactionRow,
+    BlockhashInfo, Commitment, CommitmentQuery, Contextual, EpochInfo, PrioritizationFee,
+    RawAccount, SignatureRow, SignatureStatus, Simulation, TransactionRow,
 };
 
 const TARGET: &str = "jelly::solana::node";
@@ -388,9 +388,8 @@ fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
     match method {
         Method::GetGenesisHash | Method::SendTransaction => reads::<String>(result),
         Method::GetFirstAvailableBlock => reads::<Option<u64>>(result),
-        Method::GetSlot | Method::GetBlockHeight | Method::GetMinimumBalanceForRentExemption => {
-            reads::<u64>(result)
-        }
+        Method::GetEpochInfo => reads::<EpochInfo>(result),
+        Method::GetBlockHeight | Method::GetMinimumBalanceForRentExemption => reads::<u64>(result),
         Method::GetBalance => reads::<Contextual<u64>>(result),
         Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(result),
         Method::GetLatestBlockhash => reads::<Contextual<BlockhashInfo>>(result),
@@ -493,10 +492,10 @@ mod tests {
 
     use super::*;
     use crate::adapter::SolanaAdapter;
-    use crate::client::{SolanaClient, Source};
+    use crate::client::{SolanaClient, Source, Tip};
     use crate::config::SolanaConfig;
     use crate::cursor::{SignatureCursor, Walk};
-    use crate::fixtures::OWNER;
+    use crate::fixtures::{OWNER, tracked};
     use crate::route::Route;
 
     /// Building a pool opens no socket, so nothing is identified.
@@ -589,9 +588,9 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_that_refuses_only_batches_answers_one_call_at_a_time() {
         let official =
-            serving(&[(Method::GetSlot, "0"), (Method::GetFirstAvailableBlock, "0")]).await;
+            serving(&[(Method::GetBlockHeight, "0"), (Method::GetFirstAvailableBlock, "0")]).await;
         let node = node(&[official.url()]);
-        let calls = [slot_call(), slot_call(), slot_call()];
+        let calls = [height_call(), height_call(), height_call()];
 
         assert_eq!(node.batch(&calls).await.unwrap().results.len(), 3);
         assert_eq!(official.requests().len(), 4, "the batch, then each call");
@@ -604,7 +603,7 @@ mod tests {
     async fn an_endpoint_over_its_limit_is_not_taken_for_one_that_refuses_batches() {
         let busy = serving(&[]).await;
         let node = node(&[busy.url()]);
-        node.batch(&[slot_call(), slot_call()]).await.unwrap_err();
+        node.batch(&[height_call(), height_call()]).await.unwrap_err();
         assert!(node.singles.lock().is_empty());
     }
 
@@ -672,8 +671,7 @@ mod tests {
     async fn bug_a_backfill_anchor_the_node_has_pruned_does_not_hold_back_newer_history() {
         const TRANSACTION: &str = include_str!("../tests/fixtures/tx_native_transfer.json");
         let server = answering(|method, params| match method {
-            "getSlot" => Ok(json!(10_000_000)),
-            "getBlockHeight" => Ok(json!(9_000_000)),
+            "getEpochInfo" => Ok(json!({ "absoluteSlot": 10_000_000, "blockHeight": 9_000_000 })),
             "getFirstAvailableBlock" => Ok(json!(9_500_000)),
             "getBalance" => Ok(json!({ "value": 0 })),
             "getAccountInfo" => Ok(json!({ "value": null })),
@@ -716,12 +714,12 @@ mod tests {
     #[tokio::test]
     async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
         let broken = answering(|_, _| Ok(Value::Null)).await;
-        let working = answering(|_, _| Ok(json!(7))).await;
+        let working = answering(|_, _| Ok(json!({ "absoluteSlot": 7, "blockHeight": 6 }))).await;
         let node = node(&[broken.url(), working.url()]);
         let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip().await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.slot == 7),
-            "a slot of null is no answer, and the next endpoint has one: {tip:?}"
+            "a null is no answer, and the next endpoint has one: {tip:?}"
         );
     }
 
@@ -807,9 +805,10 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_batch_refused_with_http_413_is_sent_one_call_at_a_time() {
-        let server = refusing_batches("413 Payload Too Large", &[(Method::GetSlot, "7")]).await;
+        let server =
+            refusing_batches("413 Payload Too Large", &[(Method::GetBlockHeight, "7")]).await;
         let node = node(&[server.url()]);
-        let answered = node.batch(&[slot_call(), slot_call()]).await;
+        let answered = node.batch(&[height_call(), height_call()]).await;
         assert!(
             answered.as_ref().is_ok_and(|answered| answered.results.len() == 2),
             "the endpoint answers each call alone, and refuses the same batch in every pass: \
@@ -849,21 +848,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_status_is_judged_by_the_block_height_of_the_endpoint_that_reported_it() {
-        const NO_STATUS: &str = r#"{"context":{"slot":1},"value":[null]}"#;
-        for is_batching in [true, false] {
-            let ahead = serving(&[(Method::GetBlockHeight, "900")]).await;
-            let behind = serving(&[
-                (Method::GetBlockHeight, "300"),
-                (Method::GetSignatureStatuses, NO_STATUS),
-            ])
-            .await;
-            let node = node(&[ahead.url(), behind.url()]);
-            node.is_batching.store(is_batching, Ordering::SeqCst);
-            let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
-            let readings = client.statuses(&["signature"]).await.unwrap();
-            assert_eq!(readings[0].block_height, 300, "batching: {is_batching}");
-        }
+    async fn a_missing_status_comes_with_the_slot_it_was_missing_at() {
+        const NO_STATUS: &str = r#"{"context":{"slot":7},"value":[null]}"#;
+        let ahead = serving(&[]).await;
+        let behind = serving(&[(Method::GetSignatureStatuses, NO_STATUS)]).await;
+        let node = node(&[ahead.url(), behind.url()]);
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        let readings = client.statuses(&["signature"]).await.unwrap();
+        assert_eq!((readings.len(), readings[0].slot), (1, 7));
+    }
+
+    /// Two nodes behind one name, and only the first keeps the whole ledger.
+    #[tokio::test]
+    async fn bug_a_first_slot_from_another_node_does_not_vouch_for_a_listing() {
+        let first_slot = AtomicU64::new(0);
+        let server = answering(move |method, _| match method {
+            "getFirstAvailableBlock" => Ok(json!(first_slot.fetch_add(500, Ordering::SeqCst))),
+            _ => Ok(json!([])),
+        })
+        .await;
+        let node = node(&[server.url()]);
+        node.is_batching.store(false, Ordering::SeqCst);
+        let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+        let tip = Tip { slot: 1_000, block_height: 1_000 };
+        let listing = client.listing(&tracked("sig", 7), tip, 900, Source::Any).await.unwrap();
+        assert_eq!(listing.first_slot, Some(500));
     }
 
     fn answered(results: &[&str]) -> Answered {
@@ -876,8 +885,8 @@ mod tests {
         )
     }
 
-    fn slot_call() -> RpcCall {
-        RpcCall::new(Method::GetSlot, &(CommitmentQuery { commitment: Commitment::Confirmed },))
+    fn height_call() -> RpcCall {
+        RpcCall::block_height(Commitment::Confirmed)
     }
 
     #[test]
@@ -894,31 +903,32 @@ mod tests {
             call.params().get(),
             r#"["9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",{"commitment":"confirmed"}]"#
         );
-        assert_eq!(slot_call().params().get(), r#"[{"commitment":"confirmed"}]"#);
+        assert_eq!(height_call().params().get(), r#"[{"commitment":"confirmed"}]"#);
     }
 
     #[test]
     fn an_answer_decodes_by_position_and_names_the_endpoint_when_it_cannot() {
         let batch = answered(&["7", "null", "{\"nope\":1}"]);
-        assert_eq!(batch.decode_at::<u64>(0, Method::GetSlot).expect("a slot"), 7);
-        assert_eq!(batch.decode_at::<Option<u64>>(1, Method::GetSlot).expect("null"), None);
+        assert_eq!(batch.decode_at::<u64>(0, Method::GetBlockHeight).expect("a slot"), 7);
+        assert_eq!(batch.decode_at::<Option<u64>>(1, Method::GetBlockHeight).expect("null"), None);
 
-        let error =
-            batch.decode_at::<u64>(2, Method::GetSlot).expect_err("an object is not a slot number");
+        let error = batch
+            .decode_at::<u64>(2, Method::GetBlockHeight)
+            .expect_err("an object is not a slot number");
         let rendered = error.to_string();
         assert!(rendered.contains("node.invalid"), "{rendered}");
-        assert!(rendered.contains("getSlot"), "{rendered}");
+        assert!(rendered.contains("getBlockHeight"), "{rendered}");
         assert!(rendered.contains("line 1"), "{rendered}");
         assert!(!rendered.contains("nope"), "{rendered}");
 
-        let missing = batch.decode_at::<u64>(9, Method::GetSlot).expect_err("out of range");
+        let missing = batch.decode_at::<u64>(9, Method::GetBlockHeight).expect_err("out of range");
         assert!(matches!(missing, SolanaError::BatchLength { .. }), "{missing:?}");
     }
 
     fn rpc(code: i64) -> SolanaError {
         SolanaError::Rpc {
             endpoint: endpoint(),
-            method: Method::GetSlot,
+            method: Method::GetBlockHeight,
             code,
             message: String::new(),
         }

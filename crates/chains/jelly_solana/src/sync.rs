@@ -119,7 +119,7 @@ async fn follow_up(
     let readings = inputs.client.statuses(&signatures).await?;
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
-        let verdict = pending::verdict(status, reading.block_height, entry.expiry_height);
+        let verdict = pending::verdict(&reading, tip, entry.expiry_height);
         let verdict = if verdict == Verdict::Expired {
             judge_expired(inputs, entry).await
         } else {
@@ -150,25 +150,24 @@ async fn follow_up(
 
 /// `None` keeps the send followed, since a user told that a landed payment failed pays again.
 async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdict> {
-    match inputs.client.listing(entry, Source::Any).await {
-        Ok(listing) => {
-            if let Some(verdict) = listing.verdict(entry) {
-                return Some(verdict);
-            }
-        }
-        Err(error) => tracing::debug!(
+    let log = |error: &SolanaError| {
+        tracing::debug!(
             target: TARGET,
             signature = %entry.signature,
             %error,
             "no endpoint listed the payer's signatures for a send past its window"
-        ),
-    }
-    if !inputs.states.can_ask_archive(inputs.clock) {
-        return None;
+        );
+    };
+    let tip = inputs.client.finalized_tip().await.inspect_err(log).ok()?;
+    let through_slot = tip.slot_past(entry.expiry_height)?;
+    let listing = inputs.client.listing(entry, tip, through_slot, Source::Any).await;
+    let verdict = listing.inspect_err(log).ok().and_then(|listing| listing.verdict(entry));
+    if verdict.is_some() || !inputs.states.can_ask_archive(inputs.clock) {
+        return verdict;
     }
     inputs
         .client
-        .listing(entry, Source::Archive)
+        .listing(entry, tip, through_slot, Source::Archive)
         .await
         .inspect_err(|error| pause_archive(inputs, error))
         .ok()?

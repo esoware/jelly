@@ -157,7 +157,7 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.unwrap();
     let records = harness.records();
@@ -196,7 +196,7 @@ async fn bug_a_stored_send_that_never_expires_settles_and_frees_its_amount() {
     assert_eq!(harness.adapter.in_flight(), 1, "it can still land");
     harness.adapter.build_tx(&payment).await.expect_err("its amount is set aside");
 
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(LATER)));
+    harness.node.set_block_height(LATER);
     harness.node.always(Method::GetLatestBlockhash, Answer::ok(&blockhash(LATER + 150)));
     harness.sync().await.unwrap();
     let records = harness.records();
@@ -210,9 +210,9 @@ async fn a_tip_far_behind_shortens_no_send() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::BLOCK_HEIGHT - 1_000)));
+    harness.node.set_block_height(common::BLOCK_HEIGHT - 1_000);
     harness.sync().await.unwrap();
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT)));
+    harness.node.set_block_height(common::EXPIRY_HEIGHT);
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 1, "its window is still open");
     assert!(harness.records().is_empty());
@@ -223,6 +223,42 @@ fn blockhash(expiry_height: u64) -> serde_json::Value {
         "blockhash": common::BLOCKHASH,
         "lastValidBlockHeight": expiry_height,
     }))
+}
+
+/// One endpoint, two nodes. The one that reads the tip is past the window, and the one that has no
+/// status yet is not.
+#[tokio::test]
+async fn bug_a_missing_status_from_a_node_that_is_behind_proves_nothing() {
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
+    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
+    let silent_at =
+        |slot: u64| Answer::ok(&json!({ "context": { "slot": slot }, "value": [null] }));
+    harness.node.always(Method::SendTransaction, Answer::Unreachable);
+    harness.node.always(Method::GetSignatureStatuses, silent_at(common::SLOT - 1));
+    harness.sync().await.unwrap();
+    assert!(harness.records().is_empty(), "it may have landed in the window's last block");
+    assert_eq!(harness.adapter.in_flight(), 1);
+
+    harness.node.always(Method::GetSignatureStatuses, silent_at(common::SLOT));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0, "no node past the window has it");
+}
+
+#[tokio::test]
+async fn bug_a_listing_from_a_node_that_is_behind_proves_nothing() {
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
+    harness.node.set_slot(common::SLOT + 400).set_block_height(common::EXPIRY_HEIGHT + 390);
+    let silent = json!({ "context": { "slot": common::SLOT + 400 }, "value": [null] });
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&silent));
+    harness.node.reach(common::SLOT + 10);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "the listing may miss the window's last blocks");
+
+    harness.node.reach(common::SLOT + 11);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0);
 }
 
 #[tokio::test]
@@ -256,7 +292,7 @@ async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed()
     );
     harness.node.always(Method::GetTransaction, Answer::Unreachable);
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.expect_err("the walk cannot read the transaction");
     let records = harness.records();
@@ -282,7 +318,7 @@ async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
     adapter.broadcast(&signed).await.unwrap();
     node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+    node.set_block_height(common::EXPIRY_HEIGHT + 1);
 
     let events = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
@@ -299,8 +335,8 @@ async fn the_window_is_judged_on_the_block_height_and_not_the_slot() {
     let harness = Harness::priced().await;
     in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
-    harness.node.always(Method::GetSlot, Answer::ok(&json!(common::EXPIRY_HEIGHT * 2)));
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT)));
+    harness.node.set_slot(common::EXPIRY_HEIGHT * 2);
+    harness.node.set_block_height(common::EXPIRY_HEIGHT);
 
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "still in flight at exactly the last valid height");
@@ -354,7 +390,7 @@ async fn an_abandoned_build_ages_out_of_the_pending_set() {
     let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+    harness.node.set_block_height(common::EXPIRY_HEIGHT + 1);
 
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
@@ -416,8 +452,8 @@ mod endpoints {
         ahead.priced();
         let behind = FakeNode::new();
         behind.priced();
-        behind.always(Method::GetSlot, Answer::ok(&json!(BEHIND_SLOT)));
-        behind.always(Method::GetBlockHeight, Answer::ok(&json!(BEHIND_HEIGHT)));
+        behind.set_slot(BEHIND_SLOT);
+        behind.set_block_height(BEHIND_HEIGHT);
         behind.always(
             Method::GetSignatureStatuses,
             Answer::ok(&json!({ "context": { "slot": BEHIND_SLOT }, "value": [null] })),
@@ -435,7 +471,7 @@ mod endpoints {
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
         ahead.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
         adapter.broadcast(&signed).await.unwrap();
-        ahead.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+        ahead.set_block_height(common::EXPIRY_HEIGHT + 1);
 
         let events = FakeEventSink::new();
         adapter.sync(clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();

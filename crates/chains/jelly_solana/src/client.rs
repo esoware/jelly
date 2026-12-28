@@ -19,9 +19,9 @@ use crate::node::{Answered, RpcCall, SolanaNode};
 use crate::pending::{Listing, Tracked};
 use crate::route::{Leg, Route};
 use crate::rpc::{
-    AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, PageQuery,
-    PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus, SimulateQuery,
-    Simulation, StatusQuery, TransactionRow, TxQuery,
+    AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, EpochInfo,
+    PageQuery, PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus,
+    SimulateQuery, Simulation, StatusQuery, TransactionRow, TxQuery,
 };
 use crate::token::{Destination, SolanaToken};
 
@@ -53,12 +53,21 @@ pub(crate) struct Tip {
     pub(crate) block_height: u64,
 }
 
-/// An endpoint behind the tip has no status for a later block, so its silence is judged
-/// against its own height.
+impl Tip {
+    /// A slot no earlier than the first block past `block_height`, once the tip is past it. A slot
+    /// holds at most one block.
+    pub(crate) fn slot_past(self, block_height: u64) -> Option<u64> {
+        let blocks_past = self.block_height.checked_sub(block_height).filter(|past| *past > 0)?;
+        Some(self.slot.saturating_sub(blocks_past - 1))
+    }
+}
+
+/// A node behind the tip has no status for a later block. The nodes behind one endpoint don't all
+/// have the same tip, so only the slot of the answer itself says what its silence covers.
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
     pub(crate) status: Option<SignatureStatus>,
-    pub(crate) block_height: u64,
+    pub(crate) slot: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,13 +126,17 @@ impl SolanaClient {
     }
 
     pub(crate) async fn tip(&self) -> Result<Tip, SolanaError> {
-        let query = (CommitmentQuery { commitment: READ_COMMITMENT },);
-        let calls = [RpcCall::new(Method::GetSlot, &query), RpcCall::block_height(READ_COMMITMENT)];
-        let answered = self.node.batch(&calls).await?;
-        Ok(Tip {
-            slot: answered.decode_at(0, Method::GetSlot)?,
-            block_height: answered.decode_at(1, Method::GetBlockHeight)?,
-        })
+        self.tip_at(READ_COMMITMENT).await
+    }
+
+    pub(crate) async fn finalized_tip(&self) -> Result<Tip, SolanaError> {
+        self.tip_at(HISTORY_COMMITMENT).await
+    }
+
+    async fn tip_at(&self, commitment: Commitment) -> Result<Tip, SolanaError> {
+        let call = RpcCall::new(Method::GetEpochInfo, &(CommitmentQuery { commitment },));
+        let info: EpochInfo = self.node.call(&call).await?.decode(Method::GetEpochInfo)?;
+        Ok(Tip { slot: info.absolute_slot, block_height: info.block_height })
     }
 
     /// Reads token accounts by address, because public endpoints refuse
@@ -215,7 +228,7 @@ impl SolanaClient {
         let statuses = if sends.is_empty() {
             Vec::new()
         } else {
-            statuses_at(&answered, statuses_index, sends.len())?
+            statuses_at(&answered, statuses_index, sends.len())?.value
         };
         // Each read can come from another node, so only the slots tell whether it has a send.
         let available = |balance: u64, asset: AssetId, read_slot: u64| {
@@ -345,7 +358,7 @@ impl SolanaClient {
     ) -> Result<Vec<SignaturePage>, SolanaError> {
         let mut calls = Vec::with_capacity(requests.len() + 1);
         for (address, page) in requests {
-            calls.push(signatures_call(address, page.limit, page.before.as_deref()));
+            calls.push(signatures_call(address, page.limit, page.before.as_deref(), None));
         }
         let (answered, first_slot) = match source {
             Source::Any => {
@@ -381,50 +394,47 @@ impl SolanaClient {
 
     /// Not `getSignatureStatuses`, because Agave answers `null` for a signature past its ledger and
     /// for one its long-term storage failed to look up. Listing reports that failure.
+    ///
+    /// `through_slot` is the slot the listing has to be complete up to. The nodes behind one
+    /// endpoint don't all keep the same ledger, so the first slot counts only as far as the reads on
+    /// both sides of the listing agree.
     pub(crate) async fn listing(
         &self,
         entry: &Tracked,
+        tip: Tip,
+        through_slot: u64,
         source: Source,
     ) -> Result<Listing, SolanaError> {
-        let query = (CommitmentQuery { commitment: HISTORY_COMMITMENT },);
-        let mut calls = vec![
-            RpcCall::new(Method::GetSlot, &query),
-            RpcCall::block_height(HISTORY_COMMITMENT),
-            signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None),
+        let limit = SolanaConfig::MAX_SIGNATURE_PAGE;
+        let calls = [
+            first_block_call(),
+            signatures_call(&entry.payer, limit, None, Some(through_slot)),
+            first_block_call(),
         ];
         let answered = match source {
-            Source::Any => {
-                calls.push(first_block_call());
-                self.node.batch_from_one(&calls).await?
-            }
+            Source::Any => self.node.batch_from_one(&calls).await?,
             Source::Archive => self.node.archive(&calls).await?,
         };
+        let first_slot_at =
+            |index| answered.decode_at::<Option<u64>>(index, Method::GetFirstAvailableBlock);
+        let (before, after) = (first_slot_at(0)?, first_slot_at(2)?);
         Ok(Listing {
-            tip: Tip {
-                slot: answered.decode_at(0, Method::GetSlot)?,
-                block_height: answered.decode_at(1, Method::GetBlockHeight)?,
-            },
-            rows: answered.decode_at(2, Method::GetSignaturesForAddress)?,
-            first_slot: match source {
-                Source::Any => answered.decode_at(3, Method::GetFirstAvailableBlock)?,
-                Source::Archive => Some(0),
-            },
+            tip,
+            rows: answered.decode_at(1, Method::GetSignaturesForAddress)?,
+            first_slot: before.zip(after).map(|(before, after)| before.max(after)),
         })
     }
 
-    /// Reads the block height first in the same batch, so each status comes with a height its
-    /// endpoint had already reached.
     pub(crate) async fn statuses(
         &self,
         signatures: &[&str],
     ) -> Result<Vec<StatusReading>, SolanaError> {
         let mut found = Vec::with_capacity(signatures.len());
         for group in signatures.chunks(MAX_STATUS_SIGNATURES) {
-            let calls = [RpcCall::block_height(READ_COMMITMENT), statuses_call(group)];
-            let answered = self.node.batch_from_one(&calls).await?;
-            let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
-            let statuses = statuses_at(&answered, 1, group.len())?;
-            found.extend(statuses.into_iter().map(|status| StatusReading { status, block_height }));
+            let answered = self.node.call(&statuses_call(group)).await?;
+            let read = statuses_at(&answered, 0, group.len())?;
+            let slot = read.context.slot;
+            found.extend(read.value.into_iter().map(|status| StatusReading { status, slot }));
         }
         Ok(found)
     }
@@ -479,8 +489,13 @@ fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
 }
 
-fn signatures_call(address: &str, limit: u32, before: Option<&str>) -> RpcCall {
-    let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before };
+fn signatures_call(
+    address: &str,
+    limit: u32,
+    before: Option<&str>,
+    min_context_slot: Option<u64>,
+) -> RpcCall {
+    let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before, min_context_slot };
     RpcCall::new(Method::GetSignaturesForAddress, &(address, query))
 }
 
@@ -503,7 +518,7 @@ fn statuses_at(
     answered: &Answered,
     index: usize,
     asked: usize,
-) -> Result<Vec<Option<SignatureStatus>>, SolanaError> {
+) -> Result<Contextual<Vec<Option<SignatureStatus>>>, SolanaError> {
     let statuses: Contextual<Vec<Option<SignatureStatus>>> =
         answered.decode_at(index, Method::GetSignatureStatuses)?;
     if statuses.value.len() != asked {
@@ -514,7 +529,7 @@ fn statuses_at(
             answered: statuses.value.len(),
         });
     }
-    Ok(statuses.value)
+    Ok(statuses)
 }
 
 fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {
