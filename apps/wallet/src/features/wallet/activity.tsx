@@ -14,14 +14,22 @@ import type {
     TxQuery,
 } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
-import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
+import { assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
-import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
+import {
+    formatClock,
+    formatDay,
+    startOfDayMs,
+    truncateMiddle,
+    withoutPrefix,
+} from "@/lib/format.ts"
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
+    LOOKALIKE_LABEL,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
+    isPendingSend,
     isTxDirection,
     outcomeLabel,
     txListEntries,
@@ -41,6 +49,7 @@ import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { Row } from "@/ui/row.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
+import { TooltipText } from "@/ui/tooltip.tsx"
 import { useSettled } from "@/ui/use-settled.ts"
 import { FiatValue } from "@/widgets/amounts.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
@@ -102,7 +111,10 @@ const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
 }))
 
 function addressName(row: AddressRecord): string {
-    return row.label ?? truncateMiddle(row.address, ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
+    return (
+        row.label ??
+        truncateMiddle(withoutPrefix(row.address), ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
+    )
 }
 
 interface ClearChipProps {
@@ -272,7 +284,7 @@ function TxFiat({ row, className }: TxFiatProps) {
             currency={fiat.currency}
             isStale={!isHistorical && fiat.isCurrentStale}
             notice={isHistorical ? HISTORICAL_PRICE_NOTICE : undefined}
-            isSigned
+            isSigned={fiat.isSigned}
             className={className}
         />
     )
@@ -293,6 +305,9 @@ interface TxRowProps {
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
+    const name = row.party?.name ?? null
+    const clock = formatClock(row.timestampUnixSecs)
+    const timeText = isPendingSend(row) ? `${formatDay(row.timestampUnixSecs)} at ${clock}` : clock
     return (
         <Row render={<button type="button" />} onClick={onOpen}>
             <span className="relative shrink-0">
@@ -320,11 +335,11 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {row.isUnseen ? <span className="text-warn">{UNSEEN_LABEL}</span> : null}
+                        {row.lookalikeOf === null ? null : (
+                            <span className="text-danger">{LOOKALIKE_LABEL}</span>
+                        )}
                         {outcomeText === null ? (
-                            <ConfirmationMark
-                                chain={assetChain(row.asset)}
-                                confirmations={row.confirmations}
-                            />
+                            <ConfirmationMark row={row} />
                         ) : (
                             <span
                                 data-outcome={row.outcome}
@@ -333,21 +348,27 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                                 {outcomeText}
                             </span>
                         )}
-                        {row.timestampUnixSecs === null ? null : formatClock(row.timestampUnixSecs)}
+                        {row.timestampUnixSecs === null ? null : timeText}
                     </span>
                     {row.counterparty === null ? null : (
                         <span className="flex min-w-0 items-center gap-1">
                             {DIRECTION_PARTIES[row.direction]}
-                            <MiddleTruncate value={row.counterparty} />
+                            {name === null ? (
+                                <MiddleTruncate value={row.counterparty} />
+                            ) : (
+                                <TooltipText
+                                    content={row.counterparty}
+                                    render={<span className="min-w-0 truncate" />}
+                                >
+                                    {name}
+                                </TooltipText>
+                            )}
                         </span>
                     )}
                 </span>
             </span>
             <span className="flex shrink-0 flex-col items-end text-body">
-                <TxAmount
-                    row={row}
-                    className={outcomeText === null ? undefined : "text-fg-faint line-through"}
-                />
+                <TxAmount row={row} />
                 <TxFiat row={row} className="text-caption text-fg-faint" />
             </span>
         </Row>

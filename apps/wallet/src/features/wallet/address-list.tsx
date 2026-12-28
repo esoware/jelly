@@ -178,6 +178,9 @@ function AddressRow({ row, balance, isKeyShared, onRename, onOpen }: AddressRowP
                     {isStandaloneKey(row.source) && row.label !== null ? (
                         <Badge>Standalone</Badge>
                     ) : null}
+                    {row.control === "sole" ? null : (
+                        <Badge>{row.control === "lost" ? "No control" : "Shared control"}</Badge>
+                    )}
                     <RowActions>
                         <CopyButton value={row.address} />
                         <AddressMenu row={row} isKeyShared={isKeyShared} onOpen={onOpen} />

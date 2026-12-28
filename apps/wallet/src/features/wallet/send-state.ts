@@ -197,8 +197,8 @@ type SendState =
     | { status: "idle" }
     | { status: "preparing" }
     | { status: "preview"; prepared: PreparedTx; hasChanged: boolean; passwordError: string | null }
-    | { status: "submitting"; prepared: PreparedTx; approved: TxPreview }
-    | { status: "rebuilding"; approved: TxPreview }
+    | { status: "submitting"; prepared: PreparedTx; approved: PreparedTx }
+    | { status: "rebuilding"; approved: PreparedTx }
     | { status: "submitted"; prepared: PreparedTx }
     | { status: "unresolved"; txid: TxId | null }
     | { status: "error"; prepared: PreparedTx | null; message: string }
@@ -286,7 +286,7 @@ function sendReducer(state: SendState, action: SendAction): SendState {
                 ? {
                       status: "submitting",
                       prepared: state.prepared,
-                      approved: state.prepared.preview,
+                      approved: state.prepared,
                   }
                 : state
         }

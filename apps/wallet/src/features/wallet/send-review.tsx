@@ -9,6 +9,7 @@ import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { chainMeta, chainName, explorerTxUrl, nativeAsset } from "@/lib/chain.ts"
 import { UNRESOLVED_MESSAGE, UNRESOLVED_TITLE } from "@/lib/failure.ts"
+import { partyName } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
 import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -229,10 +230,7 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
         setClearedForId(changedId)
         setPassword("")
     }
-    let preview = preparedOf(state)?.preview ?? null
-    if (state.status === "rebuilding") {
-        preview = state.approved
-    }
+    const shown = state.status === "rebuilding" ? state.approved : preparedOf(state)
     const passwordError = state.status === "preview" ? state.passwordError : null
     const isSending = state.status !== "preview"
     const canConfirm = password !== "" && !isSending
@@ -257,9 +255,11 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
         )
     }
 
-    if (preview === null) {
+    if (shown === null) {
         return null
     }
+    const { preview, isFirstPayment } = shown
+    const payeeName = partyName(shown.payee)
 
     return (
         <DialogForm
@@ -308,7 +308,17 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
                         <SourceNames preview={preview} />
                     </ReviewRow>
                     <ReviewRow label="To">
-                        <MonoWithCopy value={preview.to} />
+                        <span className="flex min-w-0 flex-col">
+                            {payeeName === null ? null : (
+                                <span className="font-medium wrap-anywhere">{payeeName}</span>
+                            )}
+                            <MonoWithCopy value={preview.to} />
+                            {isFirstPayment ? (
+                                <span className="text-caption text-fg-muted">
+                                    First payment to this address
+                                </span>
+                            ) : null}
+                        </span>
                     </ReviewRow>
                     {chainMeta(preview.chain).hasDestinationTags ? (
                         <ReviewRow label="Destination tag">

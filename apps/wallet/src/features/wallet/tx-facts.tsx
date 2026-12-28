@@ -1,6 +1,8 @@
 import { useState } from "react"
 import type { ReactNode } from "react"
 
+import { ContactDialog } from "@/features/wallet/contacts.tsx"
+import type { Payee } from "@/features/wallet/contacts.tsx"
 import { ConfirmationMark, pastDayOf, useTxFiat } from "@/features/wallet/tx-parts.tsx"
 import type { AddressRecord, Amount, ChainId, TxEntry, TxId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
@@ -21,8 +23,10 @@ import {
     UNSEEN_LABEL,
     canBumpFee,
     hasNotRun,
+    isBalanceChange,
     isTakenBack,
     outcomeLabel,
+    partyName,
     txProgress,
 } from "@/lib/tx.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -56,15 +60,17 @@ function TxFact({ label, children }: TxFactProps) {
 interface TxCopyFactProps {
     label: string
     values: readonly string[]
+    name?: string | null | undefined
 }
 
-function TxCopyFact({ label, values }: TxCopyFactProps) {
+function TxCopyFact({ label, values, name = null }: TxCopyFactProps) {
     if (values.length === 0) {
         return null
     }
     return (
         <TxFact label={label}>
             <span className="flex min-w-0 flex-1 flex-col gap-1">
+                {name === null ? null : <span className="wrap-anywhere text-fg">{name}</span>}
                 {values.map((value) => (
                     <span key={value} className="flex min-w-0 items-start gap-1">
                         <span className="min-w-0 font-mono break-all select-text">{value}</span>
@@ -298,11 +304,12 @@ export function TxFacts({
     onShowOther,
 }: TxFactsProps) {
     const resendDialog = useDialogPayload<TxId>()
+    const contactDialog = useDialogPayload<Payee>()
     const keyDialog = useDialogPayload<TxId>()
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
     const { hasDestinationTags, hasComments } = chainMeta(chain)
-    const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
+    const isPlaceholder = isBalanceChange(row)
     const canResend = row.canResend && !isSuperseded
     const canExportKey =
         chain === "monero" && row.direction === "outgoing" && row.outcome !== "failed"
@@ -320,6 +327,18 @@ export function TxFacts({
     if (row.direction === "incoming" || (row.direction === "self" && receivers.length > 0)) {
         toAddresses = receivers
     }
+    function nameOf(addresses: readonly string[]): string | null {
+        return addresses.length === 1 && addresses[0] === row.counterparty
+            ? partyName(row.party)
+            : null
+    }
+    const newPayee: Payee | null =
+        row.direction === "outgoing" &&
+        row.call === null &&
+        row.counterparty !== null &&
+        row.party === null
+            ? { address: row.counterparty, reference: trimmedOrNull(row.reference ?? "") }
+            : null
     const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
     const canBump = canBumpFee(row) && !isSuperseded
@@ -337,27 +356,31 @@ export function TxFacts({
             {row.replacedTxid === null ? null : (
                 <TxCopyFact label="Replaces" values={[row.replacedTxid]} />
             )}
-            <TxCopyFact label="From" values={fromAddresses} />
-            <TxCopyFact label="To" values={toAddresses} />
+            <TxCopyFact label="From" values={fromAddresses} name={nameOf(fromAddresses)} />
+            <TxCopyFact label="To" values={toAddresses} name={nameOf(toAddresses)} />
             {row.reference !== null && (hasDestinationTags || hasComments) ? (
                 <TxTextFact
                     label={hasDestinationTags ? "Destination tag" : "Comment"}
                     text={row.reference === "" ? "None" : row.reference}
                 />
             ) : null}
-            <TxFact label="Time">{time}</TxFact>
-            <TxFact label="Status">
-                <span className="flex items-baseline gap-1.5">
-                    {hasNotRun(row) ? null : (
-                        <ConfirmationMark chain={chain} confirmations={row.confirmations} />
+            <TxFact label={isPlaceholder ? "Seen" : "Time"}>{time}</TxFact>
+            {isPlaceholder ? null : (
+                <>
+                    <TxFact label="Status">
+                        <span className="flex items-baseline gap-1.5">
+                            {hasNotRun(row) ? null : <ConfirmationMark row={row} />}
+                            {statusText(row, chain)}
+                        </span>
+                    </TxFact>
+                    {row.confirmations > 0 ? (
+                        <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
+                    ) : null}
+                    {row.height === null ? null : (
+                        <TxFact label="Block">{String(row.height)}</TxFact>
                     )}
-                    {statusText(row, chain)}
-                </span>
-            </TxFact>
-            {row.confirmations > 0 ? (
-                <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
-            ) : null}
-            {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
+                </>
+            )}
             {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxFact label="Network fee">
                     <TxCost row={row} amount={row.fee} />
@@ -378,7 +401,7 @@ export function TxFacts({
                                 value={fiat.historicalValue}
                                 currency={fiat.currency}
                                 notice={HISTORICAL_PRICE_NOTICE}
-                                isSigned
+                                isSigned={fiat.isSigned}
                             />
                         )}
                     </TxFact>
@@ -390,14 +413,16 @@ export function TxFacts({
                                 value={fiat.currentValue}
                                 currency={fiat.currency}
                                 isStale={fiat.isCurrentStale}
-                                isSigned
+                                isSigned={fiat.isSigned}
                             />
                         )}
                     </TxFact>
                 </>
             )}
             {row.detection === "balance_delta" ? (
-                <TxFact label="Detail">Only the balance change was seen.</TxFact>
+                <TxFact label="Detail">
+                    Jelly saw only that the balance changed. This can add up several payments.
+                </TxFact>
             ) : null}
             {row.isUnseen ? (
                 <TxFact label="Detail">
@@ -447,6 +472,18 @@ export function TxFacts({
                         {isSuperseded ? "Show the replacement" : "Show the original"}
                     </Button>
                 ) : null}
+                {newPayee === null ? null : (
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                            contactDialog.show(newPayee)
+                        }}
+                    >
+                        <Icon name="contacts" />
+                        Save contact...
+                    </Button>
+                )}
                 {canExportKey ? (
                     <Button
                         size="sm"
@@ -466,6 +503,15 @@ export function TxFacts({
                     key={resendDialog.key}
                     {...resendDialog.props}
                     txid={resendDialog.payload}
+                />
+            )}
+            {contactDialog.payload === null ? null : (
+                <ContactDialog
+                    key={contactDialog.key}
+                    {...contactDialog.props}
+                    contact={null}
+                    chains={[chain]}
+                    defaults={{ chain, ...contactDialog.payload }}
                 />
             )}
             {keyDialog.payload === null ? null : (

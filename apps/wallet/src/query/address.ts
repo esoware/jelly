@@ -1,6 +1,6 @@
 import { queryOptions, skipToken, useQueries } from "@tanstack/react-query"
 
-import type { ChainId, DerivationPath } from "@/ipc/bindings.gen.ts"
+import type { Amount, ChainId, DerivationPath } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 
 const VALIDATION_GC_MS = 30_000
@@ -40,6 +40,17 @@ export const addressQueries = {
             queryKey: [...addressKeys.root, "xpub", "path", path] as const,
             queryFn: path === null ? skipToken : () => ipc.getXpub(path),
             retry: false,
+        }),
+
+    paymentLink: (chain: ChainId, address: string | null, amount: Amount | null) =>
+        queryOptions({
+            queryKey: ["payment-link", chain, address, amount] as const,
+            queryFn:
+                address === null || amount === null
+                    ? skipToken
+                    : () => ipc.writePaymentLink(chain, address, amount),
+            retry: false,
+            gcTime: VALIDATION_GC_MS,
         }),
 
     validate: (chain: ChainId, address: string) =>
