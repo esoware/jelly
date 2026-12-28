@@ -36,7 +36,7 @@ async fn half_read() -> Harness {
         .on(Route::TokenHistory, Answer::body(fixture!("token_page1")))
         .on(Route::TokenHistory, Answer::Transport)
         .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85304900}"#));
-    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let config = TronConfig { history_pages: 1, ..TronConfig::default() };
     let harness = Harness::with(&fake, config);
     harness
         .adapter
@@ -73,14 +73,12 @@ async fn what_every_release_stored_is_read_and_followed_to_its_end() {
             harness.adapter.set_watch_set(&[watched(4, TOKEN_HISTORY)]).await.unwrap();
             harness.adapter.sync(harness.deadline(), &FakeEventSink::new()).await.unwrap();
             let calls = fake.calls();
-            // Later versions go on by time.
             let is_resumed = calls.iter().any(|call| {
-                call.route == Route::TokenHistory
-                    && ["fingerprint=TmGrm87", "max_timestamp=1786584978000"]
-                        .iter()
-                        .any(|position| call.query.contains(position))
+                call.route == Route::TokenHistory && call.query.contains("min_timestamp")
             });
-            assert!(is_resumed, "{case:?}: {calls:?}");
+            // Both walked down from the newest row, so theirs is read again from the oldest.
+            let is_walked_up = !["0.4.0", "0.5.0"].contains(&case.release.as_str());
+            assert_eq!(is_resumed, is_walked_up, "{case:?}: {calls:?}");
             continue;
         }
         let fake = sender()
