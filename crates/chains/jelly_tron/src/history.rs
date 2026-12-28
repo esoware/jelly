@@ -16,7 +16,7 @@ use crate::config::{CHAIN, TRX};
 use crate::cursor::Position;
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::rpc::{EventLog, ReportedResult, TransactionInfo};
+use crate::rpc::{EventLog, ReportedResult, TransactionInfo, storable};
 use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
@@ -283,7 +283,7 @@ impl Row for NativeRow {
 
 impl Recorded for NativeRow {
     fn height(&self) -> Option<u64> {
-        self.block_number
+        self.block_number.and_then(storable)
     }
 
     fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
@@ -671,6 +671,13 @@ mod tests {
                 "raw_data":{{"contract":[{{"type":"TransferContract","parameter":{{"value":{{
                   "amount":{amount},"owner_address":"{TRX_OWNER_HEX}","to_address":"{TRX_RECIPIENT_HEX}"}}}}}}]}}}}"#
         ))
+    }
+
+    #[test]
+    fn a_row_at_a_height_no_chain_reaches_has_none() {
+        let row = |height: u64| native(&format!(r#"{{"txID":"aa","blockNumber":{height}}}"#));
+        assert_eq!(row(100).height(), Some(100));
+        assert_eq!(row(1 << 63).height(), None, "so its receipt is asked where it was mined");
     }
 
     #[test]

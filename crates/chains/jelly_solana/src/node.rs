@@ -926,14 +926,19 @@ mod tests {
 
     #[tokio::test]
     async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
-        let broken = answering(|_, _| Ok(Value::Null)).await;
-        let working = answering(|_, _| Ok(json!({ "absoluteSlot": 7, "blockHeight": 6 }))).await;
-        let node = node(&[broken.url(), working.url()]);
-        let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip(0).await;
-        assert!(
-            tip.as_ref().is_ok_and(|tip| tip.slot == 7),
-            "a null is no answer, and the next endpoint has one: {tip:?}"
-        );
+        let past_the_database = json!({ "absoluteSlot": 1_u64 << 63, "blockHeight": 6 });
+        for unusable in [Value::Null, past_the_database] {
+            let answer = unusable.clone();
+            let broken = answering(move |_, _| Ok(answer.clone())).await;
+            let working =
+                answering(|_, _| Ok(json!({ "absoluteSlot": 7, "blockHeight": 6 }))).await;
+            let node = node(&[broken.url(), working.url()]);
+            let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip(0).await;
+            assert!(
+                tip.as_ref().is_ok_and(|tip| tip.slot == 7),
+                "{unusable} is no answer, and the next endpoint has one: {tip:?}"
+            );
+        }
     }
 
     #[tokio::test]

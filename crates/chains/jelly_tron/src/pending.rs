@@ -132,7 +132,7 @@ pub(crate) fn last_height(header: &Header, tip: &BlockRef) -> u64 {
     let blocks_since = tip.number.wrapping_sub(named) % (1 << 16);
     let window_millis = header.expiration_millis.saturating_sub(header.timestamp_millis);
     let window_blocks = u64::try_from(window_millis / BLOCK_MILLIS).unwrap_or_default() + 1;
-    tip.number.saturating_sub(blocks_since) + window_blocks
+    tip.number.saturating_sub(blocks_since).saturating_add(window_blocks)
 }
 
 /// java-tron refuses a transaction whose expiration isn't after the head block's timestamp.
@@ -185,6 +185,8 @@ mod tests {
         );
         let before_wrap = Header { ref_block_bytes: [0xff, 0xf0], ..header };
         assert_eq!(last_height(&before_wrap, &tip(0x1_0002, 0)), 0xfff0 + 201);
+        let named = Header { ref_block_bytes: [0xff, 0xff], ..before_wrap };
+        assert_eq!(last_height(&named, &tip(u64::MAX, 0)), u64::MAX, "no height makes it panic");
     }
 
     #[test]

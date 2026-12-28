@@ -70,6 +70,12 @@ struct Listed {
     _rows: Vec<IgnoredAny>,
 }
 
+/// The database holds no height past `i64::MAX`, and a row with one would hold back the rows stored
+/// with it.
+pub(crate) fn storable(height: u64) -> Option<u64> {
+    i64::try_from(height).ok().map(|_| height)
+}
+
 fn body_of(address: &str) -> Option<address::Body> {
     address::Body::parse("account", address).ok()
 }
@@ -134,7 +140,7 @@ impl NowBlock {
 
     fn is_whole(&self) -> bool {
         let BlockHeaderRaw { number, timestamp } = self.block_header.raw_data;
-        self.id().is_some() && number > 0 && timestamp > 0
+        self.id().is_some() && number > 0 && storable(number).is_some() && timestamp > 0
     }
 
     pub(crate) fn block_ref(&self, answer: &Answered) -> Result<BlockRef, TronError> {
@@ -453,8 +459,8 @@ impl TransactionInfo {
         Self { block_number, ..Self::default() }
     }
 
-    pub(crate) const fn height(&self) -> Option<u64> {
-        self.block_number
+    pub(crate) fn height(&self) -> Option<u64> {
+        self.block_number.and_then(storable)
     }
 
     pub(crate) const fn timestamp_millis(&self) -> Option<i64> {

@@ -121,6 +121,7 @@ pub(crate) struct ReadContext {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EpochInfo {
+    #[serde(deserialize_with = "storable_slot")]
     pub(crate) absolute_slot: u64,
     pub(crate) block_height: u64,
 }
@@ -159,12 +160,14 @@ pub(crate) struct PrioritizationFee {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SignatureRow {
     pub(crate) signature: String,
+    #[serde(deserialize_with = "storable_slot")]
     pub(crate) slot: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ListedSend {
     pub(crate) signature: String,
+    #[serde(deserialize_with = "storable_slot")]
     pub(crate) slot: u64,
     pub(crate) err: Option<TransactionFailure>,
 }
@@ -172,6 +175,7 @@ pub(crate) struct ListedSend {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignatureStatus {
+    #[serde(deserialize_with = "storable_slot")]
     pub(crate) slot: u64,
     pub(crate) err: Option<TransactionFailure>,
     /// Older nodes omit it, which counts as `processed`.
@@ -229,6 +233,7 @@ impl<'de> Deserialize<'de> for TransactionFailure {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionRow {
+    #[serde(deserialize_with = "storable_slot")]
     pub(crate) slot: u64,
     pub(crate) block_time: Option<i64>,
     pub(crate) transaction: ParsedTransaction,
@@ -386,6 +391,13 @@ fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<
         return Ok(None);
     }
     Ok(BASE64.decode(text.as_bytes()).ok())
+}
+
+/// The database holds no height past `i64::MAX`, and a row with one would hold back the rows stored
+/// with it.
+fn storable_slot<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let slot = u64::deserialize(deserializer)?;
+    i64::try_from(slot).map(|_| slot).map_err(|_| D::Error::custom("no chain has that slot"))
 }
 
 fn base58_hash<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hash, D::Error> {

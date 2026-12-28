@@ -490,6 +490,8 @@ mod tests {
         const RECEIPT: &str = r#"{"id":"aa","blockNumber":7,"receipt":{"result":"SUCCESS"}}"#;
         const FAULT: &str = r#"{"Error":"class java.lang.NullPointerException : null"}"#;
         let usdt = TokenId::UsdtTrc20.contract();
+        let past_the_database = HEAD.replace("85304913", "9223372036854775808");
+        assert_ne!(past_the_database, HEAD);
         let account = format!(r#"{{"address":"{OWNER}","balance":7}}"#);
         let of_another = format!(r#"{{"address":"{RECIPIENT}","balance":7}}"#);
         let contract = format!(r#"{{"origin_address":"{RECIPIENT}"}}"#);
@@ -499,6 +501,7 @@ mod tests {
         for (request, right, wrong) in [
             (Request::now_block(), HEAD, "{}"),
             (Request::now_block(), HEAD, r#"{"blockID":"00ff","block_header":{}}"#),
+            (Request::now_block(), HEAD, &past_the_database),
             (Request::account(OWNER), &account, r#"{"balance":7}"#),
             (Request::account(OWNER), &account, &of_another),
             (Request::account(OWNER), &account, "<html>"),
@@ -511,6 +514,7 @@ mod tests {
             (Request::transaction_by_id("aa"), r#"{"txID":"aa"}"#, r#"{"txID":"bb"}"#),
             (receipt(), RECEIPT, r#"{"id":"bb","blockNumber":7}"#),
             (receipt(), RECEIPT, r#"{"id":"aa","fee":5}"#),
+            (receipt(), RECEIPT, r#"{"id":"aa","blockNumber":9223372036854775808}"#),
         ] {
             let answering = async |answer: &str| {
                 let answer = answer.to_owned();
