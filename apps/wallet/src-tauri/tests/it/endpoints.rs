@@ -212,7 +212,7 @@ async fn add_my_node(services: &Services) {
 }
 
 #[tokio::test]
-async fn health_crosses_a_restart_and_a_quarantine_does_not() {
+async fn health_crosses_a_restart() {
     let directory = tempfile::tempdir().unwrap();
     let clock = manual_clock();
     let endpoint = Endpoint::parse(CHAIN, TRANSPORT, MY_NODE_URL).unwrap();
@@ -225,7 +225,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     for _ in 0..3 {
         health.record_failure(&endpoint, &failure);
     }
-    assert_eq!(health.entry(CHAIN, MY_NODE_URL).class, HealthClass::Quarantined);
+    assert_eq!(health.entry(CHAIN, MY_NODE_URL).class, HealthClass::Degraded);
     first.shutdown().await;
 
     let second = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
@@ -240,7 +240,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
 
     let entry = second.network().health().entry(CHAIN, MY_NODE_URL);
     assert_eq!(entry.health, stored.health);
-    assert_ne!(entry.class, HealthClass::Quarantined, "a quarantine is a judgment about one run");
+    assert_eq!(entry.class, HealthClass::Degraded);
     second.shutdown().await;
 
     let third = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();

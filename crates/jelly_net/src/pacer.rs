@@ -8,6 +8,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::retry_after::RetryAfter;
 
+/// The most a server's `Retry-After` can ask for.
+const LONGEST_COOLDOWN: Duration = Duration::from_mins(15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacerPolicy {
     pub min_interval: Duration,
@@ -46,6 +49,7 @@ struct Lane {
     last_refill_millis: u64,
     cooldown_until_millis: u64,
     consecutive_failures: u32,
+    last_failure_millis: Option<u64>,
     slots: Arc<Semaphore>,
 }
 
@@ -56,8 +60,18 @@ impl Lane {
             last_refill_millis: now_millis,
             cooldown_until_millis: 0,
             consecutive_failures: 0,
+            last_failure_millis: None,
             slots: Arc::new(Semaphore::new(policy.max_concurrent.min(Semaphore::MAX_PERMITS))),
         }
+    }
+
+    fn cool_down(&mut self, now_millis: u64, wait: Duration) {
+        self.cooldown_until_millis =
+            self.cooldown_until_millis.max(now_millis.saturating_add(duration_millis(wait)));
+    }
+
+    fn began_before_the_last_failure(&self, started_millis: u64) -> bool {
+        self.last_failure_millis.is_some_and(|failed_millis| started_millis < failed_millis)
     }
 
     fn refill(&mut self, policy: &PacerPolicy, now_millis: u64) {
@@ -93,7 +107,8 @@ pub(crate) struct Refusal {
     pub is_short_of_tokens: bool,
 }
 
-/// Lanes span chains, because a provider's rate limit doesn't know which chain asked.
+/// Lanes go by URL, so chains share one only where they share the URL. Whether a provider with a
+/// path per network counts them together isn't known.
 #[derive(Debug)]
 pub(crate) struct Pacer {
     policy: PacerPolicy,
@@ -145,28 +160,49 @@ impl Pacer {
     }
 
     /// Leaves a cooldown running, since the request went out before it began.
-    pub(crate) fn record_success(&self, url: &str) {
+    pub(crate) fn record_success(&self, url: &str, started_millis: u64) {
         let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &policy, now_millis);
-        lane.consecutive_failures = 0;
+        if !lane.began_before_the_last_failure(started_millis) {
+            lane.consecutive_failures = 0;
+        }
     }
 
-    /// A request that fails during a cooldown was sent before it began, so the longer wait holds.
-    pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
+    /// Whether the failure counts. One incident fails every request in flight, so a request that
+    /// began before the last failure adds nothing, though a wait the server named still holds.
+    pub(crate) fn record_failure(
+        &self,
+        url: &str,
+        started_millis: u64,
+        retry_after: Option<RetryAfter>,
+    ) -> bool {
         let policy = self.policy_of(url);
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &policy, now_millis);
-        lane.consecutive_failures += 1;
-        let wait = retry_after.map_or_else(
-            || backoff(&policy, lane.consecutive_failures),
-            |value| value.resolve(now_unix_secs),
-        );
-        lane.cooldown_until_millis =
-            lane.cooldown_until_millis.max(now_millis.saturating_add(duration_millis(wait)));
+        let is_counted = !lane.began_before_the_last_failure(started_millis);
+        let own_wait = if is_counted {
+            lane.consecutive_failures += 1;
+            lane.last_failure_millis = Some(now_millis);
+            backoff(&policy, lane.consecutive_failures)
+        } else {
+            Duration::ZERO
+        };
+        let named_wait = retry_after.map_or_default(|value| value.resolve(now_unix_secs));
+        lane.cool_down(now_millis, named_wait.max(own_wait).min(LONGEST_COOLDOWN));
+        is_counted
+    }
+
+    /// The shortest cooldown, for an endpoint that may not be at fault.
+    pub(crate) fn rest(&self, url: &str) {
+        let policy = self.policy_of(url);
+        let now_millis = self.clock.elapsed_millis();
+        let mut lanes = self.lanes.lock();
+        Self::lane(&mut lanes, url, &policy, now_millis)
+            .cool_down(now_millis, policy.backoff_floor);
     }
 
     pub(crate) fn reset(&self) {
@@ -267,7 +303,7 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, RetryAfter::parse("120"));
+        pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse("120"));
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(120));
 
         clock.advance(Duration::from_secs(119));
@@ -280,17 +316,45 @@ mod tests {
     fn retry_after_as_a_date_resolves_against_the_clock() {
         let clock = Arc::new(FakeClock::new(FakeClock::DEFAULT_UNIX_MILLIS));
         let pacer = pacer(&clock);
-        pacer.record_failure(URL, Some(RetryAfter::AtUnixSecs(1_767_225_660)));
+        pacer.record_failure(
+            URL,
+            clock.elapsed_millis(),
+            Some(RetryAfter::AtUnixSecs(1_767_225_660)),
+        );
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(60));
     }
 
     #[test]
-    fn a_date_already_past_asks_for_no_wait() {
+    fn a_date_already_past_waits_out_the_floor() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, Some(RetryAfter::AtUnixSecs(784_111_777)));
-        assert_eq!(pacer.ready_in(URL), Duration::ZERO);
+        pacer.record_failure(
+            URL,
+            clock.elapsed_millis(),
+            Some(RetryAfter::AtUnixSecs(784_111_777)),
+        );
+        assert_eq!(pacer.ready_in(URL), policy().backoff_floor);
+    }
+
+    #[test]
+    fn bug_a_retry_after_has_a_floor_and_a_ceiling() {
+        let floor = policy().backoff_floor;
+        let ceiling = Duration::from_mins(15);
+        for (header, wait) in [
+            ("0", floor),
+            ("1", Duration::from_secs(1)),
+            ("120", Duration::from_secs(120)),
+            ("86400", ceiling),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", floor),
+            ("Thu, 01 Jan 2099 00:00:00 GMT", ceiling),
+            ("soon", floor),
+        ] {
+            let clock = Arc::new(FakeClock::default());
+            let pacer = pacer(&clock);
+            pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse(header));
+            assert_eq!(pacer.ready_in(URL), wait, "{header}");
+        }
     }
 
     #[test]
@@ -298,11 +362,11 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, None);
+        pacer.record_failure(URL, clock.elapsed_millis(), None);
         assert_eq!(pacer.ready_in(URL), policy().backoff_floor);
 
         clock.advance(policy().backoff_floor);
-        pacer.record_success(URL);
+        pacer.record_success(URL, clock.elapsed_millis());
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
@@ -312,25 +376,27 @@ mod tests {
         let pacer = pacer(&clock);
 
         for _ in 0..24u8 {
-            pacer.record_failure(URL, None);
+            pacer.record_failure(URL, clock.elapsed_millis(), None);
         }
         let wait = pacer.ready_in(URL);
         assert!(wait > policy().backoff_floor, "{wait:?}");
         assert!(wait <= policy().backoff_ceiling, "{wait:?}");
     }
 
-    fn rate_limited_with_one_in_flight() -> Pacer {
-        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::new(FakeClock::default()));
+    fn rate_limited_with_one_in_flight(clock: &Arc<FakeClock>) -> Pacer {
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::<FakeClock>::clone(clock));
         let in_flight = [pacer.try_acquire(URL), pacer.try_acquire(URL)];
         assert!(in_flight.iter().all(Result::is_ok), "{in_flight:?}");
-        pacer.record_failure(URL, RetryAfter::parse("120"));
+        clock.advance(Duration::from_millis(50));
+        assert!(pacer.record_failure(URL, 0, RetryAfter::parse("120")));
         pacer
     }
 
     #[test]
     fn bug_an_answer_that_was_already_in_flight_does_not_end_a_retry_after_cooldown() {
-        let pacer = rate_limited_with_one_in_flight();
-        pacer.record_success(URL);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = rate_limited_with_one_in_flight(&clock);
+        pacer.record_success(URL, 0);
 
         assert_eq!(
             pacer.ready_in(URL),
@@ -341,8 +407,9 @@ mod tests {
 
     #[test]
     fn bug_a_failure_that_was_already_in_flight_does_not_shorten_a_retry_after_cooldown() {
-        let pacer = rate_limited_with_one_in_flight();
-        pacer.record_failure(URL, None);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = rate_limited_with_one_in_flight(&clock);
+        pacer.record_failure(URL, 0, None);
 
         let wait = pacer.ready_in(URL);
         assert!(
@@ -352,11 +419,31 @@ mod tests {
     }
 
     #[test]
+    fn bug_what_was_in_flight_at_a_failure_neither_adds_to_the_count_nor_resets_it() {
+        let clock = Arc::new(FakeClock::default());
+        let pacer = pacer(&clock);
+        clock.advance(Duration::from_millis(10));
+        assert!(pacer.record_failure(URL, 0, None));
+        clock.advance(Duration::from_millis(5));
+        for _ in 0..9u8 {
+            assert!(!pacer.record_failure(URL, 0, None), "it began before the first one failed");
+        }
+        assert_eq!(pacer.ready_in(URL), policy().backoff_floor - Duration::from_millis(5));
+        assert!(!pacer.record_failure(URL, 0, RetryAfter::parse("60")));
+        assert_eq!(pacer.ready_in(URL), Duration::from_mins(1), "a named wait still holds");
+
+        pacer.record_success(URL, 0);
+        assert_eq!(pacer.lanes.lock()[URL].consecutive_failures, 1);
+        pacer.record_success(URL, clock.elapsed_millis());
+        assert_eq!(pacer.lanes.lock()[URL].consecutive_failures, 0);
+    }
+
+    #[test]
     fn a_reset_forgets_every_endpoint() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
-        pacer.record_failure(URL, RetryAfter::parse("600"));
+        pacer.record_failure(URL, clock.elapsed_millis(), RetryAfter::parse("600"));
         assert_eq!(pacer.ready_in(URL), Duration::from_secs(600));
         pacer.try_acquire(URL).expect_err("the endpoint is cooling down");
 

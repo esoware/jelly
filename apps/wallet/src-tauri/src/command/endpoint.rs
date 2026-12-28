@@ -93,7 +93,7 @@ pub(crate) async fn set_endpoint_enabled(
     .await
 }
 
-/// A pinned endpoint is listed first and tried first among equally healthy ones.
+/// A pinned endpoint is listed first, and a read tries it first unless it failed a moment ago.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_endpoint_pinned(

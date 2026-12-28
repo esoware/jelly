@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, Clock, Deadline, EndpointAttempt, EndpointLabel, Transport, duration_millis,
+    ChainId, Clock, Deadline, EndpointAttempt, EndpointLabel, FailureKind, Transport,
+    duration_millis,
 };
 use parking_lot::Mutex;
 use tokio::time::sleep;
@@ -24,6 +25,9 @@ const TARGET: &str = "jelly::net::pool";
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
 
 const ATTEMPT_FLOOR: Duration = Duration::from_millis(250);
+
+/// A server chooses its error text.
+const MAX_REASON_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -134,6 +138,40 @@ enum Failed {
     Dial(NetError),
     /// The request may have reached the endpoint.
     Request(NetError),
+}
+
+impl Failed {
+    /// Nothing answered, which is also how it looks when this computer is offline.
+    fn is_unreached(&self) -> bool {
+        let (Self::Rotate(error) | Self::Dial(error) | Self::Request(error)) = self;
+        let is_silent_dial = matches!(self, Self::Dial(NetError::Timeout { .. }));
+        is_silent_dial
+            || error.kind() == FailureKind::Connect
+            || matches!(error, NetError::Config { .. })
+    }
+}
+
+struct Failure<'a> {
+    endpoint: &'a Endpoint,
+    started_millis: u64,
+    error: NetError,
+}
+
+/// Whether the same request can fare better a moment later. A timeout has already used up the
+/// user's patience.
+const fn can_pass(kind: FailureKind) -> bool {
+    match kind {
+        FailureKind::Connect
+        | FailureKind::Transport
+        | FailureKind::RateLimited
+        | FailureKind::Unavailable
+        | FailureKind::Server => true,
+        FailureKind::Tls
+        | FailureKind::Timeout
+        | FailureKind::Protocol
+        | FailureKind::MissingData
+        | FailureKind::Client => false,
+    }
 }
 
 pub struct Pool<C> {
@@ -286,21 +324,26 @@ impl<C: Send + Sync + 'static> Pool<C> {
         F: Fn(Arc<C>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<T, NetError>> + Send,
     {
-        let mut queue = self.ordered(standing);
+        let mut queue = self.ordered(standing, rotation);
         if queue.is_empty() {
             return Err(NetError::NoEndpoints { chain: self.chain });
         }
         let deadline = self.clock().deadline_in(self.timeouts.walk);
         let mut sleep_left = self.timeouts.walk;
-        let mut pin_wait_left = self.timeouts.per_attempt;
+        let mut token_wait_left = self.timeouts.per_attempt;
         let mut attempts: Vec<EndpointAttempt> = Vec::new();
         let mut has_sent = false;
+        // With nowhere else to go, a read asks its one endpoint a second time.
+        let is_lone_read = rotation == Rotation::Failover && queue.len() == 1;
+        let mut can_ask_again = is_lone_read;
+        let mut has_reached_one = false;
+        let mut unreached: Vec<Failure<'_>> = Vec::new();
         let mut ready_in: Option<Duration>;
 
         loop {
             let mut paced: VecDeque<&Endpoint> = VecDeque::new();
             ready_in = None;
-            let mut is_pin_short_of_tokens = false;
+            let mut is_one_short_of_tokens = false;
             while let Some(endpoint) = queue.pop_front() {
                 if has_sent && rotation == Rotation::Once {
                     break;
@@ -311,13 +354,13 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 if self.is_disqualified(endpoint) {
                     continue;
                 }
-                // Our own pacing is no failure of the pin, so no other host learns of the request.
-                if is_pin_short_of_tokens
-                    && endpoint.origin() != EndpointOrigin::Pinned
+                // Our own pacing is no failure of an endpoint, so no other host learns of the
+                // request.
+                if is_one_short_of_tokens
                     && let Some(wait) = ready_in
-                    && let Some(left) = pin_wait_left.checked_sub(wait)
+                    && let Some(left) = token_wait_left.checked_sub(wait)
                 {
-                    pin_wait_left = left;
+                    token_wait_left = left;
                     queue.push_front(endpoint);
                     break;
                 }
@@ -325,8 +368,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     Ok(permit) => permit,
                     Err(Refusal { wait, is_short_of_tokens }) => {
                         ready_in = Some(ready_in.map_or(wait, |current| current.min(wait)));
-                        is_pin_short_of_tokens |=
-                            is_short_of_tokens && endpoint.origin() == EndpointOrigin::Pinned;
+                        is_one_short_of_tokens |= is_short_of_tokens;
                         paced.push_back(endpoint);
                         continue;
                     }
@@ -335,6 +377,13 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 let started_millis = self.clock().elapsed_millis();
                 let result = self.attempt(endpoint, turn, &f).await;
                 drop(permit);
+                let is_unreached = matches!(&result, Err(failed) if failed.is_unreached());
+                if !is_unreached {
+                    has_reached_one = true;
+                    for failure in unreached.drain(..) {
+                        self.charge(&failure);
+                    }
+                }
                 let (outcome, error) = match result {
                     Ok(value) => {
                         self.credit(endpoint, started_millis);
@@ -359,7 +408,25 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         return Err(error);
                     }
                     Outcome::Fail => return Err(error),
-                    Outcome::Rotate => attempts.push(self.penalize(endpoint, operation, &error)),
+                    Outcome::Rotate => {
+                        if is_lone_read {
+                            attempts.clear();
+                        }
+                        attempts.push(self.give_up_on(endpoint, operation, &error));
+                        if can_ask_again && can_pass(error.kind()) {
+                            can_ask_again = false;
+                            sleep_left = sleep_left.min(SETTLE_WAIT);
+                            ready_in = Some(Duration::ZERO);
+                            paced.push_back(endpoint);
+                        }
+                        let failure = Failure { endpoint, started_millis, error };
+                        if is_unreached && !has_reached_one {
+                            self.runtime.pacer().rest(endpoint.url());
+                            unreached.push(failure);
+                        } else {
+                            self.charge(&failure);
+                        }
+                    }
                     Outcome::Skip => attempts.push(EndpointAttempt::new(
                         endpoint.label().clone(),
                         error.kind(),
@@ -489,11 +556,11 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     fn credit(&self, endpoint: &Endpoint, started_millis: u64) {
         let latency_millis = self.clock().elapsed_millis() - started_millis;
-        self.runtime.pacer().record_success(endpoint.url());
+        self.runtime.pacer().record_success(endpoint.url(), started_millis);
         self.runtime.health().record_success(endpoint, Duration::from_millis(latency_millis));
     }
 
-    fn penalize(
+    fn give_up_on(
         &self,
         endpoint: &Endpoint,
         operation: &'static str,
@@ -507,16 +574,36 @@ impl<C: Send + Sync + 'static> Pool<C> {
             kind = error.kind().as_str(),
             "rotating to the next endpoint"
         );
-        self.drop_connection(endpoint);
-        self.runtime.pacer().record_failure(endpoint.url(), error.retry_after());
-        self.runtime.health().record_failure(endpoint, error);
+        if error.kind().is_unreachable() {
+            self.drop_connection(endpoint);
+        }
         EndpointAttempt::new(endpoint.label().clone(), error.kind(), reason(error))
     }
 
-    /// Health beats origin, so a pin that's down can't block every request. An untried
-    /// endpoint counts as healthy, so a proven fallback can't starve an unasked preferred
-    /// one.
-    fn ordered(&self, standing: impl Fn(&Endpoint) -> Standing) -> VecDeque<&Endpoint> {
+    fn charge(&self, failure: &Failure<'_>) {
+        let Failure { endpoint, started_millis, error } = failure;
+        let is_counted = self.runtime.pacer().record_failure(
+            endpoint.url(),
+            *started_millis,
+            error.retry_after(),
+        );
+        // A rate limit says how often to ask, not whether the endpoint is any good.
+        if is_counted && error.kind() != FailureKind::RateLimited {
+            self.runtime.health().record_failure(endpoint, error);
+        }
+    }
+
+    /// An untried endpoint counts as healthy, so a proven fallback can't starve an unasked
+    /// preferred one.
+    ///
+    /// A read counts a pin as healthy too and leaves it to its cooldown, so no other endpoint takes
+    /// its place for longer than that. A broadcast goes by its health, since a pin that hangs would
+    /// take the one attempt and leave its outcome unknown.
+    fn ordered(
+        &self,
+        standing: impl Fn(&Endpoint) -> Standing,
+        rotation: Rotation,
+    ) -> VecDeque<&Endpoint> {
         let mut keyed: Vec<_> = self
             .endpoints
             .iter()
@@ -527,6 +614,9 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     return None;
                 }
                 let (class, latency_tier) = self.runtime.health().rank(self.chain, endpoint.url());
+                let is_trusted_pin =
+                    rotation == Rotation::Failover && endpoint.origin() == EndpointOrigin::Pinned;
+                let class = if is_trusted_pin { HealthClass::Healthy } else { class };
                 let settled =
                     if class == HealthClass::Unknown { HealthClass::Healthy } else { class };
                 Some(((settled, place, class, endpoint.origin(), latency_tier, index), endpoint))
@@ -579,6 +669,9 @@ fn reason(error: &NetError) -> String {
             text.push_str(&message);
         }
         cause = source.source();
+    }
+    if let Some((end, _)) = text.char_indices().nth(MAX_REASON_CHARS) {
+        text.truncate(end);
     }
     text
 }
