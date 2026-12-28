@@ -23,6 +23,7 @@ const SECRET: &str = "a5576c0f63da10e584568c8d134569ff44017b0a249eb70657127ae04f
 pub(crate) const BUSY: &str = "Wait for the pending XRP payment to finish before sending again.";
 const RIPPLE_EPOCH_UNIX_SECONDS: i64 = 946_684_800;
 pub(crate) const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
+pub(crate) const LSF_DISALLOW_XRP: u32 = 0x0008_0000;
 pub(crate) const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 pub(crate) const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 

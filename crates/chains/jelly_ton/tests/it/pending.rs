@@ -7,7 +7,7 @@ use std::time::Duration;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, ErrorCode, ReservationSlot, ScanStream, ScriptKind, SendAmount,
-    SignedTx, Token, TokenId, TxDirection, TxOutcome,
+    SignedTx, Token, TokenId, TxDirection, TxOutcome, TxRequest,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -444,6 +444,34 @@ async fn discard_releases_an_unsent_reservation_and_signing_refuses_an_expired_p
     let refused = adapter.sign_tx(&tx, &[key()]);
     assert!(matches!(refused, Err(ChainError::Expired)), "{refused:?}");
     adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_link_that_expires_during_the_review_sends_nothing_and_says_so_at_the_next() {
+    for is_signed_in_time in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let expiry_unix_secs = node.clock.now_secs().unwrap() + 60;
+        let to = format!("ton://transfer/{RECIPIENT}?exp={expiry_unix_secs}");
+        let linked = TxRequest { to, ..request() };
+        let tx = adapter.build_tx(&linked).await.unwrap();
+        // Well within the review and the usual five minutes.
+        node.clock.advance(Duration::from_secs(59));
+        let signed = is_signed_in_time.then(|| adapter.sign_tx(&tx, &[key()]).unwrap());
+        node.clock.advance(Duration::from_secs(1));
+        let refused = match signed {
+            Some(signed) => adapter.broadcast(&signed).await,
+            None => adapter.sign_tx(&tx, &[key()]).map(|_| ()),
+        };
+        assert!(matches!(refused, Err(ChainError::Expired)), "{refused:?}");
+        assert!(node.state.lock().submissions.is_empty());
+        assert_refused(
+            &adapter.build_tx(&linked).await.unwrap_err(),
+            "This payment link has expired. Ask the recipient for a new one.",
+        );
+        // Nothing is left that would block another payment.
+        adapter.build_tx(&request()).await.unwrap();
+    }
 }
 
 #[tokio::test]

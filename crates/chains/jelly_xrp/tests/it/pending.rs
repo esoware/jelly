@@ -12,7 +12,9 @@ use jelly_core::{
 use jelly_xrp::XrpAdapter;
 use serde_json::{Value, json};
 
-use super::common::{BUSY, Gate, Node, OWNER, RECIPIENT, key, request, transaction, watched};
+use super::common::{
+    BUSY, Gate, LSF_DISALLOW_XRP, Node, OWNER, RECIPIENT, key, request, transaction, watched,
+};
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
@@ -98,6 +100,29 @@ async fn a_sent_payment_is_stored_in_the_format_every_release_wrote() {
         hex::encode_upper(signed.raw.as_bytes()),
     );
     assert_eq!(stored.with_bytes(|bytes| String::from_utf8_lossy(bytes).into_owned()), expected);
+}
+
+#[tokio::test]
+async fn a_payment_to_a_recipient_that_asks_for_no_xrp_is_stored_and_followed_after_a_restart() {
+    let node = Node::new();
+    node.state.lock().recipient.flags = LSF_DISALLOW_XRP;
+    let signed = send(&node.adapter().await).await;
+    let stored = node
+        .cursors
+        .load_reservation(CursorScope::Address(1), ReservationSlot::XrpSends)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = stored.with_bytes(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    assert!(stored.contains(r#""is_activation":false,"is_unwanted":true}"#), "{stored}");
+
+    let restarted = node.adapter().await;
+    assert_refused(&restarted.build_tx(&request()).await.unwrap_err(), BUSY);
+    node.state.lock().ledger = 90_000_021;
+    let events = FakeEventSink::new();
+    restarted.sync(Deadline::NEVER, &events).await.unwrap();
+    let [ended] = events.records().try_into().unwrap();
+    assert_eq!((ended.txid, ended.outcome), (signed.txid, TxOutcome::Failed));
 }
 
 #[tokio::test]
