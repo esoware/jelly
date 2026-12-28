@@ -137,20 +137,10 @@ fn segwit_error(
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {
                 return None;
             }
-            // The decoder fails unchecked on a character outside the alphabet, a case
-            // change, or nothing after the separator.
-            let mut is_first_letter_upper = None;
-            let broken = value.char_indices().find_map(|(position, character)| {
-                let is_upper = character.is_ascii_uppercase();
-                let is_case_change = character.is_ascii_alphabetic()
-                    && *is_first_letter_upper.get_or_insert(is_upper) != is_upper;
-                let is_outside_alphabet =
-                    position > hrp.len() && Fe32::from_char(character).is_err();
-                (is_case_change || is_outside_alphabet).then_some(position)
-            });
-            match broken {
-                Some(position) => AddressError::Malformed { chain, position },
-                None => AddressError::WrongLength { chain },
+            if rest.len() == 1 {
+                AddressError::WrongLength { chain }
+            } else {
+                AddressError::Malformed { chain }
             }
         }
         SegwitHrpstringError::TooLong(_) => AddressError::WrongLength { chain },

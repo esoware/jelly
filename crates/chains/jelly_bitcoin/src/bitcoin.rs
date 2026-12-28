@@ -173,7 +173,6 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     params: &PARAMS,
     wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
     xpub_version: [0x04, 0x88, 0xb2, 0x1e],
-    is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };
 

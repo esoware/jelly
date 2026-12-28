@@ -7,7 +7,6 @@ use jelly_core::{
 use jelly_keypair::Secp256k1Key;
 use zeroize::Zeroizing;
 
-use crate::legacy::is_legacy;
 use crate::message;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
@@ -24,8 +23,6 @@ pub struct UtxoEntry {
     pub wif: WifFormat,
     /// The version bytes other wallets give the account key of P2PKH addresses.
     pub xpub_version: [u8; 4],
-    /// The URI scheme is also the address prefix, as in `CashAddr`.
-    pub is_scheme_prefix: bool,
     pub default_endpoints: &'static str,
 }
 
@@ -45,7 +42,6 @@ impl ChainEntry for UtxoEntry {
         self.default_endpoints
     }
 
-    /// A legacy address has no prefix of its own, so it's read without the scheme.
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let chain = self.spec.chain;
         let trimmed = value.trim();
@@ -63,11 +59,7 @@ impl ChainEntry for UtxoEntry {
             }
         }
         let target = uri.map_or(trimmed, |uri| uri.target);
-        let address = if self.is_scheme_prefix && !is_legacy(target) {
-            self.params.codec.validate(with_scheme(trimmed, target))?
-        } else {
-            self.params.codec.validate(target)?
-        };
+        let address = self.params.codec.validate(target)?;
         Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
     }
 
@@ -134,14 +126,5 @@ impl ChainEntry for UtxoEntry {
             .and_then(UtxoScript::of)
             .ok_or(KeyError::NoMessages { chain: self.spec.chain })?;
         message::sign(self.params.message_magic, &Secp256k1Key::try_from(key)?, resolved, text)
-    }
-}
-
-/// Keeps the scheme so an error position counts from where the user's text does.
-fn with_scheme<'a>(trimmed: &'a str, target: &'a str) -> &'a str {
-    let address = trimmed.split_once('?').map_or(trimmed, |(address, _)| address);
-    match address.split_once(':') {
-        Some((_, payload)) if payload == target => address,
-        Some(_) | None => target,
     }
 }

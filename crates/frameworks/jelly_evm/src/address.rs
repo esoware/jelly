@@ -12,9 +12,8 @@ pub(crate) fn parse(chain: ChainId, value: &str) -> Result<EvmAddress, AddressEr
     if body.len() != 40 {
         return Err(AddressError::WrongLength { chain });
     }
-    if let Some(offset) = body.bytes().position(|byte| !byte.is_ascii_hexdigit()) {
-        let position = trimmed.len() - body.len() + offset;
-        return Err(AddressError::Malformed { chain, position });
+    if !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AddressError::Malformed { chain });
     }
     let address: EvmAddress = body.parse().expect("forty hex digits are an address");
     let is_mixed_case = body.bytes().any(|byte| byte.is_ascii_uppercase())

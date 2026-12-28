@@ -114,7 +114,6 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     wif: WifFormat { version: 0x9e, has_script_versions: false, name: "Dogecoin WIF key" },
     // `dgub`.
     xpub_version: [0x02, 0xfa, 0xca, 0xfd],
-    is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };
 

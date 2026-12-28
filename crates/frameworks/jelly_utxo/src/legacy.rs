@@ -66,25 +66,13 @@ impl Base58Versions {
     }
 }
 
-/// Judged by checksum, since about one P2SH address in twenty uses only characters
-/// base32 also has.
-pub(crate) fn is_legacy(text: &str) -> bool {
-    text.len() <= MAX_LEGACY_CHARS && base58::decode_check(text).is_ok()
-}
-
 /// Checks the length first, since base58 decoding is quadratic.
 pub fn decode_base58(chain: ChainId, value: &str) -> Result<Vec<u8>, AddressError> {
     if value.len() > MAX_LEGACY_CHARS {
         return Err(AddressError::WrongLength { chain });
     }
     base58::decode_check(value).map_err(|error| match error {
-        // The decoder stops at the first invalid byte, so that byte's first occurrence
-        // is its position.
-        base58::Error::Decode(invalid) => {
-            let byte = invalid.invalid_base58_character();
-            let position = value.bytes().position(|candidate| candidate == byte);
-            AddressError::Malformed { chain, position: position.unwrap_or_default() }
-        }
+        base58::Error::Decode(_) => AddressError::Malformed { chain },
         base58::Error::TooShort(_) => AddressError::WrongLength { chain },
         base58::Error::IncorrectChecksum(_) | _ => AddressError::Checksum { chain },
     })

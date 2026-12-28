@@ -77,12 +77,31 @@ fn payment_uris_yield_the_address_they_pay() {
     );
 }
 
-/// The scheme stays on as the `CashAddr` prefix, so positions count from the user's text.
 #[test]
-fn a_reported_position_counts_from_the_users_text() {
-    let malformed = Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: 53 });
-    assert_eq!(ENTRY.validate_address(OUTSIDE_ALPHABET), malformed);
-    assert_eq!(ENTRY.validate_address(&format!("{OUTSIDE_ALPHABET}?amount=1")), malformed);
+fn bug_a_wrong_character_is_called_out_without_a_position() {
+    let (_, payload) = OUTSIDE_ALPHABET.split_once(':').unwrap();
+    for input in [OUTSIDE_ALPHABET, payload, &format!("{OUTSIDE_ALPHABET}?amount=1")] {
+        assert_eq!(
+            ENTRY.validate_address(input).unwrap_err().to_string(),
+            "The Bitcoin Cash address has an invalid character. Check the address.",
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn a_mix_of_cases_is_refused_inside_the_payload_and_ignored_in_the_scheme() {
+    let payload = "qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+    let canonical = format!("bitcoincash:{payload}");
+    for scheme in ["", "bitcoincash:", "BITCOINCASH:", "Bitcoincash:"] {
+        for payload in [payload.to_owned(), payload.to_uppercase()] {
+            let read = ENTRY.validate_address(&format!("{scheme}{payload}"));
+            assert_eq!(read.unwrap().value(), canonical, "{scheme}{payload}");
+        }
+        let mixed = format!("{scheme}{}A", &payload[..payload.len() - 1]);
+        let refused = ENTRY.validate_address(&mixed).unwrap_err().to_string();
+        assert!(refused.contains("invalid character"), "{mixed}: {refused}");
+    }
 }
 
 #[test]
@@ -94,16 +113,6 @@ fn bug_a_legacy_address_of_a_32_byte_script_hash_pays_its_script() {
         ENTRY.script_pubkey(legacy).map(hex::encode).as_deref(),
         Some(script),
         "a script hash address with a 32-byte hash pays P2SH32, as in Bitcoin Cash Node"
-    );
-}
-
-#[test]
-fn bug_an_address_without_its_prefix_names_the_character_outside_the_alphabet() {
-    let (_, payload) = OUTSIDE_ALPHABET.split_once(':').unwrap();
-    assert_eq!(
-        ENTRY.validate_address(payload),
-        Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: payload.len() - 1 }),
-        "only the last character is outside the CashAddr alphabet, so its position is the one named"
     );
 }
 

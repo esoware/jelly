@@ -18,7 +18,7 @@ fn a_bech32_address_is_read_in_either_case_and_written_in_lower() {
     let mixed = format!("LTC1{}", &lower[4..]);
     assert_eq!(
         ENTRY.validate_address(&mixed),
-        Err(AddressError::Malformed { chain: ChainId::Litecoin, position: 4 })
+        Err(AddressError::Malformed { chain: ChainId::Litecoin })
     );
 }
 
