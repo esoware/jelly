@@ -1,3 +1,5 @@
+use std::fs;
+
 use jelly_vault::test_util::password;
 use jelly_vault::{BlobContent, BlobKind, EntryId, SecretBlob, UnlockedVault, VaultError};
 
@@ -125,4 +127,39 @@ fn the_state_moves_out_of_a_vault_that_holds_it() {
     vault.replace(id, scan(11)).expect("replace");
     drop(vault);
     assert_holds(&fixture.unlock().expect("unlock"), id, 11);
+}
+
+#[test]
+fn a_damaged_state_is_set_aside_once_asked_and_never_over_an_earlier_one() {
+    let fixture = filled();
+    fixture.unlock().expect("unlock").insert(scan(1)).expect("insert");
+    let good = fixture.read_state();
+    let aside =
+        |number: u32| fixture.path().with_file_name(format!("wallet.vault.state.damaged{number}"));
+    for number in 1..=2 {
+        let damaged = [&good[..20], &[u8::try_from(number).unwrap()]].concat();
+        fixture.install_state(&damaged);
+        let mut vault = fixture.unlock().expect("unlock");
+        vault.set_state_aside().expect("the file is moved");
+        vault.check_state().expect("it starts over");
+        assert_eq!(fs::read(aside(number)).unwrap(), damaged);
+        let id = vault.insert(scan(2)).expect("insert");
+        drop(vault);
+        assert_holds(&fixture.unlock().expect("unlock"), id, 2);
+    }
+
+    let newest = fixture.read_state();
+    let mut vault = fixture.unlock().expect("unlock");
+    vault.set_state_aside().expect("nothing is wrong with it");
+    assert!(fixture.read_state() == newest && !aside(3).exists());
+
+    fixture.install_state(b"damaged");
+    let mut vault = fixture.unlock().expect("unlock");
+    fixture.install_state(&newest);
+    vault.set_state_aside().expect("it opens by now");
+    assert_eq!(vault.entries_of_kind(BlobKind::MoneroScanState).count(), 1);
+    assert!(fixture.read_state() == newest && !aside(3).exists());
+
+    fixture.vault().destroy().expect("destroy");
+    assert!(!aside(1).exists() && !aside(2).exists());
 }

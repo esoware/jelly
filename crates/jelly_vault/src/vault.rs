@@ -176,6 +176,9 @@ impl Vault {
         }
         disk::remove_if_present(&self.path)?;
         disk::remove_if_present(&self.state_path())?;
+        for damaged in self.damaged_state_paths().take_while(|path| path.exists()) {
+            disk::remove_if_present(&damaged)?;
+        }
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
         tracing::warn!(target: TARGET, "vault destroyed");
@@ -188,6 +191,11 @@ impl Vault {
 
     fn state_path(&self) -> PathBuf {
         self.path.with_added_extension(disk::STATE_EXTENSION)
+    }
+
+    fn damaged_state_paths(&self) -> impl Iterator<Item = PathBuf> {
+        let state = self.state_path();
+        (1..=u32::MAX).map(move |number| state.with_added_extension(format!("damaged{number}")))
     }
 
     fn provision(
@@ -306,6 +314,24 @@ impl UnlockedVault {
         } else {
             Ok(())
         }
+    }
+
+    /// Starts over without a state file that doesn't open, and keeps it beside the vault. The sends
+    /// in it are no longer known, so this waits for the user to ask.
+    pub fn set_state_aside(&mut self) -> Result<(), VaultError> {
+        if !self.is_state_unreadable {
+            return Ok(());
+        }
+        // A disk can have failed for a moment.
+        if self.load_state(&self.handle.master()?).is_err() {
+            let aside = self.handle.damaged_state_paths().find(|path| !path.exists());
+            let aside = aside.expect("a directory holds fewer files than there are numbers");
+            fs::rename(self.handle.state_path(), &aside)
+                .map_err(|error| VaultError::io(aside, error))?;
+            tracing::warn!(target: TARGET, "a damaged state was set aside");
+        }
+        self.is_state_unreadable = false;
+        Ok(())
     }
 
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {

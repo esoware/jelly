@@ -808,11 +808,17 @@ export type SkipReason = "no_endpoints" |
 /**  Permanent for this wallet. */
 "no_keys" | 
 /**  The next rebuild retries. */
-"build_failed";
+"build_failed" | 
+/**
+ *  What the chain keeps beside the vault doesn't open, until the user starts it over with a
+ *  new restore height.
+ */
+"state_damaged";
 
 /**  A chain whose balances and history may be out of date. */
 export type StaleChain = {
 	chain: ChainId,
+	/**  `NoAdapter` for a chain whose saved state is damaged. */
 	code: ErrorCode,
 	/**  `None` when no pass has finished since the wallet was opened. */
 	lastSyncedUnixSecs: number | null,
@@ -1091,11 +1097,14 @@ export type WalletRecord = {
 	pollSecs: Partial<{ [key in ChainId]: number }>,
 	enabledChains: ChainId[],
 	/**
-	 *  False only for a wallet that Jelly made and whose phrase nobody has confirmed or exported
-	 *  since.
+	 *  False only for a wallet that Jelly made, or found without its entry, and whose phrase nobody
+	 *  has confirmed or exported since.
 	 */
 	isBackedUp: boolean,
-	/**  Keys that the seed phrase does not restore. */
+	/**
+	 *  Keys that the seed phrase does not restore. Those without an address count only while the
+	 *  wallet is open.
+	 */
 	standaloneKeyCount: number,
 };
 

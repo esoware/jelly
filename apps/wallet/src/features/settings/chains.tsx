@@ -183,6 +183,11 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
             <Callout tone="warn" heading="Choose a block before your first payment">
                 {`A later block can leave funds out of your balance. Lowering the height restarts the scan. A blank height or 0 scans from ${hasOwnMoneroSeed ? "January 2017, the first Jelly can read" : "June 2018, before which no wallet like this existed"}. That can take hours.`}
             </Callout>
+            <p className="text-caption text-fg-muted">
+                If the saved scan is damaged, saving a height starts it over. Jelly then no longer
+                follows payments that are on their way, so check in an explorer that one failed
+                before you send it again.
+            </p>
 
             <Field label="Height" error={parsed.isOk ? null : parsed.error}>
                 <div className="flex items-center gap-2">
