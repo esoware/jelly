@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use alloy::hex;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
+    Deadline, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxOutcome, WalletEvent,
     WatchedAddress,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
@@ -973,6 +974,52 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
 }
 
 #[tokio::test]
+async fn a_call_the_owner_made_is_named_when_it_gives_or_takes_a_permission() {
+    let usdc = TokenId::UsdcBase.contract();
+    let word = |text: &str| format!("{text:0>64}");
+    let approve =
+        |value: &str| format!("0x095ea7b3{}{}", word(PEER.trim_start_matches("0x")), word(value));
+    let row = |index: u8, from: &str, to: &str, value: u128, input: &str| {
+        serde_json::json!({
+            "blockNumber": "18000001",
+            "timeStamp": "1692000012",
+            "hash": format!("0x{}", hex::encode([index; 32])),
+            "from": from,
+            "to": to,
+            "value": value.to_string(),
+            "gasUsed": "46000",
+            "gasPrice": "1000000",
+            "isError": "0",
+            "input": input,
+        })
+    };
+    let cut = approve("64")[..60].to_owned();
+    let rows = [
+        row(1, OWNER, usdc, 0, &approve("64")),
+        row(2, OWNER, usdc, 0, &approve("0")),
+        row(3, OWNER, usdc, 0, &cut),
+        row(4, PEER, OWNER, ETH, &approve("64")),
+    ];
+    let txlist = serde_json::json!({ "status": "1", "message": "OK", "result": rows });
+    let history = FakeHistory::new();
+    history.serve(&txlist.to_string(), &fixture("etherscan.json", "empty"));
+    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(ETHEREUM) });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(ETHEREUM, 1, ETH));
+    harness.sync().await.unwrap();
+
+    let records = harness.records();
+    let call_of = |index: u8| {
+        let txid = format!("0x{}", hex::encode([index; 32]));
+        records.iter().find(|record| record.txid.value() == txid).expect("a record").call
+    };
+    assert_eq!(call_of(1), Some(TxCall::Approval), "{records:?}");
+    assert_eq!(call_of(2), Some(TxCall::Revocation));
+    assert_eq!(call_of(3), None, "a service cut it short");
+    assert_eq!(call_of(4), None, "a stranger's data says nothing about the owner");
+}
+
+#[tokio::test]
 async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     let history = FakeHistory::new();
     history.refuse(&fixture("etherscan.json", "free_tier_chain"));
@@ -1475,6 +1522,7 @@ impl HistoryApi for SlowTransactions {
 fn sent_in(block: u64) -> NativeRow {
     NativeRow {
         nonce: None,
+        call: None,
         block_number: block,
         timestamp: 1_692_000_000,
         hash: B256::from(U256::from(block)),

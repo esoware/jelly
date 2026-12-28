@@ -179,6 +179,23 @@ function deleteFailure(error: IpcError): string {
     return hasLostVault(error) ? `${failure} ${OPEN_WALLET_ADVICE}` : failure
 }
 
+function deletionConsequence({ isBackedUp, standaloneKeyCount }: WalletRecord): string {
+    const sentences = ["This cannot be undone."]
+    if (!isBackedUp) {
+        sentences.push("You have not confirmed that you backed up its seed phrase.")
+    }
+    if (standaloneKeyCount === 1) {
+        sentences.push(
+            "The seed phrase does not restore its standalone key. Export that key first.",
+        )
+    } else if (standaloneKeyCount > 1) {
+        sentences.push(
+            `The seed phrase does not restore its ${String(standaloneKeyCount)} standalone keys. Export those keys first.`,
+        )
+    }
+    return sentences.join(" ")
+}
+
 export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalletDialogProps) {
     const { walletId } = useActiveWallet()
     const isOpenWallet = walletId === wallet.id
@@ -210,6 +227,11 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
             {...dialog}
             title={`Delete ${wallet.name}`}
             description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, any standalone keys, and a Monero seed you brought in first, or you may lose access to your funds."
+            consequence={
+                <Callout tone="danger" heading="Permanent deletion">
+                    {deletionConsequence(wallet)}
+                </Callout>
+            }
             confirmationText={wallet.name}
             confirmLabel="Delete wallet"
             isBusy={destroy.isPending}

@@ -17,7 +17,8 @@ import { holdsFunds } from "@/lib/portfolio.ts"
 import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { txKeys } from "@/query/tx.ts"
+import { txKeys, txQueries } from "@/query/tx.ts"
+import { walletKeys } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import {
@@ -45,7 +46,7 @@ import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-export const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
+export const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root, walletKeys.root]
 
 const ADD_FAILURE_TITLE = "Could not add the address"
 
@@ -475,6 +476,7 @@ interface RemoveAddressDialogProps extends DialogStateProps {
 export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps) {
     const balances = useQuery(moneyQueries.balances())
     const hasFunds = holdsFunds(balances.data ?? [], [row.id])
+    const hasPendingSend = useQuery(txQueries.pendingSends([row.id])).data === true
     const removal = removalOf(row.source)
 
     const remove = useIpcMutation<null, number>({
@@ -505,6 +507,11 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
                             Jelly stops tracking them until you add the address back.
                         </Callout>
                     ) : null}
+                    {hasPendingSend ? (
+                        <Callout tone="warn" heading="A payment from this address is still pending">
+                            It can still go through, but Jelly stops following it.
+                        </Callout>
+                    ) : null}
                 </DialogBody>
 
                 <DialogFooter>
@@ -529,6 +536,13 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
 }
 
 export const DELETE_PHRASE = "DELETE"
+
+const PENDING_KEY_DELETION = (
+    <Callout tone="danger" heading="A payment from this key is still pending">
+        If it fails, the funds return to an address that only this key can spend from. Deleting the
+        key cannot be undone.
+    </Callout>
+)
 
 interface DeleteKey {
     addressId: number
@@ -558,10 +572,9 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
     const row = rows.find((entry) => entry.id === addressId)
     const holders = row === undefined ? [] : keyHolders(rows, row)
     const others = holders.filter((entry) => entry.id !== addressId)
-    const hasFunds = holdsFunds(
-        balances.data ?? [],
-        holders.map((holder) => holder.id),
-    )
+    const holderIds = holders.map((holder) => holder.id)
+    const hasFunds = holdsFunds(balances.data ?? [], holderIds)
+    const hasPendingSend = useQuery(txQueries.pendingSends(holderIds)).data === true
 
     return (
         <TypedConfirmDialog
@@ -588,6 +601,7 @@ export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogP
                     ) : null}
                 </>
             }
+            consequence={hasPendingSend ? PENDING_KEY_DELETION : undefined}
             confirmationText={DELETE_PHRASE}
             confirmLabel="Delete key"
             isPasswordRequired

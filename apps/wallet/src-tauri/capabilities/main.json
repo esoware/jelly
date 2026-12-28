@@ -73,6 +73,7 @@
         "allow-prepare-change",
         "allow-delete-pending-tx",
         "allow-list-txs",
+        "allow-resend-tx",
         "allow-set-tx-note",
         "allow-save-history-file",
         "allow-open-tx-explorer",

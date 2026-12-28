@@ -14,7 +14,7 @@ import type {
     TxPreview,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
-import { attemptAndWait, hasCode, ipc } from "@/ipc/client.ts"
+import { IpcError, attemptAndWait, hasCode, ipc } from "@/ipc/client.ts"
 import { formatAmount, isZeroAmount, toBaseUnits } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -23,7 +23,7 @@ import {
     chainMeta,
     isSameAsset,
 } from "@/lib/chain.ts"
-import { UNRESOLVED_MESSAGE, describeFailure } from "@/lib/failure.ts"
+import { UNRESOLVED_MESSAGE, UNRESOLVED_TITLE, describeFailure } from "@/lib/failure.ts"
 import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
@@ -95,6 +95,7 @@ interface SendFormValues {
     shouldDeleteAccount: boolean
     destinationTag: string
     comment: string
+    expiresAtUnixSecs: number | null
     nonce: string
     data: string
 }
@@ -180,7 +181,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
             fromAddressIds: sources.map((row) => row.id),
             destinationTag,
             comment: chainFacts.hasComments && values.comment !== "" ? values.comment : null,
-            expiresAtUnixSecs: null,
+            expiresAtUnixSecs: values.expiresAtUnixSecs,
             shouldDeleteAccount: values.shouldDeleteAccount,
             to,
             asset: values.asset,
@@ -199,7 +200,7 @@ type SendState =
     | { status: "submitting"; prepared: PreparedTx; approved: TxPreview }
     | { status: "rebuilding"; approved: TxPreview }
     | { status: "submitted"; prepared: PreparedTx }
-    | { status: "unresolved"; message: string }
+    | { status: "unresolved"; txid: TxId | null }
     | { status: "error"; prepared: PreparedTx | null; message: string }
 
 type SendAction =
@@ -210,7 +211,7 @@ type SendAction =
     | { type: "expired" }
     | { type: "rebuilt"; prepared: PreparedTx; shouldResubmit: boolean }
     | { type: "submitted" }
-    | { type: "unresolved"; message: string }
+    | { type: "unresolved"; txid: TxId | null }
     | { type: "password-rejected"; message: string }
     | { type: "failed"; message: string }
 
@@ -318,7 +319,7 @@ function sendReducer(state: SendState, action: SendAction): SendState {
         }
 
         case "unresolved": {
-            return { status: "unresolved", message: action.message }
+            return { status: "unresolved", txid: action.txid }
         }
 
         case "password-rejected": {
@@ -344,6 +345,12 @@ const MAX_AUTO_REBUILDS = 2
 
 const EXHAUSTED_ERROR =
     "The transaction kept expiring and automatic retries were exhausted. Nothing was sent. Review it and try again."
+
+function unresolvedTxid(error: unknown): TxId | null {
+    return error instanceof IpcError && error.detail?.kind === "unresolved"
+        ? error.detail.txid
+        : null
+}
 
 interface SubmitVariables<TIntent> {
     intent: TIntent
@@ -385,10 +392,12 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     const [state, dispatch] = useReducer(sendReducer, IDLE_SEND)
     const intentRef = useRef<TIntent | null>(null)
     const discardableRef = useRef<PreparedTx | null>(null)
+    const isUnresolvedRef = useRef(false)
     const generationRef = useRef(0)
 
     useEffect(() => {
         discardableRef.current = discardableOf(state)
+        isUnresolvedRef.current = state.status === "unresolved"
     })
 
     useEffect(
@@ -396,6 +405,9 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
             generationRef.current += 1
             if (discardableRef.current !== null) {
                 queueDiscard(discardableRef.current.id)
+            }
+            if (isUnresolvedRef.current) {
+                notify.warning(UNRESOLVED_TITLE, UNRESOLVED_MESSAGE)
             }
         },
         [],
@@ -410,7 +422,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
             return await ipc.submitTx(prepared.id, variables.password)
         } catch (error) {
             if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
-                dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })
+                dispatch({ type: "unresolved", txid: unresolvedTxid(error) })
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {

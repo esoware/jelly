@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, SecretText};
+use jelly_core::{ChainId, SecretText, TxId};
 use tauri::{State, WebviewWindow};
 
 use crate::command::{RevealedSecret, TARGET, with_engine};
@@ -79,6 +79,20 @@ pub(crate) async fn export_private_key(
 ) -> Result<RevealedSecret, IpcError> {
     with_engine(&state, async move |engine| {
         engine.export_private_key(address_id, password).await.map(RevealedSecret::from)
+    })
+    .await
+}
+
+/// Proves what the payment sent to the address it paid, and spends nothing.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn export_tx_key(
+    state: State<'_, AppState>,
+    txid: TxId,
+    password: SecretText,
+) -> Result<RevealedSecret, IpcError> {
+    with_engine(&state, async move |engine| {
+        engine.export_tx_key(&txid, password).await.map(RevealedSecret::from)
     })
     .await
 }

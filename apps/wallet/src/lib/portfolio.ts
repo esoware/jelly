@@ -6,6 +6,8 @@ import type {
     BalanceRecord,
     ChainId,
     FiatCurrency,
+    HeldAmount,
+    HeldReason,
 } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
 import { assetChain, assetDecimals, assetKey, isSameAsset, nativeAsset } from "@/lib/chain.ts"
@@ -15,6 +17,44 @@ import type { Prices } from "@/lib/fiat.ts"
 interface Position {
     asset: AssetId
     amount: Amount | null
+    held: readonly HeldAmount[]
+}
+
+interface HeldCopy {
+    label: string
+    explanation: string
+}
+
+export const HELD_COPY: Record<HeldReason, HeldCopy> = {
+    confirming: {
+        label: "confirming",
+        explanation:
+            "You can spend this once the payment that brought it has enough confirmations.",
+    },
+    maturing: {
+        label: "maturing",
+        explanation: "The network locks these coins for a number of blocks.",
+    },
+    with_tokens: {
+        label: "on coins with tokens",
+        explanation: "These coins also hold tokens, so Jelly never spends them.",
+    },
+    sending: {
+        label: "being sent",
+        explanation: "A payment that is on its way takes this.",
+    },
+    reserve: {
+        label: "in reserve",
+        explanation: "The network asks the account to keep this.",
+    },
+    staked: {
+        label: "staked",
+        explanation: "Unstake this in the wallet you staked it with to spend it.",
+    },
+}
+
+export function spendableAmount({ amount, held }: Pick<BalanceRecord, "amount" | "held">): bigint {
+    return held.reduce((left, entry) => left - BigInt(entry.amount), BigInt(amount))
 }
 
 const WEIGHT_SCALE = 1_000_000n
@@ -35,6 +75,7 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
         chain,
         asset,
         amount: native?.amount ?? null,
+        held: native?.held ?? [],
         tokens: totals.filter(
             (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
         ),
@@ -45,7 +86,7 @@ export function positionOf(holdings: Holdings, asset: AssetId): Position {
     const held = [holdings, ...holdings.tokens].find((position) =>
         isSameAsset(position.asset, asset),
     )
-    return held ?? { asset, amount: holdings.amount === null ? null : "0" }
+    return held ?? { asset, amount: holdings.amount === null ? null : "0", held: [] }
 }
 
 export function addressBalance(
@@ -91,13 +132,13 @@ export function balanceCoverage(
     return readRows.length === 0 ? "none" : "some"
 }
 
-export function holdsAsset(
+export function canSpendAsset(
     balances: readonly BalanceRecord[],
     addressId: number,
     asset: AssetId,
 ): boolean {
     const balance = addressBalance(balances, addressId, asset)
-    return balance !== undefined && !isZeroAmount(balance.amount)
+    return balance !== undefined && !isZeroAmount(spendableAmount(balance))
 }
 
 export function holdsFunds(

@@ -86,6 +86,14 @@ pub(crate) async fn list_txs(
     with_engine(&state, async move |engine| engine.list_txs(query).await).await
 }
 
+/// Sends a payment again that no server has shown for a while. It stays pending whatever this
+/// answers.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn resend_tx(state: State<'_, AppState>, txid: TxId) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.resend_tx(&txid).await).await
+}
+
 /// An empty note takes the stored one away.
 #[tauri::command]
 #[specta::specta]

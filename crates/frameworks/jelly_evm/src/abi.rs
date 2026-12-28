@@ -3,6 +3,7 @@ use std::str;
 use alloy::primitives::{Address, B256, U256, address};
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent as _};
+use jelly_core::TxCall;
 
 use crate::error::EvmError;
 use crate::rpc::OperatorFee;
@@ -162,6 +163,19 @@ pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
     Some(TokenCall::ApprovalForAll { operator: call.operator, is_approved: call.approved })
 }
 
+/// A selector and two words, which both kinds of approval take.
+pub(crate) const PERMISSION_CALL_BYTES: usize = 4 + 2 * 32;
+
+/// What `calldata` lets another address do with tokens, or no longer do.
+pub(crate) fn permission_call(calldata: &[u8]) -> Option<TxCall> {
+    let is_granted = match decode_token_call(calldata)? {
+        TokenCall::Transfer { .. } => return None,
+        TokenCall::Approval { value, .. } => !value.is_zero(),
+        TokenCall::ApprovalForAll { is_approved, .. } => is_approved,
+    };
+    Some(if is_granted { TxCall::Approval } else { TxCall::Revocation })
+}
+
 /// Read as a full word, so a contract that answers more than a `uint8` is refused rather than
 /// truncated.
 pub(crate) fn decode_decimals(returned: &[u8]) -> Option<u8> {
@@ -310,6 +324,24 @@ mod tests {
             assert_eq!(decode_token_call(&dirty), None, "a byte above the address in {text}");
         }
         assert_eq!(decode_token_call(&hex::decode("d0e30db0").expect("hex")), None);
+    }
+
+    #[test]
+    fn only_an_approval_of_something_gives_a_permission() {
+        const SPENDER: &str = "1234cccccccccccccccccccccccccccccccc9abc";
+        let call = |selector: &str, word: &str| {
+            hex::decode(format!("{selector}{SPENDER:0>64}{word:0>64}")).expect("hex")
+        };
+        for (calldata, expected) in [
+            (call("095ea7b3", "64"), Some(TxCall::Approval)),
+            (call("095ea7b3", "0"), Some(TxCall::Revocation)),
+            (call("a22cb465", "1"), Some(TxCall::Approval)),
+            (call("a22cb465", "0"), Some(TxCall::Revocation)),
+            (call("a9059cbb", "64"), None),
+        ] {
+            assert_eq!(calldata.len(), PERMISSION_CALL_BYTES);
+            assert_eq!(permission_call(&calldata), expected, "{calldata:?}");
+        }
     }
 
     #[test]

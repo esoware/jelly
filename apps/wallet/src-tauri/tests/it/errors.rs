@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, EndpointLabel, ErrorCode,
     FailureKind, PhraseLength, Rejection, RejectionKind, RetryPolicy, SkipReason, SystemClock,
-    WalletColor,
+    TxId, WalletColor,
 };
 use jelly_engine::{EngineDeps, PassphraseInput, StartupError, WalletEngine, test_util};
 use jelly_lib::{IpcError, IpcErrorCode, IpcErrorDetail, ShellErrorCode};
@@ -98,6 +98,12 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
         rejected.detail.as_deref(),
         Some(&IpcErrorDetail::Rejected { rejection: RejectionKind::BelowRelayFee })
     );
+
+    let txid = TxId::new(ChainId::Bitcoin, "sent");
+    let source = Box::new(ChainError::rpc("no server answered"));
+    let unresolved = IpcError::from(CoreError::Unresolved { txid: txid.clone(), source });
+    assert_eq!(unresolved.code, ErrorCode::Unresolved.into());
+    assert_eq!(unresolved.detail.as_deref(), Some(&IpcErrorDetail::Unresolved { txid }));
 
     let schema = IpcError::from(StartupError::SchemaTooNew { found: 9, supported: 1 });
     assert_eq!(schema.code, ErrorCode::Storage.into());

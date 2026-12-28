@@ -30,7 +30,7 @@ import {
     shownAsset,
 } from "@/lib/chain.ts"
 import { describeStaleChain } from "@/lib/failure.ts"
-import { positionOf } from "@/lib/portfolio.ts"
+import { HELD_COPY, positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { useBalanceCoverage, useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
@@ -40,7 +40,7 @@ import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
-import { FiatAmount } from "@/widgets/amounts.tsx"
+import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
 
@@ -68,8 +68,8 @@ function BalancePanel({
     const { chain } = holdings
     const coverage = useBalanceCoverage([chain])
     const stale = useQuery(chainQueries.stale()).data?.find((entry) => entry.chain === chain)
-    const held = positionOf(holdings, asset).amount
-    const amount = coverage === "none" && isZeroAmount(held) ? null : held
+    const position = positionOf(holdings, asset)
+    const amount = coverage === "none" && isZeroAmount(position.amount) ? null : position.amount
     const text = formatAmount(amount, assetDecimals(asset))
 
     return (
@@ -113,6 +113,16 @@ function BalancePanel({
                     asset={asset}
                     className="text-body not-data-[stale=true]:text-fg-muted"
                 />
+                {position.held.map((entry) => (
+                    <TooltipText
+                        key={entry.reason}
+                        content={HELD_COPY[entry.reason].explanation}
+                        render={<span className="self-start text-caption text-fg-muted" />}
+                    >
+                        <CryptoAmount amount={entry.amount} asset={asset} />
+                        {` ${HELD_COPY[entry.reason].label}`}
+                    </TooltipText>
+                ))}
                 {stale === undefined ? null : (
                     <TooltipText
                         content={describeStaleChain(stale)}
