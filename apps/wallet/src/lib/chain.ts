@@ -238,6 +238,9 @@ export const SCRIPT_LABELS: Record<ScriptKind, string> = {
     ton_v3r2: "V3R2",
 }
 
+export const MONERO_SEED_NOTE =
+    "The seed phrase does not restore your Monero account. Back up its own seed too."
+
 export function describeKeySource(source: KeySource): string {
     switch (source.kind) {
         case "derived": {

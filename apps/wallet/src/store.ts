@@ -18,7 +18,7 @@ import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { createSignal } from "@/lib/signal.ts"
 import type { Signal } from "@/lib/signal.ts"
 
-function useSignal<T>(signal: Signal<T>): T {
+export function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
 }
 

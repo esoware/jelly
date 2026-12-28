@@ -2,6 +2,7 @@ import { hashKey } from "@tanstack/react-query"
 import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
+import { resetAddressSearches } from "@/address-search.ts"
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
@@ -136,6 +137,7 @@ async function retireSession(
         client.removeQueries({ predicate: (query) => !KEPT_ON_LOCK_HASHES.has(query.queryHash) })
         client.getMutationCache().clear()
         installCustomTokens([])
+        resetAddressSearches()
         resetPrices()
     }
 }

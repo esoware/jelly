@@ -527,6 +527,11 @@ function ReviewPage({ chain, hit, onBack }: ReviewPageProps) {
             />
             <ContractCard chain={chain} contract={contract} />
             <TokenWarning resembles={resembles} />
+            {read?.hasPermanentDelegate === true ? (
+                <Callout tone="warn" heading="The issuer can take this token back">
+                    The issuer can move or burn this token in any account, including yours.
+                </Callout>
+            ) : null}
             {resembles === null ? null : (
                 <label className="flex items-center gap-2 text-body">
                     <Checkbox checked={isVerified} onCheckedChange={setIsVerified} />

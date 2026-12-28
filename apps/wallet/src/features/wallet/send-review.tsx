@@ -181,9 +181,10 @@ const WARNING_CALLOUTS = {
 
 interface ReviewStepProps {
     flow: Pick<SendController<unknown>, "state" | "reset" | "confirm">
+    isReturningCoins?: boolean | undefined
 }
 
-export function ReviewStep({ flow }: ReviewStepProps) {
+export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) {
     const { state } = flow
     const [password, setPassword] = useState("")
     const [isDetailsOpen, setIsDetailsOpen] = useState(false)
@@ -247,6 +248,9 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                 ))}
 
                 <Card className="flex flex-col gap-1 p-3 text-body">
+                    {isReturningCoins ? (
+                        <span className="text-caption text-fg-faint">Returned to you</span>
+                    ) : null}
                     <p className="flex flex-wrap items-baseline gap-x-2">
                         <CryptoAmount
                             amount={preview.amount}
@@ -300,12 +304,14 @@ export function ReviewStep({ flow }: ReviewStepProps) {
                                 />
                             </ReviewCost>
                         )}
-                        <ReviewCost label="Total">
-                            <span className="flex flex-wrap items-baseline gap-1 font-semibold">
-                                <TotalAmount preview={preview} />
-                            </span>
-                            <TotalFiat preview={preview} />
-                        </ReviewCost>
+                        {isReturningCoins ? null : (
+                            <ReviewCost label="Total">
+                                <span className="flex flex-wrap items-baseline gap-1 font-semibold">
+                                    <TotalAmount preview={preview} />
+                                </span>
+                                <TotalFiat preview={preview} />
+                            </ReviewCost>
+                        )}
                     </div>
                 </Card>
 
