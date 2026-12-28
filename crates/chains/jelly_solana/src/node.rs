@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind, RetryPolicy};
 use jelly_net::{
     BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest,
-    NetError, Pool, Standing,
+    NetError, Pool, Standing, unparsed,
 };
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -19,7 +19,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use crate::broadcast::BroadcastReply;
 use crate::error::{
     self, ANCHOR_NOT_FOUND, INVALID_REQUEST, MIN_CONTEXT_SLOT_NOT_REACHED, NODE_UNHEALTHY,
-    PARSE_ERROR, SolanaError,
+    PARSE_ERROR,
 };
 use crate::method::Method;
 use crate::pending::BLOCKHASH_BLOCKS;
@@ -29,6 +29,8 @@ use crate::rpc::{
 };
 
 const TARGET: &str = "jelly::solana::node";
+
+const MISSHAPEN: &str = "the result is not the shape that was asked for";
 
 /// Agave reports its local ledger's first slot while its long-term storage fails, so an archive
 /// can pass for a pruned node for a while.
@@ -120,23 +122,15 @@ impl Answered {
         &self.endpoint
     }
 
-    pub(crate) fn decode<T: DeserializeOwned>(&self, method: Method) -> Result<T, SolanaError> {
-        self.decode_at(0, method)
+    pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, NetError> {
+        self.decode_at(0)
     }
 
-    pub(crate) fn decode_at<T: DeserializeOwned>(
-        &self,
-        index: usize,
-        method: Method,
-    ) -> Result<T, SolanaError> {
-        let (endpoint, raw) = self.results.get(index).ok_or(SolanaError::BatchLength {
-            endpoint: self.endpoint.clone(),
-            method,
-            asked: index + 1,
-            answered: self.results.len(),
-        })?;
-        serde_json::from_str(raw.get())
-            .map_err(|source| SolanaError::unreadable(endpoint, method, &source))
+    pub(crate) fn decode_at<T: DeserializeOwned>(&self, index: usize) -> Result<T, NetError> {
+        let missing =
+            || NetError::protocol(&self.endpoint, "a batch answered with too few results");
+        let (endpoint, raw) = self.results.get(index).ok_or_else(missing)?;
+        serde_json::from_str(raw.get()).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))
     }
 
     /// False only after a batch fell back to single calls, since each fails over on its own.
@@ -162,20 +156,20 @@ impl Answered {
 /// whose `before` the endpoint's ledger doesn't hold.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError>;
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError>;
 
     /// Like `batch`, but one endpoint answers every call, and the calls fail over together.
-    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.batch(calls).await
     }
 
     /// Keeps call order, and only a node that reports a ledger back to slot zero just before the
     /// read answers. Any other node reads an old transaction as one that doesn't exist.
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError>;
 
-    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError>;
+    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError>;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -218,12 +212,11 @@ impl PooledNode {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn document(&self, call: &RpcCall) -> Result<JsonRpcRequest, SolanaError> {
+    fn document(&self, call: &RpcCall) -> Result<JsonRpcRequest, NetError> {
         JsonRpcRequest::new(self.next_id(), call.method().as_str(), &call.params())
-            .map_err(SolanaError::Net)
     }
 
-    async fn one(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn one(&self, call: &RpcCall) -> Result<Answered, NetError> {
         let method = call.method();
         let request = self.document(call)?;
         let height_request = (method == Method::GetLatestBlockhash)
@@ -261,14 +254,10 @@ impl PooledNode {
                 },
             )
             .await;
-        behind.settle(answered).map_err(|error| SolanaError::from_net(method, error))
+        behind.settle(answered)
     }
 
-    async fn sequentially(
-        &self,
-        first: &RpcCall,
-        rest: &[RpcCall],
-    ) -> Result<Answered, SolanaError> {
+    async fn sequentially(&self, first: &RpcCall, rest: &[RpcCall]) -> Result<Answered, NetError> {
         let mut answered = self.one(first).await?;
         for call in rest {
             answered.results.extend(self.one(call).await?.results);
@@ -312,9 +301,8 @@ impl PooledNode {
         if let Some(blockhash) = answer_to(Method::GetLatestBlockhash) {
             let height = answer_to(Method::GetBlockHeight)
                 .expect("a batch asks for a blockhash and the block height together");
-            let block_height = serde_json::from_str(height.get()).map_err(|source| {
-                SolanaError::unreadable(endpoint.label(), Method::GetBlockHeight, &source)
-            })?;
+            let block_height = serde_json::from_str(height.get())
+                .map_err(|source| unparsed(endpoint.label(), &source, MISSHAPEN))?;
             check_expiry(endpoint.label(), blockhash, block_height)?;
         }
         Ok(Answered::new(endpoint.label().clone(), results))
@@ -341,11 +329,11 @@ impl PooledNode {
 
 #[async_trait]
 impl SolanaNode for PooledNode {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
         self.one(call).await
     }
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         let (first, rest) = calls.split_first().expect("a batch carries at least one call");
         if rest.is_empty() {
             return self.one(first).await;
@@ -364,7 +352,7 @@ impl SolanaNode for PooledNode {
         }
     }
 
-    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         let first = calls.first().expect("a batch carries at least one call");
         let (method, left_out) = (first.method(), self.left_out(first));
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
@@ -379,10 +367,9 @@ impl SolanaNode for PooledNode {
                 },
             )
             .await
-            .map_err(|error| SolanaError::from_net(method, error))
     }
 
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         let first = calls.first().expect("an archive read carries at least one call");
         let (method, left_out) = (first.method(), self.left_out(first));
         let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
@@ -416,10 +403,9 @@ impl SolanaNode for PooledNode {
                 }
             })
             .await
-            .map_err(|error| SolanaError::from_net(method, error))
     }
 
-    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
         let request = self.document(call)?;
         let is_pinned = self.is_pinned();
         let standing = |endpoint: &Endpoint| {
@@ -447,7 +433,7 @@ impl SolanaNode for PooledNode {
                             .into_body()?;
                         match BroadcastReply::read(label, &body) {
                             // Agave checks its health before it forwards anything.
-                            Err(SolanaError::Rpc { code: NODE_UNHEALTHY, .. }) => {
+                            Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
                                 Err(NetError::passed_over(label, "it is behind the network"))
                             }
                             Ok(BroadcastReply::Refused(rejection))
@@ -456,17 +442,16 @@ impl SolanaNode for PooledNode {
                                 let reply = BroadcastReply::Refused(rejection);
                                 Err(refused.set_aside(label, 0, reply))
                             }
-                            reply => Ok(reply?),
+                            reply => reply,
                         }
                     }
                 },
             )
             .await;
-        let reply = match sent {
+        match sent {
             Err(error) if error.is_unsent() => refusals.settle(Err(error)),
             sent => sent,
-        };
-        reply.map_err(|error| SolanaError::from_net(Method::SendTransaction, error))
+        }
     }
 }
 
@@ -493,8 +478,7 @@ fn usable(
         }
         (_, answer) => answer?,
     };
-    check_shape(method, &result)
-        .map_err(|source| SolanaError::unreadable(endpoint, method, &source))?;
+    check_shape(method, &result).map_err(|source| unparsed(endpoint, &source, MISSHAPEN))?;
     let is_dead = method == Method::GetLatestBlockhash
         && serde_json::from_str::<Contextual<BlockhashInfo>>(result.get())
             .is_ok_and(|read| read.value.last_valid_block_height < call.least_expiry_height);
@@ -504,9 +488,9 @@ fn usable(
     Ok(result)
 }
 
-fn slot_of(endpoint: &EndpointLabel, result: &RawValue) -> Result<u64, SolanaError> {
+fn slot_of(endpoint: &EndpointLabel, result: &RawValue) -> Result<u64, NetError> {
     let info: EpochInfo = serde_json::from_str(result.get())
-        .map_err(|source| SolanaError::unreadable(endpoint, Method::GetEpochInfo, &source))?;
+        .map_err(|source| unparsed(endpoint, &source, MISSHAPEN))?;
     Ok(info.absolute_slot)
 }
 
@@ -518,7 +502,7 @@ fn check_expiry(
     block_height: u64,
 ) -> Result<(), NetError> {
     let read: Contextual<BlockhashInfo> = serde_json::from_str(blockhash.get())
-        .map_err(|source| SolanaError::unreadable(endpoint, Method::GetLatestBlockhash, &source))?;
+        .map_err(|source| unparsed(endpoint, &source, MISSHAPEN))?;
     let expiry_height = block_height.saturating_add(BLOCKHASH_BLOCKS);
     if read.value.last_valid_block_height.abs_diff(expiry_height) > EXPIRY_SLACK_BLOCKS {
         return Err(NetError::passed_over(
@@ -589,10 +573,10 @@ const fn is_document_error(error: &NetError) -> bool {
 
 /// Some gateways ignore batches but answer single calls, which looks like a timeout. So does a
 /// network that came back, so it isn't remembered.
-fn should_retry_singly(error: &SolanaError) -> bool {
+fn should_retry_singly(error: &NetError) -> bool {
     matches!(
         *error,
-        SolanaError::Net(NetError::AllFailed { ref attempts, .. })
+        NetError::AllFailed { ref attempts, .. }
             if attempts.iter().any(|attempt| {
                 matches!(attempt.kind, FailureKind::Timeout | FailureKind::Protocol)
             })
@@ -633,13 +617,13 @@ mod tests {
         PooledNode::new(pool(urls), Arc::new(SystemClock))
     }
 
-    async fn archive_read(node: &PooledNode) -> SolanaError {
+    async fn archive_read(node: &PooledNode) -> NetError {
         let read = RpcCall::new(Method::GetTransaction, &("sig",));
         node.archive(&[read]).await.expect_err("no endpoint serves the read")
     }
 
-    fn attempted(error: &SolanaError) -> Vec<String> {
-        let SolanaError::Net(NetError::AllFailed { attempts, .. }) = error else {
+    fn attempted(error: &NetError) -> Vec<String> {
+        let NetError::AllFailed { attempts, .. } = error else {
             panic!("an exhausted walk reports its attempts: {error:?}");
         };
         attempts.iter().map(|attempt| attempt.endpoint.to_string()).collect()
@@ -666,7 +650,7 @@ mod tests {
 
         assert_eq!(attempted(&archive_read(&node).await), [pruned.url()]);
         let error = archive_read(&node).await;
-        assert!(matches!(error, SolanaError::Net(NetError::NoEndpoints { .. })), "{error:?}");
+        assert!(matches!(error, NetError::NoEndpoints { .. }), "{error:?}");
         assert_eq!(pruned.requests().len(), 1, "only the first read asked it");
 
         clock.advance(PRUNED_RECHECK);
@@ -1023,8 +1007,7 @@ mod tests {
             let second = handing_out(BLOCK_HEIGHT + 150).await;
             let call = RpcCall::blockhash(Commitment::Confirmed, 0);
             let answered = node(&[first.url(), second.url()]).call(&call).await.unwrap();
-            let read: Contextual<BlockhashInfo> =
-                answered.decode(Method::GetLatestBlockhash).unwrap();
+            let read: Contextual<BlockhashInfo> = answered.decode().unwrap();
             assert_eq!(read.value.last_valid_block_height, used, "{given}, alone");
         }
     }
@@ -1244,7 +1227,7 @@ mod tests {
         assert_eq!(current.requests()[0].body, behind.requests()[0].body, "the same bytes");
 
         let error = node(&[behind.url()]).broadcast(&call).await.unwrap_err();
-        assert!(matches!(error, SolanaError::Net(NetError::AllFailed { .. })), "{error:?}");
+        assert!(matches!(error, NetError::AllFailed { .. }), "{error:?}");
 
         let stale = replying(STALE).await;
         let reply = node(&[stale.url()]).broadcast(&call).await.unwrap();
@@ -1659,34 +1642,21 @@ mod tests {
     #[test]
     fn an_answer_decodes_by_position_and_names_the_endpoint_when_it_cannot() {
         let batch = answered(&["7", "null", "{\"nope\":1}"]);
-        assert_eq!(batch.decode_at::<u64>(0, Method::GetBlockHeight).expect("a slot"), 7);
-        assert_eq!(batch.decode_at::<Option<u64>>(1, Method::GetBlockHeight).expect("null"), None);
+        assert_eq!(batch.decode_at::<u64>(0).expect("a slot"), 7);
+        assert_eq!(batch.decode_at::<Option<u64>>(1).expect("null"), None);
 
-        let error = batch
-            .decode_at::<u64>(2, Method::GetBlockHeight)
-            .expect_err("an object is not a slot number");
+        let error = batch.decode_at::<u64>(2).expect_err("an object is not a slot number");
         let rendered = error.to_string();
         assert!(rendered.contains("node.invalid"), "{rendered}");
-        assert!(rendered.contains("getBlockHeight"), "{rendered}");
-        assert!(rendered.contains("line 1"), "{rendered}");
         assert!(!rendered.contains("nope"), "{rendered}");
 
-        let missing = batch.decode_at::<u64>(9, Method::GetBlockHeight).expect_err("out of range");
-        assert!(matches!(missing, SolanaError::BatchLength { .. }), "{missing:?}");
-    }
-
-    fn rpc(code: i64) -> SolanaError {
-        SolanaError::Rpc {
-            endpoint: endpoint(),
-            method: Method::GetBlockHeight,
-            code,
-            message: String::new(),
-        }
+        let missing = batch.decode_at::<u64>(9).expect_err("out of range");
+        assert!(matches!(missing, NetError::Protocol { .. }), "{missing:?}");
     }
 
     #[test]
     fn a_rate_limit_does_not_retry_the_batch_as_single_calls() {
-        assert!(!should_retry_singly(&SolanaError::Net(NetError::AllFailed {
+        assert!(!should_retry_singly(&NetError::AllFailed {
             chain: ChainId::Solana,
             operation: "getSignaturesForAddress",
             attempts: vec![EndpointAttempt::new(
@@ -1695,12 +1665,12 @@ mod tests {
                 String::from("rate limited"),
             )],
             has_sent: true,
-        })));
+        }));
     }
 
     #[test]
     fn a_timeout_shaped_failure_earns_a_single_call_retry() {
-        assert!(should_retry_singly(&SolanaError::Net(NetError::AllFailed {
+        assert!(should_retry_singly(&NetError::AllFailed {
             chain: ChainId::Solana,
             operation: "getBalance",
             attempts: vec![EndpointAttempt::new(
@@ -1709,8 +1679,8 @@ mod tests {
                 String::from("timed out"),
             )],
             has_sent: true,
-        })));
-        assert!(!should_retry_singly(&SolanaError::Net(NetError::AllFailed {
+        }));
+        assert!(!should_retry_singly(&NetError::AllFailed {
             chain: ChainId::Solana,
             operation: "getBalance",
             attempts: vec![EndpointAttempt::new(
@@ -1719,7 +1689,9 @@ mod tests {
                 String::from("connection refused"),
             )],
             has_sent: true,
-        })));
-        assert!(!should_retry_singly(&rpc(-32601)), "a per-call complaint is not about documents");
+        }));
+        let unknown_method =
+            NetError::Rpc { endpoint: endpoint(), code: -32601, message: String::new() };
+        assert!(!should_retry_singly(&unknown_method), "a complaint about the call alone");
     }
 }

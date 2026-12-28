@@ -18,8 +18,7 @@ use jelly_core::{
 };
 use jelly_net::NetError;
 use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaError,
-    SolanaNode,
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaNode,
     test_util::{TokenState, token_account_data},
 };
 use parking_lot::Mutex;
@@ -173,19 +172,19 @@ impl Ledger {
         self.rows = fresh;
     }
 
-    fn page(&self, params: &Value, is_archive: bool) -> Result<Value, SolanaError> {
+    fn page(&self, params: &Value, is_archive: bool) -> Result<Value, NetError> {
         let config = &params[1];
         let limit = config["limit"].as_u64().expect("a page names its limit");
         let before = config["before"].as_str();
         let until = config["until"].as_str();
         if self.is_limited_to_one_page && before.is_some() {
             let limit = EndpointAttempt::new(endpoint(), FailureKind::RateLimited, "rate limited");
-            return Err(SolanaError::Net(NetError::AllFailed {
+            return Err(NetError::AllFailed {
                 chain: ChainId::Solana,
                 operation: Method::GetSignaturesForAddress.as_str(),
                 attempts: vec![limit],
                 has_sent: false,
-            }));
+            });
         }
         let is_known = |signature: &str| {
             !self.unknown_anchors.contains(signature)
@@ -433,7 +432,7 @@ impl FakeNode {
         standing.unwrap_or_else(|| panic!("the scripted node has no answer for {method}"))
     }
 
-    fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, SolanaError> {
+    fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, NetError> {
         if call.method() == Method::GetFirstAvailableBlock {
             let is_pruned = !is_archive && self.archived.lock().is_some();
             let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
@@ -448,14 +447,11 @@ impl FakeNode {
             && let Ok(Value::Array(params)) = serde_json::from_str(call.params().get())
             && params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > reached)
         {
-            return Err(SolanaError::from_net(
-                call.method(),
-                NetError::Rpc {
-                    endpoint: endpoint(),
-                    code: -32016,
-                    message: String::from("Minimum context slot has not been reached"),
-                },
-            ));
+            return Err(NetError::Rpc {
+                endpoint: endpoint(),
+                code: -32016,
+                message: String::from("Minimum context slot has not been reached"),
+            });
         }
 
         if call.method() == Method::GetSignaturesForAddress
@@ -497,30 +493,20 @@ impl FakeNode {
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => Ok(raw(&json)),
-                Some(version) => Err(SolanaError::from_net(
-                    call.method(),
-                    NetError::Rpc {
-                        endpoint: endpoint(),
-                        code: -32015,
-                        message: format!(
-                            "Transaction version ({version}) is not supported by the requesting \
+                Some(version) => Err(NetError::Rpc {
+                    endpoint: endpoint(),
+                    code: -32015,
+                    message: format!(
+                        "Transaction version ({version}) is not supported by the requesting \
                              client."
-                        ),
-                    },
-                )),
+                    ),
+                }),
             },
-            Answer::Error { code, message, .. } => Err(SolanaError::from_net(
-                call.method(),
-                NetError::Rpc { endpoint: endpoint(), code, message },
-            )),
-            Answer::Unreachable => Err(SolanaError::from_net(
-                call.method(),
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            )),
-            Answer::Lost => Err(SolanaError::from_net(
-                call.method(),
-                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
-            )),
+            Answer::Error { code, message, .. } => {
+                Err(NetError::Rpc { endpoint: endpoint(), code, message })
+            }
+            Answer::Unreachable => Err(NetError::NoEndpoints { chain: ChainId::Solana }),
+            Answer::Lost => Err(NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 }),
         }
     }
 
@@ -545,12 +531,12 @@ fn raw(json: &str) -> Box<RawValue> {
 
 #[async_trait]
 impl SolanaNode for FakeNode {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
         self.documents.lock().push(1);
         Ok(Answered::new(endpoint(), vec![self.answer(call, false)?]))
     }
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.documents.lock().push(calls.len());
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
@@ -559,13 +545,10 @@ impl SolanaNode for FakeNode {
         Ok(Answered::new(endpoint(), results))
     }
 
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.archive_documents.lock().push(calls.iter().map(RpcCall::method).collect());
         if matches!(*self.archived.lock(), Some(Answer::Unreachable)) {
-            return Err(SolanaError::from_net(
-                calls[0].method(),
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            ));
+            return Err(NetError::NoEndpoints { chain: ChainId::Solana });
         }
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
@@ -574,23 +557,17 @@ impl SolanaNode for FakeNode {
         Ok(Answered::new(endpoint(), results))
     }
 
-    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+    async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
         self.documents.lock().push(1);
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
         let answer = self.take(call);
         if matches!(answer, Answer::Unreachable) {
-            return Err(SolanaError::from_net(
-                Method::SendTransaction,
-                NetError::NoEndpoints { chain: ChainId::Solana },
-            ));
+            return Err(NetError::NoEndpoints { chain: ChainId::Solana });
         }
         if matches!(answer, Answer::Lost) {
-            return Err(SolanaError::from_net(
-                Method::SendTransaction,
-                NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 },
-            ));
+            return Err(NetError::Timeout { endpoint: endpoint(), elapsed_millis: 15_000 });
         }
         BroadcastReply::read(&endpoint(), &answer.body())
     }

@@ -8,8 +8,9 @@ use jelly_core::{
     RawTx, RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
+use jelly_net::NetError;
 use jelly_solana::{
-    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaError, SolanaNode,
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaNode,
 };
 use serde_json::json;
 
@@ -307,19 +308,19 @@ struct FullDisk {
 
 #[async_trait]
 impl SolanaNode for FullDisk {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
         self.inner.call(call).await
     }
 
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.inner.batch(calls).await
     }
 
-    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
         self.inner.archive(calls).await
     }
 
-    async fn broadcast(&self, _call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+    async fn broadcast(&self, _call: &RpcCall) -> Result<BroadcastReply, NetError> {
         self.store.reservation_refusal().store(true, Ordering::SeqCst);
         BroadcastReply::read(&endpoint(), BEHIND)
     }
@@ -342,19 +343,19 @@ mod overlapping_pass {
 
     #[async_trait]
     impl SolanaNode for SlowRefusal {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.inner.call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             let is_first_attempt = call.params().get().contains(r#""skipPreflight":false"#);
             if is_first_attempt {
                 self.entered.notify_one();
@@ -375,11 +376,11 @@ mod overlapping_pass {
 
     #[async_trait]
     impl SolanaNode for HeldHistory {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.inner.call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             if calls[0].method() == Method::GetSignaturesForAddress {
                 self.entered.notify_one();
                 self.release.notified().await;
@@ -387,11 +388,11 @@ mod overlapping_pass {
             self.inner.batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.inner.archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             self.inner.broadcast(call).await
         }
     }

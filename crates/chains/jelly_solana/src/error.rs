@@ -1,11 +1,10 @@
 use jelly_core::{
-    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
-    KeyError, Rejection, SendBookError, Token,
+    AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
+    Rejection, SendBookError, Token,
 };
 use jelly_net::{NetError, Outcome};
 
 use crate::fee::MAX_CHOSEN_PRIORITY_FEE_LAMPORTS;
-use crate::method::Method;
 use crate::preview::sol_text;
 
 pub(crate) const PARSE_ERROR: i64 = -32700;
@@ -25,18 +24,9 @@ pub(crate) const ANCHOR_NOT_FOUND: i64 = -32020;
 #[derive(Debug, thiserror::Error)]
 pub enum SolanaError {
     #[error(transparent)]
-    Net(NetError),
+    Net(#[from] NetError),
     #[error("{0}")]
     Rejected(Rejection),
-    #[error("{endpoint}: {method} failed with rpc error {code}: {message}")]
-    Rpc { endpoint: EndpointLabel, method: Method, code: i64, message: String },
-    /// Reported by position, because serde's message quotes the answer back.
-    #[error("{endpoint}: the {method} answer is unreadable at line {line} column {column}")]
-    Answer { endpoint: EndpointLabel, method: Method, line: usize, column: usize },
-    #[error("{endpoint}: the {method} answer carries neither a result nor an error")]
-    EmptyAnswer { endpoint: EndpointLabel, method: Method },
-    #[error("{endpoint}: a batch of {asked} {method} calls answered with {answered}")]
-    BatchLength { endpoint: EndpointLabel, method: Method, asked: usize, answered: usize },
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
@@ -164,141 +154,6 @@ impl SolanaError {
     pub(crate) const fn is_unsent(&self) -> bool {
         matches!(self, Self::Net(inner) if inner.is_unsent())
     }
-
-    pub(crate) fn unreadable(
-        endpoint: &EndpointLabel,
-        method: Method,
-        source: &serde_json::Error,
-    ) -> Self {
-        Self::Answer {
-            endpoint: endpoint.clone(),
-            method,
-            line: source.line(),
-            column: source.column(),
-        }
-    }
-
-    /// Public for a scripted [`crate::SolanaNode`], so it classifies failures like the shipped
-    /// one.
-    pub fn from_net(method: Method, error: NetError) -> Self {
-        match error {
-            NetError::Rpc { endpoint, code, message } => {
-                Self::Rpc { endpoint, method, code, message }
-            }
-            other @ (NetError::Endpoint { .. }
-            | NetError::Timeout { .. }
-            | NetError::Protocol { .. }
-            | NetError::TooLarge { .. }
-            | NetError::Status { .. }
-            | NetError::RateLimited { .. }
-            | NetError::PassedOver { .. }
-            | NetError::WrongNetwork { .. }
-            | NetError::NoEndpoints { .. }
-            | NetError::NoneReady { .. }
-            | NetError::AllFailed { .. }
-            | NetError::InvalidUrl { .. }
-            | NetError::Config { .. }) => match other.into_source_of::<Self>() {
-                Ok(inner) => inner,
-                Err(other) => Self::Net(other),
-            },
-        }
-    }
-
-    const fn label(&self) -> Option<&EndpointLabel> {
-        match *self {
-            Self::Net(ref inner) => inner.label(),
-            Self::Rpc { ref endpoint, .. }
-            | Self::Answer { ref endpoint, .. }
-            | Self::EmptyAnswer { ref endpoint, .. }
-            | Self::BatchLength { ref endpoint, .. }
-            | Self::SignatureEcho { ref endpoint } => Some(endpoint),
-            Self::Rejected(_)
-            | Self::Cursor(_)
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::PayerNotWatched
-            | Self::PayerNotAWallet
-            | Self::InvalidAddress { .. }
-            | Self::AmountZero
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::LeftoverBelowRent { .. }
-            | Self::NewAccountBelowRent { .. }
-            | Self::NotAnInteger { .. }
-            | Self::Overflow { .. }
-            | Self::PriorityFeeAboveMaximum
-            | Self::TransactionTooLarge { .. }
-            | Self::Payload
-            | Self::Signing(_)
-            | Self::KeyNotOwner
-            | Self::SignerCount { .. }
-            | Self::Sends(_)
-            | Self::TokenConfiguration
-            | Self::TokenPaused
-            | Self::UnreadableTokenAccount { .. }
-            | Self::FrozenSource { .. }
-            | Self::FrozenDestination { .. }
-            | Self::MemoRequired { .. }
-            | Self::TwoMemos
-            | Self::ForeignMint
-            | Self::OffCurveRecipient { .. }
-            | Self::MissingVault
-            | Self::ProgramRecipient { .. }
-            | Self::NotARecipient
-            | Self::ForeignTokenAccount { .. } => None,
-        }
-    }
-
-    pub(crate) const fn outcome(&self) -> Outcome {
-        match *self {
-            Self::Net(_)
-            | Self::Answer { .. }
-            | Self::EmptyAnswer { .. }
-            | Self::BatchLength { .. } => Outcome::Rotate,
-            Self::Rpc { code, .. } => code_outcome(code),
-            Self::Rejected(_)
-            | Self::Cursor(_)
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::PayerNotWatched
-            | Self::PayerNotAWallet
-            | Self::InvalidAddress { .. }
-            | Self::AmountZero
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::LeftoverBelowRent { .. }
-            | Self::NewAccountBelowRent { .. }
-            | Self::NotAnInteger { .. }
-            | Self::Overflow { .. }
-            | Self::PriorityFeeAboveMaximum
-            | Self::TransactionTooLarge { .. }
-            | Self::Payload
-            | Self::Signing(_)
-            | Self::KeyNotOwner
-            | Self::SignerCount { .. }
-            | Self::Sends(_)
-            | Self::SignatureEcho { .. }
-            | Self::TokenConfiguration
-            | Self::TokenPaused
-            | Self::UnreadableTokenAccount { .. }
-            | Self::FrozenSource { .. }
-            | Self::FrozenDestination { .. }
-            | Self::MemoRequired { .. }
-            | Self::TwoMemos
-            | Self::ForeignMint
-            | Self::OffCurveRecipient { .. }
-            | Self::MissingVault
-            | Self::ProgramRecipient { .. }
-            | Self::NotARecipient
-            | Self::ForeignTokenAccount { .. } => Outcome::Fail,
-        }
-    }
 }
 
 /// The documents are known to be valid, so a host that calls one invalid is speaking of itself, such
@@ -316,25 +171,8 @@ const fn code_outcome(code: i64) -> Outcome {
 
 /// A broadcast refusal never reaches this, since [`crate::BroadcastReply::read`] returns
 /// it as a value.
-pub(crate) fn classify(error: &NetError) -> Outcome {
-    match *error {
-        NetError::Rpc { code, .. } => code_outcome(code),
-        NetError::Endpoint { .. }
-        | NetError::Timeout { .. }
-        | NetError::Protocol { .. }
-        | NetError::TooLarge { .. }
-        | NetError::Status { .. }
-        | NetError::RateLimited { .. }
-        | NetError::PassedOver { .. }
-        | NetError::WrongNetwork { .. }
-        | NetError::NoEndpoints { .. }
-        | NetError::NoneReady { .. }
-        | NetError::AllFailed { .. }
-        | NetError::InvalidUrl { .. }
-        | NetError::Config { .. } => {
-            error.source_of::<SolanaError>().map_or(Outcome::Rotate, SolanaError::outcome)
-        }
-    }
+pub(crate) const fn classify(error: &NetError) -> Outcome {
+    if let NetError::Rpc { code, .. } = *error { code_outcome(code) } else { Outcome::Rotate }
 }
 
 impl From<SolanaError> for ChainError {
@@ -348,11 +186,7 @@ impl From<SolanaError> for ChainError {
                 Self::InsufficientFunds { asset, needed, available }
             }
 
-            error @ (SolanaError::Rpc { .. }
-            | SolanaError::Answer { .. }
-            | SolanaError::EmptyAnswer { .. }
-            | SolanaError::BatchLength { .. }
-            | SolanaError::SignatureEcho { .. }
+            error @ (SolanaError::SignatureEcho { .. }
             | SolanaError::UnreadableTokenAccount { .. }) => Self::rpc(error),
 
             error @ (SolanaError::ForeignChain { .. }
@@ -394,18 +228,6 @@ impl From<SolanaError> for ChainError {
     }
 }
 
-impl From<SolanaError> for NetError {
-    fn from(error: SolanaError) -> Self {
-        if let SolanaError::Net(net) = error {
-            return net;
-        }
-        let Some(endpoint) = error.label().cloned() else {
-            return Self::config("a solana failure with no endpoint", error);
-        };
-        Self::endpoint(&endpoint, FailureKind::Protocol, error)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use jelly_core::test_util::endpoint;
@@ -414,10 +236,6 @@ mod tests {
 
     fn rpc(code: i64, message: &str) -> NetError {
         NetError::Rpc { endpoint: endpoint(), code, message: message.to_owned() }
-    }
-
-    fn unreadable(method: Method, line: usize, column: usize) -> SolanaError {
-        SolanaError::Answer { endpoint: endpoint(), method, line, column }
     }
 
     #[test]
@@ -438,10 +256,8 @@ mod tests {
             ChainError::from(SolanaError::PayerNotWatched),
             ChainError::InvalidInput { .. }
         ));
-        assert!(matches!(
-            ChainError::from(unreadable(Method::GetBlockHeight, 1, 1)),
-            ChainError::Rpc(_)
-        ));
+        let unreadable = SolanaError::Net(NetError::protocol(&endpoint(), "not json"));
+        assert!(matches!(ChainError::from(unreadable), ChainError::Rpc(_)));
         assert!(matches!(
             ChainError::from(SolanaError::ForeignFeeSelection),
             ChainError::Unsupported(_)
@@ -464,34 +280,5 @@ mod tests {
         ));
         let net = SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana });
         assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));
-    }
-
-    #[test]
-    fn a_typed_failure_survives_a_round_trip_through_the_pool() {
-        let net = NetError::from(unreadable(Method::GetBalance, 1, 9));
-        let recovered = SolanaError::from_net(Method::GetBalance, net);
-        assert!(
-            matches!(
-                recovered,
-                SolanaError::Answer { method: Method::GetBalance, line: 1, column: 9, .. }
-            ),
-            "{recovered:?}"
-        );
-    }
-
-    #[test]
-    fn a_failure_with_no_endpoint_still_survives_the_round_trip() {
-        let net = NetError::from(SolanaError::AmountZero);
-        assert!(matches!(net, NetError::Config { .. }));
-        assert!(matches!(
-            SolanaError::from_net(Method::GetBlockHeight, net),
-            SolanaError::AmountZero
-        ));
-    }
-
-    #[test]
-    fn an_unreadable_answer_rotates_and_a_request_this_build_will_not_make_does_not() {
-        assert_eq!(unreadable(Method::GetBlockHeight, 1, 1).outcome(), Outcome::Rotate);
-        assert_eq!(SolanaError::AmountZero.outcome(), Outcome::Fail);
     }
 }

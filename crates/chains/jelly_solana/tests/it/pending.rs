@@ -413,7 +413,8 @@ async fn an_abandoned_build_ages_out_of_the_pending_set() {
 
 mod endpoints {
     use async_trait::async_trait;
-    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode};
+    use jelly_net::NetError;
+    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaNode};
     use std::slice;
 
     use super::*;
@@ -441,19 +442,19 @@ mod endpoints {
 
     #[async_trait]
     impl SolanaNode for TwoEndpoints {
-        async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        async fn call(&self, call: &RpcCall) -> Result<Answered, NetError> {
             self.serving(slice::from_ref(call)).call(call).await
         }
 
-        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.serving(calls).batch(calls).await
         }
 
-        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
             self.serving(calls).archive(calls).await
         }
 
-        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, NetError> {
             self.ahead.broadcast(call).await
         }
     }
