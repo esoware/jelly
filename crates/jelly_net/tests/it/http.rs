@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use jelly_core::{FailureKind, ProxySetting};
 use jelly_net::{
-    HttpClient, HttpRequest, NetError, RetryAfter, UrlRejection, test_util::read_head,
+    HttpClient, HttpRequest, NetError, RetryAfter, UrlRejection,
+    test_util::{LoopbackHttp, read_head},
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
@@ -93,6 +94,29 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
 
     assert_eq!(refused.kind(), FailureKind::Unavailable);
     assert_eq!(refused.retry_after(), Some(RetryAfter::After(Duration::from_secs(120))));
+}
+
+#[tokio::test]
+async fn the_body_of_a_failed_answer_is_kept_unless_the_request_was_turned_away() {
+    for (status, expected) in [
+        ("200 OK", Ok(200)),
+        ("400 Bad Request", Ok(400)),
+        ("500 Internal Server Error", Ok(500)),
+        ("429 Too Many Requests", Err(FailureKind::RateLimited)),
+        ("503 Service Unavailable", Err(FailureKind::Unavailable)),
+    ] {
+        let server = LoopbackHttp::start(move |_| (status, String::from("reason")))
+            .await
+            .expect("a loopback server");
+        let endpoint = endpoint(server.url()).expect("a loopback endpoint");
+        let http = HttpClient::new(None).expect("the client builds");
+        let response = http
+            .send(&endpoint, "", HttpRequest::get(Duration::from_secs(5)))
+            .await
+            .expect("an answer");
+        let answer = response.into_answer().map_err(|error| error.kind());
+        assert_eq!(answer, expected.map(|status| (status, String::from("reason"))), "{status}");
+    }
 }
 
 const ENDLESS_CHUNK_BYTES: usize = 65_536;

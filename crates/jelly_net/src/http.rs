@@ -251,6 +251,17 @@ impl HttpResponse {
         String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
+    /// The status and body of an answer that can say why the request failed. A status that only turns
+    /// the request away is an error.
+    pub fn into_answer(self) -> Result<(u16, String), NetError> {
+        if matches!(self.status, 429 | 503) {
+            return Err(NetError::refused(self.label, self.status, self.retry_after));
+        }
+        String::from_utf8(self.body)
+            .map(|body| (self.status, body))
+            .map_err(|_| NetError::protocol(&self.label, "the response is not utf-8"))
+    }
+
     fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
