@@ -57,6 +57,8 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
 const ATTEMPT_FAILURES: Record<FailureKind, string> = {
     connect: "could not be reached",
     tls: "could not establish a secure connection",
+    key_changed: "has a new key",
+    certificate_dates: "has a certificate that is not valid today",
     timeout: "timed out",
     transport: "dropped the connection",
     protocol: "returned an unreadable response",

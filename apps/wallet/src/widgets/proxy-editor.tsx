@@ -10,25 +10,30 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 
 type ProxyRoute = "direct" | ProxySetting["kind"]
 
-const ROUTES: readonly ProxyRoute[] = ["direct", "system", "socks5h", "http"]
+const ROUTES: readonly ProxyRoute[] = ["direct", "system", "tor", "socks5h", "http"]
 
 const ROUTE_LABELS: Record<ProxyRoute, string> = {
     direct: "Direct",
     system: "System proxy",
+    tor: "Tor",
     socks5h: "SOCKS5",
     http: "HTTP proxy",
 }
 
+const BROWSER_NOTE = "Explorer links open in your browser, which uses its own connection."
+
 const ROUTE_HINTS: Record<ProxyRoute, string> = {
     direct: "Connect without a proxy.",
     system: "Use your system's proxy settings.",
-    socks5h: "The proxy resolves hostnames. For a local Tor proxy, try 127.0.0.1:9050.",
-    http: "Use an HTTP CONNECT proxy, including for Electrum.",
+    tor: `Each network, the prices, and the token search get a separate Tor circuit. Tor Browser listens on 127.0.0.1:9150. ${BROWSER_NOTE}`,
+    socks5h: `The proxy resolves hostnames. ${BROWSER_NOTE}`,
+    http: `Use an HTTP CONNECT proxy, including for Electrum. ${BROWSER_NOTE}`,
 }
 
 const ROUTE_PLACEHOLDERS: Record<ProxyRoute, string> = {
     direct: "",
     system: "",
+    tor: "127.0.0.1:9050",
     socks5h: "socks5h://127.0.0.1:9050",
     http: "http://127.0.0.1:8080",
 }
@@ -56,6 +61,9 @@ function settingOf(draft: ProxyDraft): ProxySetting | null {
         case "system": {
             return { kind: "system" }
         }
+        case "tor": {
+            return { kind: "tor", url: draft.url.trim() }
+        }
         case "socks5h": {
             return { kind: "socks5h", url: draft.url.trim() }
         }
@@ -66,7 +74,7 @@ function settingOf(draft: ProxyDraft): ProxySetting | null {
 }
 
 function hasUrl(route: ProxyRoute): boolean {
-    return route === "socks5h" || route === "http"
+    return route === "tor" || route === "socks5h" || route === "http"
 }
 
 interface ProxyEditorProps {
