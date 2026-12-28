@@ -165,11 +165,15 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     warnings
 }
 
-/// Native only, since the build already refused any token recipient the tokens couldn't
-/// reach. These warn rather than refuse, because a program can be paid on purpose.
+/// These warn rather than refuse, because a program can be paid on purpose. An associated token
+/// account is off the curve itself, so one named as the recipient gets no warning.
 fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let Leg::Native = plan.route.leg else { return warnings };
+    if let Leg::Token { destination, .. } = plan.route.leg
+        && destination == plan.route.recipient
+    {
+        return warnings;
+    }
     if let Some(program) = plan.recipient_program.filter(|program| *program != SYSTEM_PROGRAM) {
         warnings.push(TxWarning::new(
             TxWarningKind::AmbiguousAddress,

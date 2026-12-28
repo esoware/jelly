@@ -323,12 +323,19 @@ impl SolanaToken {
             held.check_receivable(self)?;
             return Ok(Destination { account: recipient, is_open: true });
         }
-        if !recipient.is_on_curve() {
-            return Err(SolanaError::OffCurveRecipient { token: self.token });
-        }
-        // No program can sign for an address on the curve, so it couldn't move the tokens either.
-        if recipient_account.is_some_and(|account| account.owner != SYSTEM_PROGRAM) {
-            return Err(SolanaError::ProgramRecipient { token: self.token });
+        match recipient_account {
+            // A token account nobody has opened has such an address too.
+            None if !recipient.is_on_curve() => return Err(SolanaError::MissingVault),
+            Some(account) if account.owner != SYSTEM_PROGRAM => {
+                // No program can sign for an address on the curve, so it couldn't move the tokens
+                // either.
+                return Err(if recipient.is_on_curve() {
+                    SolanaError::ProgramRecipient { token: self.token }
+                } else {
+                    SolanaError::OffCurveRecipient { token: self.token }
+                });
+            }
+            None | Some(_) => {}
         }
         let Some(held) = self.associated(associated_account)? else {
             return Ok(Destination { account: associated, is_open: false });
@@ -820,13 +827,18 @@ mod tests {
     }
 
     #[test]
-    fn a_program_address_is_refused() {
-        let vault = RawAccount { lamports: 1, owner: Pubkey::new_unique(), data: Some(Vec::new()) };
-        for account in [None, Some(&vault)] {
-            let refused = credited(OFF_CURVE, account, None).expect_err("a program address");
-            assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
-            assert!(refused.to_string().contains("token account address instead"));
-        }
+    fn an_address_without_a_key_is_credited_only_as_a_vault_that_exists() {
+        let owned_by = |owner: Pubkey| RawAccount { lamports: 1, owner, data: Some(Vec::new()) };
+        let refused = credited(OFF_CURVE, Some(&owned_by(Pubkey::new_unique())), None)
+            .expect_err("a program address");
+        assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
+        assert!(refused.to_string().contains("token account address instead"));
+        let refused = credited(OFF_CURVE, None, None).expect_err("nothing there");
+        assert!(matches!(refused, SolanaError::MissingVault), "{refused:?}");
+        assert_eq!(
+            credited(OFF_CURVE, Some(&owned_by(SYSTEM_PROGRAM)), None).expect("a vault"),
+            Destination { account: usdc().account_of(&OFF_CURVE), is_open: false }
+        );
     }
 
     #[test]

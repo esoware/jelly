@@ -106,6 +106,10 @@ pub enum SolanaError {
     )]
     OffCurveRecipient { token: Token },
     #[error(
+        "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address."
+    )]
+    MissingVault,
+    #[error(
         "This address belongs to a program, and tokens sent to it would be lost. Paste the recipient's wallet or {}token account address instead.",
         ticker(*token)
     )]
@@ -238,6 +242,7 @@ impl SolanaError {
             | Self::MemoRequired { .. }
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::MissingVault
             | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => None,
@@ -285,6 +290,7 @@ impl SolanaError {
             | Self::MemoRequired { .. }
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::MissingVault
             | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => Outcome::Fail,
@@ -370,6 +376,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::MemoRequired { .. }
             | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
+            | SolanaError::MissingVault
             | SolanaError::ProgramRecipient { .. }
             | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),

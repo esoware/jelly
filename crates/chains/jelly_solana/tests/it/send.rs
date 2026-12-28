@@ -855,17 +855,65 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn an_off_curve_recipient_that_is_not_a_token_account_is_refused() {
-        for account in [system_account(), missing_account()] {
-            let harness = Harness::priced().await;
-            stock_usdc(&harness.node, 50_000_000, true);
-            harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&account));
-            assert_eq!(
-                refusal(&harness, common::DERIVED, usdc()).await,
-                "This address belongs to a program, not a wallet. Paste the recipient's USDC \
-                 token account address instead."
-            );
-        }
+    async fn a_vault_that_holds_sol_is_sent_tokens_with_the_warning_a_sol_send_shows() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&system_account()));
+        let vault_account = token_account_address(common::DERIVED, TokenId::UsdcSpl);
+        harness.node.at(Method::GetAccountInfo, &vault_account, Answer::ok(&missing_account()));
+        let told = async |asset| {
+            let wanted = request(common::DERIVED, asset, 2_000_000);
+            let preview = harness.adapter.build_tx(&wanted).await.unwrap().preview;
+            let warnings = preview.warnings.iter();
+            let ambiguous: Vec<String> = warnings
+                .filter(|warning| warning.kind == TxWarningKind::AmbiguousAddress)
+                .map(|warning| warning.message.clone())
+                .collect();
+            (ambiguous, detail(&preview.details, "Destination token account"))
+        };
+        let (of_sol, _) = told(native()).await;
+        let (of_tokens, destination) = told(usdc()).await;
+        assert_eq!(of_tokens.len(), 1, "{of_tokens:?}");
+        assert_eq!(of_tokens, of_sol);
+        assert_eq!(destination, Some(format!("{vault_account}, created here")));
+    }
+
+    /// An associated token account nobody has opened has such an address too.
+    #[tokio::test]
+    async fn an_off_curve_recipient_that_does_not_exist_is_refused_until_it_holds_sol() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&missing_account()));
+        assert_eq!(
+            refusal(&harness, common::DERIVED, usdc()).await,
+            "This address has no private key and holds nothing yet. If it is a multisig vault, \
+             send it some SOL first. Otherwise, paste the recipient's wallet address."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_off_curve_recipient_that_a_program_owns_is_refused() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let mut account = system_account();
+        account["value"]["owner"] = json!(common::RECORDED);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&account));
+        assert_eq!(
+            refusal(&harness, common::DERIVED, usdc()).await,
+            "This address belongs to a program, not a wallet. Paste the recipient's USDC \
+             token account address instead."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_account_named_as_the_recipient_is_no_vault() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let named = common::token_account(PEER, common::USDC_MINT, 7);
+        harness.node.at(Method::GetAccountInfo, common::DERIVED, Answer::ok(&named));
+        let wanted = request(common::DERIVED, usdc(), 1_000_000);
+        let preview = harness.adapter.build_tx(&wanted).await.unwrap().preview;
+        assert!(!warns(&preview.warnings, TxWarningKind::AmbiguousAddress), "{preview:?}");
     }
 
     /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
