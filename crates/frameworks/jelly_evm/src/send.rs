@@ -9,6 +9,7 @@ use crate::fee::{FeeMarket, FeePair, GasDoubt, GasLimit};
 use crate::ledger::Position;
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
+use crate::rpc::OperatorFee;
 use crate::token::{TokenHolding, TokenTable};
 use crate::{preview, units};
 
@@ -46,6 +47,7 @@ pub(crate) struct Plan {
     pub(crate) replaces: Option<FeePair>,
     pub(crate) purpose: Purpose,
     pub(crate) data_fee_wei: u128,
+    pub(crate) operator_fee: OperatorFee,
 }
 
 impl Plan {
@@ -60,7 +62,7 @@ impl Plan {
     }
 
     pub(crate) fn worst_case_fee_wei(&self) -> Result<u128, EvmError> {
-        reserved_wei(self.fee, self.gas.limit(), self.data_fee_wei)
+        reserved_wei(self.fee, self.gas.limit(), self.data_fee_wei, self.operator_fee)
     }
 
     pub(crate) fn expected_fee_wei(&self) -> Result<u128, EvmError> {
@@ -72,8 +74,11 @@ impl Plan {
             Some(market) => pair.expected_cost_wei(self.gas.expected(), market.base_fee_per_gas()),
             None => pair.max_cost_wei(self.gas.limit()),
         }?;
-        gas_wei
-            .checked_add(self.data_fee_wei)
+        self.operator_fee
+            .wei(self.gas.expected())
+            .and_then(|operator_wei| {
+                gas_wei.checked_add(operator_wei)?.checked_add(self.data_fee_wei)
+            })
             .ok_or(EvmError::FeeOverflow { field: "expected fee" })
     }
 
@@ -118,11 +123,12 @@ pub(crate) fn send_max_amount(
     fee: FeePair,
     gas_limit: u64,
     data_fee_wei: u128,
+    operator_fee: OperatorFee,
 ) -> Result<Amount, EvmError> {
     if let Some(holding) = token {
         return Ok(Amount::from_base_units(holding.balance));
     }
-    let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
+    let reserved = reserved_wei(fee, gas_limit, data_fee_wei, operator_fee)?;
     native_balance_wei
         .checked_sub(reserved)
         .map(Amount::from_base_units)
@@ -132,12 +138,19 @@ pub(crate) fn send_max_amount(
 /// L1 prices can rise between the oracle read and inclusion.
 const DATA_FEE_HEADROOM_PCT: u64 = 200;
 
-/// An OP Stack node refuses a transaction whose sender can't pay the gas and the data
-/// fee together.
-fn reserved_wei(fee: FeePair, gas_limit: u64, data_fee_wei: u128) -> Result<u128, EvmError> {
+/// An OP Stack node refuses a transaction whose sender can't pay the gas, the data fee, and the
+/// operator fee together.
+fn reserved_wei(
+    fee: FeePair,
+    gas_limit: u64,
+    data_fee_wei: u128,
+    operator_fee: OperatorFee,
+) -> Result<u128, EvmError> {
     let data_wei = units::scale_pct("L1 data fee", data_fee_wei, DATA_FEE_HEADROOM_PCT)?;
-    fee.max_cost_wei(gas_limit)?
-        .checked_add(data_wei)
+    let gas_wei = fee.max_cost_wei(gas_limit)?;
+    operator_fee
+        .wei(gas_limit)
+        .and_then(|operator_wei| gas_wei.checked_add(data_wei)?.checked_add(operator_wei))
         .ok_or(EvmError::FeeOverflow { field: "max total fee" })
 }
 
@@ -262,6 +275,7 @@ mod tests {
             replaces: None,
             purpose: Purpose::Send,
             data_fee_wei: 0,
+            operator_fee: OperatorFee::default(),
         }
     }
 

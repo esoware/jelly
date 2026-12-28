@@ -39,6 +39,12 @@ pub(super) struct Draft {
     pub(super) original_gas_limit: Option<u64>,
 }
 
+struct Weighed {
+    gas: GasLimit,
+    gas_doubt: Option<GasDoubt>,
+    data_fee_wei: u128,
+}
+
 impl Draft {
     pub(super) fn of(
         request: &TxRequest,
@@ -144,15 +150,15 @@ impl EvmAdapter {
             send::check_token_funding(draft.asset, provisional, holding)?;
         }
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
-        let (gas, gas_doubt) = self.gas_limit(draft, from, &shape, native_wei).await?;
-        // The provisional amount is never below the real one, so the sized
+        // Neither the gas limit nor the provisional amount is below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
-        let data_fee_wei = if self.params.has_l1_data_fee {
-            let sized = payload::transaction(self.params, nonce, gas.limit(), pair, &shape);
-            self.client.l1_fee_upper_bound(sized.payload_len_for_signature()).await?
-        } else {
-            0
-        };
+        let unsigned_tx_size = self.params.has_l1_data_fee.then(|| {
+            let most_gas = overrides.gas_limit.or(self.params.max_tx_gas).unwrap_or(u64::MAX);
+            payload::transaction(self.params, nonce, most_gas, pair, &shape)
+                .payload_len_for_signature()
+        });
+        let Weighed { gas, gas_doubt, data_fee_wei } =
+            self.weigh(draft, from, &shape, unsigned_tx_size, native_wei).await?;
         let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
 
         let amount = match draft.amount {
@@ -164,6 +170,7 @@ impl EvmAdapter {
                     pair,
                     gas.limit(),
                     data_fee_wei,
+                    read.operator_fee,
                 )?;
                 draft.at_most.map_or(everything, |at_most| everything.min(at_most))
             }
@@ -192,6 +199,7 @@ impl EvmAdapter {
             replaces,
             purpose: draft.purpose,
             data_fee_wei,
+            operator_fee: read.operator_fee,
         })
     }
 
@@ -236,13 +244,14 @@ impl EvmAdapter {
 
     /// The value is clamped to the balance because some providers won't estimate a
     /// transfer larger than the sender holds.
-    async fn gas_limit(
+    async fn weigh(
         &self,
         draft: &Draft,
         from: Address,
         shape: &Shape,
+        unsigned_tx_size: Option<usize>,
         native_balance_wei: u128,
-    ) -> Result<(GasLimit, Option<GasDoubt>), EvmError> {
+    ) -> Result<Weighed, EvmError> {
         let by_hand = draft
             .overrides
             .gas_limit
@@ -254,24 +263,37 @@ impl EvmAdapter {
             value: (shape.value > 0).then(|| U256::from(shape.value.min(native_balance_wei))),
             input: shape.input.clone(),
         };
-        let estimate = self.client.estimate_gas(&call).await;
-        Ok(match (by_hand, estimate) {
-            (None, Ok(estimate)) => {
-                (GasLimit::estimated(estimate, draft.token.is_some(), self.params)?, None)
+        let error = match self.client.estimate(&call, unsigned_tx_size).await {
+            Ok((estimate, data_fee_wei)) => {
+                let is_short = |gas: GasLimit| gas.limit() < estimate;
+                return Ok(Weighed {
+                    gas: match by_hand {
+                        Some(gas) => gas,
+                        None => GasLimit::estimated(estimate, draft.token.is_some(), self.params)?,
+                    },
+                    gas_doubt: by_hand
+                        .filter(|gas| is_short(*gas))
+                        .map(|_| GasDoubt::Short { estimate }),
+                    data_fee_wei,
+                });
             }
-            (Some(gas), Ok(estimate)) => {
-                (gas, (gas.limit() < estimate).then_some(GasDoubt::Short { estimate }))
-            }
-            (Some(gas), Err(EvmError::Reverted { .. })) => (gas, Some(GasDoubt::Reverts)),
+            Err(error) => error,
+        };
+        let has_reverted = matches!(error, EvmError::Reverted { .. });
+        let gas = match by_hand {
             // The user's limit doesn't hang on a node that can't say more.
-            (Some(gas), Err(_)) => (gas, None),
-            (None, Err(EvmError::Reverted { .. })) => {
+            Some(gas) => gas,
+            None if has_reverted => {
                 let limit = draft.original_gas_limit.ok_or(EvmError::WouldFail)?;
-                let gas = GasLimit::new(limit, GasSource::Original, self.params)?;
-                (gas, Some(GasDoubt::Reverts))
+                GasLimit::new(limit, GasSource::Original, self.params)?
             }
-            (None, Err(error)) => return Err(error),
-        })
+            None => return Err(error),
+        };
+        let data_fee_wei = match unsigned_tx_size {
+            Some(size) => self.client.l1_fee_upper_bound(size).await?,
+            None => 0,
+        };
+        Ok(Weighed { gas, gas_doubt: has_reverted.then_some(GasDoubt::Reverts), data_fee_wei })
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {

@@ -300,6 +300,33 @@ fn native_of(events: &FakeEventSink) -> Option<u128> {
         .map(|(_, _, balance)| balance.base_units())
 }
 
+#[tokio::test]
+async fn an_op_stack_quote_takes_two_requests() {
+    let service = rpc_service(|method, params| match method {
+        "eth_estimateGas" | "eth_feeHistory" => sending(TIP, method, params),
+        _ => synced(BASE, TIP, method, params),
+    })
+    .await;
+    let adapter = following(BASE, &[&service]).await;
+    adapter.quote_fee(&request(PEER, BASE.native(), ETH)).await.expect("a quote");
+    let requests = service.requests();
+    let sent = requests.iter().filter(|request| !request.body.contains("eth_chainId")).count();
+    assert_eq!(sent, 2, "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_payment_that_reverts_on_the_op_stack_is_refused_as_one_that_would_fail() {
+    let service = rpc_service(|method, params| match method {
+        "eth_estimateGas" => Err("execution reverted"),
+        "eth_feeHistory" => sending(TIP, method, params),
+        _ => synced(BASE, TIP, method, params),
+    })
+    .await;
+    let adapter = following(BASE, &[&service]).await;
+    let quote = adapter.quote_fee(&request(PEER, BASE.native(), ETH)).await;
+    assert!(matches!(quote, Err(ChainError::InvalidInput { .. })), "{quote:?}");
+}
+
 const OLD_TIP: &str = "No endpoint has a block from the last two minutes";
 
 #[tokio::test]

@@ -164,7 +164,7 @@ async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() 
     harness.watch(&[watched(7, ChainId::Base, SIGNER)]).await.unwrap();
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    harness.node.on(Method::Call, Answer::ok(&word(L1_FEE_WEI)));
+    harness.node.always(Method::Call, Answer::ok(&word(L1_FEE_WEI)));
     let payment = pinned(PEER, BASE.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let signed = harness.send(&payment).await;
     harness.node.forget_calls();

@@ -192,7 +192,7 @@ impl EvmAdapterBuilder {
         EvmAdapter {
             params,
             config: self.config,
-            client: EvmClient::new(self.node, params.chain),
+            client: EvmClient::new(self.node, params),
             tokens: TokenTable::new(params, &self.tokens),
             history: self.history,
             pushes: self.pushes,

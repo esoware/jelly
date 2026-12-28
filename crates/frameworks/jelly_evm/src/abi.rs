@@ -5,6 +5,7 @@ use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent as _};
 
 use crate::error::EvmError;
+use crate::rpc::OperatorFee;
 
 sol! {
     interface IERC20 {
@@ -75,12 +76,20 @@ sol! {
 }
 
 sol! {
+    /// Read as full words, like `decimals`.
+    interface IL1Block {
+        function operatorFeeScalar() external view returns (uint256);
+        function operatorFeeConstant() external view returns (uint256);
+    }
+}
+
+sol! {
     interface IGasPriceOracle {
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
     }
 }
 
-pub(crate) use IMulticall3::Call3Result;
+pub(crate) use IMulticall3::{Call3, Call3Result};
 
 pub(crate) const TRANSFER_TOPIC: B256 = IERC20::Transfer::SIGNATURE_HASH;
 
@@ -96,6 +105,8 @@ pub(crate) const BOR_NATIVE_TOKEN: Address = address!("0x00000000000000000000000
 pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
 pub(crate) const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
+
+const L1_BLOCK: Address = address!("0x4200000000000000000000000000000000000015");
 
 /// Optimism's ETH from before Bedrock. It still answers with native balances but refuses transfers.
 pub(crate) const LEGACY_ETH: Address = address!("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000");
@@ -197,13 +208,13 @@ pub(crate) fn decode_block_time(returned: &[u8]) -> u64 {
         .map_or(0, |unix_secs| unix_secs.saturating_to())
 }
 
-pub(crate) fn aggregate3_calldata(calls: Vec<IMulticall3::Call3>) -> Vec<u8> {
+pub(crate) fn aggregate3_calldata(calls: Vec<Call3>) -> Vec<u8> {
     IMulticall3::aggregate3Call { calls }.abi_encode()
 }
 
 /// A failed entry is an unknown balance, not a zero one.
-pub(crate) fn call3(target: Address, call_data: Vec<u8>) -> IMulticall3::Call3 {
-    IMulticall3::Call3 { target, allowFailure: true, callData: Bytes::from(call_data) }
+pub(crate) fn call3(target: Address, call_data: Vec<u8>) -> Call3 {
+    Call3 { target, allowFailure: true, callData: Bytes::from(call_data) }
 }
 
 pub(crate) fn decode_balance(returned: &[u8]) -> Result<U256, EvmError> {
@@ -220,6 +231,23 @@ pub(crate) fn l1_fee_upper_bound_calldata(unsigned_tx_size: usize) -> Vec<u8> {
 pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
     IGasPriceOracle::getL1FeeUpperBoundCall::abi_decode_returns(returned)
         .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
+}
+
+pub(crate) fn operator_fee_calls() -> [Call3; 2] {
+    [
+        IL1Block::operatorFeeScalarCall {}.abi_encode(),
+        IL1Block::operatorFeeConstantCall {}.abi_encode(),
+    ]
+    .map(|calldata| call3(L1_BLOCK, calldata))
+}
+
+/// Neither function exists before Isthmus, and a value nobody can read charges nothing.
+pub(crate) fn decode_operator_fee(rows: &[Call3Result]) -> OperatorFee {
+    let value = |index: usize| {
+        let row = rows.get(index).filter(|row| row.success)?;
+        IL1Block::operatorFeeScalarCall::abi_decode_returns(&row.returnData).ok()?.try_into().ok()
+    };
+    OperatorFee { scalar: value(0).unwrap_or(0), constant_wei: value(1).unwrap_or(0) }
 }
 
 pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {

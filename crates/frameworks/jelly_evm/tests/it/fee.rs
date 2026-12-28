@@ -6,8 +6,8 @@ use jelly_evm::Method;
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER,
-    SHEET_ENTRIES, Setup, custom_fee, detail, evm_fee, quantity, request, sheet, sheet_index, usdt,
-    word,
+    SHEET_ENTRIES, Setup, aggregate, custom_fee, detail, evm_fee, quantity, request, sheet,
+    sheet_index, usdt, word,
 };
 
 fn preflight(harness: &Harness, nonce: u64, native_wei: u128, key: &str) {
@@ -432,6 +432,9 @@ async fn bug_a_token_transfer_has_the_gas_to_fill_an_empty_balance() {
             let harness = Harness::new(Setup::on(network));
             harness.watch(&[common::watched(7, network.chain, OWNER)]).await.unwrap();
             preflight(&harness, 0, 5 * ETH, "result");
+            if network.has_l1_data_fee {
+                harness.node.on(Method::Call, Answer::ok(&aggregate(&[Some(1), Some(0), Some(0)])));
+            }
             harness.node.always(Method::EstimateGas, Answer::ok(&quantity(estimate)));
             let ask = request(PEER, AssetId::Token(token.into()), 1);
             let quote = harness.adapter.quote_fee(&ask).await.unwrap();
@@ -515,13 +518,58 @@ async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
     );
 
     let asked = harness.node.calls_to(Method::Call);
-    let [oracle] = asked.as_slice() else { panic!("one oracle read: {asked:?}") };
+    let [_operator_fee, oracle] = asked.as_slice() else {
+        panic!("one read of the fees by gas and one by size: {asked:?}")
+    };
     let params = oracle.params.to_ascii_lowercase();
     assert!(params.contains(r#""to":"0x420000000000000000000000000000000000000f""#), "{params}");
     assert!(
-        params.contains(&format!("0xf1c7a58b{:064x}", 52)),
-        "the oracle prices the 52 unsigned bytes of the payment: {params}"
+        params.contains(&format!("0xf1c7a58b{:064x}", 54)),
+        "the oracle prices the 52 unsigned bytes of the payment at the highest gas limit: {params}"
     );
+}
+
+/// No shipped network charges one today.
+#[tokio::test]
+async fn an_operator_fee_is_paid_and_one_nobody_can_read_counts_as_zero() {
+    let usdc = AssetId::Token(TokenId::UsdcBase.into());
+    let charged = |gas: u128| gas * 3 * 100 + 7;
+    for (row, fee_of) in [
+        (vec![Some(3), Some(7)], Some(charged as fn(u128) -> u128)),
+        (vec![None, None], None),
+        (Vec::new(), None),
+    ] {
+        let harness = Harness::new(Setup::on(BASE));
+        harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+        preflight(&harness, 0, ETH, "result");
+        harness.node.on(Method::Call, Answer::ok(&aggregate(&row)));
+
+        let mut ask = request(PEER, BASE.native(), 0);
+        ask.amount = SendAmount::Max;
+        let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+        let (limit, cap, tip) = custom_fee(&quote);
+        let operator_wei = fee_of.map_or(0, |fee_of| fee_of(21_000));
+        assert_eq!(limit, 21_000);
+        assert_eq!(
+            quote.fee.base_units(),
+            21_000 * (12 * GWEI + tip) + L1_FEE_WEI + operator_wei,
+            "{row:?}"
+        );
+        let reserved = 21_000 * cap + 2 * L1_FEE_WEI + operator_wei;
+        let everything = quote.max_amount.map(Amount::base_units);
+        assert_eq!(everything, Some(ETH - reserved), "{row:?}");
+    }
+
+    let harness = Harness::new(Setup::on(BASE));
+    harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.on(Method::Call, Answer::ok(&aggregate(&[Some(50), Some(3), Some(7)])));
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(40_000)));
+    let quote = harness.adapter.quote_fee(&request(PEER, usdc, 50)).await.unwrap();
+    let (_, _, tip) = custom_fee(&quote);
+    let gas_wei = 40_000 * (12 * GWEI + tip);
+    assert_eq!(quote.fee.base_units(), gas_wei + L1_FEE_WEI + charged(40_000));
+    assert_eq!(harness.node.calls().len(), 7, "five in the first batch, which is Sentio's limit");
 }
 
 #[tokio::test]
