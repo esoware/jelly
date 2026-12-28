@@ -81,6 +81,7 @@
         "allow-set-chain-enabled",
         "allow-set-poll-interval",
         "allow-set-restore-height",
+        "allow-set-restore-date",
         "allow-list-endpoints",
         "allow-add-endpoint",
         "allow-delete-endpoint-override",

@@ -85,6 +85,7 @@ jelly_commands! {
         set_chain_enabled,
         set_poll_interval,
         set_restore_height,
+        set_restore_date,
     ],
     endpoint: [
         list_endpoints,

@@ -144,6 +144,8 @@ export const commands = {
 	setPollInterval: (chain: ChainId, pollSecs: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_poll_interval", { chain, pollSecs })),
 	/**  `None` starts the scan from block zero. */
 	setRestoreHeight: (chain: ChainId, height: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_height", { chain, height })),
+	/**  Stores a height some months before the date, since a block's time is only estimated. */
+	setRestoreDate: (chain: ChainId, firstUsedUnixSecs: number) => typedError<null, IpcError>(__TAURI_INVOKE("set_restore_date", { chain, firstUsedUnixSecs })),
 	/**  Includes disabled endpoints, pinned first, then custom, then shipped. */
 	listEndpoints: (chain: ChainId) => typedError<EndpointRecord[], IpcError>(__TAURI_INVOKE("list_endpoints", { chain })),
 	/**

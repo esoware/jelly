@@ -4,7 +4,7 @@ import { useState } from "react"
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { allChains, assetSymbol, chainName, nativeAsset } from "@/lib/chain.ts"
-import { MAX_U32, parseOptionalWhole } from "@/lib/format.ts"
+import { MAX_U32, parseOptionalWhole, parsePastDate } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -173,7 +173,8 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
 
             <Callout tone="warn" heading="Choose a block before your first payment">
                 A later block can leave funds out of your balance. Lowering the height restarts the
-                scan. A blank height or 0 scans the entire chain, which can take hours.
+                scan. A blank height or 0 scans from June 2018, before which no wallet like this
+                existed. That can take hours.
             </Callout>
 
             <Field label="Height" error={parsed.isOk ? null : parsed.error}>
@@ -195,6 +196,72 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
                         size="sm"
                         isLoading={save.isPending}
                         disabled={!parsed.isOk}
+                    >
+                        Save
+                    </Button>
+                </div>
+            </Field>
+        </form>
+    )
+}
+
+const DATE_CHARS = 10
+
+interface RestoreDateFormProps {
+    height: number | null
+}
+
+function RestoreDateForm({ height }: RestoreDateFormProps) {
+    const [draft, setDraft] = useState("")
+    const parsed = parsePastDate(draft)
+
+    const save = useIpcMutation<null, number>({
+        mutationFn: (firstUsedUnixSecs) =>
+            ipc.setRestoreDate(RESTORE_HEIGHT_CHAIN, firstUsedUnixSecs),
+        invalidates: [walletKeys.root],
+        successToast: "Restore height saved",
+        errorTitle: "Could not save the restore height",
+        onDone: () => {
+            setDraft("")
+        },
+    })
+
+    return (
+        <form
+            onSubmit={(e) => {
+                e.preventDefault()
+                if (parsed.isOk && parsed.value !== null && !save.isPending) {
+                    save.mutate(parsed.value)
+                }
+            }}
+        >
+            <Field
+                label="Or the date of your first payment"
+                error={parsed.isOk || draft.trim().length < DATE_CHARS ? null : parsed.error}
+                hint={
+                    height === null
+                        ? "Jelly sets a height about three months before it, to be safe."
+                        : `Jelly sets a height about three months before it, to be safe. It replaces ${String(height)}.`
+                }
+            >
+                <div className="flex items-center gap-2">
+                    <Input
+                        size="sm"
+                        isMono
+                        className="w-32"
+                        autoComplete="off"
+                        placeholder="2023-05-31"
+                        value={draft}
+                        onChange={(e) => {
+                            setDraft(e.target.value)
+                        }}
+                    />
+                    <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        isLoading={save.isPending}
+                        disabled={!parsed.isOk || parsed.value === null}
                     >
                         Save
                     </Button>
@@ -248,6 +315,7 @@ function WalletChains({ wallet }: WalletChainsProps) {
             </div>
 
             <RestoreHeightForm wallet={wallet} />
+            <RestoreDateForm height={wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null} />
         </div>
     )
 }
