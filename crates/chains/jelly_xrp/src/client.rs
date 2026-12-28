@@ -16,6 +16,7 @@ use crate::record::{ledger_index, transaction_hash};
 
 const TARGET: &str = "jelly::xrp::client";
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
+const LSF_DISALLOW_XRP: u32 = 0x0008_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
@@ -86,6 +87,11 @@ impl AccountRoot {
 
     pub(crate) const fn is_destination_tag_required(&self) -> bool {
         self.flags & LSF_REQUIRE_DEST_TAG != 0
+    }
+
+    /// The ledger delivers XRP to it all the same and leaves this to wallets.
+    pub(crate) const fn is_xrp_unwanted(&self) -> bool {
+        self.flags & LSF_DISALLOW_XRP != 0
     }
 
     pub(crate) const fn is_deposit_auth_required(&self) -> bool {
