@@ -64,20 +64,20 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
 
 fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
     let mut warnings = vec![TxWarning::new(
-        TxWarningKind::RemoteDecoys,
+        TxWarningKind::Note,
         "A remote node supplies the decoy data. A malicious node can influence decoy selection and weaken your privacy.",
     )];
     let locked = plan.balance.locked();
     if locked > Amount::ZERO {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!("{} is still locked and cannot be spent yet.", CHAIN.format_amount(locked)),
         ));
     }
     let reserved = plan.balance.reserved();
     if reserved > Amount::ZERO {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!("Pending sends have reserved {}.", CHAIN.format_amount(reserved)),
         ));
     }
@@ -101,11 +101,11 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
     match spent_from.len() {
         1 if spent_from.contains(&plan.subaddress) => {}
         1 => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "The coins of the chosen address do not cover this, so it spends those of another address in this account.",
         )),
         count => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
                 "This spends coins of {count} addresses in this account together, which can show others that all of them are yours."
             ),
@@ -115,13 +115,13 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
     match plan.left_out.count {
         0 => {}
         1 => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
             ),
         )),
         count => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
             ),

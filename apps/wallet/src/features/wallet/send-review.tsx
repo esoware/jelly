@@ -164,11 +164,14 @@ function DetailsDialog({ open, onOpenChange, items }: DetailsDialogProps) {
 }
 
 const WARNING_CALLOUTS = {
+    note: { tone: "info", heading: "Good to know" },
+    caution: { tone: "warn", heading: "Review before sending" },
+    lost_funds: { tone: "danger", heading: "Funds could be lost" },
+    missing_memo: { tone: "warn", heading: "Check if a memo is needed" },
     dust_output: { tone: "danger", heading: "Payment below the network minimum" },
     high_fee: { tone: "warn", heading: "Check the transaction fee" },
     dropped_change: { tone: "warn", heading: "No change returned" },
     ambiguous_address: { tone: "danger", heading: "Check the recipient address" },
-    remote_decoys: { tone: "warn", heading: "Remote node privacy" },
     account_activation: { tone: "warn", heading: "New recipient account" },
     account_deletion: { tone: "danger", heading: "Account deletion" },
     rent_exemption: { tone: "warn", heading: "Account rent requirement" },
@@ -176,7 +179,6 @@ const WARNING_CALLOUTS = {
     child_pays: { tone: "warn", heading: "Speed-up transaction" },
     estimated: { tone: "warn", heading: "Estimated values" },
     repeated_payment: { tone: "warn", heading: "Same payment still pending" },
-    other: { tone: "warn", heading: "Review before sending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
 
 interface ReviewStepProps {

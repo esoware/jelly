@@ -80,7 +80,7 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
     let deploys =
         warnings.iter().find(|warning| warning.message.contains("deploys your wallet")).unwrap();
     // `AccountActivation` is headed "New recipient account".
-    assert_eq!(deploys.kind, TxWarningKind::Other);
+    assert_eq!(deploys.kind, TxWarningKind::Note);
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
     assert!(message.init.is_some());

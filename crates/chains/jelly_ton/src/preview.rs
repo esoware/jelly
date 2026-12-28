@@ -15,7 +15,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     )];
     if payment.is_deploy {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "This payment also deploys your wallet contract. Its deployment fee is included in the estimate.",
         ));
     }
@@ -48,7 +48,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     match payment.comment() {
         Some(comment) => details.push(TxDetail::new("Comment", comment)),
         None => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::MissingMemo,
             "No comment is included. Some exchanges require a comment to credit your deposit.",
         )),
     }

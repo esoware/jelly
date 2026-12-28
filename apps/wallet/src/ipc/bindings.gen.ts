@@ -875,9 +875,17 @@ export type TxWarning = {
 	message: string,
 };
 
-export type TxWarningKind = "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "remote_decoys" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | 
+export type TxWarningKind = 
+/**  Worth knowing about this payment, and no reason to hesitate. */
+"note" | 
+/**  A reason to hesitate that no other kind names. */
+"caution" | 
+/**  The recipient or the data can take the funds for good. */
+"lost_funds" | 
+/**  There is no comment or tag, which an exchange may need to credit the payment. */
+"missing_memo" | "dust_output" | "high_fee" | "dropped_change" | "ambiguous_address" | "account_activation" | "account_deletion" | "rent_exemption" | "replacement" | "child_pays" | "estimated" | 
 /**  Another payment of the same amount to the same recipient is still pending. */
-"repeated_payment" | "other";
+"repeated_payment";
 
 /**
  *  A standalone key in the vault that no address names, as after the database was lost or a crash

@@ -164,15 +164,15 @@ fn warnings(
         ));
     }
     if let Some(message) = price_warning(plan) {
-        warnings.push(TxWarning::new(TxWarningKind::Other, message));
+        warnings.push(TxWarning::new(TxWarningKind::Caution, message));
     }
     match plan.gas_doubt {
         Some(GasDoubt::Reverts) if !is_cancel => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             "The network expects this transaction to fail. It would still cost its fee.",
         )),
         Some(GasDoubt::Short { estimate }) => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
                 "The network expects this to need {estimate} gas. With a limit of {}, it is likely to fail and still cost its fee.",
                 plan.gas.limit()
@@ -183,39 +183,39 @@ fn warnings(
     }
     if plan.has_old_tip {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             "No endpoint has a block from the last two minutes. The balance may be out of date, and this transaction may not reach the network. Check your endpoints and the clock of this device.",
         ));
     }
     if let Some(calldata) = &plan.calldata {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            token_call_warning(plan, tokens, calldata).unwrap_or_else(|| {
-                String::from("This also calls the recipient's contract with your custom data. Check the data before signing.")
-            }),
-        ));
+        warnings.push(token_call_warning(plan, tokens, calldata).unwrap_or_else(|| {
+            TxWarning::new(
+                TxWarningKind::Caution,
+                "This also calls the recipient's contract with your custom data. Check the data before signing.",
+            )
+        }));
     }
     if plan.amount.is_zero() && plan.calldata.is_none() && !is_cancel {
-        warnings.push(TxWarning::new(TxWarningKind::Other, "The transfer amount is zero."));
+        warnings.push(TxWarning::new(TxWarningKind::Caution, "The transfer amount is zero."));
     }
     if plan.to == plan.from && !is_cancel {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "You are sending to the same address. You will still pay gas.",
         ));
     }
     if tokens.at(plan.to).is_some() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::LostFunds,
             "This recipient is a token contract. Funds sent here may be unrecoverable.",
         ));
     }
     if let Some(message) = nonce_warning(plan) {
-        warnings.push(TxWarning::new(TxWarningKind::Other, message));
+        warnings.push(TxWarning::new(TxWarningKind::Caution, message));
     }
     if plan.should_send_max && plan.token.is_none() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "At the maximum gas fee, this leaves {} and costs {} in fees.",
                 coins(left_wei, params),
@@ -224,7 +224,7 @@ fn warnings(
         ));
     } else if left_wei < worst_case_fee_wei {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves {}, less than the {} fee. You may need more funds to send again.",
                 coins(left_wei, params),
@@ -234,7 +234,7 @@ fn warnings(
     }
     if plan.token.is_some() && plan.should_send_max {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!("Sending all tokens still requires {} for gas.", params.symbol()),
         ));
     }
@@ -263,17 +263,24 @@ fn price_warning(plan: &Plan) -> Option<String> {
 }
 
 /// Names whom the pasted data pays, or lets spend, which nobody reads out of its hex.
-fn token_call_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> Option<String> {
+fn token_call_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> Option<TxWarning> {
     let token = tokens.at(plan.to);
-    let kind = token.map_or("this contract's token", |token| token.asset().symbol());
+    let symbol = token.map_or("this contract's token", |token| token.asset().symbol());
     let amount = |value| match (units::to_u128("amount", value), token) {
         (Ok(units), Some(token)) => {
-            format!("{} {kind}", Amount::from_base_units(units).format(token.decimals()))
+            format!("{} {symbol}", Amount::from_base_units(units).format(token.decimals()))
         }
-        (Ok(units), None) => format!("{units} units of {kind}"),
-        (Err(_), _) => format!("an unlimited amount of {kind}"),
+        (Ok(units), None) => format!("{units} units of {symbol}"),
+        (Err(_), _) => format!("an unlimited amount of {symbol}"),
     };
-    Some(match abi::decode_token_call(calldata)? {
+    let call = abi::decode_token_call(calldata)?;
+    let takes_nothing = match call {
+        TokenCall::Transfer { .. } => false,
+        TokenCall::Approval { value, .. } => value.is_zero(),
+        TokenCall::ApprovalForAll { is_approved, .. } => !is_approved,
+    };
+    let kind = if takes_nothing { TxWarningKind::Caution } else { TxWarningKind::LostFunds };
+    let message = match call {
         TokenCall::Transfer { from: None, to, value } => {
             format!("The custom data sends {} from your address to {to}.", amount(value))
         }
@@ -281,7 +288,7 @@ fn token_call_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> Opti
             format!("The custom data sends {} from {from} to {to}.", amount(value))
         }
         TokenCall::Approval { spender, value } if value.is_zero() => format!(
-            "The custom data takes back the permission of {spender} to spend {kind} from your address."
+            "The custom data takes back the permission of {spender} to spend {symbol} from your address."
         ),
         TokenCall::Approval { spender, value } => format!(
             "The custom data lets {spender} spend {} from your address, now or later, until you revoke it.",
@@ -293,7 +300,8 @@ fn token_call_warning(plan: &Plan, tokens: &TokenTable, calldata: &[u8]) -> Opti
         TokenCall::ApprovalForAll { operator, is_approved: false } => format!(
             "The custom data takes back the permission of {operator} to move this contract's tokens from your address."
         ),
-    })
+    };
+    Some(TxWarning::new(kind, message))
 }
 
 fn nonce_warning(plan: &Plan) -> Option<String> {

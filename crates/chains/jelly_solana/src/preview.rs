@@ -143,7 +143,7 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     }
     if plan.has_failed_simulation {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             "A test run of this transfer failed, so the network may refuse it. If funds arrived just now, wait a moment and review it again.",
         ));
     }
@@ -161,7 +161,7 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     }
     if plan.has_permanent_delegate {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             "The issuer of this token can move or burn it in any account, including yours.",
         ));
     }

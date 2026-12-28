@@ -81,7 +81,7 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     let is_to_token = tokens.at(&facts.recipient.to_string()).is_some();
     if is_to_token || plan.is_to_contract {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::LostFunds,
             if is_to_token {
                 "This recipient is a token contract. Funds sent here may be unrecoverable."
             } else {
@@ -91,7 +91,7 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     }
     if plan.has_open_send {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             "An earlier send from this address is not confirmed yet, and the balance can still \
              include what it takes. Both can go through, or this one can fail and still cost a \
              fee.",
@@ -109,7 +109,7 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     }
     if cost.bandwidth.source == BandwidthSource::Burned && !cost.is_activation {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "Neither bandwidth pool covers all {} points. This burns {} instead.",
                 cost.bandwidth.points,
@@ -120,7 +120,7 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     if let Some(energy) = cost.energy {
         if energy.shortfall > 0 {
             warnings.push(TxWarning::new(
-                TxWarningKind::Other,
+                TxWarningKind::Note,
                 format!(
                     "This needs {} more energy and will burn {} to cover it.",
                     energy.shortfall,
@@ -142,7 +142,7 @@ fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     if matches!(facts.asset, AssetId::Token(_)) {
         // A token send never reads the recipient's account, so this always shows.
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "Sending {} does not activate {} on TRON. The recipient will also need TRX to move \
                  the tokens.",

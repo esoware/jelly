@@ -257,7 +257,7 @@ async fn a_send_max_native_spends_the_balance_exactly() {
         "send max reserves the worst case, and what the base fee leaves unused is refunded"
     );
     assert!(
-        preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::Other
+        preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::Note
             && warning.message.starts_with("At the maximum gas fee, this leaves")),
         "{:?}",
         preview.warnings

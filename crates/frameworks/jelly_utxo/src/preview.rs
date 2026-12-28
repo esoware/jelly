@@ -142,7 +142,7 @@ fn warnings(
     let held = quote.left_out.held;
     if !held.unconfirmed.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} from payments that are not confirmed yet. Send it once they confirm.",
                 params.chain.format_amount(held.unconfirmed)
@@ -151,7 +151,7 @@ fn warnings(
     }
     if !held.maturing.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} that the network locks for {}.",
                 params.chain.format_amount(held.maturing),
@@ -161,7 +161,7 @@ fn warnings(
     }
     if !held.below_fee.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} in coins worth less than the fee to spend them.",
                 params.chain.format_amount(held.below_fee)
@@ -172,13 +172,13 @@ fn warnings(
     match quote.left_out.overflow_count {
         0 => {}
         1 => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
             ),
         )),
         count => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
             ),
@@ -254,7 +254,7 @@ pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
 
 pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarning {
     TxWarning::new(
-        TxWarningKind::Other,
+        TxWarningKind::Note,
         format!(
             "This leaves out {} that an earlier unconfirmed payment spends.",
             params.chain.format_amount(amount)
@@ -270,7 +270,7 @@ fn rate_warning(
 ) -> Option<TxWarning> {
     if !quote.is_market_read {
         return Some(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             "The current network fees could not be read. This fee may be too low to confirm.",
         ));
     }
@@ -281,7 +281,7 @@ fn rate_warning(
     let rate = params.format_rate(decoded.rate);
     if decoded.rate.sat_per_kwu() < quote.slow_market.sat_per_kwu() / LOW_RATE_DIVISOR {
         return Some(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Caution,
             format!(
                 "The {rate} fee rate is under half the network's slow rate of {}. Confirmation may take a long time.",
                 params.format_rate(quote.slow_market)
@@ -305,6 +305,10 @@ fn waiting_warning(
     decoded: &DecodedTx<'_>,
     waiting: Waiting,
 ) -> Option<TxWarning> {
+    let kind = match waiting {
+        Waiting::Lifting { .. } => TxWarningKind::Note,
+        Waiting::Nothing | Waiting::Slower { .. } | Waiting::Unknown => TxWarningKind::Caution,
+    };
     let message = match waiting {
         Waiting::Nothing => return None,
         Waiting::Slower { rate } => {
@@ -325,7 +329,7 @@ fn waiting_warning(
         ),
         Waiting::Unknown => "This waits for an earlier unconfirmed transaction, so it can take longer if that one pays a lower fee.".to_owned(),
     };
-    Some(TxWarning::new(TxWarningKind::Other, message))
+    Some(TxWarning::new(kind, message))
 }
 
 fn flatten(
@@ -539,7 +543,7 @@ mod tests {
         let busy = PreviewQuote { fast: TEN_PER_VB, slow_market: TEN_PER_VB, ..FLOOR_QUOTE };
         let rendered = preview(&scene.params, &built.payload, busy).unwrap();
         assert!(
-            kinds(&rendered.warnings).contains(&TxWarningKind::Other),
+            kinds(&rendered.warnings).contains(&TxWarningKind::Caution),
             "{:?}",
             rendered.warnings
         );
@@ -568,11 +572,7 @@ mod tests {
         let built = ltc.build(Some(50_000), two, &ltc.coins(&[500_000])).unwrap();
         let quiet = PreviewQuote { fast: TEN_PER_VB, slow_market: two, ..FLOOR_QUOTE };
         let rendered = preview(&ltc.params, &built.payload, quiet).unwrap();
-        assert!(
-            !kinds(&rendered.warnings).contains(&TxWarningKind::Other),
-            "{:?}",
-            rendered.warnings
-        );
+        assert_eq!(rendered.warnings, []);
 
         let btc = bitcoin_scene();
         let built = btc.build(Some(50_000), TEN_PER_VB, &btc.coins(&[200_000])).unwrap();
@@ -582,11 +582,7 @@ mod tests {
             ..FLOOR_QUOTE
         };
         let rendered = preview(&btc.params, &built.payload, just_above).unwrap();
-        assert!(
-            !kinds(&rendered.warnings).contains(&TxWarningKind::Other),
-            "{:?}",
-            rendered.warnings
-        );
+        assert_eq!(rendered.warnings, []);
     }
 
     #[test]

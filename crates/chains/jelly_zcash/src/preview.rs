@@ -19,7 +19,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             )
         },
     );
-    let mut warnings = vec![TxWarning::new(TxWarningKind::Other, notice)];
+    let mut warnings = vec![TxWarning::new(TxWarningKind::Note, notice)];
     if payment.dropped_change_zat > 0 {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,
@@ -30,7 +30,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     let HeldCoins { unconfirmed, rewards, in_pubkey_outputs } = held;
     if !unconfirmed.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} from payments that are not confirmed yet. Send it once they \
                  confirm.",
@@ -40,7 +40,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     }
     if !rewards.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} of mining rewards, which Jelly cannot send. To move them, \
                  restore this wallet in one that can shield coins.",
@@ -50,7 +50,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     }
     if !in_pubkey_outputs.is_zero() {
         warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "This leaves out {} in pay-to-pubkey outputs, an old type that Jelly cannot spend.",
                 CHAIN.format_amount(in_pubkey_outputs)
@@ -61,14 +61,14 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     match overflow_count {
         0 => {}
         1 => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out 1 coin holding \
                  {overflow}. Send the maximum again to move it."
             ),
         )),
         count => warnings.push(TxWarning::new(
-            TxWarningKind::Other,
+            TxWarningKind::Note,
             format!(
                 "One transaction can't spend every coin, so this leaves out {count} coins holding \
                  {overflow}. Send the maximum again to move them."

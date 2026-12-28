@@ -28,11 +28,18 @@ impl TxDetail {
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
     pub enum TxWarningKind {
+        /// Worth knowing about this payment, and no reason to hesitate.
+        Note => "note",
+        /// A reason to hesitate that no other kind names.
+        Caution => "caution",
+        /// The recipient or the data can take the funds for good.
+        LostFunds => "lost_funds",
+        /// There is no comment or tag, which an exchange may need to credit the payment.
+        MissingMemo => "missing_memo",
         DustOutput => "dust_output",
         HighFee => "high_fee",
         DroppedChange => "dropped_change",
         AmbiguousAddress => "ambiguous_address",
-        RemoteDecoys => "remote_decoys",
         AccountActivation => "account_activation",
         AccountDeletion => "account_deletion",
         RentExemption => "rent_exemption",
@@ -41,7 +48,6 @@ wire_enum! {
         Estimated => "estimated",
         /// Another payment of the same amount to the same recipient is still pending.
         RepeatedPayment => "repeated_payment",
-        Other => "other",
     }
 }
 

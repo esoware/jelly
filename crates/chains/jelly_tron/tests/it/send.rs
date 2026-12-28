@@ -32,7 +32,7 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
     assert!(detail(rows, "Prices").unwrap().contains("reported by the node"));
     assert!(detail(rows, "Fee limit").is_none(), "a native transfer has no fee limit");
     assert!(
-        !warned(&unsigned.preview, TxWarningKind::Other),
+        !warned(&unsigned.preview, TxWarningKind::Note),
         "the expiry window is a detail, not a warning"
     );
 }
