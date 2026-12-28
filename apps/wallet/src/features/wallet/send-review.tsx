@@ -284,6 +284,14 @@ export function ReviewStep({ flow, isReturningCoins = false }: ReviewStepProps) 
                             </span>
                         </ReviewRow>
                     ) : null}
+                    {preview.comment === null ? null : (
+                        <div className="flex min-w-0 items-baseline gap-2">
+                            <span className="shrink-0 text-caption text-fg-faint">Comment</span>
+                            <bdi className="min-w-0 wrap-anywhere whitespace-pre-wrap select-text">
+                                {preview.comment}
+                            </bdi>
+                        </div>
+                    )}
                     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
                         <ReviewCost label="Fee">
                             <CryptoAmount amount={preview.fee} asset={nativeAsset(preview.chain)} />
