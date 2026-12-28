@@ -83,6 +83,8 @@ pub(crate) struct Account {
     balance: u64,
     create_time: Option<i64>,
     owner_permission: Option<Permission>,
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -108,6 +110,10 @@ impl Account {
 
     pub(crate) const fn is_activated(&self) -> bool {
         self.address.is_some() || self.create_time.is_some() || self.balance > 0
+    }
+
+    pub(crate) fn is_contract(&self) -> bool {
+        self.kind == "Contract"
     }
 
     /// java-tron's `TransactionCapsule.checkWeight` for a transaction with this one signature and

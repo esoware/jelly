@@ -56,6 +56,37 @@ async fn a_token_preview_shows_the_contract_and_the_call_data() {
 }
 
 #[tokio::test]
+async fn bug_a_send_to_a_contract_warns_that_the_funds_can_be_lost() {
+    const TOKEN: &str = "This recipient is a token contract. Funds sent here may be unrecoverable.";
+    const CONTRACT: &str = "This recipient is a smart contract. TRX sent straight to it may be \
+                            unrecoverable.";
+    // java-tron's `AccountType`, which leaves out its default.
+    let account_of = |kind: &str| {
+        Answer::body(&format!(r#"{{"address":"{FRESH}","balance":1,"create_time":1{kind}}}"#))
+    };
+    for (asset, recipient, kind, warning) in [
+        (TRX, USDT, r#","type":"Contract""#, Some(TOKEN)),
+        (USDT_ASSET, USDT, "", Some(TOKEN)),
+        (TRX, FRESH, r#","type":"Contract""#, Some(CONTRACT)),
+        (TRX, FRESH, r#","type":"AssetIssue""#, None),
+        (TRX, FRESH, "", None),
+        (USDT_ASSET, FRESH, "", None),
+    ] {
+        let fake = funded(100_000_000).on_matching(Route::Account, recipient, account_of(kind));
+        let harness = ready(&fake).await;
+        let unsigned =
+            harness.adapter.build_tx(&request(asset, recipient, 1_000_000)).await.unwrap();
+        let warnings = unsigned.preview.warnings;
+        let shown: Vec<&str> = warnings
+            .iter()
+            .map(|warning| warning.message.as_str())
+            .filter(|message| message.contains("unrecoverable"))
+            .collect();
+        assert_eq!(shown, Vec::from_iter(warning), "{asset:?} to {recipient}{kind}");
+    }
+}
+
+#[tokio::test]
 async fn a_fresh_recipient_raises_the_activation_warning_and_its_charge() {
     let fake = funded(100_000_000).on_matching(Route::Account, FRESH, Answer::body("{}"));
     let harness = ready(&fake).await;

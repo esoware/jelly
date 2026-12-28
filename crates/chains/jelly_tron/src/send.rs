@@ -27,6 +27,8 @@ const TARGET: &str = "jelly::tron::send";
 pub(crate) struct Plan {
     /// How long after the head it was built at the send stays valid.
     pub(crate) window: Duration,
+    /// Read only for a TRX transfer, since many a contract holds tokens for its users.
+    pub(crate) is_to_contract: bool,
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
     pub(crate) payload: TronPayload,
@@ -35,7 +37,10 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn unsigned(&self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
         let facts = self.payload.facts(tokens)?;
-        Ok(UnsignedTx { preview: preview::of(self, &facts), payload: self.payload.encode() })
+        Ok(UnsignedTx {
+            preview: preview::of(self, &facts, tokens),
+            payload: self.payload.encode(),
+        })
     }
 
     pub(crate) fn quote(
@@ -148,7 +153,7 @@ struct Common {
 impl Common {
     const fn plan(&self, cost: TxCost, raw_data: Vec<u8>) -> Plan {
         let payload = TronPayload::new(raw_data);
-        Plan { window: self.window, params: self.params, cost, payload }
+        Plan { window: self.window, is_to_contract: false, params: self.params, cost, payload }
     }
 }
 
@@ -187,7 +192,8 @@ async fn native_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(common.plan(built.cost, built.raw))
+    let is_to_contract = recipient.is_contract();
+    Ok(Plan { is_to_contract, ..common.plan(built.cost, built.raw) })
 }
 
 async fn token_transfer(

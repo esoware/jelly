@@ -5,12 +5,13 @@ use crate::fee::{BandwidthSource, EnergyCost, TxCost};
 use crate::params::ChainParams;
 use crate::payload::Facts;
 use crate::send::Plan;
+use crate::token::TokenTable;
 
 fn trx_text(sun: u64) -> String {
     CHAIN.format_amount(Amount::from(sun))
 }
 
-pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
+pub(crate) fn of(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: facts.asset,
@@ -21,7 +22,7 @@ pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
         fee: Amount::from(plan.cost.burn_sun),
         rent: None,
         details: details(plan, facts),
-        warnings: warnings(plan, facts),
+        warnings: warnings(plan, facts, tokens),
     }
 }
 
@@ -73,10 +74,21 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
     details
 }
 
-fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     let cost = &plan.cost;
     let params = &plan.params;
     let mut warnings = Vec::new();
+    let is_to_token = tokens.at(&facts.recipient.to_string()).is_some();
+    if is_to_token || plan.is_to_contract {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            if is_to_token {
+                "This recipient is a token contract. Funds sent here may be unrecoverable."
+            } else {
+                "This recipient is a smart contract. TRX sent straight to it may be unrecoverable."
+            },
+        ));
+    }
     if cost.is_activation {
         warnings.push(TxWarning::new(
             TxWarningKind::AccountActivation,
