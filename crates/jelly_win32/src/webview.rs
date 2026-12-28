@@ -11,8 +11,9 @@ use crate::error::Win32Error;
 
 /// The page still receives every key.
 ///
-/// Handlers instead of webview settings, since the settings apply only from the next page load
-/// and a runtime update has broken the key setting before.
+/// Handlers for the keys and the menu instead of webview settings, since the settings apply only
+/// from the next page load and a runtime update has broken the key setting before. The error page
+/// has only a setting.
 #[expect(unsafe_code, reason = "the webview's COM interfaces have no safe wrapper")]
 pub fn lock_down_webview(controller: &ICoreWebView2Controller) -> Result<(), Win32Error> {
     let mut token = 0;
@@ -39,6 +40,10 @@ pub fn lock_down_webview(controller: &ICoreWebView2Controller) -> Result<(), Win
     }));
     // SAFETY: the webview is live and `token` is writable.
     unsafe { webview.add_ContextMenuRequested(&menu_handler, &raw mut token) }?;
+    // SAFETY: the webview is live.
+    let settings = unsafe { webview.Settings() }?;
+    // SAFETY: the settings belong to a live webview.
+    unsafe { settings.SetIsBuiltInErrorPageEnabled(false) }?;
     Ok(())
 }
 

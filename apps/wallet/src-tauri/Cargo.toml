@@ -38,7 +38,6 @@ specta-typescript            = { workspace = true, optional = true }
 tauri                        = { workspace = true }
 tauri-plugin-clipboard-manager = { workspace = true }
 tauri-plugin-opener          = { workspace = true }
-tauri-plugin-prevent-default = { workspace = true, features = ["platform-windows"] }
 tauri-plugin-single-instance = { workspace = true }
 tauri-specta                 = { workspace = true }
 thiserror                    = { workspace = true }
