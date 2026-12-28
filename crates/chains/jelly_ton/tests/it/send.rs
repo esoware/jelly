@@ -246,6 +246,24 @@ async fn a_raw_recipient_bounces_only_when_it_is_deployed() {
 }
 
 #[tokio::test]
+async fn bug_an_estimate_from_a_run_the_wallet_refused_is_no_fee() {
+    // tonlib charges no gas and no forwarding for a message the wallet didn't accept, and still
+    // names what its delivery would cost.
+    for (gas, forward) in [(0, 0), (200_000, 0), (0, 100_000)] {
+        let node = Node::new();
+        node.state.lock().fees =
+            json!({"in_fwd_fee":100_000,"storage_fee":10,"gas_fee":gas,"fwd_fee":forward});
+        let adapter = node.adapter().await;
+        for refused in [
+            adapter.quote_fee(&request()).await.unwrap_err(),
+            adapter.build_tx(&request()).await.unwrap_err(),
+        ] {
+            assert_refused(&refused, "The TON fee estimate is not reasonable. Try again later.");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_friendly_address_keeps_its_own_flag_whatever_the_recipient_state() {
     let node = Node::new();
     node.state.lock().recipient_status = String::from("active");
@@ -264,7 +282,8 @@ async fn stale_nodes_disabled_keys_and_excessive_fees_are_refused() {
     node.state.lock().is_stale = true;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
-        "The TON node is not up to date. Try again shortly.",
+        "The newest TON block your endpoints report does not match this computer's clock. Check \
+         the clock, or try another endpoint.",
     );
     node.state.lock().is_stale = false;
     node.state.lock().is_signature_allowed = false;

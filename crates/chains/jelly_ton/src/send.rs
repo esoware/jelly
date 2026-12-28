@@ -4,7 +4,7 @@ use jelly_core::{
 use tonlib_core::types::TonAddress;
 
 use crate::address::{TonDestination, non_bounceable};
-use crate::client::{Account, AccountState, TonClient};
+use crate::client::{Account, AccountState, TonClient, UNREASONABLE_FEE};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::cursor::Cursor;
 use crate::error::TonError;
@@ -63,10 +63,8 @@ impl Sender<'_> {
         let estimate_nanogram = client.estimate_fee_nanogram(&payment).await?;
         payment.fee_nanogram =
             estimate_nanogram.checked_mul(12).ok_or(TonError::Protocol)? / 10 + 1_000;
-        if estimate_nanogram == 0 || payment.fee_nanogram > MAX_FEE_NANOGRAM {
-            return Err(TonError::Invalid(
-                "The TON fee estimate is not reasonable. Try again later.",
-            ));
+        if payment.fee_nanogram > MAX_FEE_NANOGRAM {
+            return Err(UNREASONABLE_FEE);
         }
         Ok(payment)
     }
@@ -124,6 +122,12 @@ pub(crate) async fn resolve(
     let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
     let (tip, account) = client.head(&source.address, is_usable).await?;
     let now_unix_secs = clock.now_secs()?;
+    if !account.is_timely(clock) {
+        return Err(TonError::Invalid(
+            "The newest TON block your endpoints report does not match this computer's clock. \
+             Check the clock, or try another endpoint.",
+        ));
+    }
     if !is_usable(tip, &account) {
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }

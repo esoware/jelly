@@ -40,6 +40,8 @@ const NOT_CONTENT: &str = "te6cckEBBgEAiQABAwDAAQIBIAIDAUO/+HLr21FNnJfCg7fwrlF5A
 const HYDRA_CONTENT: &str = "te6cckECEgEAAyUAAQMAwAECASACAwFDv/CC62Y7V6ABkvSmrEZyiN8t/t252hvuKPZSHIvr0h8ewAQCASAFBgCaAGh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9TaGFkb3dUaS90b2tlbl9zb255YS9tYWluL0xPR09fMjU2XzI1Ni5wbmcCASAHCAIBIAsMAUG/RUam/+G3nP3Ya609uHQxPc3i+wXmp0qn81UtlhfHnRMJAUG/btT5QqeEjOLLBmt3oRKMah/4xD9Dii3OJGErqf+riwMKAAwASHlkcmEADABIWURSQQFBv1II3vRvWh1Pnc5mqzCfSoUTBfFm+R73nZI+9Y40+aIJDQFBv10B+l48BpAcRQRsay3c6lr3ZP6g7tcqENQE8jEs6yR9EQH+AE9ubHkgMC42NiUgb2YgdGhlIHRva2VucyBmcm9tIHRoZSB0b3RhbCB2b2x1bWUgYXJlIHByb3ZpZGVkIGZvciBzYWxlLCB3aGlsZSB0aGUgcmVzdCBvZiB0aGUgdG9rZW5zIHdpbGwgYmUgaW50ZW5kZWQgZm9yIGZhcm1pbg4B/GcuIFRoZSB1bmlxdWVuZXNzIG9mIG91ciBmYXJtaW5nIGxpZXMgaW4gaXRzIGxvbmctdGVybSBwZXJzcGVjdGl2ZSAtIGRlc2lnbmVkIGZvciBkZWNhZGVzLiBUaGlzIG1lYW5zIHRoYXQgZWFjaCBwYXJ0aWNpcGFudCBpbg8B/HZlc3RpbmcgaW4gYWdyaWN1bHR1cmUgcGxheXMgYSBrZXkgcm9sZSBpbiBzaGFwaW5nIHRoZSBzdXN0YWluYWJpbGl0eSBhbmQgZ3Jvd3RoIG9mIHRoZSB0b2tlbi4gT25seSAxMDAsMDAwIGh5ZHJhIGNvaW5zIGNhbiBiZRAA3CBtaW5lZCBhbm51YWxseS4gVGVsZWdyYW06IGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFjb2luIGh0dHBzOi8vdC5tZS9Ub25fSFlEUkFfQ29tbXVuaXR5IGh0dHA6Ly90Lm1lL1RPTkh5ZHJhQm90AAQANpMEFbk=";
 
 const UNREAD: &str = "Jelly could not read this token's details. Try again later.";
+const UNREADABLE: &str =
+    "This token keeps its details where Jelly cannot read them, so it cannot be added.";
 
 fn off_chain_content(uri: &str) -> String {
     let mut builder = CellBuilder::new();
@@ -109,10 +111,14 @@ async fn a_scale_kept_off_chain_is_read_or_refused_but_never_guessed() {
         let (facts, _) = facts_of(Some(&linked), document).await;
         assert_refused(&facts.unwrap_err(), UNREAD);
     }
-    let private = off_chain_content("https://192.168.0.1/jetton.json");
-    let (facts, links) = facts_of(Some(&private), Some(r#"{"decimals":"6"}"#)).await;
-    assert_refused(&facts.unwrap_err(), UNREAD);
-    assert!(links.is_empty(), "nothing on the user's own network is asked");
+    // Nothing on the user's own network is asked, and Jelly has no way to read IPFS.
+    for link in ["https://192.168.0.1/jetton.json", "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79"]
+    {
+        let content = off_chain_content(link);
+        let (facts, links) = facts_of(Some(&content), Some(r#"{"decimals":"6"}"#)).await;
+        assert_refused(&facts.unwrap_err(), UNREADABLE);
+        assert!(links.is_empty(), "{links:?}");
+    }
 }
 
 /// Puts `value` straight in the dictionary, where the standard wants a reference to it.
@@ -130,7 +136,7 @@ fn content_with_inline(name: &str, value: &[u8]) -> String {
 #[tokio::test]
 async fn a_scale_in_an_unreadable_layout_is_refused_rather_than_read_as_missing() {
     let (facts, _) = facts_of(Some(&content_with_inline("decimals", &[0xff, 6])), None).await;
-    assert_refused(&facts.unwrap_err(), UNREAD);
+    assert_refused(&facts.unwrap_err(), UNREADABLE);
     let (facts, _) = facts_of(Some(&content_with_inline("name", &[0xff, 6])), None).await;
     let expected = TokenFacts::new(9, None, None);
     assert_eq!(facts.unwrap(), Some(expected), "a label is only a courtesy");
@@ -142,7 +148,7 @@ async fn a_link_that_cannot_be_read_is_refused_rather_than_read_as_missing() {
     builder.store_byte(1).and_then(|builder| builder.store_slice(&[0xff])).unwrap();
     for content in [content_with_inline("uri", &[0xff, 6]), encoded(&mut builder)] {
         let (facts, links) = facts_of(Some(&content), None).await;
-        assert_refused(&facts.unwrap_err(), UNREAD);
+        assert_refused(&facts.unwrap_err(), UNREADABLE);
         assert!(links.is_empty(), "{links:?}");
     }
 }

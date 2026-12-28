@@ -33,6 +33,11 @@ const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
+const UNREADABLE_TOKEN: TonError = TonError::Invalid(
+    "This token keeps its details where Jelly cannot read them, so it cannot be added.",
+);
+pub(crate) const UNREASONABLE_FEE: TonError =
+    TonError::Invalid("The TON fee estimate is not reasonable. Try again later.");
 
 /// What a jetton wallet says of itself.
 #[derive(Debug)]
@@ -365,16 +370,25 @@ impl TonClient {
         let Some(mut content) = Content::read(&content) else {
             return Ok(None);
         };
+        let link = content.uri.as_deref().and_then(PublicLink::parse);
+        // Labels are a courtesy, but a guessed scale would misstate every amount.
+        let has_scale = if content.has_decimals() {
+            content.decimals().is_some()
+        } else {
+            content.uri.is_none() || link.is_some()
+        };
+        if !has_scale {
+            return Err(UNREADABLE_TOKEN);
+        }
         let document = async {
-            match content.uri.as_deref() {
-                Some(uri) if !content.is_whole() => self.document(uri).await,
+            match &link {
+                Some(link) if !content.is_whole() => self.document(link).await,
                 Some(_) | None => None,
             }
         };
         let (document, wallet) = tokio::join!(document, self.wallet_address(master, master, None));
         match document {
             Some(document) => content.fill(&document),
-            // Labels are a courtesy, but a guessed scale would misstate every amount.
             None if content.uri.is_some() && !content.has_decimals() => return Err(UNREAD_TOKEN),
             None => {}
         }
@@ -389,8 +403,8 @@ impl TonClient {
         Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
-    async fn document(&self, uri: &str) -> Option<Value> {
-        let bytes = self.node.metadata(&PublicLink::parse(uri)?).await.ok()?;
+    async fn document(&self, link: &PublicLink) -> Option<Value> {
+        let bytes = self.node.metadata(link).await.ok()?;
         serde_json::from_slice(&bytes).ok().filter(is_metadata)
     }
 
@@ -461,6 +475,10 @@ impl TonClient {
         let mut result = self.node.call(Method::EstimateFee, params).await?;
         let fees: SourceFees = decode(result["source_fees"].take())?;
         let SourceFees { delivery, storage, gas, forward } = fees;
+        // tonlib leaves these out of a run the wallet refused, and reports no error.
+        if gas.0 == 0 || forward.0 == 0 {
+            return Err(UNREASONABLE_FEE);
+        }
         [delivery, storage, gas, forward]
             .into_iter()
             .try_fold(0u64, |total, Nanogram(fee)| total.checked_add(fee))
