@@ -1,8 +1,9 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use jelly_core::{KeyError, KeyKind, KeyMaterial};
-use secp256k1::{Message, PublicKey, Secp256k1, SecretKey, SignOnly, VerifyOnly};
+use bitcoin::key::TapTweak as _;
+use jelly_core::{KeyError, KeyKind, KeyMaterial, random_bytes};
+use secp256k1::{Keypair, Message, PublicKey, Secp256k1, SecretKey, SignOnly, VerifyOnly};
 use zeroize::Zeroizing;
 
 use crate::keccak::keccak256;
@@ -76,6 +77,31 @@ impl Secp256k1Key {
             signing_context().sign_ecdsa(&Message::from_digest(*digest), secret)
         });
         signature.serialize_der().to_vec()
+    }
+
+    /// As Bitcoin Core signs, with an `r` that takes 32 bytes. Not what a reference that signs once
+    /// gives for the same digest.
+    pub fn sign_prehash_low_r_der(&self, digest: &[u8; 32]) -> Vec<u8> {
+        let signature = self.with_secret_key(|secret| {
+            signing_context().sign_ecdsa_low_r(&Message::from_digest(*digest), secret)
+        });
+        signature.serialize_der().to_vec()
+    }
+
+    /// For an output with no script tree, as BIP-86 derives them.
+    pub fn sign_taproot_key_spend(&self, digest: &[u8; 32]) -> Result<[u8; 64], KeyError> {
+        let auxiliary = random_bytes::<32>()?;
+        let mut keypair =
+            self.with_secret_key(|secret| Keypair::from_secret_key(signing_context(), secret));
+        let mut tweaked = keypair.tap_tweak(verification_context(), None).to_keypair();
+        keypair.non_secure_erase();
+        let signature = signing_context().sign_schnorr_with_aux_rand(
+            &Message::from_digest(*digest),
+            &tweaked,
+            &auxiliary,
+        );
+        tweaked.non_secure_erase();
+        Ok(signature.serialize())
     }
 
     fn with_secret_key<R>(&self, run: impl FnOnce(&SecretKey) -> R) -> R {
