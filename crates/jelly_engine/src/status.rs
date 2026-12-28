@@ -38,6 +38,10 @@ impl StatusBoard {
             .collect()
     }
 
+    pub(crate) fn tip(&self, chain: ChainId) -> Option<u64> {
+        self.chains.lock().get(&chain)?.tip_height
+    }
+
     pub(crate) fn loading(&self) -> watch::Receiver<BTreeSet<ChainId>> {
         self.loading.subscribe()
     }
