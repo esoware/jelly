@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use jelly_core::{Amount, SendAmount, TxRequest, UnsignedTx, random_bytes};
 use monero_address::MoneroAddress;
 use monero_interface::FeeRate;
@@ -12,10 +10,9 @@ use crate::account::MoneroAccount;
 use crate::address::parse_recipient;
 use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
-use crate::decoys::{Candidate, Distribution, select_rings};
+use crate::decoys::{Candidate, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::{Chosen, MoneroPriority};
-use crate::node::MoneroNode;
 use crate::params::ASSET;
 use crate::payload::UnsignedPayload;
 use crate::preview;
@@ -82,17 +79,14 @@ pub(crate) struct Built {
     pub change_piconero: u64,
 }
 
-/// `chosen` keeps every ring even when the build fails, because the node has seen it
-/// either way.
 pub(crate) async fn build(
-    node: &dyn MoneroNode,
+    rings: &RingMaker<'_>,
     config: &MoneroConfig,
     account: &MoneroAccount,
     plan: &Plan,
-    distribution: &Distribution,
-    chosen: &mut BTreeMap<[u8; 32], Vec<u64>>,
 ) -> Result<UnsignedTx, MoneroError> {
-    let built = assemble(node, config, account, plan, distribution, chosen).await?;
+    let built = assemble(rings, config, account, plan).await?;
+    let distribution = rings.distribution;
     let preview = preview::of(plan, &built, distribution.height());
     let payload = UnsignedPayload {
         signable: built.signable,
@@ -106,12 +100,10 @@ pub(crate) async fn build(
 }
 
 async fn assemble(
-    node: &dyn MoneroNode,
+    rings: &RingMaker<'_>,
     config: &MoneroConfig,
     account: &MoneroAccount,
     plan: &Plan,
-    distribution: &Distribution,
-    chosen: &mut BTreeMap<[u8; 32], Vec<u64>>,
 ) -> Result<Built, MoneroError> {
     let change =
         Change::new(account.view_pair().clone(), plan.subaddress.account_primary().index());
@@ -122,16 +114,15 @@ async fn assemble(
         random_bytes::<32>().map_err(|source| MoneroError::Entropy { source })?;
     let max_inputs = plan.candidates.len();
     let mut wanted = plan.input_count;
-    let mut rings: Vec<OutputWithDecoys> = Vec::with_capacity(wanted);
+    let mut inputs: Vec<OutputWithDecoys> = Vec::with_capacity(wanted);
 
     loop {
-        if rings.len() < wanted {
-            let more = &plan.candidates[rings.len()..wanted];
-            rings.extend(select_rings(node, distribution, more, chosen).await?);
+        if inputs.len() < wanted {
+            inputs.extend(rings.make(&plan.candidates[inputs.len()..wanted]).await?);
         }
         let input_sum = u64::try_from(total_of(&plan.candidates, wanted))
             .map_err(|_| MoneroError::AmountTooLarge)?;
-        match resolve_sweep(&rings[..wanted], plan, input_sum, &change, &outgoing_view_key) {
+        match resolve_sweep(&inputs[..wanted], plan, input_sum, &change, &outgoing_view_key) {
             Ok(signable) => {
                 let fee = signable.necessary_fee();
                 let sent = plan.target_piconero.unwrap_or(input_sum - fee);

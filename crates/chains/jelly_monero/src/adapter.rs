@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::pending;
 use std::ops::RangeInclusive;
@@ -19,7 +19,7 @@ use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
-use crate::decoys::{Candidate, Distribution, OutputPlace};
+use crate::decoys::{Candidate, Distribution, OutputPlace, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
@@ -57,6 +57,8 @@ pub struct MoneroAdapter {
     awaiting_broadcast: Mutex<VecDeque<Signed>>,
     fees: AsyncMutex<Option<Cached<FeeLadder>>>,
     distribution: AsyncMutex<Option<Cached<Arc<Distribution>>>>,
+    /// Two builds at once could draw a ring each for one coin.
+    building: AsyncMutex<()>,
     /// Its lock also makes `sync` single-flight.
     carried: AsyncMutex<Carried>,
     should_go_on: AtomicBool,
@@ -134,6 +136,7 @@ impl MoneroAdapter {
             awaiting_broadcast: Mutex::new(VecDeque::new()),
             fees: AsyncMutex::new(None),
             distribution: AsyncMutex::new(None),
+            building: AsyncMutex::new(()),
             carried,
             should_go_on: AtomicBool::new(false),
         })
@@ -405,33 +408,20 @@ impl ChainAdapter for MoneroAdapter {
         let parsed = Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
         let distribution = self.distribution(parsed.subaddress.major).await?;
+        // Before the plan reads the stored rings.
+        let _turn = self.building.lock().await;
         let plan = self.plan(&parsed, &ladder, distribution.height())?;
-        let mut chosen = BTreeMap::new();
-        let built = send::build(
-            self.node.as_ref(),
-            &self.config,
-            &self.account,
-            &plan,
-            &distribution,
-            &mut chosen,
-        )
-        .await;
+        let rings = RingMaker {
+            node: self.node.as_ref(),
+            distribution: &distribution,
+            state: &self.state,
+            blobs: &self.blobs,
+        };
+        let built = send::build(&rings, &self.config, &self.account, &plan).await;
         if let Err(error) = &built
             && error.is_ring_node_fault()
         {
             self.forget_distribution(&distribution).await;
-        }
-        // The node that served a coin's block may have misplaced it, not the ring node.
-        if matches!(built, Err(MoneroError::Decoys))
-            && let Some(unplaced) =
-                plan.candidates.iter().find(|coin| !chosen.contains_key(&coin.key_image))
-        {
-            self.state.lock().doubt_index(unplaced.key_image, distribution.endpoint());
-        }
-        // Rings persist before the transaction leaves, so no later build offers the same
-        // output with a different ring.
-        if self.state.lock().sends_mut().remember_rings(chosen) {
-            self.blobs.write_sends(&self.state).await?;
         }
         Ok(built?)
     }

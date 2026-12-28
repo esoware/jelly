@@ -438,6 +438,7 @@ async fn recheck_indexes(pass: &Pass<'_>) {
     let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
         let mut has_answer = false;
+        let mut is_confirmed = false;
         for choice in [NodeChoice::Only(&ring_endpoint), NodeChoice::AnyBut(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
@@ -448,6 +449,7 @@ async fn recheck_indexes(pass: &Pass<'_>) {
             match answer {
                 Ok(Some(is_corrected)) => {
                     has_answer = true;
+                    is_confirmed = !is_corrected && matches!(choice, NodeChoice::AnyBut(_));
                     if is_corrected {
                         tracing::info!(
                             target: TARGET,
@@ -467,6 +469,13 @@ async fn recheck_indexes(pass: &Pass<'_>) {
         }
         if has_answer {
             pass.state.lock().settle_doubt(&output);
+        }
+        if is_confirmed {
+            tracing::warn!(
+                target: TARGET,
+                "a monero node denied an output another one has; it is asked last"
+            );
+            pass.node.distrust(&ring_endpoint);
         }
     }
 }

@@ -216,3 +216,85 @@ async fn bug_a_distribution_that_does_not_reach_the_coin_is_refused() {
         assert_eq!(harness.node.distribution_calls(), fetched + 1, "{case}: another is fetched");
     }
 }
+
+fn in_common(one: &[u64], other: &[u64]) -> usize {
+    one.iter().filter(|position| other.contains(position)).count()
+}
+
+#[tokio::test]
+async fn bug_a_ring_that_loses_a_member_keeps_the_others() {
+    let harness = Harness::new().await;
+    let first = rings_in(&abandoned(&harness, 1_000).await).swap_remove(0);
+    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
+    let decoy = first.iter().copied().find(|position| !real.contains(position)).unwrap();
+    harness.node.drop_member(decoy);
+    let second = rings_in(&abandoned(&harness, 1_000).await).swap_remove(0);
+    assert_eq!(second.len(), 16);
+    assert_eq!(
+        in_common(&first, &second),
+        15,
+        "a node that saw both rings can tell the coin from the members they share: {first:?} and \
+         {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
+    let harness = Harness::new().await;
+    harness.node.time_out_rings_until_distribution(2);
+    let request = harness.request(Some(1_000));
+    harness.adapter.build_tx(&request).await.expect_err("the node took the request and hung up");
+    let seen = harness.node.ring_requests().swap_remove(0);
+
+    let ring = rings_in(&abandoned(&harness, 1_000).await).swap_remove(0);
+    assert_eq!(
+        in_common(&seen, &ring),
+        16,
+        "the first node can tell the coin from what its request shares with the ring: {seen:?} \
+         and {ring:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_node_is_asked_once_for_all_rings_and_with_spares() {
+    let harness = Harness::new().await;
+    let coinbase = |position: u64| position.is_multiple_of(3);
+    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
+    for position in (0..10_000).filter(|position| coinbase(*position) && !real.contains(position)) {
+        harness.node.drop_member(position);
+    }
+    let rings = rings_in(&abandoned(&harness, 11_000).await);
+    assert_eq!(rings.len(), 2);
+    assert!(rings.iter().flatten().all(|&at| real.contains(&at) || !coinbase(at)), "{rings:?}");
+    let requests = harness.node.ring_requests();
+    assert_eq!(requests.len(), 1, "another request would name the members it stands in for");
+    assert!((140..=150).contains(&requests[0].len()), "{} positions", requests[0].len());
+}
+
+#[tokio::test]
+async fn bug_a_node_that_denies_a_coin_another_node_has_is_asked_last() {
+    let harness = Harness::new().await;
+    for output in &harness.outputs {
+        harness.node.drop_member(output.index_on_blockchain());
+    }
+    let request = harness.request(Some(1_000));
+    harness.adapter.build_tx(&request).await.expect_err("the node denies the coin");
+    harness.node.leave_no_other_node();
+    harness.sync().await;
+    assert!(!harness.node.is_distrusted(), "no other node can say who is wrong");
+
+    let harness = Harness::new().await;
+    for output in &harness.outputs {
+        harness.node.drop_member(output.index_on_blockchain());
+    }
+    harness.adapter.build_tx(&request).await.expect_err("the node denies the coin");
+    harness.sync().await;
+    assert!(harness.node.is_distrusted());
+}
+
+#[tokio::test]
+async fn bug_two_builds_at_once_offer_a_coin_with_one_ring() {
+    let harness = Harness::new().await;
+    let (one, other) = tokio::join!(abandoned(&harness, 1_000), abandoned(&harness, 2_000));
+    assert_eq!(rings_in(&one), rings_in(&other));
+}

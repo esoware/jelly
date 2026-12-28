@@ -4150,6 +4150,7 @@ name = "jelly_monero"
 version = "0.5.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "hex",
  "jelly_core",
  "jelly_keypair",

@@ -274,6 +274,7 @@ pub(crate) struct FakeNode {
     withheld_txids: Mutex<HashSet<[u8; 32]>>,
     refusal: Mutex<Option<Rejection>>,
     ring_endpoints: Mutex<Vec<String>>,
+    ring_requests: Mutex<Vec<Vec<u64>>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
     named_failure: Mutex<Option<FailureKind>>,
@@ -330,6 +331,7 @@ impl FakeNode {
             withheld_txids: Mutex::new(HashSet::new()),
             refusal: Mutex::new(None),
             ring_endpoints: Mutex::new(Vec::new()),
+            ring_requests: Mutex::new(Vec::new()),
             broadcast_endpoints: Mutex::new(Vec::new()),
             known_endpoints: Mutex::new(Vec::new()),
             named_failure: Mutex::new(None),
@@ -441,6 +443,15 @@ impl FakeNode {
 
     pub(crate) fn ring_endpoints(&self) -> Vec<String> {
         self.ring_endpoints.lock().clone()
+    }
+
+    /// The positions of every request, whether or not it was answered.
+    pub(crate) fn ring_requests(&self) -> Vec<Vec<u64>> {
+        self.ring_requests.lock().clone()
+    }
+
+    pub(crate) fn is_distrusted(&self) -> bool {
+        self.is_distrusted.load(Ordering::SeqCst)
     }
 
     pub(crate) fn broadcast_endpoints(&self) -> Vec<Option<String>> {
@@ -588,6 +599,7 @@ impl MoneroNode for FakeNode {
         endpoint: &str,
         indexes: &[u64],
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
+        self.ring_requests.lock().push(indexes.to_vec());
         if self.distribution_calls() < self.rings_time_out_until.load(Ordering::SeqCst) {
             return Err(timed_out());
         }
