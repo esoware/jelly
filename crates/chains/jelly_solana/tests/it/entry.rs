@@ -149,19 +149,37 @@ fn payment_uris_yield_the_address_they_pay() {
     }
 }
 
+#[test]
+fn payment_uris_refuse_a_reference_in_any_spelling() {
+    for name in ["reference", "%72eference"] {
+        let uri = format!("solana:{ADDRESS}?amount=1&{name}={ADDRESS}");
+        assert_eq!(
+            ENTRY.validate_address(&uri),
+            Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
+            "{uri}"
+        );
+    }
+}
+
 /// `%6Demo` is `memo`, as the Solana Pay reference parser reads it through
 /// `URLSearchParams`.
 #[test]
-fn payment_uris_refuse_a_reference_or_a_memo_in_any_spelling() {
-    for query in [
-        format!("amount=1&reference={ADDRESS}"),
-        String::from("memo=order-7"),
-        String::from("amount=1&%6Demo=deposit-7"),
-        format!("amount=1&%72eference={ADDRESS}"),
-    ] {
+fn a_payment_uri_with_a_memo_is_kept_for_the_send_and_is_no_contact() {
+    for query in ["memo=order-7", "amount=1&%6Demo=deposit+7"] {
+        let uri = format!("solana:{ADDRESS}?{query}");
+        assert_eq!(ENTRY.validate_address(&uri).expect("an address").value(), ADDRESS, "{uri}");
+        assert_eq!(ENTRY.payment_target(&format!(" {uri}\n")), Ok(uri.clone()));
+        assert_eq!(ENTRY.contact_address(&uri), Err(AddressError::HasComment), "{uri}");
+    }
+    for query in ["amount=1", "memo="] {
+        let uri = format!("solana:{ADDRESS}?{query}");
+        assert_eq!(ENTRY.payment_target(&uri).as_deref(), Ok(ADDRESS), "{uri}");
+        assert_eq!(ENTRY.contact_address(&uri).expect("a contact").value(), ADDRESS, "{uri}");
+    }
+    for query in ["memo=one&memo=two", "memo=%FF"] {
         let uri = format!("solana:{ADDRESS}?{query}");
         assert_eq!(
-            ENTRY.validate_address(&uri),
+            ENTRY.payment_target(&uri),
             Err(AddressError::UnsupportedRequest { chain: ChainId::Solana }),
             "{uri}"
         );

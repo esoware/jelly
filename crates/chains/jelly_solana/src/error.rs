@@ -79,6 +79,8 @@ pub enum SolanaError {
     NewAccountBelowRent { lamports: u64, minimum: u64 },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
+    #[error("The issuer has paused transfers of this token. Try again later.")]
+    TokenPaused,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
     UnreadableTokenAccount { token: Token },
     #[error(
@@ -92,10 +94,12 @@ pub enum SolanaError {
     )]
     FrozenDestination { token: Token },
     #[error(
-        "The recipient's {}token account only accepts transfers that carry a memo, and Jelly can't attach a memo.",
+        "The recipient's {}token account only accepts transfers with a comment. Add a comment and try again.",
         ticker(*token)
     )]
     MemoRequired { token: Token },
+    #[error("The payment request already includes a comment. Clear this field to use it.")]
+    TwoMemos,
     #[error("This address is a token account for a different token.")]
     ForeignMint,
     #[error(
@@ -103,6 +107,10 @@ pub enum SolanaError {
         ticker(*token)
     )]
     OffCurveRecipient { token: Token },
+    #[error(
+        "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address."
+    )]
+    MissingVault,
     #[error(
         "This address belongs to a program, and tokens sent to it would be lost. Paste the recipient's wallet or {}token account address instead.",
         ticker(*token)
@@ -122,7 +130,10 @@ pub enum SolanaError {
     Overflow { what: &'static str },
     #[error("The priority fee can be at most {}.", sol_text(MAX_CHOSEN_PRIORITY_FEE_LAMPORTS))]
     PriorityFeeAboveMaximum,
-    #[error("The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
+    /// Only a comment can take a transfer this far.
+    #[error(
+        "The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes. Shorten the comment."
+    )]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
 
     #[error("the unsigned transaction payload is not a solana transaction: {detail}")]
@@ -229,12 +240,15 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
+            | Self::TokenPaused
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
+            | Self::TwoMemos
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::MissingVault
             | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => None,
@@ -275,12 +289,15 @@ impl SolanaError {
             | Self::Untracked
             | Self::SignatureEcho { .. }
             | Self::TokenConfiguration
+            | Self::TokenPaused
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
+            | Self::TwoMemos
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::MissingVault
             | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => Outcome::Fail,
@@ -360,11 +377,14 @@ impl From<SolanaError> for ChainError {
             | SolanaError::PriorityFeeAboveMaximum
             | SolanaError::TransactionTooLarge { .. }
             | SolanaError::TokenConfiguration
+            | SolanaError::TokenPaused
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
+            | SolanaError::TwoMemos
             | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
+            | SolanaError::MissingVault
             | SolanaError::ProgramRecipient { .. }
             | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),

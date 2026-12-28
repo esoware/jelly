@@ -107,7 +107,7 @@ async fn unsupported_payment_fields_are_not_silently_ignored_on_other_chains() {
         ),
         (
             TxRequest { comment: Some(String::from("order 123")), ..request(from) },
-            "Only TON payments use a comment.",
+            "Only TON and Solana payments use a comment.",
         ),
         (
             TxRequest { should_delete_account: true, ..request(from) },

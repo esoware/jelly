@@ -24,7 +24,7 @@ use crate::rpc::{
     PageQuery, PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus,
     SimulateQuery, Simulation, StatusQuery, TransactionRow, TxQuery,
 };
-use crate::token::{Destination, SolanaToken};
+use crate::token::{Destination, SolanaToken, has_permanent_delegate};
 
 const TARGET: &str = "jelly::solana::client";
 const MAX_STATUS_SIGNATURES: usize = 256;
@@ -118,7 +118,19 @@ pub(crate) struct BuildReads {
     /// Less what the sends the balances don't show yet will take.
     pub(crate) available: Balances,
     pub(crate) recipient_program: Option<Pubkey>,
+    pub(crate) recipient_data_bytes: u32,
     pub(crate) destination: Option<Destination>,
+    pub(crate) has_permanent_delegate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Simulated {
+    /// With what it used, so far as the node says.
+    Ran {
+        units: Option<u64>,
+        loaded_data_bytes: Option<u32>,
+    },
+    Failed,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -298,16 +310,20 @@ impl SolanaClient {
         let lamports = payer_lamports(payer.value.as_ref())?;
         let available_lamports = available(lamports, NATIVE, payer.context.slot);
         let recipient = account_at(&answered, 2)?;
+        let mint = match route.leg {
+            Leg::Token { token, .. } if token.is_token_2022() => {
+                let mint = account_at(&answered, 5)?.ok_or(SolanaError::TokenConfiguration)?;
+                token.validate_mint(&mint)?;
+                Some(mint)
+            }
+            Leg::Native | Leg::Token { .. } => None,
+        };
         let (spendable, destination) = match route.leg {
             Leg::Native => (available_lamports, None),
             Leg::Token { token, destination: associated, .. } => {
                 let associated_account = account_at(&answered, 3)?;
                 let source: Contextual<Option<RawAccount>> =
                     answered.decode_at(4, Method::GetAccountInfo)?;
-                if token.is_token_2022() {
-                    let mint = account_at(&answered, 5)?;
-                    token.validate_mint(mint.as_ref().ok_or(SolanaError::TokenConfiguration)?)?;
-                }
                 let balance = token.spendable_by(&route.payer, source.value.as_ref())?;
                 let spendable = available(balance, token.asset(), source.context.slot);
                 let destination = token.destination(
@@ -315,6 +331,7 @@ impl SolanaClient {
                     recipient.as_ref(),
                     associated,
                     associated_account.as_ref(),
+                    route.memo.is_some(),
                 )?;
                 (spendable, Some(destination))
             }
@@ -323,8 +340,12 @@ impl SolanaClient {
             blockhash: blockhash.value,
             lamports,
             available: Balances { lamports: available_lamports, spendable },
-            recipient_program: recipient.map(|account| account.owner),
+            recipient_program: recipient.as_ref().map(|account| account.owner),
+            recipient_data_bytes: recipient
+                .and_then(|account| u32::try_from(account.data?.len()).ok())
+                .unwrap_or(0),
             destination,
+            has_permanent_delegate: mint.as_ref().is_some_and(has_permanent_delegate),
         })
     }
 
@@ -358,7 +379,7 @@ impl SolanaClient {
     pub(crate) async fn simulate(
         &self,
         message: &VersionedMessage,
-    ) -> Result<Option<u64>, SolanaError> {
+    ) -> Result<Simulated, SolanaError> {
         let encoded = BASE64.encode(unsigned_wire(message));
         let call = RpcCall::new(
             Method::SimulateTransaction,
@@ -375,9 +396,12 @@ impl SolanaClient {
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
         if result.value.err.is_some() {
-            return Ok(None);
+            return Ok(Simulated::Failed);
         }
-        Ok(result.value.units_consumed.filter(|units| *units > 0))
+        Ok(Simulated::Ran {
+            units: result.value.units_consumed.filter(|units| *units > 0),
+            loaded_data_bytes: result.value.loaded_accounts_data_size.filter(|bytes| *bytes > 0),
+        })
     }
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.

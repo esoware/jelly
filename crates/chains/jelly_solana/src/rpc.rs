@@ -197,6 +197,7 @@ impl SignatureStatus {
 pub(crate) struct Simulation {
     pub(crate) err: Option<TransactionFailure>,
     pub(crate) units_consumed: Option<u64>,
+    pub(crate) loaded_accounts_data_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

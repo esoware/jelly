@@ -19,7 +19,6 @@ use crate::broadcast::{self, Attempt, Delivery};
 use crate::client::{self, SolanaClient};
 use crate::config::{CHAIN, SolanaConfig};
 use crate::error::SolanaError;
-use crate::fee::UnitCache;
 use crate::node::SolanaNode;
 use crate::payload::SolanaPayload;
 use crate::pending::Tracked;
@@ -43,7 +42,6 @@ pub struct SolanaAdapter {
     watch: RwLock<Arc<[Watched]>>,
     tokens: TokenTable,
     rent: RentCache,
-    units: UnitCache,
     pass: AsyncMutex<PassMemory>,
 }
 
@@ -90,7 +88,6 @@ impl SolanaAdapter {
             watched: &watched,
             tokens: &self.tokens,
             rent: &self.rent,
-            units: &self.units,
         };
         send::resolve(&inputs, request).await
     }
@@ -137,7 +134,6 @@ impl SolanaAdapterBuilder {
             watch: RwLock::new(Arc::from([])),
             tokens: TokenTable::new(&self.tokens),
             rent: RentCache::default(),
-            units: UnitCache::default(),
             pass: AsyncMutex::default(),
         }
     }
