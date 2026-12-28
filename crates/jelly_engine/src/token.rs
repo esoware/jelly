@@ -77,6 +77,8 @@ pub struct TokenInspection {
     pub resembles: Option<Coin>,
     /// The issuer can move or burn the token in any account.
     pub has_permanent_delegate: bool,
+    /// Its holders claim some of it from an airdrop, and Jelly reads and claims nothing there.
+    pub is_mintless: bool,
 }
 
 impl WalletEngine {
@@ -117,8 +119,8 @@ impl WalletEngine {
         } else {
             [&symbol, &name].into_iter().flatten().find_map(|label| twin(label))
         };
-        let has_permanent_delegate = facts.has_permanent_delegate;
-        Ok(TokenInspection { token, name, symbol, resembles, has_permanent_delegate })
+        let TokenFacts { has_permanent_delegate, is_mintless, .. } = facts;
+        Ok(TokenInspection { token, name, symbol, resembles, has_permanent_delegate, is_mintless })
     }
 
     /// Asks the chain again, so the scale every amount is read at never comes from the caller.

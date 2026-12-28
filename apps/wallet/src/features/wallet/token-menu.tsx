@@ -532,6 +532,11 @@ function ReviewPage({ chain, hit, onBack }: ReviewPageProps) {
                     The issuer can move or burn this token in any account, including yours.
                 </Callout>
             ) : null}
+            {read?.isMintless === true ? (
+                <Callout heading="Part of this token is handed out in an airdrop">
+                    Jelly does not show or claim tokens from an unclaimed airdrop.
+                </Callout>
+            ) : null}
             {resembles === null ? null : (
                 <label className="flex items-center gap-2 text-body">
                     <Checkbox checked={isVerified} onCheckedChange={setIsVerified} />

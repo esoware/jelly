@@ -11,6 +11,9 @@ use crate::dict;
 /// The standard's own default.
 const DEFAULT_DECIMALS: &str = "9";
 
+/// TEP-177's address for the proofs a holder claims an airdrop with.
+const CLAIMS: &str = "custom_payload_api_uri";
+
 const ON_CHAIN: u8 = 0;
 const OFF_CHAIN: u8 = 1;
 
@@ -20,6 +23,7 @@ pub(crate) struct Content {
     pub(crate) symbol: Option<String>,
     decimals: Option<String>,
     pub(crate) uri: Option<String>,
+    pub(crate) is_mintless: bool,
 }
 
 impl Content {
@@ -40,6 +44,7 @@ impl Content {
                     // One that can't be read stays, so the default never stands in for it.
                     decimals: field("decimals")?,
                     uri: field("uri")?,
+                    is_mintless: label(CLAIMS)?.is_some(),
                 })
             }
             OFF_CHAIN => {
@@ -70,6 +75,7 @@ impl Content {
         self.name = self.name.take().or_else(|| field("name"));
         self.symbol = self.symbol.take().or_else(|| field("symbol"));
         self.decimals = self.decimals.take().or_else(|| field("decimals"));
+        self.is_mintless |= field(CLAIMS).is_some_and(|address| !address.is_empty());
     }
 
     pub(crate) fn decimals(&self) -> Option<u8> {

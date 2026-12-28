@@ -470,8 +470,9 @@ impl TonClient {
             Err(TonError::MethodFailed) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let Content { name, symbol, .. } = content;
-        Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
+        let Content { name, symbol, is_mintless, .. } = content;
+        let facts = TokenFacts::new(decimals, name.as_deref(), symbol.as_deref());
+        Ok(Some(TokenFacts { is_mintless, ..facts }))
     }
 
     async fn document(&self, link: &PublicLink) -> Option<Value> {

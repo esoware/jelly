@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 use tonlib_core::TonHash;
-use tonlib_core::cell::{Cell, CellBuilder, TonCellError};
+use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::block::coins::Grams;
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, ExtInMsgInfo, Message};
 use tonlib_core::tlb_types::block::msg_address::{MsgAddrNone, MsgAddress, MsgAddressExt};
@@ -813,4 +813,47 @@ async fn an_added_jetton_is_sent_only_while_its_master_answers_the_same_decimals
 
     node.state.lock().content = None;
     adapter.quote_fee(&send).await.expect("the match is remembered");
+}
+
+/// Puts each value in a cell of its own, as the standard wants it.
+fn on_chain_content(fields: &[(&str, &str)]) -> String {
+    let entries = fields.iter().map(|(name, text)| {
+        let mut value = CellBuilder::new();
+        value.store_byte(0).and_then(|value| value.store_slice(text.as_bytes())).expect("it fits");
+        let key: [u8; 32] = Sha256::digest(name).into();
+        (TonHash::from(key), value.build().expect("a short text fits one cell").to_arc())
+    });
+    let write =
+        |builder: &mut CellBuilder, value: ArcCell| builder.store_reference(&value).map(|_| ());
+    let mut builder = CellBuilder::new();
+    builder
+        .store_byte(0)
+        .and_then(|builder| builder.store_dict(256, write, entries.collect()))
+        .expect("a few fields fit");
+    encoded(&mut builder)
+}
+
+/// The claims of a TEP-177 jetton come from an address its metadata names.
+#[tokio::test]
+async fn bug_a_jetton_with_an_unclaimed_airdrop_is_called_mintless() {
+    let claims = "https://issuer.example/claims";
+    let labels = [("name", "A"), ("symbol", "A"), ("decimals", "9")];
+    for (fields, is_mintless) in [
+        (labels.to_vec(), false),
+        ([labels.as_slice(), &[("custom_payload_api_uri", claims)]].concat(), true),
+        ([labels.as_slice(), &[("custom_payload_api_uri", "")]].concat(), false),
+    ] {
+        let (facts, _) = facts_of(Some(&on_chain_content(&fields)), None).await;
+        let expected = TokenFacts { is_mintless, ..TokenFacts::new(9, Some("A"), Some("A")) };
+        assert_eq!(facts.unwrap(), Some(expected), "{fields:?}");
+    }
+    for (extra, is_mintless) in [
+        (String::new(), false),
+        (format!(r#","custom_payload_api_uri":"{claims}""#), true),
+        (String::from(r#","custom_payload_api_uri":null"#), false),
+    ] {
+        let document = format!(r#"{{"symbol":"NOT","decimals":"9"{extra}}}"#);
+        let (facts, _) = facts_of(Some(NOT_CONTENT), Some(&document)).await;
+        assert_eq!(facts.unwrap().map(|facts| facts.is_mintless), Some(is_mintless), "{document}");
+    }
 }
