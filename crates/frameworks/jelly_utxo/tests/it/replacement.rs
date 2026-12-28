@@ -18,8 +18,8 @@ use jelly_electrum::{
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        MINED_AT, TIP, claim_owner, claimed, signed_by, tx_paying, tx_spending, tx_spending_each,
-        units,
+        MINED_AT, TIP, claim_owner, claimed, signed_by, test_key, tx_paying, tx_spending,
+        tx_spending_each, units,
     },
 };
 
@@ -68,13 +68,18 @@ async fn sent(params: &UtxoParams) -> Sent {
 }
 
 async fn sent_from(params: &UtxoParams, kind: ScriptKind) -> Sent {
+    let recipient = test_key(params, kind_of(params), 2);
+    sent_to(params, kind, recipient.address()).await
+}
+
+async fn sent_to(params: &UtxoParams, kind: ScriptKind, address: &str) -> Sent {
     let scale = scale_of(params);
     let (harness, wallet) = synced(Setup::on(params), kind, &[FUNDING_SAT * scale]).await;
     harness.serve(Method::EstimateFee, "0.00001");
     let rate = scaled(params, LOWER).format_sat_per_vb();
     let unsigned = harness
         .adapter
-        .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT * scale, &rate))
+        .build_tx(&harness.request(address, PAYMENT_SAT * scale, &rate))
         .await
         .expect("the payment builds");
     let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).expect("ours signs");
@@ -763,6 +768,116 @@ async fn a_replacement_pays_for_the_descendants_it_evicts() {
         "{:?}",
         replacement.preview.warnings
     );
+}
+
+/// What a server can list on top of a send without the recipient's key.
+fn made_up_descendants(sent: &Sent) -> Vec<(&'static str, Vec<Transaction>)> {
+    let scale = scale_of(&sent.harness.params);
+    let ours = sent.wallet.ours.script_pubkey();
+    let attacker = sent.harness.key(kind_of(&sent.harness.params), 66);
+    let on_the_send =
+        |vout, value| vec![tx_spending(&sent.original, vout, &[(ours.clone(), value * scale)])];
+    let first =
+        tx_spending(&sent.original, 0, &[(attacker.script_pubkey(), PAYMENT_SAT * scale - 1)]);
+    let second = signed_by(
+        &sent.harness.params,
+        &[&attacker],
+        &[&first],
+        tx_spending(&first, 0, &[(ours.clone(), 1_000 * scale)]),
+    );
+    vec![
+        ("a large fee", on_the_send(0, 1_000)),
+        ("outputs worth more than its input", on_the_send(0, 2 * PAYMENT_SAT)),
+        ("an output the send doesn't have", on_the_send(7, 1_000)),
+        ("a second one that its own key signed", vec![first, second]),
+    ]
+}
+
+impl Sent {
+    async fn sped_up_on(&self, harness: &Harness) -> Result<(Amount, UnsignedTx), ChainError> {
+        let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+        let fee = at(scaled(&harness.params, HIGHER));
+        let quote = bump.quote_bump(&self.signed.txid, &fee).await?;
+        let unsigned = bump.build_bump(&self.signed.txid, &fee).await?;
+        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
+        tracker.discard(&unsigned).await?;
+        Ok((quote.fee, unsigned))
+    }
+}
+
+#[tokio::test]
+async fn bug_a_descendant_nobody_signed_never_raises_or_blocks_a_replacement() {
+    for (params, kind) in [(BITCOIN, ScriptKind::P2wpkh), (DOGECOIN, ScriptKind::P2pkh)] {
+        let sent = sent_from(&params, kind).await;
+        sent.listing(&sent.original).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        let alone = sent.sped_up_on(&sent.harness).await.unwrap().1.preview;
+        for (forgery, descendants) in made_up_descendants(&sent) {
+            let ledger = descendants.iter().fold(sent.listing(&sent.original), Ledger::mempool);
+            ledger.serve(&sent.harness);
+            sent.harness.sync().await.unwrap();
+            // Has only the cursor to go by.
+            let restarted = Harness::over(Setup::on(&params), Arc::clone(&sent.harness.cursors));
+            ledger.serve(&restarted);
+            restarted.watch(&[sent.wallet.address()]).await.unwrap();
+            for (moment, harness) in
+                [("after a pass", &sent.harness), ("before the first pass", &restarted)]
+            {
+                let outcome = sent.sped_up_on(harness).await;
+                let context = format!("{} {moment}, {forgery}", params.chain);
+                let (quoted, unsigned) = outcome
+                    .unwrap_or_else(|error| panic!("{context}: it blocks the bump: {error}"));
+                assert_eq!(unsigned.preview.fee, alone.fee, "{context}: it raises the fee");
+                assert_eq!(quoted, alone.fee, "{context}: it raises the quote");
+                assert_eq!(unsigned.preview.warnings, alone.warnings, "{context}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_pays_for_what_the_recipient_really_spent() {
+    for kind in [ScriptKind::P2tr, ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh] {
+        let recipient = test_key(&BITCOIN, kind, 9);
+        let sent = sent_to(&BITCOIN, ScriptKind::P2wpkh, recipient.address()).await;
+        let outputs = [
+            (sent.wallet.ours.script_pubkey(), 60_000),
+            (recipient.script_pubkey(), PAYMENT_SAT - 60_000 - 5_000),
+        ];
+        let unsigned = tx_spending(&sent.original, 0, &outputs);
+        let returned = signed_by(&BITCOIN, &[&recipient], &[&sent.original], unsigned);
+        let outputs = [(recipient.script_pubkey(), 56_000)];
+        let later = sent.wallet.spending(&returned, 0, &outputs);
+        sent.listing(&sent.original).mempool(&returned).mempool(&later).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+
+        let (_, unsigned) = sent.sped_up_on(&sent.harness).await.unwrap();
+        let evicted = units(5_000 + 4_000).checked_add(payload(&sent.unsigned).fee).unwrap();
+        let paid = unsigned.preview.fee;
+        assert!(paid > evicted, "{kind:?}: {paid} doesn't outbid the {evicted} it evicts");
+        let warnings = &unsigned.preview.warnings;
+        assert!(
+            warnings.iter().any(|warning| warning.message.contains("also cancels 2 later")),
+            "{kind:?}: {warnings:?}"
+        );
+    }
+}
+
+/// Jelly has no way to judge what a script like this accepts.
+#[tokio::test]
+async fn bug_a_recipient_with_another_kind_of_script_never_blocks_a_replacement() {
+    let vault = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
+    let address = BITCOIN.address_of(&vault).unwrap();
+    let sent = sent_to(&BITCOIN, ScriptKind::P2wpkh, &address).await;
+    sent.listing(&sent.original).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let alone = sent.sped_up_on(&sent.harness).await.unwrap().1.preview.fee;
+    let mut returned = tx_spending(&sent.original, 0, &[(sent.wallet.ours.script_pubkey(), 1_000)]);
+    returned.input[0].witness.push([0x51]);
+    sent.listing(&sent.original).mempool(&returned).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let (_, unsigned) = sent.sped_up_on(&sent.harness).await.unwrap();
+    assert_eq!(unsigned.preview.fee, alone);
 }
 
 #[tokio::test]

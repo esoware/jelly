@@ -40,10 +40,18 @@ impl WatchedScript<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingTx {
     pub(crate) txid: Txid,
-    pub(crate) spends: Vec<OutPoint>,
+    pub(crate) decoded: Arc<Decoded>,
     pub(crate) record: TxRecord,
     /// The whole transaction's, whoever paid it.
     pub(crate) fee: Option<Amount>,
+}
+
+/// Kept because a bump checks who signed for what it takes back.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Decoded {
+    pub(crate) tx: Transaction,
+    /// What `tx` spends, as far as a server knew it.
+    pub(crate) prevouts: PrevoutMap,
 }
 
 impl From<&PendingTx> for CursorPending {
@@ -51,7 +59,7 @@ impl From<&PendingTx> for CursorPending {
         Self {
             txid: tx.txid,
             direction: tx.record.direction,
-            spends: tx.spends.clone(),
+            spends: spends_of(&tx.decoded.tx),
             fee: tx.fee,
             height: None,
         }
@@ -557,7 +565,10 @@ fn refreshed(
                     tx_record(params, &viewpoint, tx, funding.prevouts, confirmed, tip_height);
                 let decoded = PendingTx {
                     txid: item.txid,
-                    spends: spends_of(tx),
+                    decoded: Arc::new(Decoded {
+                        tx: tx.clone(),
+                        prevouts: funding.prevouts.spent_by(tx),
+                    }),
                     record: record.clone(),
                     fee,
                 };
@@ -856,7 +867,7 @@ mod tests {
             tx_spending(&chain.payment, 0, &[(chain.theirs.script_pubkey(), SENT_SAT)]);
         let pending = |tx: &Transaction, address_id, direction| PendingTx {
             txid: tx.compute_txid(),
-            spends: tx.input.iter().map(|txin| txin.previous_output).collect(),
+            decoded: Arc::new(Decoded { tx: tx.clone(), prevouts: PrevoutMap::default() }),
             record: TxRecord::builder(
                 AssetId::Native(BITCOIN.chain),
                 address_id,

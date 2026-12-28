@@ -1,6 +1,4 @@
-use std::collections::BTreeSet;
-
-use bitcoin::{Script, Txid};
+use bitcoin::Script;
 use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
@@ -101,8 +99,8 @@ impl Replacing {
         }
     }
 
-    pub(super) const fn evicted(&self) -> &BTreeSet<Txid> {
-        &self.eviction.txids
+    pub(super) const fn eviction(&self) -> &Eviction {
+        &self.eviction
     }
 
     /// The minimum leaves out what the descendants paid, which the planner adds to the fee.

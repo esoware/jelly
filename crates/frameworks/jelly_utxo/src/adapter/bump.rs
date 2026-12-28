@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use std::slice::from_ref;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use bitcoin::Txid;
-use jelly_core::{ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, UnsignedTx};
+use bitcoin::{OutPoint, Script, Txid};
+use jelly_core::{
+    ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxDirection, TxId, UnsignedTx,
+};
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
@@ -14,13 +17,15 @@ use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
 use crate::cpfp::Unconfirmed;
+use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{BumpMethod, UtxoParams};
+use crate::pass::Decoded;
 use crate::preview::conflict_warning;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
-use crate::verify::Commitment;
+use crate::verify::{Commitment, is_signed};
 
 /// `DEFAULT_ANCESTOR_LIMIT` in Bitcoin Core and Litecoin Core, less one for the child.
 const MAX_PACKAGE: usize = 24;
@@ -53,6 +58,25 @@ impl ResolvedBump {
     }
 }
 
+/// Whether the owner of each of `taken`, the wallet or anyone else, signed for it.
+///
+/// A server can make up a transaction that spends the recipient's output and claim any fee for it.
+fn is_descendant_signed(
+    remembered: &CursorPending,
+    decoded: Option<&Decoded>,
+    taken: &[OutPoint],
+) -> bool {
+    let Some(Decoded { tx, prevouts }) = decoded else {
+        // A cursor holds no signature, but the pass that stored a send had checked the wallet's.
+        return remembered.direction != TxDirection::Incoming;
+    };
+    let scripts: Option<Vec<&Script>> = taken
+        .iter()
+        .map(|outpoint| prevouts.get(*outpoint).map(|txout| txout.script_pubkey.as_script()))
+        .collect();
+    scripts.is_some_and(|scripts| is_signed(tx, prevouts, &scripts, Commitment::Any))
+}
+
 impl UtxoAdapter {
     /// A transaction no pass has seen counts as unconfirmed, so this never refuses a
     /// bump that could work.
@@ -71,7 +95,11 @@ impl UtxoAdapter {
         let original = self.pending_original(txid).await?;
         let bumping = match method {
             BumpMethod::Replace => {
-                let eviction = self.unsettled().await?.eviction(original.txid())?;
+                let unsettled = self.unsettled().await?;
+                let decoded = self.state.read().decoded();
+                let eviction = unsettled.eviction(original.txid(), |tx, taken| {
+                    is_descendant_signed(tx, decoded.get(&tx.txid).map(Arc::as_ref), taken)
+                });
                 Bumping::Replace(Replacing::resolve(
                     &self.params,
                     &self.watch_set(),
@@ -95,7 +123,7 @@ impl UtxoAdapter {
         let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources).await?;
         let evicted = match bumping {
             Bumping::Replace(ref replacing) => {
-                let evicted = replacing.evicted();
+                let evicted = &replacing.eviction().signed;
                 evicted.len() - 1 + self.claims.built_on(evicted)
             }
             Bumping::Child(ref child) => {
@@ -139,8 +167,8 @@ impl UtxoAdapter {
             Bumping::Replace(ref replacing) => {
                 let owner = payload.unsigned_txid();
                 let pending = replacing.pending();
-                let rivals =
-                    &resolved.unsettled.conflicts(owner, &pending.spends) - replacing.evicted();
+                let evicted = &replacing.eviction().txids;
+                let rivals = &resolved.unsettled.conflicts(owner, &pending.spends) - evicted;
                 unsigned.preview.warnings.extend(rivals.into_iter().map(conflict_warning));
                 // A pass that never sees the original can't settle it as replaced, so
                 // the cursor remembers it. The pass lock keeps a pass from overwriting it.
@@ -157,7 +185,7 @@ impl UtxoAdapter {
                 drop(pass);
                 self.claims.take_over(owner, &payload.outpoints(), &pending.spends);
                 let spenders = resolved.unsettled.spenders(&pending.spends);
-                self.claims.evict(owner, replacing.evicted() | &spenders);
+                self.claims.evict(owner, evicted | &spenders);
             }
             Bumping::Child(_) => {
                 self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;

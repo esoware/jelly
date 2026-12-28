@@ -8,7 +8,7 @@ use jelly_electrum::HistoryEntry;
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
 use crate::cursor::CursorPending;
-use crate::pass::PendingTx;
+use crate::pass::{Decoded, PendingTx};
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -62,6 +62,12 @@ impl ChainState {
             .iter()
             .map(|(address_id, state)| (*address_id, Arc::clone(&state.pending)))
             .collect()
+    }
+
+    /// Pending transactions a pass of this session read.
+    pub(super) fn decoded(&self) -> BTreeMap<Txid, Arc<Decoded>> {
+        let pending = self.addresses.values().flat_map(|state| state.pending.iter());
+        pending.map(|tx| (tx.txid, Arc::clone(&tx.decoded))).collect()
     }
 
     pub(super) fn spendable(&self, address_id: i64, claims: &OutpointClaims) -> Option<Vec<Utxo>> {

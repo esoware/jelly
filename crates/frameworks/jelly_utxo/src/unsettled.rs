@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::{OutPoint, Txid};
-use jelly_core::Amount;
+use jelly_core::{Amount, TxDirection};
 
 use crate::cursor::CursorPending;
-use crate::error::UtxoError;
 use crate::utxo::sum;
 
 /// The wallet's pending and lately mined transactions, whichever servers list them.
@@ -15,8 +14,11 @@ pub(crate) struct Unsettled {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Eviction {
-    /// Includes the original.
+    /// The original and all that a server ever listed on top of it.
     pub(crate) txids: BTreeSet<Txid>,
+    /// Those of them that a node could have, the original included.
+    pub(crate) signed: BTreeSet<Txid>,
+    /// What the signed ones paid, the original left out.
     pub(crate) descendant_fee: Amount,
 }
 
@@ -25,6 +27,10 @@ impl Unsettled {
         for tx in txs {
             let known = self.txs.entry(tx.txid).or_insert_with(|| tx.clone());
             known.fee = known.fee.or(tx.fee);
+            // An address that only gets the change records a send as incoming.
+            if known.direction == TxDirection::Incoming {
+                known.direction = tx.direction;
+            }
         }
     }
 
@@ -79,13 +85,97 @@ impl Unsettled {
         conflicts
     }
 
-    pub(crate) fn eviction(&self, original: Txid) -> Result<Eviction, UtxoError> {
+    /// `is_signed` judges a descendant by the outputs it takes from those that passed before it, so
+    /// what builds on one that fails is left out too.
+    ///
+    /// Leaving out a real one is safe. A node takes the replacement only if it outbids that too.
+    pub(crate) fn eviction(
+        &self,
+        original: Txid,
+        is_signed: impl Fn(&CursorPending, &[OutPoint]) -> bool,
+    ) -> Eviction {
         let txids = self.with_descendants(BTreeSet::from([original]));
-        let fees: Vec<Amount> = txids
+        let mut signed = BTreeSet::from([original]);
+        let mut waiting: Vec<&CursorPending> = txids
             .iter()
             .filter(|txid| **txid != original)
-            .map(|txid| self.txs[txid].fee.ok_or(UtxoError::UnpricedDescendant { txid: *txid }))
-            .collect::<Result<_, _>>()?;
-        Ok(Eviction { txids, descendant_fee: sum(fees) })
+            .filter_map(|txid| self.txs.get(txid))
+            .collect();
+        let mut fees = Vec::new();
+        loop {
+            let (ready, blocked): (Vec<&CursorPending>, Vec<&CursorPending>) =
+                waiting.into_iter().partition(|tx| {
+                    let parents = tx.spends.iter().map(|outpoint| outpoint.txid);
+                    parents.filter(|txid| txids.contains(txid)).all(|txid| signed.contains(&txid))
+                });
+            if ready.is_empty() {
+                return Eviction { txids, signed, descendant_fee: sum(fees) };
+            }
+            for tx in ready {
+                let taken: Vec<OutPoint> = tx
+                    .spends
+                    .iter()
+                    .filter(|outpoint| txids.contains(&outpoint.txid))
+                    .copied()
+                    .collect();
+                if is_signed(tx, &taken) {
+                    signed.insert(tx.txid);
+                    fees.extend(tx.fee);
+                }
+            }
+            waiting = blocked;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{fixture_txid, units};
+
+    fn pending(seed: usize, parents: &[usize]) -> CursorPending {
+        let spent = |parent: &usize| OutPoint { txid: fixture_txid(*parent), vout: 0 };
+        CursorPending {
+            txid: fixture_txid(seed),
+            direction: TxDirection::Outgoing,
+            spends: parents.iter().map(spent).collect(),
+            fee: Some(units(10_u64.pow(u32::try_from(seed).unwrap()))),
+            height: None,
+        }
+    }
+
+    #[test]
+    fn what_builds_on_an_unsigned_descendant_is_left_out_even_beside_a_signed_one() {
+        let mut unsettled = Unsettled::default();
+        // The original spends 9, which nothing here is.
+        unsettled.extend(&[
+            pending(1, &[9]),
+            pending(2, &[1]),
+            pending(3, &[1]),
+            pending(4, &[3]),
+            pending(5, &[2, 3]),
+            pending(6, &[8, 2]),
+            CursorPending { fee: None, ..pending(7, &[6]) },
+        ]);
+        let judge = |tx: &CursorPending, taken: &[OutPoint]| {
+            assert!(taken.iter().all(|outpoint| outpoint.txid != fixture_txid(8)), "not of these");
+            tx.txid != fixture_txid(3)
+        };
+        let eviction = unsettled.eviction(fixture_txid(1), judge);
+        assert_eq!(eviction.txids, (1..=7).map(fixture_txid).collect());
+        assert_eq!(eviction.signed, [1, 2, 6, 7].map(fixture_txid).into());
+        assert_eq!(eviction.descendant_fee, units(1_000_100), "2 and 6, and 7 at no known fee");
+    }
+
+    #[test]
+    fn a_send_that_one_address_only_got_change_from_is_no_incoming_payment() {
+        let sent = pending(1, &[9]);
+        let change = CursorPending { direction: TxDirection::Incoming, ..sent.clone() };
+        for order in [[&sent, &change], [&change, &sent]] {
+            let mut unsettled = Unsettled::default();
+            unsettled.extend(order);
+            let known: Vec<TxDirection> = unsettled.iter().map(|tx| tx.direction).collect();
+            assert_eq!(known, [TxDirection::Outgoing]);
+        }
     }
 }

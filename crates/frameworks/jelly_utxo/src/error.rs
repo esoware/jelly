@@ -150,8 +150,6 @@ pub enum UtxoError {
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
     UnnameableRecipient { txid: Txid },
-    #[error("the fee of {txid}, which a replacement would evict, is unknown")]
-    UnpricedDescendant { txid: Txid },
 }
 
 impl UtxoError {
@@ -234,8 +232,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
-            | Self::UnnameableRecipient { .. }
-            | Self::UnpricedDescendant { .. } => None,
+            | Self::UnnameableRecipient { .. } => None,
         }
     }
 
@@ -283,8 +280,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
-            | Self::UnnameableRecipient { .. }
-            | Self::UnpricedDescendant { .. } => Outcome::Fail,
+            | Self::UnnameableRecipient { .. } => Outcome::Fail,
         }
     }
 
@@ -311,8 +307,7 @@ impl UtxoError {
             error @ Self::Overflow { .. } => ChainError::internal("utxo arithmetic", error),
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
-            | Self::OriginalOverspends { .. }
-            | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
+            | Self::OriginalOverspends { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }
             | Self::UnnameableRecipient { .. }) => ChainError::unsupported(error),
