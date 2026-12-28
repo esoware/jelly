@@ -275,10 +275,10 @@ async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_a
     );
 }
 
-const SUBADDRESS_ID: i64 = 8;
+pub(crate) const SUBADDRESS_ID: i64 = 8;
 
 /// The primary address holds coins of 10,000 and about 3,500, and (0, 1) one of 5,000.
-async fn two_funded_addresses() -> Harness {
+pub(crate) async fn two_funded_addresses() -> Harness {
     let harness = Harness::new().await;
     let subaddress = harness.account.address(0, 1);
     let rows =

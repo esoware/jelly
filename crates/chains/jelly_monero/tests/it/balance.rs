@@ -13,9 +13,9 @@ use crate::common::{
     ChainBuilder, Harness, PRIMARY_ID, balance_updates, base_chain, bytes32, config, free_of,
     payment, reopen, row as detail, stranger, watched,
 };
+use crate::send::{SUBADDRESS_ID, two_funded_addresses};
 
 const COIN: u64 = 10_000;
-const SUBADDRESS_ID: i64 = 8;
 
 /// What each address was last told, as the interface has it.
 #[derive(Default)]
@@ -175,6 +175,32 @@ async fn a_payment_to_the_wallets_own_address_costs_only_the_fee() {
         shown.assert_adds_up(&harness, case);
         serve(&harness, base_chain(harness.height).landed(mined, 1, &signed));
     }
+}
+
+/// The change goes to the primary address of the account.
+#[tokio::test]
+async fn a_payment_from_a_subaddress_moves_its_change_to_the_primary_address() {
+    let mut harness = two_funded_addresses().await;
+    let rows = [
+        watched(PRIMARY_ID, 0, 0, &harness.primary),
+        watched(SUBADDRESS_ID, 0, 1, &harness.account.address(0, 1)),
+    ];
+    harness.adapter = reopen(&harness, harness.account.clone(), harness.height, config()).await;
+    harness.adapter.set_watch_set(&rows).await.unwrap();
+    let mut shown = Shown::default();
+    show(&harness, &mut shown).await;
+    assert_eq!(shown.0[&SUBADDRESS_ID], row(SUBADDRESS_ID, 5_000));
+    let before = piconero(shown.0[&PRIMARY_ID].balance);
+
+    let mut request = payment(&stranger().address(0, 0), 1_000);
+    request.from_address_ids = vec![SUBADDRESS_ID];
+    request.fee = FeeSelection::Level { level: FeeLevel::Slow };
+    let (preview, _) = send(&harness, &request).await;
+    let change = 5_000 - 1_000 - piconero(preview.fee);
+    show(&harness, &mut shown).await;
+    assert_eq!(shown.0[&SUBADDRESS_ID], row(SUBADDRESS_ID, 0));
+    assert_eq!(shown.0[&PRIMARY_ID], confirming(PRIMARY_ID, before + change, change));
+    shown.assert_adds_up(&harness, "on its way");
 }
 
 #[tokio::test]
