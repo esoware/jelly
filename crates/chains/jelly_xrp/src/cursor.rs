@@ -38,6 +38,10 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
+    pub(crate) fn from_ledger(next_ledger: u32) -> Self {
+        Self { next_ledger: Some(next_ledger), ..Self::default() }
+    }
+
     pub(crate) fn range(&self, tip: u32) -> (u32, u32) {
         (self.next_ledger.unwrap_or(FIRST_MAINNET_LEDGER), self.last_ledger.unwrap_or(tip))
     }

@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::MAX_DROPS;
-use crate::error::XrpError;
+use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
 use crate::node::{NewestLedger, XrpNode};
 use crate::payload::Payment;
@@ -121,13 +121,24 @@ impl AccountRoot {
 pub(crate) struct HistoryPage {
     pub(crate) rows: Vec<Value>,
     pub(crate) marker: Option<Value>,
+    /// Later than the one asked for when no server keeps the ledgers before it.
+    pub(crate) first_ledger: u32,
 }
 
 #[derive(Debug)]
 pub(crate) enum TxLookup {
     Validated(Value),
-    NotFound { has_searched_all: bool },
+    NotFound,
     Unvalidated,
+}
+
+/// What the validated ledgers a payment can land in say about it.
+#[derive(Debug)]
+pub(crate) enum Verdict {
+    Applied(Value),
+    NeverApplied,
+    /// No server keeps them any more.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,26 +337,32 @@ impl XrpClient {
             return Err(XrpError::Protocol);
         };
         let marker = result.get_mut("marker").map(Value::take).filter(|value| !value.is_null());
-        Ok(HistoryPage { rows, marker })
+        let first_ledger = decode(&result["ledger_index_min"])?;
+        Ok(HistoryPage { rows, marker, first_ledger })
     }
 
-    /// `None` proves the payment never applied.
-    pub(crate) async fn applied_row(
-        &self,
-        payment: &Payment,
-        hash: &str,
-    ) -> Result<Option<Value>, XrpError> {
+    /// Call once the last ledger the payment can land in is validated.
+    pub(crate) async fn verdict(&self, payment: &Payment, hash: &str) -> Result<Verdict, XrpError> {
         let mut first_ledger = payment.first_ledger;
         loop {
-            let page = self.history(&payment.from, first_ledger, payment.last_ledger, None).await?;
+            let listed = self.history(&payment.from, first_ledger, payment.last_ledger, None).await;
+            let page = match listed {
+                Err(XrpError::Net(error)) if is_missing_everywhere(&error) => {
+                    return Ok(Verdict::Unknown);
+                }
+                listed => listed?,
+            };
             let reached_ledger = page.rows.last().map(ledger_index).transpose()?;
             for row in page.rows {
                 if transaction_hash(&row)?.eq_ignore_ascii_case(hash) {
-                    return Ok(Some(row));
+                    return Ok(Verdict::Applied(row));
                 }
             }
+            if page.first_ledger > first_ledger {
+                return Ok(Verdict::Unknown);
+            }
             if page.marker.is_none() {
-                return Ok(None);
+                return Ok(Verdict::NeverApplied);
             }
             // Resuming from a marker can skip a row, as `Cursor::mark_read` explains.
             first_ledger = reached_ledger
@@ -354,19 +371,8 @@ impl XrpClient {
         }
     }
 
-    /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.
-    pub(crate) async fn tx(
-        &self,
-        hash: &str,
-        first_ledger: u32,
-        last_ledger: u32,
-    ) -> Result<TxLookup, XrpError> {
-        let params = json!({
-            "transaction": hash,
-            "binary": false,
-            "min_ledger": first_ledger,
-            "max_ledger": last_ledger,
-        });
+    pub(crate) async fn tx(&self, hash: &str) -> Result<TxLookup, XrpError> {
+        let params = json!({"transaction": hash, "binary": false});
         let result = self.node.call(Method::Tx, params).await?;
         if result["validated"] == true {
             if result["hash"].as_str().is_none_or(|found| !found.eq_ignore_ascii_case(hash)) {
@@ -375,7 +381,7 @@ impl XrpClient {
             return Ok(TxLookup::Validated(result));
         }
         if result["error"] == "txnNotFound" {
-            return Ok(TxLookup::NotFound { has_searched_all: result["searched_all"] == true });
+            return Ok(TxLookup::NotFound);
         }
         Ok(TxLookup::Unvalidated)
     }

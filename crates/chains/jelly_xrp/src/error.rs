@@ -1,4 +1,4 @@
-use jelly_core::{Amount, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{Amount, ChainError, ClockError, CoreError, FailureKind, KeyError};
 use jelly_net::NetError;
 
 use crate::config::{MAX_FEE_DROPS, XRP};
@@ -38,6 +38,12 @@ pub enum XrpError {
     Clock(#[from] ClockError),
     #[error("internal: {0}")]
     Internal(&'static str),
+}
+
+/// Every server answered, and none keeps the ledgers asked for.
+pub(crate) fn is_missing_everywhere(error: &NetError) -> bool {
+    matches!(error, NetError::AllFailed { attempts, .. }
+        if attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData))
 }
 
 fn sendable_text(sendable_drops: u64) -> String {

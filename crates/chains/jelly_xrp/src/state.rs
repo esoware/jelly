@@ -71,6 +71,8 @@ pub(crate) struct States {
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
     passes: AtomicUsize,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
+    /// How far this run read histories whose start no server keeps.
+    recent: Mutex<BTreeMap<i64, Cursor>>,
     landed: Mutex<BTreeSet<String>>,
 }
 
@@ -82,6 +84,7 @@ impl States {
             pending: RwLock::new(BTreeMap::new()),
             passes: AtomicUsize::new(0),
             balance_ledgers: Mutex::default(),
+            recent: Mutex::default(),
             landed: Mutex::default(),
         }
     }
@@ -131,6 +134,14 @@ impl States {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::XrpTransactions, cursor.encode()).await?;
         Ok(())
+    }
+
+    pub(crate) fn take_recent(&self, address_id: i64) -> Option<Cursor> {
+        self.recent.lock().remove(&address_id)
+    }
+
+    pub(crate) fn keep_recent(&self, address_id: i64, cursor: Cursor) {
+        self.recent.lock().insert(address_id, cursor);
     }
 
     pub(crate) fn held(&self, address_id: i64) -> Option<HeldSend<Payment>> {

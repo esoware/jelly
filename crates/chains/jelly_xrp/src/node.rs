@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{Clock, EndpointLabel, FailureKind};
+use jelly_core::{Clock, EndpointLabel};
 use jelly_net::{BestAnswer, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::config::RIPPLE_EPOCH_UNIX_SECONDS;
-use crate::error::XrpError;
+use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -24,7 +24,8 @@ const LEDGER_WAIT: Duration = Duration::from_secs(1);
 #[async_trait]
 pub trait XrpNode: Send + Sync + fmt::Debug {
     /// Returns the JSON-RPC `result`, with `actNotFound` and `txnNotFound` as `Ok`. An
-    /// `account_tx` result always holds a history.
+    /// `account_tx` result lists the range to its end, and names a later `ledger_index_min` when no
+    /// server keeps the start.
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
     /// Submits once.
     async fn broadcast(&self, blob: &str) -> Result<Value, XrpError>;
@@ -55,7 +56,13 @@ impl PooledNode {
                 }
             })
             .await;
-        best.settle(answered)
+        match answered {
+            // A server that failed may keep the whole range.
+            Err(error) if method == Method::AccountTx && !is_missing_everywhere(&error) => {
+                Err(error)
+            }
+            answered => best.settle(answered),
+        }
     }
 
     fn inconclusive_rank(&self, method: Method, params: &Value, result: &Value) -> Option<u64> {
@@ -70,29 +77,19 @@ impl PooledNode {
                     });
                 (!is_newest).then_some(seq)
             }
-            Method::Tx => {
-                // No server can have searched all of an open range.
-                let has_closed = params["max_ledger"]
-                    .as_u64()
-                    .is_some_and(|last| last <= self.newest_ledger.seq());
-                let is_proof = result["validated"] == true || result["searched_all"] == true;
-                (has_closed && !is_proof).then(|| u64::from(result["error"].is_null()))
+            Method::AccountTx => {
+                let (listed, wanted) = (first_ledger(result)?, first_ledger(params)?);
+                (listed > wanted).then_some(u64::MAX - listed)
             }
             Method::ServerInfo
             | Method::AccountInfo
             | Method::AccountObjects
-            | Method::AccountTx
             | Method::DepositAuthorized
             | Method::Fee
+            | Method::Tx
             | Method::Submit => None,
         }
     }
-}
-
-/// Every server answered, and none has the ledger.
-fn is_nowhere(error: &NetError) -> bool {
-    matches!(error, NetError::AllFailed { attempts, .. }
-        if attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData))
 }
 
 const fn classify(_error: &NetError) -> Outcome {
@@ -149,13 +146,14 @@ const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
 }
 
 /// `actNotFound` covers nothing: rippled and Clio list even a deleted or unknown account.
-fn covers_range(params: &Value, result: &Value) -> bool {
-    let first_ledger = |range: &Value| range["ledger_index_min"].as_u64();
+fn lists_to_the_end(params: &Value, result: &Value) -> bool {
     result["validated"] == true
-        && first_ledger(result)
-            .zip(first_ledger(params))
-            .is_some_and(|(listed, wanted)| listed <= wanted)
+        && first_ledger(result).is_some()
         && result["ledger_index_max"] == params["ledger_index_max"]
+}
+
+fn first_ledger(range: &Value) -> Option<u64> {
+    range["ledger_index_min"].as_u64()
 }
 
 pub(crate) async fn request(
@@ -178,7 +176,7 @@ pub(crate) async fn request(
         return Err(NetError::rate_limited(endpoint.label()));
     }
     let result = answer(endpoint.label(), method, response)?;
-    if method == Method::AccountTx && !covers_range(&params, &result) {
+    if method == Method::AccountTx && !lists_to_the_end(&params, &result) {
         return Err(NetError::passed_over(endpoint.label(), "incomplete XRP ledger history"));
     }
     Ok(result)
@@ -233,7 +231,9 @@ fn answer(label: &EndpointLabel, method: Method, mut response: Value) -> Result<
 impl XrpNode for PooledNode {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
         let mut answered = self.ask(method, &params).await;
-        if params.get("ledger_hash").is_some() && answered.as_ref().is_err_and(is_nowhere) {
+        if params.get("ledger_hash").is_some()
+            && answered.as_ref().is_err_and(is_missing_everywhere)
+        {
             sleep(LEDGER_WAIT).await;
             answered = self.ask(method, &params).await;
         }
@@ -269,7 +269,7 @@ mod tests {
 
     use jelly_core::{
         Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SystemClock, Transport, TxId,
-        TxRequest,
+        TxOutcome, TxRecord, TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
             assert_refused, balances, key_material_of,
@@ -280,7 +280,7 @@ mod tests {
     use super::*;
     use crate::adapter::XrpAdapter;
     use crate::client::XrpClient;
-    use crate::config::{CHAIN, XRP};
+    use crate::config::{CHAIN, VALIDITY_LEDGERS, XRP};
     use crate::entry::SPEC;
 
     const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -308,7 +308,7 @@ mod tests {
             "ledger_index_min": 32_570, "limit": 10, "transactions": [], "validated": true,
             "status": "success"}});
         let listed = answer(&label, Method::AccountTx, history).unwrap();
-        assert!(covers_range(&history_params(), &listed));
+        assert!(lists_to_the_end(&history_params(), &listed));
     }
 
     #[test]
@@ -317,7 +317,7 @@ mod tests {
             "status": "error", "validated": true}});
         let label = EndpointLabel::new("https", "xrp.example", None);
         let read = answer(&label, Method::AccountTx, refused).unwrap();
-        assert!(!covers_range(&history_params(), &read));
+        assert!(!lists_to_the_end(&history_params(), &read));
     }
 
     fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
@@ -399,7 +399,14 @@ mod tests {
                     state["validated_ledger"]["seq"] = last_held.into();
                     json!({"state":state})
                 }
-                Method::AccountInfo => account_info(params, last_held),
+                Method::AccountInfo => {
+                    let mut info = account_info(params, last_held);
+                    // Another app used the sequence of the payment once that expired.
+                    if last_held > TIP + u64::from(VALIDITY_LEDGERS) {
+                        info["account_data"]["Sequence"] = 8.into();
+                    }
+                    info
+                }
                 Method::Fee => fee(),
                 Method::AccountTx if number("ledger_index_max") < first_held => {
                     json!({"error":"lgrIdxsInvalid","error_code":56,"status":"error"})
@@ -407,11 +414,7 @@ mod tests {
                 Method::AccountTx => json!({"account":params["account"],"validated":true,
                     "ledger_index_min":number("ledger_index_min").max(first_held),
                     "ledger_index_max":number("ledger_index_max"),"transactions":[]}),
-                Method::Tx => {
-                    let has_searched_all =
-                        number("min_ledger") >= first_held && number("max_ledger") <= last_held;
-                    json!({"error":"txnNotFound","searched_all":has_searched_all})
-                }
+                Method::Tx => json!({"error":"txnNotFound","searched_all":false}),
                 Method::Submit => json!({"engine_result":engine_result}),
                 Method::ServerInfo | Method::AccountObjects | Method::DepositAuthorized => {
                     panic!("a payment needs no {method} call")
@@ -432,11 +435,13 @@ mod tests {
         adapter.broadcast(&signed).await
     }
 
-    async fn run_passes(adapter: &XrpAdapter, clock: &FakeClock) {
+    async fn run_passes(adapter: &XrpAdapter, clock: &FakeClock) -> Vec<TxRecord> {
+        let sink = FakeEventSink::new();
         for _ in 0..5 {
             clock.advance(Duration::from_secs(SPEC.poll_secs.into()));
-            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         }
+        sink.records()
     }
 
     #[tokio::test]
@@ -566,7 +571,8 @@ mod tests {
             .map(|(id, address)| WatchedAddressBuilder::new(id, CHAIN, address).build());
         adapter.set_watch_set(&both).await.unwrap();
         let sink = FakeEventSink::new();
-        adapter.sync(Deadline::NEVER, &sink).await.expect_err("it lacks the old ledgers");
+        let progress = adapter.sync(Deadline::NEVER, &sink).await.expect("the server answers");
+        assert!(!progress.is_history_complete, "it lacks the old ledgers");
         let balance = Amount::from_base_units(10_000_000);
         assert_eq!(balances(&sink.drain()), [(1, XRP, balance), (2, XRP, balance)]);
     }
@@ -629,9 +635,12 @@ mod tests {
         let full = following(&tip, TIP, "tesSUCCESS").await;
         let clock = Arc::new(FakeClock::default());
         let adapter = adapter(&[&pruned, &full], Arc::<FakeClock>::clone(&clock)).await;
-        send(&adapter).await.unwrap();
+        let txid = send(&adapter).await.unwrap();
         tip.fetch_add(1_000, Ordering::SeqCst);
-        run_passes(&adapter, &clock).await;
+        let records = run_passes(&adapter, &clock).await;
+        let outcomes: Vec<(TxId, TxOutcome)> =
+            records.into_iter().map(|record| (record.txid, record.outcome)).collect();
+        assert_eq!(outcomes, [(txid, TxOutcome::Failed)], "the full server lists the window");
         let next = adapter.build_tx(&payment()).await;
         assert!(
             next.is_ok(),
