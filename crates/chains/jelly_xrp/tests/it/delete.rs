@@ -276,4 +276,5 @@ async fn a_deleted_account_reads_as_empty_and_its_history_is_still_read() {
     assert_eq!(record.amount.base_units(), 12_665_795, "the delivered amount");
     assert_eq!(record.fee.map(Amount::base_units), Some(2_000_000));
     assert_eq!(record.counterparty.as_deref(), Some("rf1BiGeXwwQoi8Z2ueFYTEXSwuJYfV2Jpn"));
+    assert_eq!(record.reference.as_deref(), Some("111100"));
 }

@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use crate::error::XrpError;
 
-const SCAN_VERSION: u8 = 1;
+const SCAN_VERSION: u8 = 2;
+/// Its rows were read without their tags.
+const UNTAGGED_SCAN_VERSION: u8 = 1;
 const LEDGERS_PER_DAY: u32 = 22_000;
 /// About a quarter of an hour.
 const SAVED_LEDGERS: u32 = 256;
@@ -31,10 +33,11 @@ impl Cursor {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, XrpError> {
         let cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| XrpError::Internal("stored xrp history is unreadable"))?;
-        if cursor.version != SCAN_VERSION {
-            return Err(XrpError::Internal("stored xrp history has an unsupported format"));
+        match cursor.version {
+            SCAN_VERSION => Ok(cursor),
+            UNTAGGED_SCAN_VERSION => Ok(Self::default()),
+            _ => Err(XrpError::Internal("stored xrp history has an unsupported format")),
         }
-        Ok(cursor)
     }
 
     pub(crate) fn encode(&self) -> CursorBytes {
@@ -138,8 +141,8 @@ mod tests {
     const PROPERTY_SEED: u64 = 20_261_021;
 
     #[test]
-    fn a_cursor_a_release_stored_round_trips_and_one_of_another_or_no_version_is_refused() {
-        let bytes = br#"{"version":1,"next_ledger":32570,"last_ledger":90000000,"marker":{"ledger":80000000,"seq":3}}"#;
+    fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
+        let bytes = br#"{"version":2,"next_ledger":32570,"last_ledger":90000000,"marker":{"ledger":80000000,"seq":3}}"#;
         let cursor = Cursor::decode(bytes).unwrap();
         assert_eq!(cursor.range(90_000_009), (32_570, 90_000_000));
         assert_eq!(cursor.marker(), Some(&json!({"ledger":80_000_000,"seq":3})));
@@ -149,6 +152,15 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    /// As Jelly 0.5.0 stored one.
+    #[test]
+    fn a_history_read_without_its_tags_is_read_again() {
+        let bytes = br#"{"version":1,"next_ledger":90000001,"last_ledger":null,"marker":null}"#;
+        let cursor = Cursor::decode(bytes).unwrap();
+        assert_eq!(cursor.version, SCAN_VERSION);
+        assert_eq!(cursor.range(90_000_009), (FIRST_MAINNET_LEDGER, 90_000_009));
     }
 
     #[test]

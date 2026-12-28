@@ -127,7 +127,8 @@ pub(crate) fn of_transaction(
         direction,
         amount,
     )
-    .outcome(outcome);
+    .outcome(outcome)
+    .reference(&destination_tag(tx)?);
     if is_fee_paid_by_owner {
         record = record.fee(Amount::from(fee_drops));
     }
@@ -143,6 +144,12 @@ pub(crate) fn of_transaction(
     let unix_secs =
         tx["date"].as_i64().and_then(|time| time.checked_add(RIPPLE_EPOCH_UNIX_SECONDS));
     Ok(Some(record.confirmed_at(u64::from(height), unix_secs, u64::from(tip)).build()))
+}
+
+fn destination_tag(tx: &Value) -> Result<String, XrpError> {
+    let Some(tag) = tx.get("DestinationTag") else { return Ok(String::new()) };
+    let tag = tag.as_u64().and_then(|tag| u32::try_from(tag).ok()).ok_or(XrpError::Protocol)?;
+    Ok(tag.to_string())
 }
 
 /// `account_tx` nests the fields under `tx`, and `tx` returns them flat.
@@ -244,6 +251,7 @@ mod tests {
         let record = of_transaction(&row, &owner(), 40_010_838).unwrap().unwrap();
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from(12u64)));
+        assert_eq!(record.reference.as_deref(), Some(""), "it was read and names no tag");
     }
 
     /// Mainnet row. Fee rule: xrpl.org/docs/references/protocol/transactions/common-fields.
