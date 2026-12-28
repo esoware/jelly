@@ -1,0 +1,435 @@
+{
+    "_recorded": "Real proofs, read on 2026-12-28 from btc.electroncash.dk and bch.imaginary.cash (Fulcrum 2.1.4): the header of each block, for a block up to the compiled checkpoint also `blockchain.block.header`'s branch for that `cp_height`, and the third transaction's branch from `blockchain.transaction.id_from_pos`. In display byte order, as the protocol has them. `servers` holds what one server of each kind the app ships answered about block 800,000 the same day: the header for `cp_height` 975,000, the proof of its third transaction, its first transaction, and the refusal of a transaction it lacks.",
+    "bitcoin": [
+        {
+            "height": 100000,
+            "header": "0100000050120119172a610421a6c3011dd330d9df07b63616c2cc1f1cd00200000000006657a9252aacd5c0b2940996ecff952228c3067cc38d4885efb5a4ac4247e9f337221b4d4c86041b0f2b5710",
+            "branch": [
+                "00000000000080b66c911bd5ba14a74260057311eaeb1982802f7010f1a9f090",
+                "7821defef578874946e3ee269c1261f8bfbc5a8c76aebef1b9e0c0c3ad5c3e6f",
+                "b35aee6786d3719ccde4c09ed570c03dac9f3c846ac8819e224f612d403d89df",
+                "439d61cc8c9b2605591a9b0fb31fda981589f1ae56fdac07bf8584654ff1935e",
+                "083f4d4a6f19e30487c1aea710f1a5ee55908435f0dfe476c1f4dd406395f711",
+                "02bd1e5639c3727063f54d02aec271c4eae5f62b69b60762cdfe6af6ded46611",
+                "5c06f8a60f82e69c0c739ae4304a14d1c900115376c3949543034e0e250e1bc9",
+                "5bd30bd82cff177e1653448422514fd7b72f9f835ce2be9e40dce9d024429440",
+                "77655052d2d2ef21a7698e611cae98bd46ab2484577c3478e9ba1a103d90e49a",
+                "3b656166cdf5f28d7fd267ccb87d26210e6acce63df431f258551ed79a8192c3",
+                "ac098b58c2c554b16b95a2827df6121e4ab073f22a39ee0e8ed5c3f46996d726",
+                "6cbdc14456ad19f012807e09cc2381646838159acadb8c312db850a78168767e",
+                "9a9356d75b99a2c2951e58e90e66d2bf5ec22393ef0ae0caf0c9197367b92727",
+                "0fd171767a016cb5d1c9ca1529cf05374c8f62311884d1e16580b87df3d0da02",
+                "9cc35252250718a350e343b1ad78132faaa959b468dcb4eff47b444ee5424d44",
+                "7cd0d7909cc469a7c2f1ebacd252d4c613e7c1d82acbca5d1ac18222076f4160",
+                "8627780eef69dd839c07748a631c310dc1c7144987086af5ccac5d73c4211af8",
+                "2826f47aad2042da1ced4d16a0889e5adef789f5047b911b619c5a13ec596138",
+                "4ec78870bf84e2881707f39d71f06d2bcb49aef4bfd0bb1c50d51872f16a4b73",
+                "f4ff795fcafcb5c2e44ce679a1fe2bd4e31eb9a29921b08af5ccb97cda4750d8"
+            ],
+            "txid": "6359f0868171b1d194cbee1af2f16ea598ae8fad666d9b012c8ed2b79a236ec4",
+            "pos": 2,
+            "merkle": [
+                "e9a66845e05d5abc0ad04ec80f774a7e585c6e8db975962d069a522137b80c1d",
+                "ccdafb73d8dcd0173d5d5c3c9a0770d0b3953db889dab99ef05b1907518cb815"
+            ]
+        },
+        {
+            "height": 800000,
+            "header": "00601d3455bb9fbd966b3ea2dc42d0c22722e4c0c1729fad17210100000000000000000055087fab0c8f3f89f8bcfd4df26c504d81b0a88e04907161838c0c53001af09135edbd64943805175e955e06",
+            "branch": [
+                "00000000000000000000e26b239cf19ec7ace5edd9694d51a3f6933247720947",
+                "3bcce6377a8f0c4a04c7da55f37499df05fa603e5c4d221ff7ed5581bc0b3510",
+                "ce1504dd8f63fa4c3f728bc01ebc2955fd3309ac59d0dc5faa99643b914d017f",
+                "84e2137e908b8b9c06c045172c822c81969d8b7197497038ac91f235064d5ef3",
+                "5d771e64ee0ccd7edd01c00e8160bf8b42cdda91133c92a8e4a120e6b467af64",
+                "0a98a919c21317cd7237334d8570de0ab3f3138283ccdd86c07c2ef755a771b7",
+                "3254c54e8806ea4e4aa86728b5d743e32e2a0e0e454686ec672ba8b8871540c9",
+                "d9957f3b87306cb293f9fb30f18c647be2ba3ab20d1326cbeb88ea2a74a0b9a8",
+                "708c0c0d5ddc2f2c9b5b36af9ac12a0be52598c32207b6025473e563af1234c4",
+                "c7ff91033c68ded9c959a582db98a1036287e2ced541f6290a3f6df8f23f14dd",
+                "c0f892782aaa35f3981c35d52aca03e98f7e1b0fcc328ee2214902a11c6fca60",
+                "97e4121cf9b223f59a7b247898367c1c72d9a7e0c7bef12693882d992b3d8cba",
+                "917a911c3b9aefcbc060d784c187915d94f973946aeffbf0851abed98328e3af",
+                "fc572dd24199dbbd0fc476d0fb8c455f9b2d4dab50ddda83eb6aa9474eb63afc",
+                "a5310a181adedfadd057b0c0e846c07957edec03f868bae1deedef77e3210a24",
+                "91ce90bc50f3eb99785899fd563de834b45dea9d9371eca52c9b0f35b3722d67",
+                "32e67aa0c51394f7d41eefe33911d1c4b8306efe0b201c04cf3bcef0a0967b7a",
+                "0b3b168b91e1ba4b5e4b8569ad8e39ffea2dd9413620c2bc89d228eafa2d74d8",
+                "fc4c852f393f4154aa0f3442899f99f95024033070353b3a85fb50c1f2c42517",
+                "663bd3bf3126c4a9ef39ca38edce32242f2a8f7d48b9838f4015753263a8df99"
+            ],
+            "txid": "c2f59c6fc8e812f5f1f00c8a0a9ab1929c1e796788c57f49001b8006a824ea17",
+            "pos": 2,
+            "merkle": [
+                "965f866bf8623bbf956c1b2aeec1efc1ad162fd428ab7fb89f128a0754ebbc32",
+                "3db825264827bf7f39b06b1d6cc9f51dc11ec094ca46166235808c279c67aa9f",
+                "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+            ]
+        },
+        {
+            "height": 975001,
+            "header": "00e0852bd0effa27a13b98428bfeb8345fe7806d90baad795abe01000000000000000000f537c2993798e6ef4bd0ab20e1517c997541bf7b64c2327c2b68ca4b036335a0dab8ef6aace501170e84029f",
+            "branch": null,
+            "txid": "0c8f96c3dd1bf58a04dde9987f7bdb8a653898492fb08b954b82c1d7a94f2da8",
+            "pos": 2,
+            "merkle": [
+                "ac0079a841428604a7e7018b7114e31b606d9107517ef2d27db9adf420470026",
+                "9e59758c74919acdc3662f441ad20d6c0db15ca2d9bbbd2c6dcbb5e529a58ca3",
+                "338a78f05ae0f7f16ccfbf924d94dab414b66b4b6c32cce6496fc2a2a5a6b6f2",
+                "de1795a4a886cc4e7e4605bf5581550ef28277556a090b363edcc028c1b6af1e",
+                "97e1e9f6181ac6b88fe63882035dad928596913e1f20159af05461c2a927a3d7",
+                "ba585a527a9bc798360c9ab8e2a84bbfa1b6112bc093b1c9c698a6e4509545da",
+                "6ab02b3df53bcfe7a3055bcc11e56e1ee723eba9554547e2197e8b2efc44f12b",
+                "6bf9a39255a24e13aada8086a13bedaa4763f9621ccb00cbbf36f59e450d1607",
+                "d922d3b5b775112cae693012385ed7d322caba1bdb13fcbdfae57d16b9c7cd30",
+                "777a24433a8472d9d791e6a4d3acb26739cf21f2cdeda27024c8ca2e251b0866",
+                "158bcd46ce2d0f375266d4c9feabb418e7a0b1669a389a8bcfc9985b3268e565",
+                "3892c26c5f727d59d9fc34f99557fac7854ed362f31a35174292936ace624a36"
+            ]
+        },
+        {
+            "height": 981000,
+            "header": "00c0032083601b308461b2a4096bfa56bb38f83b3719693ca5530100000000000000000080cfd2ba6221e8fc1d8794b5d03a051fa23b3354b471d59c44b8ce1163f5dd70f17e286b09170217ecf39f07",
+            "branch": null,
+            "txid": "69e8c56fae20fb7322f8cd912464a652e080e1c60182a725b2820a53a6087e95",
+            "pos": 2,
+            "merkle": [
+                "db67cf2fcd615b455b332f1b55d09deaa28923fb65b9888bafd120b2bb5f7deb",
+                "124a2fe4005dcb94529a22a5246e898ff22ccceb5d687af36ea8c1f73d1835df",
+                "e7bd4fcd0b8fee1f9c5808425a727a07372b99e2a86b70f8dee55f401822c865",
+                "dba56ccb2b8c86c6b8d58a437befb7c03e37779c0434d56ca4ce325fc660756d",
+                "4596aed2f828c715cd32500f9a4dcab4c00e124eaabeb55327724e9e7fb72e26",
+                "6dd829db631cd49b76dd898878d0367e1b1f4086fb05e77d33844736d1562803",
+                "553cb4857c8f642b0c3c2ede82e268fde70d6714dd618b7627ba9b11cdca95f4",
+                "d4ebe03e79875e3f235ccff5d9283d83e1fbc3548d6051b49bf09ffda27e26a3",
+                "7b6e5c499a66f5b0e31fcd78d85b4226f4d2528701cdd713c774351cefae20f5",
+                "fbc4c0cca0b39468c4946ddbeebae4faf31594fcbe50786d9b5c12d8339c2422",
+                "2b7eb688c1eba29583517333d68919b9cfc9f93f04ce8d547e8cda04c949d70d",
+                "5663647ebfd1c7660091eb99e30aa52c5744d9512bb425efbe798e1d5809da8e",
+                "32e4065425c401d62107ba9833e3873202087f6fec323e5033d3403e3c0ce555"
+            ]
+        }
+    ],
+    "bitcoin_cash": [
+        {
+            "height": 100000,
+            "header": "0100000050120119172a610421a6c3011dd330d9df07b63616c2cc1f1cd00200000000006657a9252aacd5c0b2940996ecff952228c3067cc38d4885efb5a4ac4247e9f337221b4d4c86041b0f2b5710",
+            "branch": [
+                "00000000000080b66c911bd5ba14a74260057311eaeb1982802f7010f1a9f090",
+                "7821defef578874946e3ee269c1261f8bfbc5a8c76aebef1b9e0c0c3ad5c3e6f",
+                "b35aee6786d3719ccde4c09ed570c03dac9f3c846ac8819e224f612d403d89df",
+                "439d61cc8c9b2605591a9b0fb31fda981589f1ae56fdac07bf8584654ff1935e",
+                "083f4d4a6f19e30487c1aea710f1a5ee55908435f0dfe476c1f4dd406395f711",
+                "02bd1e5639c3727063f54d02aec271c4eae5f62b69b60762cdfe6af6ded46611",
+                "5c06f8a60f82e69c0c739ae4304a14d1c900115376c3949543034e0e250e1bc9",
+                "5bd30bd82cff177e1653448422514fd7b72f9f835ce2be9e40dce9d024429440",
+                "77655052d2d2ef21a7698e611cae98bd46ab2484577c3478e9ba1a103d90e49a",
+                "3b656166cdf5f28d7fd267ccb87d26210e6acce63df431f258551ed79a8192c3",
+                "ac098b58c2c554b16b95a2827df6121e4ab073f22a39ee0e8ed5c3f46996d726",
+                "6cbdc14456ad19f012807e09cc2381646838159acadb8c312db850a78168767e",
+                "9a9356d75b99a2c2951e58e90e66d2bf5ec22393ef0ae0caf0c9197367b92727",
+                "0fd171767a016cb5d1c9ca1529cf05374c8f62311884d1e16580b87df3d0da02",
+                "9cc35252250718a350e343b1ad78132faaa959b468dcb4eff47b444ee5424d44",
+                "7cd0d7909cc469a7c2f1ebacd252d4c613e7c1d82acbca5d1ac18222076f4160",
+                "8627780eef69dd839c07748a631c310dc1c7144987086af5ccac5d73c4211af8",
+                "2826f47aad2042da1ced4d16a0889e5adef789f5047b911b619c5a13ec596138",
+                "a5519a6eeebdc2da6dad257c9211429b53651b4e743b12d53e44c59c72fd1391",
+                "a10a625c9fadbf68569cc96c412fd71670e341d638b5a5239ee61471cc002e08"
+            ],
+            "txid": "6359f0868171b1d194cbee1af2f16ea598ae8fad666d9b012c8ed2b79a236ec4",
+            "pos": 2,
+            "merkle": [
+                "e9a66845e05d5abc0ad04ec80f774a7e585c6e8db975962d069a522137b80c1d",
+                "ccdafb73d8dcd0173d5d5c3c9a0770d0b3953db889dab99ef05b1907518cb815"
+            ]
+        },
+        {
+            "height": 800000,
+            "header": "0000602093ea70b294aeef69db85981bd387285824fc5af732e487010000000000000000135576e1ba9cae5509d60b4fbb9e66612f35b5ee8db264cb12612d46cc8db60b5e34a164d46b021864abbb1d",
+            "branch": [
+                "00000000000000000196113373c35c2f408a27ab893bdab66ef717fce6d109e6",
+                "5fe38ff97be82925e24c3974e112e1a2fd53e53c79dcaa2da6fb459da67bda7a",
+                "64aa6047d58af771daf22813a6261f01787d470cce6160417cd09311de1240eb",
+                "6be550e97c19fb39bd830aaac688236adb730f5f12691e55f2ec1332d7a402d7",
+                "7c3d078a552d1cd12a783a259cdc26f07628d323d3a123d46693095e2a9b8429",
+                "9c2a2ba23c8d2aa28a688beca42d768309686803af169a5905d1d4ba61519429",
+                "3ec388e9a1b774cb1a713dc74c8bcc775dee80d496c72ea0b71e457a79683e0c",
+                "a0ca3278e0a77b04447f955a7dd966dff01f3e79210b27145d959e64786ab74b",
+                "1bf950c81bde68519cbf7faeaafd26dc710a0cef1cd46be51d256e43cd1b3def",
+                "798f34d9d6b876512cb1ab33b5ef0ba05e548158124b42232ed3848651105598",
+                "fff44f47574f4021c0e3052df9eee7efd4c14ecc6a30d3227b2d3271ebf55aa1",
+                "eec0127e491e93d1f84758ee5cfcd7fc2ebe2faaf90ac7c9eefb3aea1500bdb8",
+                "0d784fbad07c02aef87bac55af0941ffe417457e97773afb0202fb30a5814688",
+                "1b869746a47a1e93d772d1532dea6c3b286b679c2c45158278eb1de4ca37e9ec",
+                "23b6dc3a83277577fb2e11689f5a163743e22e21430909bd05b1f7ba192b59f0",
+                "8b719965890978604c733edabc3f8fb3cecdeb36b976063b6016005a4cc45023",
+                "5699e31fd48309ccc0cb2ffee77fc15fc3ebf1c524584b28eba18cd070b0540d",
+                "537af285154b29d06882f82cb7a117d927cb330f836d06a0cde87efa72af01a2",
+                "a83c620e18fb21bdb629ffa21fb6af3b4cd8eca0b2f4ed65fe22aad3b99bdd6e",
+                "7c55b292c8f83ffd916ffbbd041e7a396c1d90bafc47db1408592ebc783ccf07"
+            ],
+            "txid": "0a682a225e9d0f5fd29fefe61b02537312f306a2b6cb34066ae73559af9f7eb8",
+            "pos": 2,
+            "merkle": [
+                "0fe4416122e7f44ef4893651870003f03d7782383cca9e77d18c5659b091037f",
+                "c2376eed2fe4879819915d5f73cf1080a66b281cee63e5f4f09ea278737f14b6",
+                "b6da365ca0f645f2bbe673b0c3676d2008fe895ac88678ed2a700630a1bd48b8",
+                "f180ec53812dd241fc163737a5b086289ab4a4b81daf5a49497087e2773ea1ab",
+                "a850f25929a09c027492249160303c99febb76ba9c99258a26e805e0cd01ecd2"
+            ]
+        },
+        {
+            "height": 950020,
+            "header": "00a00720b78ec9630ddf515bfe61e111d314d59d9d7f5a2fc350060100000000000000002adf05bd4adc9ed75f8a71d3cae69db9fdb45d1194cd7b2cf3a1c29a7bd33a979cb7fc694272011856e648dd",
+            "branch": null,
+            "txid": "1c1d63f10f2fd84c46563d1a7c7ecb96605e50faec370eed8cb3e8bb044d0c8b",
+            "pos": 2,
+            "merkle": [
+                "30cd49064845a32349563030a80109dc6f8978c97b970b01add952f0984d18cc",
+                "40cd8314f503fdaf58210fddf73a463f035464f202b0e705bf79a92fd8abef7e",
+                "4a0b09dc58c76cba027ebe22d01ff5370ae1637f6b6ca81dfe8b458475596a16"
+            ]
+        },
+        {
+            "height": 983000,
+            "header": "000000323b95d06983d20d52ee2c81180cfd27f3811bf0e04ba19301000000000000000084080a1565225290c73fd9a900e445e6e06937070edbc722a958c223ff3d65dbc7ec2b6b1f040218391bf901",
+            "branch": null,
+            "txid": "00000000002c7bb06d6f27e62fb5b936e6f2ccba6aa3bf826573bd46f13f2512",
+            "pos": 2,
+            "merkle": [
+                "088751897b3e3c1d9e4473245b2e15c5da5340cde4c328a0a3d7ab1dbdd6f79a",
+                "6dee583556b60a2c0bcd341a41166e4d1df28c010bc7f195d693d67c6b23636b",
+                "0a0cd05d1921d9c2e84814c46fdd5c2de9088981e0d2fac0aecdc6fc376fef45",
+                "73368b34c56e46eb2451afbbae701ac9da1888803a3109251946ab6184822631",
+                "5eacbf4e42bf64ad0f5d3fc3be4abcbb36178dea2c096cf12477bd07572418aa",
+                "697eb69d0ec0b0a4656c80fc5308b4dbdbbddf3214d5d255688d014a2c50520a",
+                "9b1f69baef83af006450aaf1d5781d6012d1dba8e9078ed32f69d1094397532d"
+            ]
+        }
+    ],
+    "servers": {
+        "height": 800000,
+        "txid": "c2f59c6fc8e812f5f1f00c8a0a9ab1929c1e796788c57f49001b8006a824ea17",
+        "answers": [
+            {
+                "software": "Fulcrum 2.1.4",
+                "header": {
+                    "branch": [
+                        "00000000000000000000e26b239cf19ec7ace5edd9694d51a3f6933247720947",
+                        "3bcce6377a8f0c4a04c7da55f37499df05fa603e5c4d221ff7ed5581bc0b3510",
+                        "ce1504dd8f63fa4c3f728bc01ebc2955fd3309ac59d0dc5faa99643b914d017f",
+                        "84e2137e908b8b9c06c045172c822c81969d8b7197497038ac91f235064d5ef3",
+                        "5d771e64ee0ccd7edd01c00e8160bf8b42cdda91133c92a8e4a120e6b467af64",
+                        "0a98a919c21317cd7237334d8570de0ab3f3138283ccdd86c07c2ef755a771b7",
+                        "3254c54e8806ea4e4aa86728b5d743e32e2a0e0e454686ec672ba8b8871540c9",
+                        "d9957f3b87306cb293f9fb30f18c647be2ba3ab20d1326cbeb88ea2a74a0b9a8",
+                        "708c0c0d5ddc2f2c9b5b36af9ac12a0be52598c32207b6025473e563af1234c4",
+                        "c7ff91033c68ded9c959a582db98a1036287e2ced541f6290a3f6df8f23f14dd",
+                        "c0f892782aaa35f3981c35d52aca03e98f7e1b0fcc328ee2214902a11c6fca60",
+                        "97e4121cf9b223f59a7b247898367c1c72d9a7e0c7bef12693882d992b3d8cba",
+                        "917a911c3b9aefcbc060d784c187915d94f973946aeffbf0851abed98328e3af",
+                        "fc572dd24199dbbd0fc476d0fb8c455f9b2d4dab50ddda83eb6aa9474eb63afc",
+                        "a5310a181adedfadd057b0c0e846c07957edec03f868bae1deedef77e3210a24",
+                        "91ce90bc50f3eb99785899fd563de834b45dea9d9371eca52c9b0f35b3722d67",
+                        "32e67aa0c51394f7d41eefe33911d1c4b8306efe0b201c04cf3bcef0a0967b7a",
+                        "0b3b168b91e1ba4b5e4b8569ad8e39ffea2dd9413620c2bc89d228eafa2d74d8",
+                        "fc4c852f393f4154aa0f3442899f99f95024033070353b3a85fb50c1f2c42517",
+                        "663bd3bf3126c4a9ef39ca38edce32242f2a8f7d48b9838f4015753263a8df99"
+                    ],
+                    "header": "00601d3455bb9fbd966b3ea2dc42d0c22722e4c0c1729fad17210100000000000000000055087fab0c8f3f89f8bcfd4df26c504d81b0a88e04907161838c0c53001af09135edbd64943805175e955e06",
+                    "root": "e6353905d47d8447a463b8413e5776896c0c09c553c619fc9cc1a4033b345a87"
+                },
+                "merkle": {
+                    "block_height": 800000,
+                    "merkle": [
+                        "965f866bf8623bbf956c1b2aeec1efc1ad162fd428ab7fb89f128a0754ebbc32",
+                        "3db825264827bf7f39b06b1d6cc9f51dc11ec094ca46166235808c279c67aa9f",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ],
+                    "pos": 2
+                },
+                "first": {
+                    "merkle": [
+                        "d41f5de48325e79070ccd3a23005f7a3b405f3ce1faa4df09f6d71770497e9d5",
+                        "e966899d07c2e59033c073820b2f37a11532c1d11184373c4e558d65dac475e0",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ],
+                    "tx_hash": "b75ca3106ed100521aa50e3ec267a06431c6319538898b25e1b757a5736f5fb4"
+                },
+                "absent": {
+                    "error": {
+                        "code": 1,
+                        "message": "No transaction matching the requested hash found at height 800000"
+                    }
+                }
+            },
+            {
+                "software": "ElectrumX 1.20.1",
+                "header": {
+                    "header": "00601d3455bb9fbd966b3ea2dc42d0c22722e4c0c1729fad17210100000000000000000055087fab0c8f3f89f8bcfd4df26c504d81b0a88e04907161838c0c53001af09135edbd64943805175e955e06",
+                    "branch": [
+                        "00000000000000000000e26b239cf19ec7ace5edd9694d51a3f6933247720947",
+                        "3bcce6377a8f0c4a04c7da55f37499df05fa603e5c4d221ff7ed5581bc0b3510",
+                        "ce1504dd8f63fa4c3f728bc01ebc2955fd3309ac59d0dc5faa99643b914d017f",
+                        "84e2137e908b8b9c06c045172c822c81969d8b7197497038ac91f235064d5ef3",
+                        "5d771e64ee0ccd7edd01c00e8160bf8b42cdda91133c92a8e4a120e6b467af64",
+                        "0a98a919c21317cd7237334d8570de0ab3f3138283ccdd86c07c2ef755a771b7",
+                        "3254c54e8806ea4e4aa86728b5d743e32e2a0e0e454686ec672ba8b8871540c9",
+                        "d9957f3b87306cb293f9fb30f18c647be2ba3ab20d1326cbeb88ea2a74a0b9a8",
+                        "708c0c0d5ddc2f2c9b5b36af9ac12a0be52598c32207b6025473e563af1234c4",
+                        "c7ff91033c68ded9c959a582db98a1036287e2ced541f6290a3f6df8f23f14dd",
+                        "c0f892782aaa35f3981c35d52aca03e98f7e1b0fcc328ee2214902a11c6fca60",
+                        "97e4121cf9b223f59a7b247898367c1c72d9a7e0c7bef12693882d992b3d8cba",
+                        "917a911c3b9aefcbc060d784c187915d94f973946aeffbf0851abed98328e3af",
+                        "fc572dd24199dbbd0fc476d0fb8c455f9b2d4dab50ddda83eb6aa9474eb63afc",
+                        "a5310a181adedfadd057b0c0e846c07957edec03f868bae1deedef77e3210a24",
+                        "91ce90bc50f3eb99785899fd563de834b45dea9d9371eca52c9b0f35b3722d67",
+                        "32e67aa0c51394f7d41eefe33911d1c4b8306efe0b201c04cf3bcef0a0967b7a",
+                        "0b3b168b91e1ba4b5e4b8569ad8e39ffea2dd9413620c2bc89d228eafa2d74d8",
+                        "fc4c852f393f4154aa0f3442899f99f95024033070353b3a85fb50c1f2c42517",
+                        "663bd3bf3126c4a9ef39ca38edce32242f2a8f7d48b9838f4015753263a8df99"
+                    ],
+                    "root": "e6353905d47d8447a463b8413e5776896c0c09c553c619fc9cc1a4033b345a87"
+                },
+                "merkle": {
+                    "block_height": 800000,
+                    "merkle": [
+                        "965f866bf8623bbf956c1b2aeec1efc1ad162fd428ab7fb89f128a0754ebbc32",
+                        "3db825264827bf7f39b06b1d6cc9f51dc11ec094ca46166235808c279c67aa9f",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ],
+                    "pos": 2
+                },
+                "first": {
+                    "tx_hash": "b75ca3106ed100521aa50e3ec267a06431c6319538898b25e1b757a5736f5fb4",
+                    "merkle": [
+                        "d41f5de48325e79070ccd3a23005f7a3b405f3ce1faa4df09f6d71770497e9d5",
+                        "e966899d07c2e59033c073820b2f37a11532c1d11184373c4e558d65dac475e0",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ]
+                },
+                "absent": {
+                    "error": {
+                        "code": 1,
+                        "message": "tx 69e8c56fae20fb7322f8cd912464a652e080e1c60182a725b2820a53a6087e95 not in block at height 800,000"
+                    }
+                }
+            },
+            {
+                "software": "electrs-esplora 0.4.1",
+                "header": {
+                    "branch": [
+                        "00000000000000000000e26b239cf19ec7ace5edd9694d51a3f6933247720947",
+                        "3bcce6377a8f0c4a04c7da55f37499df05fa603e5c4d221ff7ed5581bc0b3510",
+                        "ce1504dd8f63fa4c3f728bc01ebc2955fd3309ac59d0dc5faa99643b914d017f",
+                        "84e2137e908b8b9c06c045172c822c81969d8b7197497038ac91f235064d5ef3",
+                        "5d771e64ee0ccd7edd01c00e8160bf8b42cdda91133c92a8e4a120e6b467af64",
+                        "0a98a919c21317cd7237334d8570de0ab3f3138283ccdd86c07c2ef755a771b7",
+                        "3254c54e8806ea4e4aa86728b5d743e32e2a0e0e454686ec672ba8b8871540c9",
+                        "d9957f3b87306cb293f9fb30f18c647be2ba3ab20d1326cbeb88ea2a74a0b9a8",
+                        "708c0c0d5ddc2f2c9b5b36af9ac12a0be52598c32207b6025473e563af1234c4",
+                        "c7ff91033c68ded9c959a582db98a1036287e2ced541f6290a3f6df8f23f14dd",
+                        "c0f892782aaa35f3981c35d52aca03e98f7e1b0fcc328ee2214902a11c6fca60",
+                        "97e4121cf9b223f59a7b247898367c1c72d9a7e0c7bef12693882d992b3d8cba",
+                        "917a911c3b9aefcbc060d784c187915d94f973946aeffbf0851abed98328e3af",
+                        "fc572dd24199dbbd0fc476d0fb8c455f9b2d4dab50ddda83eb6aa9474eb63afc",
+                        "a5310a181adedfadd057b0c0e846c07957edec03f868bae1deedef77e3210a24",
+                        "91ce90bc50f3eb99785899fd563de834b45dea9d9371eca52c9b0f35b3722d67",
+                        "32e67aa0c51394f7d41eefe33911d1c4b8306efe0b201c04cf3bcef0a0967b7a",
+                        "0b3b168b91e1ba4b5e4b8569ad8e39ffea2dd9413620c2bc89d228eafa2d74d8",
+                        "fc4c852f393f4154aa0f3442899f99f95024033070353b3a85fb50c1f2c42517",
+                        "663bd3bf3126c4a9ef39ca38edce32242f2a8f7d48b9838f4015753263a8df99"
+                    ],
+                    "header": "00601d3455bb9fbd966b3ea2dc42d0c22722e4c0c1729fad17210100000000000000000055087fab0c8f3f89f8bcfd4df26c504d81b0a88e04907161838c0c53001af09135edbd64943805175e955e06",
+                    "root": "e6353905d47d8447a463b8413e5776896c0c09c553c619fc9cc1a4033b345a87"
+                },
+                "merkle": {
+                    "block_height": 800000,
+                    "merkle": [
+                        "965f866bf8623bbf956c1b2aeec1efc1ad162fd428ab7fb89f128a0754ebbc32",
+                        "3db825264827bf7f39b06b1d6cc9f51dc11ec094ca46166235808c279c67aa9f",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ],
+                    "pos": 2
+                },
+                "first": {
+                    "merkle": [
+                        "d41f5de48325e79070ccd3a23005f7a3b405f3ce1faa4df09f6d71770497e9d5",
+                        "e966899d07c2e59033c073820b2f37a11532c1d11184373c4e558d65dac475e0",
+                        "9f43ef264af1c3a4678d2bf5e60cddbd87b97618b1c80bd2b8a7f9b7f3baca68",
+                        "4befb427613b7021015030bf67472af6c76f680fadc90bc4c267a9e5804d8948",
+                        "bf61e05d4675710220c0b8dd669dcac9a1cbc3edb7ac64fc50410da9228333d5",
+                        "c88892d93e8110f2ec82c41ac30e6a3c8dfe8cf062fefb4b5c09ee754d7ce42c",
+                        "d4e7722bda133364a17b82990b16c3eb62f4a47d6aaae1c16bb0553806fcd3df",
+                        "2cbc00355a2debbb8b90dd60ab0dd520699b40e4e4ad90d546864a6e4c5087f8",
+                        "f2a33c753e9894eea7728206d927e830e946c4e13706275df14362398538e3db",
+                        "8cc2c566df38c865e0aa6ddfd46d3440e99442a6d04d567323cbe53ffa470234",
+                        "885cd4d205c35e05f8f738328166b9c65304583704162bcac8944b20690f696f",
+                        "f6d90508da8aa581f7203f4899498c775ed4878544adcdef5e7b53a4ab691dd7"
+                    ],
+                    "tx_hash": "b75ca3106ed100521aa50e3ec267a06431c6319538898b25e1b757a5736f5fb4"
+                },
+                "absent": {
+                    "error": {
+                        "code": -32602,
+                        "message": "invalid confirmation height provided"
+                    }
+                }
+            }
+        ]
+    }
+}

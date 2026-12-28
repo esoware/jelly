@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
+use bitcoin::Txid;
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
     WalletEvent,
@@ -14,7 +14,7 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, PendingTx, Round, WatchedScript};
+use crate::pass::{self, AddressPass, Fetched, Round, Snapshot, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -22,8 +22,12 @@ const TARGET: &str = "jelly::utxo::sync";
 /// The history one round decodes before it saves. A first sync of a busy address takes many.
 const ROUND_TXS: usize = 400;
 
+/// What one round holds in memory, give or take a chunk. A server can serve transactions of any
+/// size as fast as the line allows.
+const ROUND_BYTES: usize = 64 * 1024 * 1024;
+
 const TX_CHUNK: usize = 100;
-const HEADER_CHUNK: usize = 200;
+const BLOCK_CHUNK: usize = 100;
 
 impl UtxoAdapter {
     /// Never advances a cursor past records that haven't been emitted.
@@ -33,22 +37,24 @@ impl UtxoAdapter {
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
-        mut pending: BTreeMap<i64, Arc<[PendingTx]>>,
         fetched: &mut Fetched,
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<Option<ChainSyncProgress>, UtxoError> {
         let params = &self.params;
         let mut stored = self.load_cursors(watched).await?;
-        let mut scripts: Vec<WatchedScript<'_>> = watched
-            .iter()
-            .map(|entry| WatchedScript {
-                address_id: entry.address_id,
-                script: &entry.script,
-                cursor: stored.remove(&entry.address_id),
-                pending: pending.remove(&entry.address_id).unwrap_or_default(),
-            })
-            .collect();
+        let mut scripts: Vec<WatchedScript<'_>> = {
+            let state = self.state.read();
+            watched
+                .iter()
+                .map(|entry| WatchedScript {
+                    address_id: entry.address_id,
+                    script: &entry.script,
+                    cursor: stored.remove(&entry.address_id),
+                    has_listed_coins: state.has_listed_coins(entry.address_id),
+                })
+                .collect()
+        };
         // Two servers a block apart are both current.
         let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
         let mined = scripts
@@ -59,22 +65,27 @@ impl UtxoAdapter {
             .max();
         let horizon = Horizon {
             highest_seen: last_tip.max(mined).unwrap_or(0),
-            // Without a clock no tip counts as young.
-            now_unix_seconds: self.clock.now_secs().unwrap_or(i64::MAX),
+            now_unix_seconds: self.clock.now_secs().ok(),
             block_interval_seconds: params.block_interval_seconds,
         };
-        let mut snapshot = self.client.snapshot(&scripts, horizon).await?;
+        let mut snapshot = self.client.snapshot(&scripts, horizon, fetched).await?;
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
-            let round = snapshot.next_round(&scripts, ROUND_TXS);
-            if !self.fetch_round(&round, fetched, deadline).await? {
+            let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
+            if !self.fetch_round(&mut snapshot, &mut scripts, &mut round, fetched, deadline).await?
+            {
                 self.is_behind.store(!is_late, Ordering::Release);
-                let tip = u64::from(snapshot.tip_height);
+                let tip = u64::from(snapshot.tip.height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
+            let unread = fetched.unread(&round);
+            if !unread.is_empty() {
+                self.client.demote(&snapshot.server);
+                snapshot.refuse_listing(&unread, &mut scripts);
+                round.leave_out(&unread);
+            }
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
-            fetched.keep_later(&round);
             for txid in &outcome.unsigned {
                 tracing::warn!(
                     target: TARGET,
@@ -87,7 +98,8 @@ impl UtxoAdapter {
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
             let live = outcome.live_outpoints();
-            let mut state = ChainState::at_tip(outcome.tip_height);
+            fetched.keep_later(&round, outcome.decoded);
+            let mut state = ChainState::at_tip(outcome.tip_height, fetched.decoded.clone());
             for pass in outcome.addresses {
                 let entry = &mut scripts[pass.index];
                 let history = &snapshot.histories[pass.index];
@@ -104,15 +116,17 @@ impl UtxoAdapter {
                 if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
-                let kept: Arc<[PendingTx]> = pass.pending.into();
-                state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                state.record(pass.address_id, pass.coins, history, pass.has_listed_coins);
                 state.remember(pass.cursor.pending());
                 entry.cursor = Some(pass.cursor);
-                entry.pending = kept;
+                entry.has_listed_coins = pass.has_listed_coins;
             }
-            *self.state.write() = state;
-            // After the state, or a build could read a spent coin whose claim is already gone.
-            self.claims.retain_live(&live);
+            {
+                // Both at once, or a build could read a spent coin whose claim is already gone.
+                let mut published = self.state.write();
+                *published = state;
+                self.claims.retain_live(&live);
+            }
             if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up, Ordering::Release);
                 return Ok(Some(progress));
@@ -121,9 +135,13 @@ impl UtxoAdapter {
     }
 
     /// False when time ran out first. What it did fetch stays in `fetched`.
+    ///
+    /// Puts off the rest of a round whose transactions take too much memory.
     async fn fetch_round(
         &self,
-        round: &Round,
+        snapshot: &mut Snapshot,
+        scripts: &mut [WatchedScript<'_>],
+        round: &mut Round,
         fetched: &mut Fetched,
         deadline: Deadline,
     ) -> Result<bool, UtxoError> {
@@ -132,24 +150,38 @@ impl UtxoAdapter {
                 return Ok(false);
             }
             self.client.fetch_txs(chunk, fetched).await?;
+            if fetched.is_full(ROUND_BYTES) {
+                round.put_off(fetched);
+                break;
+            }
         }
-        for chunk in fetched.missing_parents(round).chunks(TX_CHUNK) {
+        for chunk in fetched.missing_blocks(round).chunks(BLOCK_CHUNK) {
             if deadline.is_expired(self.clock.as_ref()) {
                 return Ok(false);
             }
-            self.client.fetch_txs(chunk, fetched).await?;
+            self.client.fetch_blocks(chunk, fetched).await?;
         }
-        let missing: Vec<u32> = round
-            .heights
-            .iter()
-            .filter(|height| !fetched.headers.contains_key(*height))
-            .copied()
-            .collect();
-        for chunk in missing.chunks(HEADER_CHUNK) {
-            if deadline.is_expired(self.clock.as_ref()) {
-                return Ok(false);
+        let unproven = fetched.unproven(&self.params, round);
+        if !unproven.is_empty() {
+            self.client.demote(&snapshot.server);
+            snapshot.unmine(&unproven, scripts);
+            round.unmine(&unproven);
+        }
+        let mut asked: BTreeSet<Txid> = BTreeSet::new();
+        loop {
+            let parents = fetched.missing_parents(&self.params, round);
+            let parents: Vec<Txid> = parents.difference(&asked).copied().collect();
+            if parents.is_empty() {
+                break;
             }
-            self.client.fetch_headers(chunk, fetched).await?;
+            for chunk in parents.chunks(TX_CHUNK) {
+                if deadline.is_expired(self.clock.as_ref()) {
+                    return Ok(false);
+                }
+                self.client.fetch_txs(chunk, fetched).await?;
+                fetched.shrink(round, ROUND_BYTES);
+            }
+            asked.extend(parents);
         }
         Ok(true)
     }

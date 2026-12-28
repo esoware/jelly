@@ -116,6 +116,49 @@ async fn an_unrecognized_refusal_is_not_guessed_at() {
     }
 }
 
+/// A locktime at the tip is final only for a node that has that block.
+#[tokio::test]
+async fn bug_a_server_a_block_behind_leaves_the_send_to_the_next() {
+    for behind in [1, 2, 5] {
+        let setup = Setup { other_servers: 4, ..Setup::on(&BITCOIN) };
+        let (harness, wallet) = synced(setup, kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+        let (_, tx) = pay(&harness, &wallet).await;
+        for (index, chain) in harness.servers().enumerate() {
+            let message = "the transaction was rejected by network rules.\n\nnon-final".to_owned();
+            let answer = if index < behind {
+                Answer::Error { code: 1, message }
+            } else {
+                Answer::Result(quoted(tx.txid.value()))
+            };
+            chain.server.always(Method::Broadcast, answer);
+        }
+
+        let sent = harness.adapter.broadcast(&tx).await;
+        let calls = harness.servers().map(|chain| chain.server.calls_to(Method::Broadcast).len());
+        if behind < 3 {
+            assert_eq!(sent.expect("the next server is current"), tx.txid);
+            assert_eq!(calls.sum::<usize>(), behind + 1);
+            continue;
+        }
+        let Err(ChainError::Rejected(rejection)) = sent else { panic!("{sent:?}") };
+        let verdict = (rejection.kind, rejection.retry);
+        assert_eq!(verdict, (RejectionKind::NotYetFinal, RetryPolicy::DidNotLand));
+        assert_eq!(calls.sum::<usize>(), 3, "three servers are enough to ask");
+    }
+}
+
+/// The second server may have taken it, so the first one's refusal settles nothing.
+#[tokio::test(start_paused = true)]
+async fn a_send_a_second_server_never_answered_stays_unresolved() {
+    let setup = Setup { other_servers: 1, ..Setup::on(&BITCOIN) };
+    let (harness, wallet) = synced(setup, kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let (_, tx) = pay(&harness, &wallet).await;
+    refuse(&harness, "non-final");
+    harness.others[0].server.always(Method::Broadcast, Answer::Silence);
+    let error = harness.adapter.broadcast(&tx).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+}
+
 #[tokio::test]
 async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_unresolved() {
     for params in CHAINS {

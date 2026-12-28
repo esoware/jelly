@@ -1,5 +1,5 @@
 {
-    "_recorded": "Bitcoin Core sendrawtransaction refusal strings as Electrum servers relay them, some behind the preamble ElectrumX adds, and Dogecoin Core's priority, rate-limit, full-mempool, and bare insufficient fee refusals, whose strings are in its validation.cpp. Every reason the classifier's table names has at least one case. The last case is not a Core string.",
+    "_recorded": "Bitcoin Core sendrawtransaction refusal strings as Electrum servers relay them, some behind the preamble ElectrumX adds, and Dogecoin Core's priority, rate-limit, full-mempool, and bare insufficient fee refusals, whose strings are in its validation.cpp. Every reason the classifier's table names has at least one case. The last case is not a Core string. `known_elsewhere` holds every reason in Electrum's and Electron Cash's own tables, from electrum/interface.py and electroncash/network.py, but for the script errors, which a node names only in parentheses after a flag.",
     "cases": [
         {
             "message": "the transaction was rejected by network rules.\n\ntxn-already-in-mempool",
@@ -47,6 +47,11 @@
             "retry": "final_everywhere"
         },
         {
+            "message": "the transaction was rejected by network rules.\n\nbad-txns-premature-spend-of-pegout, tried to spend pegout output at depth 3",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
             "message": "the transaction was rejected by network rules.\n\nbad-txns-inputs-missingorspent",
             "kind": "missing_or_spent",
             "retry": "did_not_land"
@@ -78,12 +83,12 @@
         },
         {
             "message": "non-BIP68-final",
-            "kind": "stale_reference",
+            "kind": "not_yet_final",
             "retry": "did_not_land"
         },
         {
             "message": "non-final",
-            "kind": "stale_reference",
+            "kind": "not_yet_final",
             "retry": "did_not_land"
         },
         {
@@ -153,7 +158,7 @@
         },
         {
             "message": "bad-txns-nonfinal, non-final transaction",
-            "kind": "stale_reference",
+            "kind": "not_yet_final",
             "retry": "did_not_land"
         },
         {
@@ -213,6 +218,343 @@
         },
         {
             "message": "the server is having a bad day",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        }
+    ],
+    "known_elsewhere": [
+        {
+            "message": "coinbase",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "tx-size-small",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "non-final",
+            "kind": "not_yet_final",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "txn-already-in-mempool",
+            "kind": "already_known",
+            "retry": "already_landed"
+        },
+        {
+            "message": "txn-mempool-conflict",
+            "kind": "double_spend",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "txn-already-known",
+            "kind": "already_known",
+            "retry": "already_landed"
+        },
+        {
+            "message": "non-BIP68-final",
+            "kind": "not_yet_final",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "bad-txns-nonstandard-inputs",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-witness-nonstandard",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-too-many-sigops",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "mempool min fee not met",
+            "kind": "below_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "min relay fee not met",
+            "kind": "below_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "absurdly-high-fee",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "max-fee-exceeded",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "too-long-mempool-chain",
+            "kind": "too_long_mempool_chain",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "bad-txns-spends-conflicting-tx",
+            "kind": "unclassified",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "insufficient fee",
+            "kind": "below_incremental_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "too many potential replacements",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "replacement-adds-unconfirmed",
+            "kind": "double_spend",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "mempool full",
+            "kind": "below_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "non-mandatory-script-verify-flag",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "mandatory-script-verify-flag-failed",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "Transaction check failed",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Missing inputs",
+            "kind": "missing_or_spent",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "Inputs missing or spent",
+            "kind": "missing_or_spent",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "Transaction already in block chain",
+            "kind": "already_known",
+            "retry": "already_landed"
+        },
+        {
+            "message": "Transaction outputs already in utxo set",
+            "kind": "already_known",
+            "retry": "already_landed"
+        },
+        {
+            "message": "TX decode failed",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "Peer-to-peer functionality missing or disabled",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Transaction rejected by AcceptToMemoryPool",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "AcceptToMemoryPool failed",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Transaction rejected by mempool",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Mempool internal error",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Fee exceeds maximum configured by user",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Unspendable output exceeds maximum configured by user",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Transaction rejected due to invalid package",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-vin-empty",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-vout-empty",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-oversize",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-vout-negative",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-vout-toolarge",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-txouttotal-toolarge",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-inputs-duplicate",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-cb-length",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-prevout-null",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-inputs-missingorspent",
+            "kind": "missing_or_spent",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "bad-txns-premature-spend-of-coinbase",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-inputvalues-outofrange",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-in-belowout",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bad-txns-fee-outofrange",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "version",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "tx-size",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "scriptsig-size",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "scriptsig-not-pushonly",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "scriptpubkey",
+            "kind": "unclassified",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "bare-multisig",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "dust",
+            "kind": "dust",
+            "retry": "final_everywhere"
+        },
+        {
+            "message": "multi-op-return",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "Inputs unavailable",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-inputs-spent",
+            "kind": "missing_or_spent",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "insufficient priority",
+            "kind": "below_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "rate limited free transaction",
+            "kind": "below_relay_fee",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "upgrade-conditional-script-failure",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-nonfinal",
+            "kind": "not_yet_final",
+            "retry": "did_not_land"
+        },
+        {
+            "message": "bad-txn-sigops",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-tx-coinbase",
+            "kind": "unclassified",
+            "retry": "try_another_endpoint"
+        },
+        {
+            "message": "bad-txns-undersize",
             "kind": "unclassified",
             "retry": "try_another_endpoint"
         }

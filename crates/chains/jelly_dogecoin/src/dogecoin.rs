@@ -65,6 +65,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     ],
     checkpoint: None,
     is_merge_mined: true,
+    block_proof: None,
     scan_stream: ScanStream::DogecoinElectrumStatus,
     // Dogecoin Core's 0.01 DOGE soft dust limit. An output below it costs that much
     // again in fee, so the reference wallet never writes one.

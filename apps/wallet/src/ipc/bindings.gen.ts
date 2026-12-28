@@ -591,7 +591,9 @@ export type RateHistory = {
 	prices: DailyPrice[],
 };
 
-export type RejectionKind = "already_known" | "below_relay_fee" | "below_incremental_relay_fee" | "missing_or_spent" | "insufficient_funds" | "double_spend" | "dust" | "too_long_mempool_chain" | "nonce_too_low" | "nonce_too_high" | "replacement_underpriced" | "gas_too_low" | "stale_reference" | "reverted" | "unclassified";
+export type RejectionKind = "already_known" | "below_relay_fee" | "below_incremental_relay_fee" | "missing_or_spent" | "insufficient_funds" | "double_spend" | "dust" | "too_long_mempool_chain" | "nonce_too_low" | "nonce_too_high" | "replacement_underpriced" | "gas_too_low" | "stale_reference" | 
+/**  It names a block the node hasn't seen yet. */
+"not_yet_final" | "reverted" | "unclassified";
 
 export type RetryPolicy = 
 /**  In no mempool. Rebuild and resend. */

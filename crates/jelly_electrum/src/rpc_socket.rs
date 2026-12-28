@@ -10,7 +10,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, split};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::join;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -26,6 +27,9 @@ const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 pub const MAX_BATCH: usize = 20;
+/// At 50 outstanding `blockchain.transaction.get` requests, Fulcrum by default stops reading the
+/// socket for 200 ms.
+pub(crate) const MAX_BATCHES_IN_FLIGHT: usize = 2;
 /// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
 ///
 /// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the
@@ -40,18 +44,24 @@ pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
+    batches: Semaphore,
     _tasks: JoinSet<()>,
 }
 
 impl RpcSocket {
-    pub(crate) fn open(socket: Box<dyn Socket>, endpoint: EndpointLabel) -> Self {
+    pub(crate) fn open(
+        socket: Box<dyn Socket>,
+        endpoint: EndpointLabel,
+        batches_in_flight: usize,
+    ) -> Self {
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);
         let inner = Arc::new(Inner::new(endpoint));
         let (reader, writer) = split(socket);
         let mut tasks = JoinSet::new();
         tasks.spawn(read_loop(reader, Arc::clone(&inner)));
         tasks.spawn(write_loop(writer, queue, Arc::clone(&inner)));
-        Self { inner, outgoing, next_id: AtomicU64::new(1), _tasks: tasks }
+        let batches = Semaphore::new(batches_in_flight);
+        Self { inner, outgoing, next_id: AtomicU64::new(1), batches, _tasks: tasks }
     }
 
     pub(crate) fn label(&self) -> &EndpointLabel {
@@ -84,13 +94,7 @@ impl RpcSocket {
         method: Method,
         params: &[P],
     ) -> Result<Vec<T>, ElectrumError> {
-        let mut results = Vec::with_capacity(params.len());
-        for chunk in params.chunks(MAX_BATCH) {
-            for answer in self.answers(method, chunk).await? {
-                results.push(answer?);
-            }
-        }
-        Ok(results)
+        self.call_each(method, params).await?.into_iter().collect()
     }
 
     pub(crate) async fn call_each<P: Serialize + Sync, T: DeserializeOwned>(
@@ -99,8 +103,10 @@ impl RpcSocket {
         params: &[P],
     ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
         let mut results = Vec::with_capacity(params.len());
-        for chunk in params.chunks(MAX_BATCH) {
-            for answer in self.answers(method, chunk).await? {
+        for pair in params.chunks(MAX_BATCH * MAX_BATCHES_IN_FLIGHT) {
+            let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
+            let (first, second) = join!(self.answers(method, first), self.answers(method, second));
+            for answer in first?.into_iter().chain(second?) {
                 match answer {
                     Err(error) if !matches!(error, ElectrumError::Rpc { .. }) => return Err(error),
                     answer => results.push(answer),
@@ -143,6 +149,7 @@ impl RpcSocket {
             ids.push(id);
         }
         let Some(group_id) = ids.first().copied() else { return Ok(Vec::new()) };
+        let _permit = self.batches.acquire().await.expect("the semaphore is never closed");
         let body = JsonRpcBatch::new(&requests);
         self.dispatch(method, group_id, ids, encode_line(body.as_str())).await
     }
@@ -178,6 +185,8 @@ impl RpcSocket {
 #[derive(Debug, Clone, Copy)]
 enum RetireReason {
     Gone,
+    /// An error without an id came while several batches were waiting, so any could be meant.
+    Crowded,
     Malformed,
     Oversize,
 }
@@ -186,6 +195,7 @@ impl RetireReason {
     fn error(self, endpoint: &EndpointLabel, method: Method) -> ElectrumError {
         match self {
             Self::Gone => ElectrumError::closed(endpoint),
+            Self::Crowded => ElectrumError::Crowded { endpoint: endpoint.clone() },
             Self::Malformed => ElectrumError::protocol(
                 endpoint,
                 method,
@@ -359,7 +369,7 @@ impl Pending {
                 self.finish(group_id, Ok(answers));
                 Ok(())
             }
-            (Some(_), Some(_)) => Err(RetireReason::Gone),
+            (Some(_), Some(_)) => Err(RetireReason::Crowded),
         }
     }
 

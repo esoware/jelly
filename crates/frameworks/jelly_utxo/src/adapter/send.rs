@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bitcoin::consensus::deserialize;
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
@@ -6,6 +7,7 @@ use jelly_core::{
     FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, SignedTx, TxId, TxPayload, TxRequest,
     TxWarning, UnsignedTx,
 };
+use tokio::time::timeout;
 
 use crate::adapter::client::UtxoClient;
 use crate::adapter::holdings::Holdings;
@@ -22,6 +24,9 @@ use crate::sign::{Signed, sign_tx};
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
+/// A payment doesn't wait long for a height it can do without.
+const TIP_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
     /// Never empty.
@@ -30,7 +35,7 @@ pub(super) struct Plan {
     to_script: ScriptBuf,
     amount: SendAmount,
     holdings: Holdings,
-    tip_height: u32,
+    pub(super) tip_height: u32,
 }
 
 impl Plan {
@@ -79,6 +84,20 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
     match known {
         Some(height) => Ok(height),
         None => client.tip_height().await,
+    }
+}
+
+/// The lower of `tip_height` and what the server that would take the payment states now, since a
+/// node refuses a locktime at a block it hasn't seen.
+///
+/// A step back for every payment would let one be mined again in the block it guards.
+pub(super) async fn lock_height(params: &UtxoParams, client: &UtxoClient, tip_height: u32) -> u32 {
+    if !params.has_height_locktime {
+        return tip_height;
+    }
+    match timeout(TIP_WAIT, client.tip_height()).await {
+        Ok(Ok(stated)) => stated.min(tip_height),
+        Ok(Err(_)) | Err(_) => tip_height,
     }
 }
 
