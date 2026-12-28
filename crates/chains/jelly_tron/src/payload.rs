@@ -54,6 +54,19 @@ impl TronPayload {
 
     pub(crate) fn facts(&self, tokens: &TokenTable) -> Result<Facts, TronError> {
         let decoded = raw::decode(&self.raw_data)?;
+        // Decoding passes over a memo, a second contract, and any other field it doesn't know, and
+        // the signature would cover them.
+        let rebuilt = match &decoded.body {
+            DecodedBody::Transfer { to, amount_sun } => {
+                raw::transfer(&decoded.header, &decoded.owner, to, *amount_sun)?
+            }
+            DecodedBody::Trigger { contract, calldata } => {
+                raw::trigger(&decoded.header, &decoded.owner, contract, calldata.clone())
+            }
+        };
+        if rebuilt != self.raw_data {
+            return Err(TronError::Foreign { detail: "it has a field this build does not write" });
+        }
         match decoded.body {
             DecodedBody::Transfer { to, amount_sun } => Ok(Facts {
                 asset: TRX,
@@ -133,6 +146,70 @@ mod tests {
             ),
             "a framed payload with no transaction is not a transaction"
         );
+    }
+
+    fn varint(field: u8, value: u64) -> Vec<u8> {
+        let mut encoded = vec![field << 3];
+        prost::encoding::encode_varint(value, &mut encoded);
+        encoded
+    }
+
+    fn bytes(field: u8, value: &[u8]) -> Vec<u8> {
+        let mut encoded = vec![(field << 3) | 2];
+        prost::encoding::encode_varint(value.len() as u64, &mut encoded);
+        [encoded, value.to_vec()].concat()
+    }
+
+    /// Each extra goes behind the fields of the message it belongs to, by protobuf field number.
+    fn token_call(in_call: &[u8], in_contract: &[u8], in_raw_data: &[u8]) -> Vec<u8> {
+        const TYPE_URL: &[u8] = b"type.googleapis.com/protocol.TriggerSmartContract";
+        let header = header();
+        let call = [
+            bytes(1, body(OWNER).as_bytes()),
+            bytes(2, body(TokenId::UsdtTrc20.contract()).as_bytes()),
+            bytes(4, &abi::encode_transfer(&body(RECIPIENT), 5)),
+            in_call.to_vec(),
+        ];
+        let any = [bytes(1, TYPE_URL), bytes(2, &call.concat())];
+        let contract = [varint(1, 31), bytes(2, &any.concat()), in_contract.to_vec()];
+        [
+            bytes(1, &header.ref_block_bytes),
+            bytes(4, &header.ref_block_hash),
+            varint(8, header.expiration_millis.unsigned_abs()),
+            bytes(11, &contract.concat()),
+            varint(14, header.timestamp_millis.unsigned_abs()),
+            in_raw_data.to_vec(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn bug_a_payload_that_carries_more_than_its_preview_shows_is_refused() {
+        let tokens = TokenTable::new(&[]);
+        let plain = token_call(&[], &[], &[]);
+        let built = raw::trigger(
+            &header(),
+            &body(OWNER),
+            &body(TokenId::UsdtTrc20.contract()),
+            abi::encode_transfer(&body(RECIPIENT), 5),
+        );
+        assert_eq!(plain, built, "without an extra these are the bytes this build writes");
+        TronPayload::new(plain).facts(&tokens).expect("it reads back");
+
+        for (extra, raw_data) in [
+            ("a memo", token_call(&[], &[], &bytes(10, b"hi"))),
+            ("a second contract", token_call(&[], &[], &bytes(11, &varint(1, 13)))),
+            ("a permission", token_call(&[], &varint(5, 2), &[])),
+            ("TRX for the contract", token_call(&varint(3, 1_000_000), &[], &[])),
+            ("a TRC-10 token for the contract", {
+                token_call(&[varint(5, 7), varint(6, 1_000_001)].concat(), &[], &[])
+            }),
+            ("a field no one knows", token_call(&[], &[], &varint(15, 1))),
+        ] {
+            raw::decode(&raw_data).expect("a stored send is still read");
+            let error = TronPayload::new(raw_data).facts(&tokens).expect_err(extra);
+            assert!(matches!(error, TronError::Foreign { .. }), "{extra}: {error:?}");
+        }
     }
 
     #[test]
