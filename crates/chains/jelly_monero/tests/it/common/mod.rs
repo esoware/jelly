@@ -285,6 +285,7 @@ pub(crate) struct FakeNode {
     missing_members: Mutex<HashSet<u64>>,
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
+    before_fees: Mutex<Option<FeesHook>>,
     distribution_calls: AtomicUsize,
     block_calls: AtomicUsize,
     blocks_served: AtomicUsize,
@@ -298,6 +299,8 @@ type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
 type OutputsThrough = Box<dyn Fn(u64) -> u64 + Send + Sync>;
 
 type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
+
+type FeesHook = Box<dyn Fn() + Send + Sync>;
 
 type BlocksPredicate = Box<dyn Fn(&RangeInclusive<u64>) -> bool + Send + Sync>;
 
@@ -344,6 +347,7 @@ impl FakeNode {
             missing_members: Mutex::new(HashSet::new()),
             rings_time_out_until: AtomicUsize::new(0),
             fee_calls: AtomicUsize::new(0),
+            before_fees: Mutex::new(None),
             distribution_calls: AtomicUsize::new(0),
             block_calls: AtomicUsize::new(0),
             blocks_served: AtomicUsize::new(0),
@@ -358,6 +362,10 @@ impl FakeNode {
         hook: impl Fn(&RangeInclusive<u64>) -> Pause + Send + Sync + 'static,
     ) {
         *self.before_blocks.lock() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn hook_fees(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.before_fees.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn time_out_blocks_when(
@@ -604,6 +612,9 @@ impl MoneroNode for FakeNode {
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
         self.fee_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.before_fees.lock().as_ref() {
+            hook();
+        }
         Ok(FeeLadder::new(RATES, 1).expect("the fake's rates are not zero"))
     }
 

@@ -9,8 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
-    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
-    duration_millis, sole_key,
+    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
@@ -83,13 +82,8 @@ impl Drop for FirstAttempt<'_> {
 #[derive(Debug)]
 struct Cached<T> {
     value: T,
-    at_millis: u64,
-}
-
-impl<T> Cached<T> {
-    fn is_fresh(&self, now_millis: u64, ttl: Duration) -> bool {
-        now_millis.saturating_sub(self.at_millis) < duration_millis(ttl)
-    }
+    /// Counts from the answer, since a slow one could outlast its own window.
+    expires: Deadline,
 }
 
 impl fmt::Debug for MoneroAdapter {
@@ -163,23 +157,22 @@ impl MoneroAdapter {
 
     async fn ladder(&self) -> Result<FeeLadder, MoneroError> {
         let mut guard = self.fees.lock().await;
-        let now_millis = self.clock.elapsed_millis();
         if let Some(cached) = guard.as_ref()
-            && cached.is_fresh(now_millis, FEE_TTL)
+            && !cached.expires.is_expired(self.clock.as_ref())
         {
             return Ok(cached.value.clone());
         }
         let ladder = self.node.fee_ladder().await?;
-        *guard = Some(Cached { value: ladder.clone(), at_millis: now_millis });
+        let expires = self.clock.deadline_in(FEE_TTL);
+        *guard = Some(Cached { value: ladder.clone(), expires });
         Ok(ladder)
     }
 
     async fn distribution(&self, major: u32) -> Result<Arc<Distribution>, MoneroError> {
         let mut guard = self.distribution.lock().await;
-        let now_millis = self.clock.elapsed_millis();
         let oldest_height = self.state.lock().tip_height().saturating_sub(MAX_RING_LAG_BLOCKS);
         if let Some(cached) = guard.as_ref()
-            && cached.is_fresh(now_millis, DISTRIBUTION_TTL)
+            && !cached.expires.is_expired(self.clock.as_ref())
             && cached.value.height() >= oldest_height
         {
             let has_unlocked_since = self.state.lock().has_unlocked_since(
@@ -203,7 +196,8 @@ impl MoneroAdapter {
                 .collect()
         };
         let fetched = Arc::new(self.node.distribution(height, &own).await?);
-        *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
+        let expires = self.clock.deadline_in(DISTRIBUTION_TTL);
+        *guard = Some(Cached { value: Arc::clone(&fetched), expires });
         Ok(fetched)
     }
 

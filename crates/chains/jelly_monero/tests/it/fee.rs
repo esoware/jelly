@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{Amount, ChainAdapter as _, FeeLevel, FeeSelection, TxRequest};
@@ -164,4 +165,19 @@ async fn the_fee_paid_is_the_signed_weight_times_the_rate() {
         let off_by = estimate.abs_diff(u128::from(weight));
         assert!(off_by * 50 <= u128::from(weight), "estimated {estimate} for {weight}");
     }
+}
+
+#[tokio::test]
+async fn bug_a_slow_fee_read_still_serves_the_quotes_after_it() {
+    let harness = Harness::new().await;
+    let clock = Arc::clone(&harness.clock);
+    harness.node.hook_fees(move || clock.advance(Duration::from_secs(130)));
+    for _ in 0..3 {
+        harness.adapter.quote_fee(&harness.request(Some(1_000))).await.unwrap();
+    }
+    assert_eq!(
+        harness.node.fee_calls(),
+        1,
+        "expected a ladder that took 130 seconds to arrive to serve the next two quotes"
+    );
 }
