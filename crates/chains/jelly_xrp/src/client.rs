@@ -206,6 +206,50 @@ fn drops_at(result: &Value, pointer: &str) -> Result<u64, XrpError> {
     parse_drops(result.pointer(pointer).and_then(Value::as_str).ok_or(XrpError::Protocol)?)
 }
 
+/// Whether a server's answer says what `method` asks for, so the pool can ask another. The range of
+/// a history is judged apart.
+pub(crate) fn is_readable(method: Method, params: &Value, result: &Value) -> bool {
+    let is_of_account = || result["account"] == params["account"];
+    match method {
+        Method::ServerState => read_ledger(result).is_ok(),
+        Method::AccountInfo => {
+            let is_same = |root: AccountRoot| params["account"] == root.account.as_str();
+            result["error"] == "actNotFound"
+                || (result["validated"] == true
+                    && decode(&result["account_data"]).is_ok_and(is_same))
+        }
+        Method::AccountObjects => {
+            result["validated"] == true && is_of_account() && result["account_objects"].is_array()
+        }
+        Method::AccountTx => is_of_account() && result["transactions"].is_array(),
+        Method::DepositAuthorized => result["deposit_authorized"].is_boolean(),
+        Method::Fee => NetworkFee::read(result).is_ok(),
+        Method::ServerInfo | Method::LedgerEntry | Method::Tx | Method::Submit => true,
+    }
+}
+
+fn read_ledger(result: &Value) -> Result<Ledger, XrpError> {
+    let ledger: Ledger =
+        decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
+    if ledger.seq == 0
+        || ledger.reserve_base == 0
+        || ledger.reserve_base > MAX_DROPS
+        || ledger.reserve_inc > MAX_DROPS
+        || ledger.hash.len() != 64
+    {
+        return Err(XrpError::Protocol);
+    }
+    Ok(ledger)
+}
+
+impl NetworkFee {
+    fn read(result: &Value) -> Result<Self, XrpError> {
+        let minimum_drops = drops_at(result, "/drops/minimum_fee")?.max(REFERENCE_FEE_DROPS);
+        let normal_drops = drops_at(result, "/drops/open_ledger_fee")?.max(minimum_drops);
+        Ok(Self { normal_drops, minimum_drops })
+    }
+}
+
 impl XrpClient {
     pub(crate) fn new(node: Arc<dyn XrpNode>) -> Self {
         Self {
@@ -221,18 +265,7 @@ impl XrpClient {
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
-        let result = self.node.call(Method::ServerState, json!({})).await?;
-        let ledger: Ledger =
-            decode(result.pointer("/state/validated_ledger").ok_or(XrpError::Protocol)?)?;
-        if ledger.seq == 0
-            || ledger.reserve_base == 0
-            || ledger.reserve_base > MAX_DROPS
-            || ledger.reserve_inc > MAX_DROPS
-            || ledger.hash.len() != 64
-        {
-            return Err(XrpError::Protocol);
-        }
-        Ok(ledger)
+        read_ledger(&self.node.call(Method::ServerState, json!({})).await?)
     }
 
     /// A ledger older than a landed payment would give the next one the same sequence.
@@ -320,10 +353,7 @@ impl XrpClient {
     }
 
     pub(crate) async fn network_fee(&self) -> Result<NetworkFee, XrpError> {
-        let result = self.node.call(Method::Fee, json!({})).await?;
-        let minimum_drops = drops_at(&result, "/drops/minimum_fee")?.max(REFERENCE_FEE_DROPS);
-        let normal_drops = drops_at(&result, "/drops/open_ledger_fee")?.max(minimum_drops);
-        Ok(NetworkFee { normal_drops, minimum_drops })
+        NetworkFee::read(&self.node.call(Method::Fee, json!({})).await?)
     }
 
     pub(crate) async fn history(

@@ -66,6 +66,13 @@ pub(crate) struct Tip {
 }
 
 impl Tip {
+    fn read(block: &Value, height: u32) -> Result<Self, ZcashError> {
+        let hash = block_hash_of(block).ok_or(ZcashError::Protocol)?;
+        hash_bytes(hash)?;
+        let unix_secs = block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
+        Ok(Self { height, hash: hash.to_owned(), unix_secs })
+    }
+
     fn age_secs(&self, clock: &dyn Clock) -> Result<i64, ZcashError> {
         Ok(clock.now_secs()?.saturating_sub(self.unix_secs))
     }
@@ -141,6 +148,34 @@ pub(crate) struct History {
 }
 
 impl History {
+    fn read(answer: &Value, address: &str, page: u32) -> Result<Self, ZcashError> {
+        let wire = AddressPage::deserialize(answer).map_err(|_| ZcashError::Protocol)?;
+        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
+            return Err(ZcashError::Protocol);
+        }
+        let confirmed_zat = decimal_zat(&wire.balance)?;
+        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
+            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
+        } else {
+            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
+        };
+        for txid in &wire.txids {
+            hash_bytes(txid)?;
+        }
+        Ok(Self {
+            snapshot: Snapshot {
+                balance: wire.balance,
+                unconfirmed_balance: wire.unconfirmed_balance,
+                txs: wire.txs,
+                unconfirmed_txs: wire.unconfirmed_txs,
+            },
+            total_pages: wire.total_pages,
+            pages_read: 1,
+            balance_zat,
+            txids: wire.txids,
+        })
+    }
+
     pub(crate) fn is_continued_from(&self, newest: &Self) -> bool {
         self.snapshot == newest.snapshot
             && self.total_pages == newest.total_pages
@@ -203,28 +238,45 @@ fn decimal_zat(text: &str) -> Result<u64, ZcashError> {
     text.parse::<u64>().ok().filter(|value| *value <= MAX_MONEY).ok_or(ZcashError::Protocol)
 }
 
+struct TxRow {
+    raw: Vec<u8>,
+    height: Option<u32>,
+    block_unix_secs: Option<i64>,
+}
+
+impl TxRow {
+    fn read(result: &Value, txid: &str) -> Result<Self, ZcashError> {
+        let raw = result.get("hex").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
+        let raw = hex::decode(raw).map_err(|_| ZcashError::Protocol)?;
+        if result.get("txid").and_then(Value::as_str) != Some(txid) {
+            return Err(ZcashError::Protocol);
+        }
+        let confirmations =
+            result.get("confirmations").and_then(Value::as_u64).ok_or(ZcashError::Protocol)?;
+        let height = if confirmations == 0 {
+            None
+        } else {
+            Some(
+                result
+                    .get("blockHeight")
+                    .and_then(Value::as_u64)
+                    .and_then(|height| u32::try_from(height).ok())
+                    .filter(|height| *height > 0)
+                    .ok_or(ZcashError::Protocol)?,
+            )
+        };
+        let block_unix_secs =
+            result.get("blockTime").and_then(Value::as_i64).filter(|unix_secs| *unix_secs > 0);
+        Ok(Self { raw, height, block_unix_secs })
+    }
+}
+
 fn tx_info(result: &Value, txid: &str) -> Result<TxInfo, ZcashError> {
-    let raw = result.get("hex").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
-    let tx = sign::decode(&hex::decode(raw).map_err(|_| ZcashError::Protocol)?)?;
-    if tx.txid().to_string() != txid || result.get("txid").and_then(Value::as_str) != Some(txid) {
+    let TxRow { raw, height, block_unix_secs } = TxRow::read(result, txid)?;
+    let tx = sign::decode(&raw)?;
+    if tx.txid().to_string() != txid {
         return Err(ZcashError::Protocol);
     }
-    let confirmations =
-        result.get("confirmations").and_then(Value::as_u64).ok_or(ZcashError::Protocol)?;
-    let height = if confirmations == 0 {
-        None
-    } else {
-        Some(
-            result
-                .get("blockHeight")
-                .and_then(Value::as_u64)
-                .and_then(|height| u32::try_from(height).ok())
-                .filter(|height| *height > 0)
-                .ok_or(ZcashError::Protocol)?,
-        )
-    };
-    let block_unix_secs =
-        result.get("blockTime").and_then(Value::as_i64).filter(|unix_secs| *unix_secs > 0);
     Ok(TxInfo { tx: Arc::new(tx), height, block_unix_secs })
 }
 
@@ -283,6 +335,30 @@ impl ListedTx {
     }
 }
 
+/// Whether an answer says what `route` asks for, so the pool can ask another endpoint. A transaction
+/// this build can't decode is no fault of the endpoint.
+pub(crate) fn is_readable(route: Route<'_>, answer: &Value) -> bool {
+    match route {
+        Route::Status => true,
+        Route::BlockHash(_) => answer
+            .get("blockHash")
+            .and_then(Value::as_str)
+            .is_some_and(|hash| hash_bytes(hash).is_ok()),
+        Route::Block(height) => Tip::read(answer, height).is_ok(),
+        Route::Tx(txid) => TxRow::read(answer, txid).is_ok_and(|row| {
+            sign::decode(&row.raw).map_or(true, |tx| tx.txid().to_string() == txid)
+        }),
+        Route::Unspent(_) => Vec::<Unspent>::deserialize(answer).is_ok(),
+        Route::History { address, page } => {
+            History::read(answer, address, page).is_ok_and(|history| {
+                let is_only_page = page == 1 && history.next_page().is_none();
+                !is_only_page || history.check_count().is_ok()
+            })
+        }
+        Route::HistoryTxs { .. } => TxsPage::deserialize(answer).is_ok(),
+    }
+}
+
 impl ZcashClient {
     pub(crate) fn new(node: Arc<dyn ZcashNode>) -> Self {
         Self { node, decoded: Mutex::default() }
@@ -297,11 +373,7 @@ impl ZcashClient {
     }
 
     async fn tip_at(&self, height: u32) -> Result<Tip, ZcashError> {
-        let block = self.node.get(Route::Block(height)).await?;
-        let hash = block_hash_of(&block).ok_or(ZcashError::Protocol)?;
-        hash_bytes(hash)?;
-        let unix_secs = block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        Ok(Tip { height, hash: hash.to_owned(), unix_secs })
+        Tip::read(&self.node.get(Route::Block(height)).await?, height)
     }
 
     /// Looks past an endpoint stuck on an old block, once for each endpoint. Settles for the newest
@@ -431,31 +503,7 @@ impl ZcashClient {
         address: &str,
         page: u32,
     ) -> Result<History, ZcashError> {
-        let wire: AddressPage = decode(self.node.get(Route::History { address, page }).await?)?;
-        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
-            return Err(ZcashError::Protocol);
-        }
-        let confirmed_zat = decimal_zat(&wire.balance)?;
-        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
-            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
-        } else {
-            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
-        };
-        for txid in &wire.txids {
-            hash_bytes(txid)?;
-        }
-        Ok(History {
-            snapshot: Snapshot {
-                balance: wire.balance,
-                unconfirmed_balance: wire.unconfirmed_balance,
-                txs: wire.txs,
-                unconfirmed_txs: wire.unconfirmed_txs,
-            },
-            total_pages: wire.total_pages,
-            pages_read: 1,
-            balance_zat,
-            txids: wire.txids,
-        })
+        History::read(&self.node.get(Route::History { address, page }).await?, address, page)
     }
 
     pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {

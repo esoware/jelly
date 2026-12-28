@@ -22,7 +22,7 @@ use crate::error::TonError;
 use crate::jetton::master;
 use crate::message;
 use crate::method::Method;
-use crate::node::{TonNode, newest_block};
+use crate::node::{TonNode, block_of, newest_block};
 use crate::payload::Payment;
 use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
@@ -278,6 +278,32 @@ fn stack_number(entry: Option<&Value>) -> Result<u128, TonError> {
     let text = entry.get(1).and_then(Value::as_str).ok_or(TonError::Protocol)?;
     let digits = text.strip_prefix("0x").ok_or(TonError::Protocol)?;
     u128::from_str_radix(digits, 16).map_err(|_| TonError::Protocol)
+}
+
+/// Whether an endpoint's answer says what `method` asks for, so the pool can ask another. What a
+/// contract answers is no fault of the endpoint, nor is a transaction this build can't read.
+pub(crate) fn is_readable(method: Method, params: &Value, answer: &Value) -> bool {
+    let block = block_of(answer);
+    let is_at_block =
+        block.is_some() && (params["seqno"].is_null() || params["seqno"].as_u64() == block);
+    match method {
+        Method::GetMasterchainInfo => newest_block(answer).is_some(),
+        Method::GetAddressInformation => is_at_block && Account::deserialize(answer).is_ok(),
+        Method::RunGet => {
+            is_at_block
+                && match answer["exit_code"].as_i64() {
+                    Some(0) => answer["stack"].is_array(),
+                    Some(_) => true,
+                    None => false,
+                }
+        }
+        Method::EstimateFee => SourceFees::deserialize(&answer["source_fees"]).is_ok(),
+        Method::GetTransactions => Position::deserialize(params).is_ok_and(|position| {
+            Vec::<AccountTx>::deserialize(answer)
+                .is_ok_and(|rows| rows.first().is_some_and(|row| row.transaction_id == position))
+        }),
+        Method::SendBoc => true,
+    }
 }
 
 impl TonClient {

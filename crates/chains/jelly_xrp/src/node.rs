@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
+use crate::client::is_readable;
 use crate::config::RIPPLE_EPOCH_UNIX_SECONDS;
 use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
@@ -52,6 +53,9 @@ impl PooledNode {
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
                 let result = request(&endpoint, method, params, REQUEST_TIMEOUT).await?;
+                if !is_readable(method, params, &result) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable XRP answer"));
+                }
                 match self.inconclusive_rank(method, params, &result) {
                     Some(rank) => Err(best.set_aside(endpoint.label(), rank, result)),
                     None => Ok(result),
@@ -584,6 +588,53 @@ mod tests {
             calls.iter().map(|call| call["method"].as_str().unwrap()).collect();
         assert!(methods.len() >= 6, "{methods:?}");
         assert!(calls.iter().all(|call| call["params"][0]["api_version"] == 1), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_server() {
+        let account = json!({"account": OWNER, "ledger_hash": "AB".repeat(32)});
+        let info = account_info(&account, TIP);
+        let without = |answer: &Value, pointer: &str| {
+            let mut answer = answer.clone();
+            *answer.pointer_mut(pointer).expect("the answer has it") = Value::Null;
+            answer
+        };
+        let mut others = info.clone();
+        others["account_data"]["Account"] = RECIPIENT.into();
+        let objects = json!({"account":OWNER,"account_objects":[],"validated":true});
+        let range = json!({"account":OWNER,"ledger_index_min":32_570,"ledger_index_max":TIP});
+        let history = json!({"account":OWNER,"ledger_index_min":32_570,"ledger_index_max":TIP,
+            "validated":true,"transactions":[]});
+        let state = json!({"state":synced_to(FakeClock::default().now_secs().unwrap())});
+        let authorized = json!({"deposit_authorized":true});
+        for (method, params, right, wrong) in [
+            (Method::AccountInfo, &account, &info, without(&info, "/account_data/Balance")),
+            (Method::AccountInfo, &account, &info, without(&info, "/validated")),
+            (Method::AccountInfo, &account, &info, others),
+            (Method::AccountObjects, &account, &objects, without(&objects, "/account_objects")),
+            (Method::AccountTx, &range, &history, without(&history, "/transactions")),
+            (Method::AccountTx, &range, &history, without(&history, "/account")),
+            (
+                Method::ServerState,
+                &json!({}),
+                &state,
+                without(&state, "/state/validated_ledger/hash"),
+            ),
+            (Method::Fee, &json!({}), &fee(), without(&fee(), "/drops/open_ledger_fee")),
+            (Method::DepositAuthorized, &account, &authorized, json!({})),
+        ] {
+            let answering = async |answer: &Value| {
+                let answer = answer.clone();
+                answering(move |_, _| answer.clone()).await
+            };
+            let (first, second) = (answering(&wrong).await, answering(right).await);
+            let node = node(&[&first, &second], Arc::new(FakeClock::default()));
+            for _ in 0..2 {
+                assert_eq!(node.call(method, params.clone()).await.unwrap(), *right, "{method}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{method}: the first loses its place, after {wrong}");
+        }
     }
 
     #[tokio::test]

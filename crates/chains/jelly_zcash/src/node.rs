@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
+use crate::client::is_readable;
 use crate::error::ZcashError;
 use crate::route::Route;
 use crate::status::Status;
@@ -143,8 +144,8 @@ impl PooledNode {
                 if matches!(route, Route::BlockHash(_)) && is_missing(&value) {
                     return Err(behind(&endpoint));
                 }
-                if matches!(route, Route::Block(_)) && block_hash_of(&value).is_none() {
-                    return Err(NetError::protocol(endpoint.label(), "a Zcash block has no hash"));
+                if !is_readable(route, &value) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable Zcash answer"));
                 }
                 Ok((endpoint.label().clone(), value))
             })
@@ -310,6 +311,8 @@ mod tests {
     use crate::identity::ZcashIdentity;
 
     const HEIGHT: u32 = 3_700_000;
+    /// Another mainnet address.
+    const OTHER: &str = "t1ZAPbnC8oC2eF6d4cJA4qxojkR9C44eB2y";
 
     fn node_over(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
@@ -399,6 +402,43 @@ mod tests {
         read().await.expect_err("the next read is an hour away");
         clock.advance(Duration::from_secs(3_600));
         read().await.expect("the hour is over").unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_endpoint() {
+        const TXID: &str = "52c4eb4e838492bc2b34e1cd5d07ffc0328722934e7d4f1002d47d0fe73e54bb";
+        let page = json!({"page":1,"totalPages":1,"address":RECIPIENT,"balance":"5",
+            "unconfirmedBalance":"0","txs":0,"unconfirmedTxs":0});
+        let with = |field: &str, value: Value| {
+            let mut page = page.clone();
+            page[field] = value;
+            page
+        };
+        let history = Route::History { address: RECIPIENT, page: 1 };
+        let whole = Route::HistoryTxs { address: RECIPIENT, page: 1 };
+        let coins = json!([{"txid":TXID,"vout":0,"value":"5","confirmations":1}]);
+        let tx = json!({"txid":TXID,"hex":"00","confirmations":0});
+        for (route, right, wrong) in [
+            (history, page.clone(), with("balance", Value::Null)),
+            (history, page.clone(), with("txs", json!(3))),
+            (history, page.clone(), with("address", json!(OTHER))),
+            (whole, json!({"transactions":[]}), json!({"transactions":"none"})),
+            (Route::Unspent(RECIPIENT), coins, json!([{"txid":TXID}])),
+            (Route::Tx(TXID), tx.clone(), json!({"txid":TXID,"confirmations":0})),
+            (Route::Tx(TXID), tx, json!({"txid":"00","hex":"00","confirmations":0})),
+        ] {
+            let answering = async |answer: &Value| {
+                let answer = answer.to_string();
+                LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+            };
+            let (first, second) = (answering(&wrong).await, answering(&right).await);
+            let node = node_over(&[&first, &second]);
+            for _ in 0..2 {
+                assert_eq!(node.get(route).await.unwrap(), right, "{route:?}, after {wrong}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{route:?}: the first loses its place");
+        }
     }
 
     #[tokio::test]
@@ -514,9 +554,11 @@ mod tests {
         // Blockbook's document of the 1,996,848 bytes of mainnet transaction
         // c860a7e881d9291ab464fc52ec9213f69d071cc1cc540ea84fd05679b5bae6ed.
         const DOCUMENT_BYTES: usize = 9_749_794;
-        let document = json!({"hex":"0".repeat(DOCUMENT_BYTES)}).to_string();
+        let txid = "ab".repeat(32);
+        let document = json!({"txid":txid,"confirmations":0,"hex":"0".repeat(DOCUMENT_BYTES)});
+        let document = document.to_string();
         let server = LoopbackHttp::start(move |_| ("200 OK", document.clone())).await.unwrap();
-        let read = node_over(&[&server]).get(Route::Tx(&"ab".repeat(32))).await;
+        let read = node_over(&[&server]).get(Route::Tx(&txid)).await;
         assert!(
             read.is_ok(),
             "expected a transaction the network allows to be read, because a coin it pays can't \

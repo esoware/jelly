@@ -9,6 +9,7 @@ use jelly_net::{
 };
 use serde_json::{Value, json};
 
+use crate::client::is_readable;
 use crate::config::is_mainnet;
 use crate::error::TonError;
 use crate::method::Method;
@@ -77,7 +78,11 @@ impl PooledNode {
         Ok(self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                self.request(&endpoint, method, &params).await
+                let answer = self.request(&endpoint, method, &params).await?;
+                if !is_readable(method, &params, &answer) {
+                    return Err(NetError::protocol(endpoint.label(), "unusable TON answer"));
+                }
+                Ok(answer)
             })
             .await?)
     }
@@ -103,8 +108,8 @@ pub(crate) fn newest_block(info: &Value) -> Option<u64> {
     info.pointer("/last/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
-fn block_of(account: &Value) -> Option<u64> {
-    account.pointer("/block_id/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
+pub(crate) fn block_of(answer: &Value) -> Option<u64> {
+    answer.pointer("/block_id/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
 pub(crate) async fn request(
@@ -283,6 +288,54 @@ mod tests {
              message was not accepted\nCannot run message on account: inbound external message \
              rejected by transaction:\n{code}, steps=27, gas_used=0"
         )
+    }
+
+    #[tokio::test]
+    async fn bug_an_answer_that_cannot_be_used_goes_to_the_next_endpoint() {
+        let address = wallet_address(&[8; 32], Version::V5r1);
+        let hash = STANDARD.encode([7; 32]);
+        let account = json!({"balance":"5","state":"active","code":"","data":"",
+            "block_id":{"seqno":TIP},"sync_utime":1,"last_transaction_id":{"lt":"7","hash":hash}});
+        let ran = json!({"exit_code":0,"stack":[],"block_id":{"seqno":TIP}});
+        let rows = json!([{"utime":1,"data":"","transaction_id":{"lt":"7","hash":hash}}]);
+        let fees = json!({"source_fees":
+            {"in_fwd_fee":1_000,"storage_fee":0,"gas_fee":1_000,"fwd_fee":1_000}});
+        let at_tip = json!({"address":address,"seqno":TIP});
+        let page = json!({"address":address,"lt":"7","hash":hash,"limit":1});
+        let without = |answer: &Value, pointer: &str| {
+            let mut answer = answer.clone();
+            *answer.pointer_mut(pointer).expect("the answer has it") = Value::Null;
+            answer
+        };
+        let moved = |answer: &Value| {
+            let mut answer = answer.clone();
+            answer["block_id"]["seqno"] = json!(TIP - 1);
+            answer
+        };
+        let mut others = rows.clone();
+        others[0]["transaction_id"]["lt"] = json!("8");
+        for (method, params, right, wrong) in [
+            (Method::GetAddressInformation, &at_tip, &account, without(&account, "/balance")),
+            (Method::GetAddressInformation, &at_tip, &account, moved(&account)),
+            (Method::RunGet, &at_tip, &ran, without(&ran, "/stack")),
+            (Method::RunGet, &at_tip, &ran, without(&ran, "/exit_code")),
+            (Method::RunGet, &at_tip, &ran, moved(&ran)),
+            (Method::GetTransactions, &page, &rows, json!([])),
+            (Method::GetTransactions, &page, &rows, others),
+            (Method::EstimateFee, &json!({}), &fees, without(&fees, "/source_fees/gas_fee")),
+        ] {
+            let answering = async |result: &Value| {
+                let answer = json!({"ok": true, "result": result}).to_string();
+                LoopbackHttp::start(move |_| ("200 OK", answer.clone())).await.unwrap()
+            };
+            let (first, second) = (answering(&wrong).await, answering(right).await);
+            let node = node(&[&first, &second]);
+            for _ in 0..2 {
+                assert_eq!(node.call(method, params.clone()).await.unwrap(), *right, "{method}");
+            }
+            let asked = (first.requests().len(), second.requests().len());
+            assert_eq!(asked, (1, 2), "{method}: the first loses its place, after {wrong}");
+        }
     }
 
     #[tokio::test]
