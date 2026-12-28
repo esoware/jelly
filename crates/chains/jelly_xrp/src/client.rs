@@ -76,9 +76,40 @@ pub(crate) struct AccountRoot {
     sponsored_owner_count: u32,
     sponsoring_owner_count: Option<u32>,
     sponsoring_account_count: Option<u32>,
+    #[serde(rename = "signer_lists", default)]
+    signer_lists: Vec<SignerList>,
     /// rippled sets at most one of the three, on an account no key controls.
     #[serde(rename = "AMMID", alias = "VaultID", alias = "LoanBrokerID")]
     pseudo_account_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SignerList {
+    signer_quorum: u32,
+    signer_entries: Vec<SignerEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SignerEntry {
+    signer_entry: Signer,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Signer {
+    account: String,
+    signer_weight: u32,
+}
+
+impl SignerList {
+    fn is_met_by_others(&self, is_own: impl Fn(&str) -> bool) -> bool {
+        let signers = self.signer_entries.iter().map(|entry| &entry.signer_entry);
+        let others = signers.filter(|signer| !is_own(&signer.account));
+        let weight: u64 = others.map(|signer| u64::from(signer.signer_weight)).sum();
+        weight > 0 && weight >= u64::from(self.signer_quorum)
+    }
 }
 
 impl AccountRoot {
@@ -86,12 +117,13 @@ impl AccountRoot {
         self.flags & LSF_DISABLE_MASTER != 0
     }
 
-    /// A signer list takes a request of its own, and isn't looked for. `is_own` names the accounts
-    /// whose keys the wallet holds.
+    /// `is_own` names the accounts whose keys the wallet holds.
     pub(crate) fn control(&self, is_own: impl Fn(&str) -> bool) -> AddressControl {
         if self.has_disabled_master_key() {
             AddressControl::Lost
-        } else if self.regular_key.as_deref().is_some_and(|key| !is_own(key)) {
+        } else if self.regular_key.as_deref().is_some_and(|key| !is_own(key))
+            || self.signer_lists.iter().any(|list| list.is_met_by_others(&is_own))
+        {
             AddressControl::Shared
         } else {
             AddressControl::Sole
@@ -244,8 +276,9 @@ pub(crate) fn is_readable(method: Method, params: &Value, result: &Value) -> boo
     }
 }
 
+/// Version 1 of the API answers with the signer lists inside `account_data`.
 fn account_params(address: &str, ledger: &Ledger) -> Value {
-    json!({"account": address, "ledger_hash": ledger.hash, "strict": true})
+    json!({"account": address, "ledger_hash": ledger.hash, "strict": true, "signer_lists": true})
 }
 
 fn read_account(
@@ -513,6 +546,32 @@ mod tests {
             "Sequence":7,"OwnerCount":0,"Flags":0});
         root.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         decode(&root).unwrap()
+    }
+
+    #[test]
+    fn an_account_is_shared_by_signers_who_need_nobody_else() {
+        const OWN: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
+        const OTHER: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
+        const THIRD: &str = "rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B";
+        for (quorum, signers, expected) in [
+            (1, &[(OTHER, 1)][..], AddressControl::Shared),
+            (2, &[(OTHER, 1), (THIRD, 1)], AddressControl::Shared),
+            (2, &[(OTHER, 1), (OWN, 1)], AddressControl::Sole),
+            (1, &[(OWN, 1)], AddressControl::Sole),
+        ] {
+            let entries: Vec<Value> = signers
+                .iter()
+                .map(|(account, weight)| {
+                    json!({"SignerEntry": {"Account": account, "SignerWeight": weight}})
+                })
+                .collect();
+            let listed = json!({"signer_lists": [{"LedgerEntryType": "SignerList",
+                "SignerQuorum": quorum, "SignerEntries": entries}]});
+            let control = account(&listed).control(|address| address == OWN);
+            assert_eq!(control, expected, "{listed}");
+        }
+        let asked = account_params(OWN, &ledger());
+        assert_eq!(asked["signer_lists"], true, "an account without the question has no list");
     }
 
     #[test]
