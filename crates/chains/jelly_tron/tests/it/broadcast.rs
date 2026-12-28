@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, RetryPolicy, SignedTx, TxId,
+    ChainAdapter as _, ChainError, ChainId, Clock as _, RejectionKind, RetryPolicy, SignedTx, TxId,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_tron::{
@@ -104,6 +104,25 @@ async fn a_stale_reference_stops_the_follow_up_too_because_those_bytes_can_never
     let ChainError::Rejected(rejection) = error else { panic!("a refusal is a rejection") };
     assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
     assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn bug_a_balance_that_fell_short_is_what_the_refusal_says() {
+    let low = hex::encode("Validate TransferContract error, balance is not sufficient.");
+    let other = hex::encode("Validate TransferContract error, no OwnerAccount.");
+    for (code, message, kind) in [
+        ("BANDWITH_ERROR", "", RejectionKind::InsufficientFunds),
+        ("CONTRACT_VALIDATE_ERROR", low.as_str(), RejectionKind::InsufficientFunds),
+        ("CONTRACT_VALIDATE_ERROR", other.as_str(), RejectionKind::Unclassified),
+    ] {
+        let refusal = format!(r#"{{"result":false,"code":"{code}","message":"{message}"}}"#);
+        let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(&refusal));
+        let harness = ready(&fake).await;
+        let signed = signed(&harness).await;
+        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
+        let ChainError::Rejected(rejection) = error else { panic!("{error:?}") };
+        assert_eq!((rejection.kind, rejection.retry), (kind, RetryPolicy::FinalEverywhere));
+    }
 }
 
 #[tokio::test]

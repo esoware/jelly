@@ -50,10 +50,11 @@ impl BroadcastCode {
             Self::DupTransactionError => RejectionKind::AlreadyKnown,
             Self::TaposError | Self::TransactionExpirationError => RejectionKind::StaleReference,
             Self::ContractExeError => RejectionKind::Reverted,
+            // Neither pool covers the points, and the balance can't pay for them.
+            Self::BandwidthError => RejectionKind::InsufficientFunds,
             Self::Success
             | Self::SigError
             | Self::ContractValidateError
-            | Self::BandwidthError
             | Self::TooBigTransactionError
             | Self::ServerBusy
             | Self::NoConnection
@@ -107,12 +108,15 @@ impl BroadcastCode {
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = self.as_str().to_owned();
         let words = message.map_or_default(read_message);
+        let is_balance_low =
+            self == Self::ContractValidateError && words.contains("balance is not sufficient");
+        let kind = if is_balance_low { RejectionKind::InsufficientFunds } else { self.kind() };
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);
             detail.push(')');
         }
-        Rejection::new(self.kind(), self.retry(), detail)
+        Rejection::new(kind, self.retry(), detail)
     }
 }
 
@@ -292,7 +296,7 @@ mod tests {
             ("SIGERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_VALIDATE_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_EXE_ERROR", RejectionKind::Reverted, RetryPolicy::FinalEverywhere),
-            ("BANDWITH_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+            ("BANDWITH_ERROR", RejectionKind::InsufficientFunds, RetryPolicy::FinalEverywhere),
             ("DUP_TRANSACTION_ERROR", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
             ("TAPOS_ERROR", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
             (
