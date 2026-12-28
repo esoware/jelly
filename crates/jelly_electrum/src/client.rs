@@ -175,8 +175,8 @@ impl ElectrumClient {
     /// Doesn't wait for a push on a fresh registration, so the caller also syncs after a
     /// reconnect. Canceling the wait loses no push.
     ///
-    /// Each wake is a whole sync, so they come no faster than [`WATCH_FLOOR`]. The first after a
-    /// quiet spell is immediate.
+    /// Each wake is a whole sync, so one comes at most every two seconds. The first after a quiet
+    /// spell is immediate.
     pub async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
         let connection = self.connection().await?;
         connection.wait(scripts).await?;
