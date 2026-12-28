@@ -43,12 +43,21 @@ pub fn http_pool(
     clock: Arc<dyn Clock>,
     urls: &[&str],
 ) -> Arc<Pool<HttpEndpoint>> {
-    let http = HttpClient::new(None).expect("a client without a proxy builds");
-    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
     let endpoints = urls
         .iter()
         .map(|url| Endpoint::parse(chain, transport, url).expect("an endpoint url"))
         .collect();
+    http_pool_over(chain, transport, clock, endpoints)
+}
+
+pub fn http_pool_over(
+    chain: ChainId,
+    transport: Transport,
+    clock: Arc<dyn Clock>,
+    endpoints: Vec<Endpoint>,
+) -> Arc<Pool<HttpEndpoint>> {
+    let http = HttpClient::new(None).expect("a client without a proxy builds");
+    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
     let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
     Arc::new(runtime.pool(chain, transport, Arc::new(connector), endpoints))
 }
