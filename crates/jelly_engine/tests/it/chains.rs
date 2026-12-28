@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use jelly_core::{ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason};
-use jelly_engine::test_util;
+use jelly_core::{
+    ChainId, CoreError, KeyService, ProxySetting, SecretText, SkipReason, WalletColor,
+};
+use jelly_engine::{PassphraseInput, test_util};
+use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep};
 
-use crate::common::{Harness, harness};
+use crate::common::{Harness, PASSWORD, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -174,10 +177,37 @@ async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<C
 }
 
 #[tokio::test]
+async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() {
+    const BLOCKS_A_MONTH: u64 = 30 * 720;
+    // What monerod's chain can have reached on 1 January 2026, where the test clock stands.
+    const TIP: u64 = 3_577_645;
+    let harness = harness().await;
+    let created = harness.seed_wallet("new").await;
+    let heights = &created.wallet.restore_heights;
+    assert_eq!(heights.keys().collect::<Vec<_>>(), [&ChainId::Monero]);
+    let height = heights[&ChainId::Monero];
+    assert!((TIP - 4 * BLOCKS_A_MONTH..TIP - 2 * BLOCKS_A_MONTH).contains(&height), "{height}");
+    assert_eq!(listed_restore_heights(&harness, created.wallet.id).await, *heights);
+    assert_eq!(harness.builder.last_request().restore_height(ChainId::Monero), height);
+
+    let imported = harness
+        .engine
+        .import_seed_wallet(
+            "imported",
+            WalletColor::default(),
+            secret(PASSWORD),
+            SecretText::new(TEST_PHRASE.to_owned()),
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    assert!(imported.restore_heights.is_empty(), "nothing says when its phrase is from");
+}
+
+#[tokio::test]
 async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
     let harness = harness().await;
     let created = harness.seed_wallet("monero").await;
-    assert!(created.wallet.restore_heights.is_empty());
 
     harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
     let heights = listed_restore_heights(&harness, created.wallet.id).await;
