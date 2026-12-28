@@ -1,3 +1,7 @@
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use jelly_bitcoin_cash::ENTRY;
 use jelly_core::{AddressError, ChainId, KeyError, ScriptKind};
 use jelly_utxo::test_util::{address_at, assert_address_vectors};
@@ -101,5 +105,32 @@ fn bug_an_address_without_its_prefix_names_the_character_outside_the_alphabet() 
         ENTRY.validate_address(payload),
         Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: payload.len() - 1 }),
         "only the last character is outside the CashAddr alphabet, so its position is the one named"
+    );
+}
+
+#[test]
+fn an_address_of_a_chain_with_segwit_is_named_as_another_networks() {
+    for address in [
+        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+        "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
+        "LUWPbpM43E2p7ZSh8cyTBEkvpHmr3cB8Ez",
+    ] {
+        assert_eq!(
+            ENTRY.validate_address(address),
+            Err(AddressError::WrongNetwork { chain: ChainId::BitcoinCash }),
+            "{address}"
+        );
+    }
+}
+
+/// A `z` would take the `CashAddr` path, which reads any length in one pass.
+#[test]
+fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(ENTRY.validate_address(&"1".repeat(4_000_000)).is_err()));
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "the time to decode base58 grows with the square of its length"
     );
 }

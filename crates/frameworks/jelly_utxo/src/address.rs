@@ -3,10 +3,7 @@ use bitcoin::bech32::{Fe32, Hrp, segwit};
 use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
 use jelly_core::{Address, AddressCodec, AddressError, ChainId};
 
-use crate::legacy::{Base58Versions, Legacy};
-
-/// Above the longest base58 encoding of a 21-byte payload and its checksum.
-const MAX_LEGACY_CHARS: usize = 50;
+use crate::legacy::{Base58Versions, Legacy, decode_base58};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AddressRefusal {
@@ -74,18 +71,17 @@ impl UtxoCodec {
             return Err(AddressError::Empty { chain });
         }
         check_refusals(self.refusals, trimmed)?;
-        if let Some(hrp) = self.segwit_hrp
-            && let Some(error) = segwit_error(chain, hrp, trimmed)
-        {
-            return Err(error);
+        match segwit::decode(trimmed) {
+            Ok((parsed_hrp, version, program)) => {
+                self.parse_segwit(trimmed, parsed_hrp, version, &program)
+            }
+            Err(error) => {
+                match self.segwit_hrp.and_then(|hrp| segwit_error(chain, hrp, trimmed, &error.0)) {
+                    Some(error) => Err(error),
+                    None => self.parse_base58(trimmed),
+                }
+            }
         }
-        if let Ok((parsed_hrp, version, program)) = segwit::decode(trimmed) {
-            return self.parse_segwit(trimmed, parsed_hrp, version, &program);
-        }
-        if trimmed.len() > MAX_LEGACY_CHARS {
-            return Err(AddressError::WrongLength { chain });
-        }
-        self.parse_base58(trimmed)
     }
 
     /// Relies on the decoder having applied every BIP-173 and BIP-350 rule.
@@ -111,16 +107,20 @@ impl UtxoCodec {
     }
 
     fn parse_base58(&self, value: &str) -> Result<Parsed, AddressError> {
-        let legacy = self.base58.decode(self.chain, value)?;
+        let legacy = self.base58.read(self.chain, &decode_base58(self.chain, value)?)?;
         Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
     }
 }
 
 /// No base58 address on a segwit chain starts with the chain's `hrp` and separator, so
 /// such a string gets a segwit error instead of a base58 one.
-fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> {
-    let error = segwit::decode(value).err()?;
-    Some(match error.0 {
+fn segwit_error(
+    chain: ChainId,
+    hrp: &str,
+    value: &str,
+    error: &SegwitHrpstringError,
+) -> Option<AddressError> {
+    Some(match *error {
         SegwitHrpstringError::Unchecked(_) => {
             let (prefix, rest) = value.split_at_checked(hrp.len())?;
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {

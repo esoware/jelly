@@ -41,7 +41,7 @@ pub use crate::address::{AddressRefusal, UtxoCodec, check_refusals};
 pub use crate::entry::UtxoEntry;
 pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
-pub use crate::legacy::{Base58Versions, Legacy, is_legacy};
+pub use crate::legacy::{Base58Versions, Legacy, decode_base58};
 pub use crate::params::{
     AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
