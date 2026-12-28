@@ -1,5 +1,6 @@
 use std::fmt;
 
+use bitcoin::ScriptBuf;
 use jelly_core::{
     AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
     KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
@@ -11,7 +12,6 @@ use crate::message;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
 use crate::wif::WifFormat;
-use bitcoin::ScriptBuf;
 
 /// SLIP-132 registers both for Bitcoin and Litecoin.
 const ZPUB_VERSION: [u8; 4] = [0x04, 0xb2, 0x47, 0x46];
