@@ -127,6 +127,19 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_copied_as_a_numbered_or_quoted_list_imports() {
+        let plain = decode_ton_seed(WORDS, None).unwrap();
+        let numbered = WORDS.split(' ').enumerate().map(|(at, word)| format!("{}/ {word}", at + 1));
+        let quoted = WORDS.split(' ').map(|word| format!("\"{word}\""));
+        for listed in
+            [numbered.collect::<Vec<_>>().join("\n"), quoted.collect::<Vec<_>>().join(",")]
+        {
+            assert!(is_ton_seed_shape(&listed), "{listed}");
+            assert_eq!(*decode_ton_seed(&listed, None).unwrap(), *plain);
+        }
+    }
+
+    #[test]
     fn a_basic_seed_refuses_a_password() {
         assert!(matches!(
             decode_ton_seed(WORDS, Some(&secret("unexpected password"))),

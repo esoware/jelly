@@ -8,15 +8,11 @@ wire_enum! {
     }
 }
 
-/// Drops list numbers such as `1.` or `12)` from a numbered backup. No word in any list
-/// contains a digit or this punctuation.
+/// Drops the list numbers, bullets, and quotes around the words. No word in any list has a character
+/// that isn't a letter.
 pub fn phrase_words(phrase: &str) -> impl Iterator<Item = &str> + Clone {
     phrase
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .map(|token| {
-            token.trim_start_matches(|c: char| {
-                c.is_ascii_digit() || matches!(c, '.' | ')' | ':' | '-')
-            })
-        })
+        .map(|token| token.trim_matches(|c: char| !c.is_alphabetic()))
         .filter(|word| !word.is_empty())
 }

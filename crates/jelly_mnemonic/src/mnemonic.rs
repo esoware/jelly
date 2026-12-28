@@ -117,8 +117,6 @@ fn is_electrum_seed(phrase: &str) -> bool {
 /// or list numbers parse, since the library matches words exactly.
 fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
     let words: Vec<Zeroizing<String>> = phrase_words(phrase)
-        .map(|word| word.trim_matches(|c: char| !c.is_alphabetic()))
-        .filter(|word| !word.is_empty())
         .map(|word| complete(collect_secret(word.chars().flat_map(char::to_lowercase).nfkd())))
         .collect();
     join_words(words.iter().map(|word| word.chars()))
