@@ -139,7 +139,9 @@ export function shownDirection(row: TxEntry): TxDirection {
     return row.paysFor === null ? row.direction : "outgoing"
 }
 
-function isPendingSend(row: TxEntry): boolean {
+export const UNSEEN_LABEL = "Not seen on the network"
+
+export function isPendingSend(row: TxEntry): boolean {
     return (
         row.confirmations <= 0 &&
         !hasNotRun(row) &&

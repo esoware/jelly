@@ -1,4 +1,5 @@
 import type {
+    ChainId,
     EndpointAttempt,
     FailureKind,
     IpcErrorDetail,
@@ -7,12 +8,14 @@ import type {
     StaleChain,
 } from "@/ipc/bindings.gen.ts"
 import { IpcError } from "@/ipc/client.ts"
-import { chainName, formatAssetAmount } from "@/lib/chain.ts"
+import { chainMeta, chainName, formatAssetAmount } from "@/lib/chain.ts"
 import { formatTimestamp } from "@/lib/format.ts"
 
 const MAX_LISTED_ATTEMPTS = 3
 
 const INTERNAL_FAILURE = "Jelly encountered an internal error."
+
+export const UNRESOLVED_TITLE = "Transaction status unknown"
 
 export const UNRESOLVED_MESSAGE =
     "The transaction may still go through. Check Activity before you send it again."
@@ -119,6 +122,9 @@ function describeDetail(detail: IpcErrorDetail): string {
         case "rejected": {
             return `${REJECTION_MESSAGES[detail.rejection]} Nothing was sent.`
         }
+        case "unresolved": {
+            return UNRESOLVED_MESSAGE
+        }
         case "no_adapter": {
             const name = chainName(detail.chain)
             return detail.reason === null
@@ -145,6 +151,25 @@ export function describeFailure(error: unknown): string {
         return error.message
     }
     return CODE_MESSAGES[error.code]
+}
+
+const LOW_FEE_REJECTIONS: ReadonlySet<RejectionKind> = new Set<RejectionKind>([
+    "below_relay_fee",
+    "below_incremental_relay_fee",
+    "replacement_underpriced",
+])
+
+export function describeResendFailure(error: IpcError, chain: ChainId): string {
+    if (error.detail?.kind === "rejected") {
+        if (!LOW_FEE_REJECTIONS.has(error.detail.rejection)) {
+            return "The network refused it. It is still pending."
+        }
+        const refusal = "The network refused it because its fee is too low. It is still pending."
+        return chainMeta(chain).canCancel ? `${refusal} Bump its fee instead.` : refusal
+    }
+    return error.code === "endpoints_down"
+        ? "No server answered. Try again."
+        : describeFailure(error)
 }
 
 export function describeStaleChain({ chain, code, lastSyncedUnixSecs }: StaleChain): string {

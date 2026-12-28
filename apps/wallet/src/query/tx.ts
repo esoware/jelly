@@ -9,9 +9,12 @@ import type {
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
+import { isPendingSend } from "@/lib/tx.ts"
 
 const QUOTE_STALE_MS = 20_000
 const QUOTE_GC_MS = 60_000
+
+const PENDING_REFRESH_MS = 60_000
 
 type TxPageFilters = Pick<TxQuery, "chain"> &
     Partial<Pick<TxQuery, "asset" | "addressId" | "txid" | "direction" | "search">>
@@ -26,6 +29,10 @@ export function txPageQuery(filters: TxPageFilters): TxQuery {
         search: filters.search ?? null,
         cursor: null,
     }
+}
+
+function pendingRefresh(pages: readonly TxPage[]): number | false {
+    return pages.some((page) => page.rows.some(isPendingSend)) ? PENDING_REFRESH_MS : false
 }
 
 export type QuoteTarget =
@@ -57,6 +64,8 @@ export const txQueries = {
         queryOptions({
             queryKey: [...txKeys.root, "page", query] as const,
             queryFn: () => ipc.listTxs(query),
+            refetchInterval: ({ state }) =>
+                state.data === undefined ? false : pendingRefresh([state.data]),
         }),
 
     stream: (query: TxQuery) =>
@@ -66,6 +75,7 @@ export const txQueries = {
                 ipc.listTxs({ ...query, cursor: pageParam }),
             initialPageParam: null,
             getNextPageParam: (page: TxPage): string | null => page.nextCursor,
+            refetchInterval: ({ state }) => pendingRefresh(state.data?.pages ?? []),
         }),
 
     quote: (target: QuoteTarget, fee: FeeSelection | null) =>

@@ -149,6 +149,7 @@ export const ipc = {
     prepareChange: unwrapped(commands.prepareChange),
     deletePendingTx: unwrapped(commands.deletePendingTx),
     listTxs: unwrapped(commands.listTxs),
+    resendTx: unwrapped(commands.resendTx),
     setTxNote: unwrapped(commands.setTxNote),
     saveHistoryFile: unwrapped(commands.saveHistoryFile),
     openTxExplorer: unwrapped(commands.openTxExplorer),

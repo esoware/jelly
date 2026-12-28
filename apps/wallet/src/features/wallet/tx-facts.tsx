@@ -1,0 +1,314 @@
+import type { ReactNode } from "react"
+
+import { ConfirmationMark, pastDayOf, useTxFiat } from "@/features/wallet/tx-parts.tsx"
+import type { AddressRecord, Amount, ChainId, TxEntry, TxId } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
+import {
+    assetChain,
+    assetContract,
+    assetDecimals,
+    chainMeta,
+    chainName,
+    explorerTxUrl,
+    nativeAsset,
+} from "@/lib/chain.ts"
+import { describeResendFailure } from "@/lib/failure.ts"
+import { HISTORICAL_PRICE_NOTICE, fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
+import { formatClock, formatDay } from "@/lib/format.ts"
+import {
+    TX_PROGRESS_LABELS,
+    UNSEEN_LABEL,
+    canBumpFee,
+    hasNotRun,
+    isTakenBack,
+    outcomeLabel,
+    txProgress,
+} from "@/lib/tx.ts"
+import { useIpcMutation } from "@/query/mutation.ts"
+import { txKeys } from "@/query/tx.ts"
+import { useHistoricalPrice, usePrices } from "@/store.ts"
+import { Button } from "@/ui/button.tsx"
+import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
+import type { DialogStateProps } from "@/ui/dialog.tsx"
+import { Icon } from "@/ui/icon.tsx"
+import { ExplorerActions } from "@/widgets/address.tsx"
+import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
+import { CopyButton } from "@/widgets/copyable.tsx"
+
+interface TxFactProps {
+    label: string
+    children: ReactNode
+}
+
+function TxFact({ label, children }: TxFactProps) {
+    return (
+        <div className="flex min-w-0 items-baseline gap-2">
+            <span className="w-24 shrink-0 text-fg-faint">{label}</span>
+            <span className="flex min-w-0 flex-1 items-start gap-1 text-fg-muted">{children}</span>
+        </div>
+    )
+}
+
+interface TxCopyFactProps {
+    label: string
+    values: readonly string[]
+}
+
+function TxCopyFact({ label, values }: TxCopyFactProps) {
+    if (values.length === 0) {
+        return null
+    }
+    return (
+        <TxFact label={label}>
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+                {values.map((value) => (
+                    <span key={value} className="flex min-w-0 items-start gap-1">
+                        <span className="min-w-0 font-mono break-all select-text">{value}</span>
+                        <CopyButton value={value} />
+                    </span>
+                ))}
+            </span>
+        </TxFact>
+    )
+}
+
+interface TxCostProps {
+    row: TxEntry
+    amount: Amount
+}
+
+function TxCost({ row, amount }: TxCostProps) {
+    const native = nativeAsset(assetChain(row.asset))
+    const prices = usePrices()
+    const pastDay = pastDayOf(row, prices)
+    const historicalPrice = useHistoricalPrice(native, prices.currency, pastDay)
+    const value = fiatValue(
+        amount,
+        assetDecimals(native),
+        historicalPrice ?? priceForAsset(native, prices),
+    )
+
+    return (
+        <span className="inline-flex flex-wrap items-baseline gap-x-1">
+            <CryptoAmount amount={amount} asset={native} />
+            {value === null ? null : (
+                <FiatValue
+                    value={value}
+                    currency={prices.currency}
+                    isStale={historicalPrice === null && isPriceStale(native, prices)}
+                    notice={historicalPrice === null ? undefined : HISTORICAL_PRICE_NOTICE}
+                />
+            )}
+            {value !== null && historicalPrice === null && pastDay !== null ? (
+                <span className="text-fg-faint">at today&apos;s price</span>
+            ) : null}
+        </span>
+    )
+}
+
+interface ResendDialogProps extends DialogStateProps {
+    txid: TxId
+}
+
+function ResendDialog({ txid, ...dialog }: ResendDialogProps) {
+    const resend = useIpcMutation<null>({
+        mutationFn: () => ipc.resendTx(txid),
+        errorTitle: null,
+        invalidates: [txKeys.root],
+        shouldRefreshOnError: true,
+        successToast: "The payment was sent again",
+        onDone: () => {
+            dialog.onOpenChange(false)
+        },
+    })
+    return (
+        <FormDialog
+            {...dialog}
+            size="sm"
+            title="Send the payment again"
+            description="If you have paid this another way since, sending it again pays twice."
+            submitLabel="Send again"
+            isBusy={resend.isPending}
+            failure={
+                resend.error === null
+                    ? null
+                    : {
+                          title: "Could not send the payment again",
+                          message: describeResendFailure(resend.error, txid.chain),
+                      }
+            }
+            onSubmit={() => {
+                resend.mutate()
+            }}
+        >
+            <p className="text-body text-fg-muted">
+                Jelly offers the same signed payment to the network once more. It asks several
+                servers, which can take over a minute.
+            </p>
+        </FormDialog>
+    )
+}
+
+function statusText(row: TxEntry, chain: ChainId): string {
+    if (row.isUnseen) {
+        return UNSEEN_LABEL
+    }
+    return outcomeLabel(row) ?? TX_PROGRESS_LABELS[txProgress(chain, row.confirmations)]
+}
+
+function confirmationsText(row: TxEntry, chain: ChainId): string {
+    const settled = chainMeta(chain).settledConfirmations
+    return row.confirmations < settled
+        ? `${String(row.confirmations)} of ${String(settled)}`
+        : String(row.confirmations)
+}
+
+interface TxFactsProps {
+    row: TxEntry
+    ownRows: readonly AddressRecord[]
+    isCancellable: boolean
+    onBumpFee: () => void
+    onCancel: () => void
+}
+
+export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: TxFactsProps) {
+    const resendDialog = useDialogPayload<TxId>()
+    const chain = assetChain(row.asset)
+    const txid: TxId = { chain, value: row.txid }
+    const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
+    const fiat = useTxFiat(row)
+    function addressesOf(ids: readonly number[]): string[] {
+        return ids.flatMap((id) =>
+            ownRows.filter((entry) => entry.id === id).map((entry) => entry.address),
+        )
+    }
+    const counterparties = row.counterparty === null ? [] : [row.counterparty]
+    const senders = addressesOf(row.senderIds)
+    const receivers = addressesOf(row.receiverIds)
+    const fromAddresses = row.direction === "incoming" ? counterparties : senders
+    let toAddresses = counterparties
+    if (row.direction === "incoming" || (row.direction === "self" && receivers.length > 0)) {
+        toAddresses = receivers
+    }
+    const contract = assetContract(row.asset)
+    const explorer = explorerTxUrl(chain, row.txid)
+    const canBump = canBumpFee(row)
+    const time =
+        row.timestampUnixSecs === null
+            ? "Time unavailable"
+            : `${formatDay(row.timestampUnixSecs)} at ${formatClock(row.timestampUnixSecs)}`
+
+    return (
+        <div className="space-y-1 text-caption">
+            <TxFact label="Chain">{chainName(chain)}</TxFact>
+            {contract === null ? null : <TxCopyFact label="Token contract" values={[contract]} />}
+            <TxCopyFact label="Transaction" values={isPlaceholder ? [] : [row.txid]} />
+            {row.paysFor === null ? null : <TxCopyFact label="Speeds up" values={[row.paysFor]} />}
+            <TxCopyFact label="From" values={fromAddresses} />
+            <TxCopyFact label="To" values={toAddresses} />
+            <TxFact label="Time">{time}</TxFact>
+            <TxFact label="Status">
+                <span className="flex items-baseline gap-1.5">
+                    {hasNotRun(row) ? null : (
+                        <ConfirmationMark chain={chain} confirmations={row.confirmations} />
+                    )}
+                    {statusText(row, chain)}
+                </span>
+            </TxFact>
+            {row.confirmations > 0 ? (
+                <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
+            ) : null}
+            {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
+            {row.fee === null || row.outcome === "replaced" ? null : (
+                <TxFact label="Network fee">
+                    <TxCost row={row} amount={row.fee} />
+                </TxFact>
+            )}
+            {row.rent === null ? null : (
+                <TxFact label="Token account rent">
+                    <TxCost row={row} amount={row.rent} />
+                </TxFact>
+            )}
+            {fiat.currentValue === null && fiat.historicalValue === null ? null : (
+                <>
+                    <TxFact label="Value then">
+                        {fiat.historicalValue === null ? (
+                            "Not available"
+                        ) : (
+                            <FiatValue
+                                value={fiat.historicalValue}
+                                currency={fiat.currency}
+                                notice={HISTORICAL_PRICE_NOTICE}
+                                isSigned
+                            />
+                        )}
+                    </TxFact>
+                    <TxFact label="Value now">
+                        {fiat.currentValue === null ? (
+                            "Not available"
+                        ) : (
+                            <FiatValue
+                                value={fiat.currentValue}
+                                currency={fiat.currency}
+                                isStale={fiat.isCurrentStale}
+                                isSigned
+                            />
+                        )}
+                    </TxFact>
+                </>
+            )}
+            {row.detection === "balance_delta" ? (
+                <TxFact label="Detail">Only the balance change was seen.</TxFact>
+            ) : null}
+            {row.isUnseen ? (
+                <TxFact label="Detail">
+                    No server has shown this payment for a while. It may never have been sent, or it
+                    may still go through. Its coins stay reserved.
+                </TxFact>
+            ) : null}
+            {isTakenBack(row) ? (
+                <TxFact label="Detail">
+                    The sender replaced this payment, or it expired before it was confirmed.
+                </TxFact>
+            ) : null}
+
+            <div className="flex flex-wrap gap-2 pt-1 empty:hidden">
+                {explorer === null ? null : (
+                    <ExplorerActions url={explorer} onOpen={() => ipc.openTxExplorer(txid)} />
+                )}
+                {row.canResend ? (
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                            resendDialog.show(txid)
+                        }}
+                    >
+                        <Icon name="send" />
+                        Resend
+                    </Button>
+                ) : null}
+                {canBump ? (
+                    <Button size="sm" variant="secondary" onClick={onBumpFee}>
+                        <Icon name="speed" />
+                        Bump fee
+                    </Button>
+                ) : null}
+                {isCancellable ? (
+                    <Button size="sm" variant="secondary" onClick={onCancel}>
+                        <Icon name="close" />
+                        Cancel
+                    </Button>
+                ) : null}
+            </div>
+
+            {resendDialog.payload === null ? null : (
+                <ResendDialog
+                    key={resendDialog.key}
+                    {...resendDialog.props}
+                    txid={resendDialog.payload}
+                />
+            )}
+        </div>
+    )
+}

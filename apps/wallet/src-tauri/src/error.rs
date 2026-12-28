@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
-    RejectionKind, SkipReason, wire_enum,
+    RejectionKind, SkipReason, TxId, wire_enum,
 };
 use jelly_engine::StartupError;
 use serde::Serialize;
@@ -63,9 +63,13 @@ pub enum IpcErrorDetail {
         chain: ChainId,
         attempts: Vec<EndpointAttempt>,
     },
-    /// Nothing was sent.
+    /// This attempt sent nothing. An earlier one can still go through.
     Rejected {
         rejection: RejectionKind,
+    },
+    /// The payment can have gone out.
+    Unresolved {
+        txid: TxId,
     },
     ProtocolTooNew {
         chain: ChainId,
@@ -140,6 +144,7 @@ impl From<CoreError> for IpcError {
             CoreError::NoAdapter { chain, reason } => {
                 Some(IpcErrorDetail::NoAdapter { chain, reason })
             }
+            CoreError::Unresolved { txid, .. } => Some(IpcErrorDetail::Unresolved { txid }),
             CoreError::Chain(
                 ChainError::Unresolved(_)
                 | ChainError::Expired
@@ -160,7 +165,6 @@ impl From<CoreError> for IpcError {
             | CoreError::Unsupported(_)
             | CoreError::UnknownPendingTx(_)
             | CoreError::RebuildRequired
-            | CoreError::Unresolved { .. }
             | CoreError::AddressMismatch { .. }
             | CoreError::Storage { .. }
             | CoreError::Keychain { .. }

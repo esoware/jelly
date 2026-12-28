@@ -157,6 +157,11 @@ export const commands = {
 	deletePendingTx: (pendingId: PendingTxId) => typedError<null, IpcError>(__TAURI_INVOKE("delete_pending_tx", { pendingId })),
 	/**  One keyset page. */
 	listTxs: (query: TxQuery) => typedError<TxPage, IpcError>(__TAURI_INVOKE("list_txs", { query })),
+	/**
+	 *  Sends a payment again that no server has shown for a while. It stays pending whatever this
+	 *  answers.
+	 */
+	resendTx: (txid: TxId) => typedError<null, IpcError>(__TAURI_INVOKE("resend_tx", { txid })),
 	/**  An empty note takes the stored one away. */
 	setTxNote: (txid: TxId, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_tx_note", { txid, note })),
 	/**
@@ -598,8 +603,10 @@ export type IpcErrorCode = ErrorCode | ShellErrorCode;
 
 /**  `NoAdapter` has no reason when the chain is off or the adapters aren't built yet. */
 export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | 
-/**  Nothing was sent. */
-{ kind: "rejected"; rejection: RejectionKind } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
+/**  This attempt sent nothing. An earlier one can still go through. */
+{ kind: "rejected"; rejection: RejectionKind } | 
+/**  The payment can have gone out. */
+{ kind: "unresolved"; txid: TxId } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 
@@ -897,6 +904,10 @@ export type TxEntry = {
 	timestampUnixSecs: number | null,
 	confirmations: number,
 	detection: TxDetection,
+	/**  A payment of the wallet that no server has shown for a while, so it may never have gone out. */
+	isUnseen: boolean,
+	/**  [`WalletEngine::resend_tx`] can offer an unseen one again. */
+	canResend: boolean,
 };
 
 /**  Unvalidated when it comes from IPC. */

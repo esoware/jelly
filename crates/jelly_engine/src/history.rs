@@ -65,10 +65,8 @@ pub struct TxEntry {
     pub confirmations: u32,
     pub detection: TxDetection,
     /// A payment of the wallet that no server has shown for a while, so it may never have gone out.
-    #[serde(skip)]
     pub is_unseen: bool,
     /// [`WalletEngine::resend_tx`] can offer an unseen one again.
-    #[serde(skip)]
     pub can_resend: bool,
 }
 
