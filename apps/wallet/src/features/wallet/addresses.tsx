@@ -54,7 +54,7 @@ import { Input } from "@/ui/input.tsx"
 import { Menu, MenuGroup, MenuItem, MenuPopup, MenuTrigger } from "@/ui/menu.tsx"
 import { Panel, PanelBody, PanelHeader } from "@/ui/panel.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
-import { ExplorerActions } from "@/widgets/address.tsx"
+import { ControlNotice, ExplorerActions } from "@/widgets/address.tsx"
 import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
@@ -486,6 +486,10 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                     />
                 }
             />
+
+            <div className="flex shrink-0 flex-col gap-2 px-2 pb-2 empty:hidden">
+                <ControlNotice rows={rows} />
+            </div>
 
             <PanelBody ref={setScrollArea}>
                 <ListStatus

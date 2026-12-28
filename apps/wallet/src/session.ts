@@ -10,7 +10,7 @@ import { allChains, installCustomTokens } from "@/lib/chain.ts"
 import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
 import { describeIncomingTx, isWorthAnnouncing } from "@/lib/tx.ts"
-import { addressQueries } from "@/query/address.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
@@ -224,6 +224,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.txConfirmed, () => {
         scheduleInvalidation(txKeys.root)
+    })
+
+    subscribe(events.addressControlsChanged, () => {
+        scheduleInvalidation(addressKeys.root)
     })
 
     subscribe(events.loadingChainsChanged, () => {

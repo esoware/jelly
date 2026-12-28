@@ -22,7 +22,7 @@ import {
 import { Field } from "@/ui/field.tsx"
 import { Mono } from "@/ui/mono.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
-import { AddressOption } from "@/widgets/address.tsx"
+import { AddressOption, ControlNotice } from "@/widgets/address.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 
@@ -79,6 +79,7 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
             skeletonRowCount={1}
             skeletonClassName="h-40 w-full"
         >
+            {selected === null ? null : <ControlNotice rows={[selected]} />}
             {selected === null ? null : (
                 <div className="flex items-start gap-4">
                     <div className="shrink-0 overflow-hidden rounded-lg bg-qr-ground">
