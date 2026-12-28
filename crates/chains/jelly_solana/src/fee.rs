@@ -8,8 +8,7 @@ use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
 use crate::rpc::PrioritizationFee;
 
-/// Fixed by the fee rate governor. `getFeeForMessage` would cost a round trip and answers
-/// `null` once the blockhash ages out.
+/// Fixed by the fee rate governor, and `getFeeForMessage` would cost a round trip.
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
@@ -286,8 +285,11 @@ mod tests {
         assert_eq!(units.source(), UnitSource::Simulated);
         assert!(!units.is_fallback());
 
-        let capped = ComputeUnits::measured(u64::from(u32::MAX)).expect("a capped measurement");
-        assert_eq!(capped.limit(), MAX_COMPUTE_UNIT_LIMIT);
+        // The third with its margin is 2^32, a limit of zero if narrowed before the cap.
+        for consumed in [1_400_000, 1_400_001, 3_579_139_413, 3_904_515_724, u64::from(u32::MAX)] {
+            let capped = ComputeUnits::measured(consumed).expect("a capped measurement");
+            assert_eq!(capped.limit(), 1_400_000, "{consumed}");
+        }
     }
 
     #[test]

@@ -31,4 +31,4 @@ Put `!` before the colon when existing installs have to migrate, such as for a n
 
 ## License
 
-Jelly is under the [MIT license](LICENSE), and by opening a pull request you license your contribution under it too. A crate or npm package the app ships needs a license that `about.toml` accepts, which `just notices` checks while it writes the third-party notices every release carries. A third-party file committed to the repository keeps its license text beside it, as the fonts and the TRON protocol definitions do, and the chain, token, and platform logos are trademarks of their owners.
+Jelly is under the [MIT license](LICENSE), and by opening a pull request you license your contribution under it too. A crate or npm package the app ships needs a license that `about.toml` accepts, which `just notices` checks while it writes the third-party notices every release carries. A third-party file committed to the repository keeps its license text beside it, as the fonts do, and the chain, token, and platform logos are trademarks of their owners.

@@ -64,6 +64,8 @@ impl<T> BestAnswer<T> {
 /// Declaration order is preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Standing {
+    /// Ahead of a pin, for the endpoint an earlier answer came from.
+    First,
     Preferred,
     Fallback,
     Excluded,
@@ -260,7 +262,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self,
         operation: &'static str,
         classify: fn(&NetError) -> Outcome,
-        standing: fn(&Endpoint) -> Standing,
+        standing: impl Fn(&Endpoint) -> Standing + Send,
         f: F,
     ) -> Result<T, NetError>
     where

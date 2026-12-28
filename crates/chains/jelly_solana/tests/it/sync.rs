@@ -56,9 +56,9 @@ mod balances {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER + 1],
+            vec![1, 2 * ACCOUNTS_PER_OWNER, 3],
             "the tip, a balance read for each owner and each of its token accounts, then one \
-             signature page for each and the first block the node keeps"
+             signature page for each owner and the first block the node keeps"
         );
     }
 
@@ -200,29 +200,39 @@ mod records {
     async fn a_token_send_that_opens_the_recipients_account_is_one_record_with_its_rent() {
         const SENDER: &str = "AvxmrCrmPxWVeQ7DWUmc6WsJnSU6CMzZsDNevxuMxnKX";
         const RECIPIENT: &str = "2ARtzy35wXV1nvsoWqb5YHqYiYxrSLiZnfZ56q4Qf6CM";
-        let harness = Harness::with(paged());
-        harness.node.quiet();
-        harness.node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
-        harness.node.seed_signatures(SENDER, 1);
-        harness.node.always(Method::GetTransaction, Answer::raw(TX_USDT_TRANSFER_NEW_ACCOUNT));
-        harness.watch(&[watched(8, SENDER), watched(9, RECIPIENT)]).await.unwrap();
-        harness.sync().await.unwrap();
+        let prefunding = TX_USDT_TRANSFER_NEW_ACCOUNT
+            .replace(r#""type": "createAccount""#, r#""type": "createAccountAllowPrefund""#);
+        assert_ne!(prefunding, TX_USDT_TRANSFER_NEW_ACCOUNT, "the fixture opens an account");
+        for transaction in [TX_USDT_TRANSFER_NEW_ACCOUNT, &prefunding] {
+            let harness = Harness::with(paged());
+            harness.node.quiet();
+            harness.node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
+            harness.node.seed_signatures(SENDER, 1);
+            harness.node.always(Method::GetTransaction, Answer::raw(transaction));
+            harness.watch(&[watched(8, SENDER), watched(9, RECIPIENT)]).await.unwrap();
+            harness.sync().await.unwrap();
 
-        let records = harness.records();
-        assert_eq!(records.len(), 2, "a USDT record for each side and no SOL record: {records:?}");
-        let usdt = AssetId::Token(TokenId::UsdtSpl.into());
-        let sent = records.iter().find(|record| record.address_id == 8).expect("the send");
-        assert_eq!((sent.asset, sent.direction), (usdt, TxDirection::Outgoing));
-        assert_eq!(sent.amount, Amount::from_base_units(1_131_686));
-        assert_eq!(sent.counterparty.as_deref(), Some(RECIPIENT));
-        assert_eq!(sent.detection, TxDetection::Full);
-        assert_eq!(sent.fee, Some(Amount::from_base_units(10_013)));
-        assert_eq!(sent.rent, Some(Amount::from_base_units(1_488_440)));
-        let received = records.iter().find(|record| record.address_id == 9).expect("the receipt");
-        assert_eq!((received.asset, received.direction), (usdt, TxDirection::Incoming));
-        assert_eq!(received.amount, Amount::from_base_units(1_131_686));
-        assert_eq!(received.fee, None, "the sender paid the fee");
-        assert_eq!(received.rent, Some(Amount::ZERO), "and the rent");
+            let records = harness.records();
+            assert_eq!(
+                records.len(),
+                2,
+                "a USDT record for each side and no SOL record: {records:?}"
+            );
+            let usdt = AssetId::Token(TokenId::UsdtSpl.into());
+            let sent = records.iter().find(|record| record.address_id == 8).expect("the send");
+            assert_eq!((sent.asset, sent.direction), (usdt, TxDirection::Outgoing));
+            assert_eq!(sent.amount, Amount::from_base_units(1_131_686));
+            assert_eq!(sent.counterparty.as_deref(), Some(RECIPIENT));
+            assert_eq!(sent.detection, TxDetection::Full);
+            assert_eq!(sent.fee, Some(Amount::from_base_units(10_013)));
+            assert_eq!(sent.rent, Some(Amount::from_base_units(1_488_440)));
+            let received =
+                records.iter().find(|record| record.address_id == 9).expect("the receipt");
+            assert_eq!((received.asset, received.direction), (usdt, TxDirection::Incoming));
+            assert_eq!(received.amount, Amount::from_base_units(1_131_686));
+            assert_eq!(received.fee, None, "the sender paid the fee");
+            assert_eq!(received.rent, Some(Amount::ZERO), "and the rent");
+        }
     }
 
     #[tokio::test]
@@ -254,6 +264,8 @@ mod records {
         let harness = Harness::with(paged());
         harness.node.quiet();
         harness.node.seed_signatures(&destination, 1);
+        let held = common::token_account(PEER, token.contract(), 17_313_300);
+        harness.node.at(Method::GetAccountInfo, &destination, Answer::ok(&held));
         harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
         harness.watch(&[watched(9, PEER)]).await.unwrap();
         harness.sync().await.unwrap();
@@ -426,6 +438,8 @@ mod version_one {
         );
         let harness = serving(TX_V1_USDC_TRANSFER);
         harness.node.seed_signatures(USDC_RECIPIENT_ACCOUNT, 1);
+        let held = common::token_account(USDC_RECIPIENT, common::USDC_MINT, 46_743_270);
+        harness.node.at(Method::GetAccountInfo, USDC_RECIPIENT_ACCOUNT, Answer::ok(&held));
         harness
             .watch(&[watched(7, USDC_SENDER), watched(8, USDC_RECIPIENT), watched(9, FEE_PAYER)])
             .await
@@ -500,6 +514,9 @@ mod version_one {
 
 mod walking {
     use std::sync::Arc;
+    use std::time::Duration;
+
+    use jelly_core::test_util::MemoryCursorStore;
 
     use super::*;
 
@@ -638,7 +655,7 @@ mod walking {
     }
 
     #[tokio::test]
-    async fn a_token_account_the_owner_does_not_hold_is_walked_until_read_and_once_held() {
+    async fn a_token_account_is_walked_only_once_the_owner_holds_it() {
         let account = token_account_address(OWNER, TokenId::UsdcSpl);
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -646,13 +663,11 @@ mod walking {
         harness.watch_owner().await.unwrap();
         let walked = || harness.node.first_params(Method::GetSignaturesForAddress);
 
-        harness.node.forget_calls();
-        harness.sync().await.unwrap();
-        assert_eq!(walked().len(), ACCOUNTS_PER_OWNER, "the first pass reads every account");
-
-        harness.node.forget_calls();
-        harness.sync().await.unwrap();
-        assert_eq!(walked(), vec![OWNER.to_owned()], "no token account is held");
+        for _ in 0..2 {
+            harness.node.forget_calls();
+            assert!(harness.sync().await.unwrap().is_history_complete);
+            assert_eq!(walked(), vec![OWNER.to_owned()], "no token account was ever open");
+        }
 
         harness.node.at(
             Method::GetAccountInfo,
@@ -662,8 +677,108 @@ mod walking {
         harness.node.seed_signatures(&account, 1);
         harness.node.forget_calls();
         harness.sync().await.unwrap();
-        assert_eq!(walked(), vec![OWNER.to_owned(), account]);
+        assert_eq!(walked(), vec![OWNER.to_owned(), account.clone(), account]);
         assert_eq!(harness.node.count(Method::GetTransaction), 1, "the held account's transfer");
+    }
+
+    /// The owner's own row names the account, though it moved nothing in it.
+    #[tokio::test]
+    async fn a_token_account_closed_before_the_first_pass_is_walked_once_the_owners_history_names_it()
+     {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let mut closing: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
+        let keys = &mut closing["transaction"]["message"]["accountKeys"];
+        keys.as_array_mut().unwrap().push(json!({ "pubkey": account }));
+        let harness = receiving(&account).await;
+        harness.node.prune(PEER, Answer::ok(&closing));
+        harness.node.seed_signatures(PEER, 1);
+        harness.node.prune(&account, Answer::ok(&closing));
+        harness.node.prepend_signatures(&account, 1);
+        assert!(!harness.sync().await.unwrap().is_history_complete, "there is more to read");
+        let mut is_complete = false;
+        for _ in 0..4 {
+            is_complete = harness.sync().await.unwrap().is_history_complete;
+        }
+        assert!(is_complete);
+        assert_eq!(harness.node.archive_listed(), ["sig00000", "new00000"]);
+    }
+
+    #[tokio::test]
+    async fn an_owners_transaction_nobody_keeps_may_have_opened_any_token_account() {
+        let harness = receiving("another account").await;
+        harness.node.seed_signatures(PEER, 1);
+        harness.node.always(Method::GetTransaction, Answer::ok(&serde_json::Value::Null));
+        for _ in 0..3 {
+            harness.sync().await.unwrap();
+            harness.clock.advance(Duration::from_secs(60));
+        }
+        harness.node.forget_calls();
+        harness.sync().await.unwrap();
+        let walked = harness.node.first_params(Method::GetSignaturesForAddress);
+        assert_eq!(walked.len(), ACCOUNTS_PER_OWNER, "{walked:?}");
+    }
+
+    const OTHER: &str = "4k8mxqdkh8sNK2gt8pR5ofjk3zgVV5x5Uf7zNgVkuVGX";
+
+    fn usdc_balances(harness: &Harness) -> Vec<Amount> {
+        let balances = harness.balances().into_iter();
+        balances.filter(|(_, asset, _)| *asset == usdc()).map(|(_, _, balance)| balance).collect()
+    }
+
+    #[tokio::test]
+    async fn bug_a_token_held_outside_the_associated_account_is_counted_and_walked() {
+        let transfer =
+            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", OTHER);
+        // Before Solana 1.x recorded owners, only the instruction that opened an account named one.
+        let mut ownerless: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
+        let instructions = &mut ownerless["transaction"]["message"]["instructions"];
+        instructions.as_array_mut().unwrap().push(json!({
+            "program": "spl-token",
+            "programId": common::TOKEN_PROGRAM,
+            "parsed": { "type": "initializeAccount", "info": {
+                "account": OTHER,
+                "mint": common::USDC_MINT,
+                "owner": PEER,
+                "rentSysvar": "SysvarRent111111111111111111111111111111111",
+            } },
+        }));
+        for naming in [transfer.clone(), ownerless.to_string()] {
+            let cursors = Arc::new(MemoryCursorStore::new());
+            let first = Harness::over(paged(), Arc::clone(&cursors));
+            first.node.quiet();
+            first.node.seed_signatures(PEER, 1);
+            first.node.always(Method::GetTransaction, Answer::raw(&naming));
+            let associated = token_account_address(PEER, TokenId::UsdcSpl);
+            for (account, amount) in [(associated.as_str(), 5), (OTHER, 100)] {
+                let held = common::token_account(PEER, common::USDC_MINT, amount);
+                first.node.at(Method::GetAccountInfo, account, Answer::ok(&held));
+            }
+            first.watch(&[watched(9, PEER)]).await.unwrap();
+            assert!(!first.sync().await.unwrap().is_history_complete, "its history is unread");
+            assert_eq!(usdc_balances(&first), [Amount::from(5_u64)], "not known yet");
+
+            let harness = Harness::over(paged(), cursors);
+            harness.node.quiet();
+            harness.node.seed_signatures(PEER, 1);
+            harness.node.prepend_signatures(OTHER, 1);
+            harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+            let held = common::token_account(PEER, common::USDC_MINT, 100);
+            harness.node.at(Method::GetAccountInfo, OTHER, Answer::ok(&held));
+            harness.watch(&[watched(9, PEER)]).await.unwrap();
+            assert!(harness.sync().await.unwrap().is_history_complete);
+            let recorded = recorded(&harness);
+            assert!(recorded.contains(&String::from("new00000")), "{recorded:?}");
+            harness.sync().await.unwrap();
+            assert_eq!(usdc_balances(&harness), [Amount::from(100_u64)]);
+
+            let sold = common::token_account(OWNER, common::USDC_MINT, 100);
+            harness.node.at(Method::GetAccountInfo, OTHER, Answer::ok(&sold));
+            harness.node.forget_calls();
+            assert!(harness.sync().await.unwrap().is_history_complete);
+            assert_eq!(usdc_balances(&harness), [Amount::ZERO], "somebody else's now");
+            let walked = harness.node.first_params(Method::GetSignaturesForAddress);
+            assert!(!walked.contains(&OTHER.to_owned()), "{walked:?}");
+        }
     }
 
     #[tokio::test]
@@ -725,7 +840,7 @@ mod walking {
         harness.sync().await.unwrap();
         assert_eq!(recorded(&harness), ["sig00000"], "rooted after the account closed");
 
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT + 2_000)));
+        harness.node.set_slot(common::SLOT + 2_000);
         harness.sync().await.unwrap();
         harness.node.forget_calls();
         harness.sync().await.unwrap();
@@ -761,9 +876,9 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 3);
         assert_eq!(
             harness.node.documents(),
-            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
-            "the tip, the balances, one signature page for the owner and each of its token \
-             accounts with the first block the node keeps, then one request per transaction"
+            vec![1, ACCOUNTS_PER_OWNER, 2, 2, 1, 1, 1],
+            "the tip, the balances, the owner's signature page with the first block the node \
+             keeps, the empty page below it, then one request per transaction"
         );
     }
 
@@ -825,6 +940,8 @@ mod walking {
 mod pruned {
     use std::time::Duration;
 
+    use jelly_core::Clock as _;
+
     use super::*;
 
     async fn pruned(transaction: Answer) -> Harness {
@@ -872,12 +989,12 @@ mod pruned {
         harness.node.quiet();
         harness.node.seed_signatures(PEER, 1);
         harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(ANOTHER_NETWORKS_TIP)));
+        harness.node.set_slot(ANOTHER_NETWORKS_TIP);
         harness.watch(&[watched(9, PEER)]).await.unwrap();
         harness.sync().await.unwrap();
         harness.drain();
 
-        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT)));
+        harness.node.set_slot(common::SLOT);
         harness.node.prepend_signatures(PEER, 1);
         harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
         for _ in 0..3 {
@@ -939,6 +1056,7 @@ mod pruned {
         assert!(!progress.is_history_complete, "the transaction is still to be read");
 
         harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
+        harness.clock.advance(Duration::from_secs(60));
         let mut recorded = 0;
         for _ in 0..10 {
             let progress = harness.sync().await.unwrap();
@@ -948,6 +1066,52 @@ mod pruned {
             }
         }
         assert_eq!(recorded, 6, "every transaction, the one first asked for too early included");
+    }
+
+    #[tokio::test]
+    async fn bug_a_transaction_the_archive_lacked_once_is_asked_for_again() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        for _ in 0..5 {
+            harness.sync().await.unwrap();
+        }
+        assert!(harness.records().is_empty(), "nothing below it is passed off as read");
+
+        harness.node.archive_lacks("sig00000", false);
+        let mut recorded = Vec::new();
+        for _ in 0..10 {
+            harness.clock.advance(Duration::from_secs(60));
+            let progress = harness.sync().await.unwrap();
+            let records = harness.records();
+            recorded.extend(records.iter().map(|record| record.txid.value().to_owned()));
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        let expected: Vec<String> = (0..6).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(recorded, expected);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_the_archive_keeps_lacking_is_given_up_after_some_minutes() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.node.archive_lacks("sig00000", true);
+        let started = harness.clock.elapsed_millis();
+        let mut recorded = 0;
+        for _ in 0..60 {
+            let progress = harness.sync().await.unwrap();
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+            harness.clock.advance(Duration::from_secs(8));
+        }
+        assert_eq!(recorded, 5, "every other transaction");
+        let waited = Duration::from_millis(harness.clock.elapsed_millis() - started);
+        assert!(waited >= Duration::from_secs(120), "{waited:?}");
+        let asked = harness.node.first_params(Method::GetTransaction);
+        let asked = asked.iter().filter(|signature| *signature == "sig00000").count();
+        assert!(asked < 10, "asked {asked} times");
     }
 
     #[tokio::test]
@@ -973,10 +1137,10 @@ mod pruned {
 
         harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
         harness.clock.advance(Duration::from_secs(60));
-        let progress = harness.sync().await.unwrap();
-        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
+        harness.sync().await.unwrap();
         assert_eq!(harness.records().len(), 1, "the archive had it");
-        assert!(progress.is_history_complete);
+        assert!(harness.sync().await.unwrap().is_history_complete, "and nothing below it");
+        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
     }
 }
 
@@ -1106,6 +1270,28 @@ mod budget {
     }
 
     #[tokio::test]
+    async fn bug_a_transaction_that_cannot_be_read_holds_back_no_other_address() {
+        let cases: [(&[&str], &[&str]); 2] = [
+            (&["new00000"], &["new00000", "sig00000", "sig00001", "sig00002"]),
+            (&["new00000", "sig00001"], &["new00000", "sig00000", "sig00001"]),
+        ];
+        for (unreadable, expected) in cases {
+            let harness = Harness::with(paged());
+            harness.node.quiet();
+            harness.node.seed_signatures(OWNER, 3).prepend_signatures(PEER, 3);
+            harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+            for signature in unreadable {
+                let answer = Answer::refused(-32015, "Transaction version (2) is not supported");
+                harness.node.at(Method::GetTransaction, signature, answer);
+            }
+            harness.watch(&[watched(7, OWNER), watched(9, PEER)]).await.unwrap();
+            harness.sync().await.expect_err("a history is not read");
+            let fetched = harness.node.first_params(Method::GetTransaction);
+            assert_eq!(fetched, expected, "a second walk's failure may be an outage");
+        }
+    }
+
+    #[tokio::test]
     async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read() {
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -1189,6 +1375,31 @@ mod budget {
         assert!(is_complete, "every account was read, though not all by one pass");
     }
 
+    /// Two pages fit in a pass, and every account has one of its own.
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_long_history_on_a_slow_endpoint_is_read_without_holding_up_the_others() {
+        let node = FakeNode::new();
+        node.quiet();
+        node.seed_signatures(OWNER, 9).prepend_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let config = SolanaConfig { max_batch: 1, signature_page_size: 2, ..paged() };
+        let is_slow = |method| method == Method::GetSignaturesForAddress;
+        let (adapter, clock, _) =
+            adapter_over(Arc::clone(&node), config, Duration::from_secs(20), is_slow);
+        adapter.set_watch_set(&[watched(7, OWNER), watched(9, PEER)]).await.unwrap();
+
+        let events = FakeEventSink::new();
+        let mut is_complete = false;
+        for _ in 0..8 * ACCOUNTS_PER_OWNER {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            is_complete = adapter.sync(deadline, &events).await.unwrap().is_history_complete;
+        }
+        let read = node.first_params(Method::GetTransaction);
+        assert!(read.contains(&String::from("sig00008")), "{read:?}");
+        assert!(read.iter().take(5).any(|signature| signature == "new00000"), "{read:?}");
+        assert!(is_complete);
+    }
+
     #[tokio::test]
     async fn a_deadline_that_has_already_passed_stops_after_the_balances() {
         let harness = Harness::new();
@@ -1269,7 +1480,7 @@ mod budget {
         let observe = async {
             held.entered.notified().await;
             yield_now().await;
-            let tips_while_held = node.count(Method::GetSlot);
+            let tips_while_held = node.count(Method::GetEpochInfo);
             held.release.notify_one();
             tips_while_held
         };
@@ -1278,6 +1489,6 @@ mod budget {
         first.unwrap();
         second.unwrap();
         assert_eq!(tips_while_held, 1, "the second pass started while the first was running");
-        assert_eq!(node.count(Method::GetSlot), 2, "each call still runs a pass of its own");
+        assert_eq!(node.count(Method::GetEpochInfo), 2, "each call still runs a pass of its own");
     }
 }

@@ -4,14 +4,14 @@ use crate::config::CHAIN;
 use crate::fee::{BandwidthSource, EnergyCost, TxCost};
 use crate::params::ChainParams;
 use crate::payload::Facts;
-use crate::raw::Header;
 use crate::send::Plan;
+use crate::token::TokenTable;
 
 fn trx_text(sun: u64) -> String {
     CHAIN.format_amount(Amount::from(sun))
 }
 
-pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
+pub(crate) fn of(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: facts.asset,
@@ -22,7 +22,7 @@ pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
         fee: Amount::from(plan.cost.burn_sun),
         rent: None,
         details: details(plan, facts),
-        warnings: warnings(plan, facts),
+        warnings: warnings(plan, facts, tokens),
     }
 }
 
@@ -43,7 +43,7 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
                 hex::encode(facts.header.ref_block_hash)
             ),
         ),
-        TxDetail::new("Expires", expiry(&facts.header)),
+        TxDetail::new("Expires", format!("{} minutes after building", plan.window.as_secs() / 60)),
         TxDetail::new("Bandwidth", format!("{} points", cost.bandwidth.points)),
         TxDetail::new("Bandwidth charge", bandwidth_charge(cost, &plan.params)),
     ];
@@ -74,10 +74,29 @@ fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
     details
 }
 
-fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, facts: &Facts, tokens: &TokenTable) -> Vec<TxWarning> {
     let cost = &plan.cost;
     let params = &plan.params;
     let mut warnings = Vec::new();
+    let is_to_token = tokens.at(&facts.recipient.to_string()).is_some();
+    if is_to_token || plan.is_to_contract {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            if is_to_token {
+                "This recipient is a token contract. Funds sent here may be unrecoverable."
+            } else {
+                "This recipient is a smart contract. TRX sent straight to it may be unrecoverable."
+            },
+        ));
+    }
+    if plan.has_open_send {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "An earlier send from this address is not confirmed yet, and the balance can still \
+             include what it takes. Both can go through, or this one can fail and still cost a \
+             fee.",
+        ));
+    }
     if cost.is_activation {
         warnings.push(TxWarning::new(
             TxWarningKind::AccountActivation,
@@ -139,10 +158,6 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
         ));
     }
     warnings
-}
-
-fn expiry(header: &Header) -> String {
-    format!("{} minutes after building", header.window_secs() / 60)
 }
 
 fn bandwidth_charge(cost: &TxCost, params: &ChainParams) -> String {

@@ -27,7 +27,7 @@ use crate::pending::Tracked;
 use crate::rent::RentCache;
 use crate::send::{self, Inputs, Plan};
 use crate::state::States;
-use crate::sync::{self, PassInputs};
+use crate::sync::{self, PassInputs, PassMemory};
 use crate::token::{self, TokenTable};
 use crate::watched::{self, Watched};
 use crate::{address, sign};
@@ -45,7 +45,7 @@ pub struct SolanaAdapter {
     tokens: TokenTable,
     rent: RentCache,
     units: UnitCache,
-    pass: AsyncMutex<()>,
+    pass: AsyncMutex<PassMemory>,
 }
 
 impl fmt::Debug for SolanaAdapter {
@@ -139,7 +139,7 @@ impl SolanaAdapterBuilder {
             tokens: TokenTable::new(&self.tokens),
             rent: RentCache::default(),
             units: UnitCache::default(),
-            pass: AsyncMutex::new(()),
+            pass: AsyncMutex::default(),
         }
     }
 }
@@ -170,7 +170,7 @@ impl ChainAdapter for SolanaAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let _pass = self.pass.lock().await;
+        let mut memory = self.pass.lock().await;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let cutoff = deadline.cutoff(self.clock.as_ref());
@@ -183,7 +183,7 @@ impl ChainAdapter for SolanaAdapter {
                 tokens: &tokens,
                 clock: self.clock.as_ref(),
             };
-            sync::run(&inputs, &watched, deadline, events).await
+            sync::run(&inputs, &mut memory, &watched, deadline, events).await
         };
         let Ok(progress) = timeout(cutoff, running).await else {
             return Err(ChainError::endpoints_down(
@@ -250,6 +250,7 @@ impl ChainAdapter for SolanaAdapter {
             charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
             raw: BASE64.encode(signed.raw.as_bytes()),
             is_sent: false,
+            had_by: Vec::new(),
         });
         Ok(signed)
     }
@@ -269,13 +270,15 @@ impl ChainAdapter for SolanaAdapter {
             });
         }
         match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
-            Ok(delivery) => {
-                if delivery == Delivery::AlreadyLanded {
-                    tracing::info!(
-                        target: TARGET,
-                        "the network already had this transaction, so the send is done"
-                    );
-                }
+            Ok(Delivery::Accepted { endpoint }) => {
+                self.states.set_had_by(signature, endpoint);
+                Ok(tx.txid.clone())
+            }
+            Ok(Delivery::AlreadyLanded) => {
+                tracing::info!(
+                    target: TARGET,
+                    "the network already had this transaction, so the send is done"
+                );
                 Ok(tx.txid.clone())
             }
             Err(refused @ SolanaError::Rejected(_)) => {

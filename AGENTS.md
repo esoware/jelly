@@ -54,7 +54,7 @@ feat(engine,wallet): export activity as CSV
 
 If a lint really has to go, suppress that one line with a reason:
 
-- **Rust:** `#[expect(lint, reason = "...")]`. Never `#[allow]`, except on a module of generated code such as `jelly_tron`'s `proto.rs`, where which lints fire changes with the generator.
+- **Rust:** `#[expect(lint, reason = "...")]`. Never `#[allow]`.
 - **TypeScript:** `// oxlint-disable-next-line plugin/rule -- reason`.
 
 ### Naming

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, Deadline, Token, TokenFacts};
+use jelly_core::{Amount, Clock, Deadline, EndpointLabel, Token, TokenFacts};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -20,9 +20,20 @@ use crate::rpc::{
     TransactionInfo, TransactionRow,
 };
 
+const TARGET: &str = "jelly::tron::client";
+
 /// Every full node still has blocks this old. java-tron's `DbLite` starts a lite node with its last
 /// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
+
+/// A node this far behind has stopped. A block comes every three seconds.
+const STALE_HEAD_MILLIS: i64 = 120_000;
+
+const REFERENCE_DEPTH: u64 = 19;
+
+/// A head this far behind the local clock leaves half the default window.
+const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
+const MAX_HEAD_LEAD_MILLIS: i64 = 300_000;
 
 /// Stops an indexer whose fingerprints never run out. 1000 rows is far more than one
 /// account sends in a block.
@@ -37,6 +48,16 @@ pub(crate) struct Lookup<T> {
     pub(crate) row: T,
     /// Whether an empty row means the transaction is in no block up to the head.
     pub(crate) is_conclusive: bool,
+    pub(crate) endpoint: EndpointLabel,
+}
+
+/// The transaction an internal transfer ran in.
+#[derive(Debug, Clone)]
+pub(crate) enum Parent {
+    /// As the sender's history lists it, which is the row the sender's native stream reads.
+    Listed(NativeRow),
+    /// As a full node holds it, with no block, fee, or internal transfers.
+    Unlisted(NativeRow),
 }
 
 #[derive(Debug)]
@@ -52,17 +73,44 @@ impl TronClient {
         Self { node, contracts: Mutex::new(HashMap::new()) }
     }
 
-    pub(crate) async fn now_block(&self) -> Result<Head, TronError> {
-        self.head(&Request::now_block()).await
+    /// The best head there is, since a wallet with a wrong clock still has balances to show.
+    pub(crate) async fn newest_head(&self, now_millis: Option<i64>) -> Result<Head, TronError> {
+        let request = Request::now_block();
+        self.head(&match now_millis {
+            None => request,
+            Some(now_millis) => request.wanting(Wanted::Head {
+                oldest_millis: now_millis.saturating_sub(STALE_HEAD_MILLIS),
+                newest_millis: now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS),
+            }),
+        })
+        .await
     }
 
-    pub(crate) async fn head_since(&self, oldest_millis: i64) -> Result<BlockRef, TronError> {
-        let wanted = Wanted::HeadSince { timestamp_millis: oldest_millis };
-        let head = self.head(&Request::now_block().wanting(wanted)).await?;
-        if head.block.timestamp_millis < oldest_millis {
+    /// A head that isn't close to `now_millis` is one no send can be built on, or one that keeps a
+    /// send alive for up to the day java-tron allows.
+    pub(crate) async fn head_near(&self, now_millis: i64) -> Result<Head, TronError> {
+        let head = self.newest_head(Some(now_millis)).await?;
+        let head_millis = head.block.timestamp_millis;
+        if head_millis < now_millis.saturating_sub(MAX_HEAD_AGE_MILLIS) {
             return Err(TronError::HeadTooOld);
         }
-        Ok(head.block)
+        if head_millis > now_millis.saturating_add(MAX_HEAD_LEAD_MILLIS) {
+            return Err(TronError::HeadTooNew);
+        }
+        Ok(head)
+    }
+
+    /// Deep enough that an endpoint about a minute behind has it and no fork drops it. The head
+    /// itself, if its endpoint doesn't answer with that block.
+    pub(crate) async fn reference_block(&self, head: &Head) -> BlockRef {
+        let Some(number) = head.block.number.checked_sub(REFERENCE_DEPTH) else {
+            return head.block;
+        };
+        let read = self.head(&Request::block(number).at(head)).await;
+        read.ok()
+            .map(|read| read.block)
+            .filter(|block| block.number == number)
+            .unwrap_or(head.block)
     }
 
     async fn head(&self, request: &Request) -> Result<Head, TronError> {
@@ -77,21 +125,30 @@ impl TronClient {
         Ok(ChainParams::from(&reported))
     }
 
-    pub(crate) async fn account(&self, address: &str) -> Result<Account, TronError> {
-        self.node.call(&Request::account(address)).await?.decode()
+    pub(crate) async fn account(&self, address: &str, head: &Head) -> Result<Account, TronError> {
+        self.node.call(&Request::account(address).at(head)).await?.decode()
     }
 
-    pub(crate) async fn resources(&self, address: &str) -> Result<Resources, TronError> {
-        self.node.call(&Request::account_resource(address)).await?.decode()
+    pub(crate) async fn resources(
+        &self,
+        address: &str,
+        head: &Head,
+    ) -> Result<Resources, TronError> {
+        self.node.call(&Request::account_resource(address).at(head)).await?.decode()
     }
 
     pub(crate) async fn token_balance(
         &self,
         owner: &address::Body,
         token: Token,
+        head: &Head,
     ) -> Result<Amount, TronError> {
-        let request = Request::balance_of(owner, token.contract());
-        let (answer, call) = self.constant_call(&request).await?;
+        let request = Request::balance_of(owner, token.contract()).at(head);
+        let called = self.constant_call(&request).await;
+        if matches!(called, Err(TronError::WouldFail)) {
+            return Err(TronError::CallFailed { detail: String::from("balanceOf reverted") });
+        }
+        let (answer, call) = called?;
         let word = call.first_word().ok_or_else(|| answer.unusable("return word"))?;
         abi::decode_balance(word)
             .map(Amount::from_base_units)
@@ -127,7 +184,7 @@ impl TronClient {
     ) -> Result<Option<T>, TronError> {
         match self.constant_call(request).await {
             Ok((_, call)) => Ok(call.first_word().and_then(decode)),
-            Err(TronError::CallFailed { .. }) => Ok(None),
+            Err(TronError::CallFailed { .. } | TronError::WouldFail) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -138,8 +195,10 @@ impl TronClient {
         token: Token,
         to: &address::Body,
         amount: Amount,
+        head: &Head,
     ) -> Result<EnergyReading, TronError> {
-        let request = Request::measure_transfer(owner, token.contract(), to, amount.base_units());
+        let request =
+            Request::measure_transfer(owner, token.contract(), to, amount.base_units()).at(head);
         let (_, call) = self.constant_call(&request).await?;
         Ok(EnergyReading { needed: call.energy_used(), penalty: call.energy_penalty() })
     }
@@ -151,7 +210,12 @@ impl TronClient {
         let answer = self.node.call(request).await?;
         let call: ConstantCall = answer.decode()?;
         if let Some(detail) = call.failure() {
-            return Err(TronError::CallFailed { detail });
+            tracing::debug!(target: TARGET, detail, "a contract call failed");
+            return Err(if call.has_run() {
+                TronError::WouldFail
+            } else {
+                TronError::CallFailed { detail }
+            });
         }
         Ok((answer, call))
     }
@@ -160,6 +224,7 @@ impl TronClient {
         &self,
         caller: &address::Body,
         token: Token,
+        head: &Head,
     ) -> Result<OriginShare, TronError> {
         let contract = self.contract(token).await?;
         let percent = contract.origin_percent();
@@ -173,7 +238,7 @@ impl TronClient {
         Ok(OriginShare {
             percent,
             limit: contract.origin_energy_limit(),
-            available: self.resources(origin).await?.energy(),
+            available: self.resources(origin, head).await?.energy(),
         })
     }
 
@@ -196,6 +261,17 @@ impl TronClient {
         head: &Head,
     ) -> Result<Lookup<TransactionInfo>, TronError> {
         self.look_up(Request::transaction_info_by_id(txid), mined_millis, head).await
+    }
+
+    pub(crate) async fn receipt_from_another(
+        &self,
+        txid: &str,
+        mined_millis: i64,
+        head: &Head,
+        first: &EndpointLabel,
+    ) -> Result<Lookup<TransactionInfo>, TronError> {
+        let request = Request::transaction_info_by_id(txid).but(first);
+        self.look_up(request, Some(mined_millis), head).await
     }
 
     pub(crate) async fn receipt_everywhere(
@@ -245,9 +321,10 @@ impl TronClient {
     ) -> Result<Lookup<T>, TronError> {
         let is_kept = mined_millis.is_some_and(|mined| is_kept(mined, head));
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
-        let answer = self.node.call(&request.wanting(wanted)).await?;
+        let answer = self.node.call(&request.wanting(wanted).at(head)).await?;
         let is_conclusive = !is_kept || *answer.endpoint() == head.endpoint;
-        Ok(Lookup { row: answer.decode()?, is_conclusive })
+        let endpoint = answer.endpoint().clone();
+        Ok(Lookup { row: answer.decode()?, is_conclusive, endpoint })
     }
 
     pub(crate) async fn history<T: DeserializeOwned + Row>(
@@ -264,6 +341,10 @@ impl TronClient {
                     position = position.narrowed().ok_or(error)?;
                     continue;
                 }
+                Err(error @ TronError::Net(NetError::Status { status: 400, .. })) => {
+                    position = position.by_time().ok_or(error)?;
+                    continue;
+                }
                 other => other?,
             };
             let mut page: Page<T> = answer.decode()?;
@@ -273,16 +354,13 @@ impl TronClient {
         }
     }
 
-    /// The indexer row of the transaction an internal transfer ran in.
-    ///
-    /// Read from the sender's history, so it matches the row the sender's native stream lists.
     pub(crate) async fn parent(
         &self,
         txid: &str,
         timestamp_millis: i64,
         deadline: Deadline,
         clock: &dyn Clock,
-    ) -> Result<Option<NativeRow>, TronError> {
+    ) -> Result<Parent, TronError> {
         let request = Request::transaction_by_id(txid).wanting(Wanted::Transaction);
         let answer = self.node.call(&request).await?;
         let held: NativeRow = answer.decode()?;
@@ -297,10 +375,10 @@ impl TronClient {
             let next = page.fingerprint().map(str::to_owned);
             let has_ended = page.data.is_empty() || next.is_none() || next == fingerprint;
             if let Some(row) = page.data.into_iter().find(|row| row.txid() == txid) {
-                return Ok(Some(row));
+                return Ok(Parent::Listed(row));
             }
             if has_ended || pages_read >= PARENT_PAGES {
-                return Ok(None);
+                return Ok(Parent::Unlisted(held));
             }
             if deadline.is_expired(clock) {
                 return Err(TronError::OutOfTime);

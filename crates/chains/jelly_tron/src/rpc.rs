@@ -1,6 +1,8 @@
 //! java-tron's JSON omits protobuf default values, so a missing number reads as zero.
 
-use jelly_core::{EndpointLabel, confirmations, wire_enum};
+use std::time::Duration;
+
+use jelly_core::{EndpointLabel, TxOutcome, confirmations, wire_enum};
 use serde::Deserialize;
 
 use crate::address;
@@ -18,6 +20,14 @@ pub(crate) struct BlockRef {
 impl BlockRef {
     pub(crate) fn has_settled(&self, height: u64) -> bool {
         confirmations(Some(height), self.number) >= SPEC.settled_confirmations
+    }
+
+    /// The block's time and not the local clock's, since the network judges an expiry by it.
+    pub(crate) fn millis_after(&self, window: Duration) -> Result<i64, TronError> {
+        let window_millis = i64::try_from(window.as_millis()).expect("a ten-minute window");
+        self.timestamp_millis
+            .checked_add(window_millis)
+            .ok_or(TronError::Overflow { what: "an expiration time" })
     }
 }
 
@@ -73,6 +83,8 @@ pub(crate) struct Account {
     balance: u64,
     create_time: Option<i64>,
     owner_permission: Option<Permission>,
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -98,6 +110,10 @@ impl Account {
 
     pub(crate) const fn is_activated(&self) -> bool {
         self.address.is_some() || self.create_time.is_some() || self.balance > 0
+    }
+
+    pub(crate) fn is_contract(&self) -> bool {
+        self.kind == "Contract"
     }
 
     /// java-tron's `TransactionCapsule.checkWeight` for a transaction with this one signature and
@@ -219,6 +235,11 @@ impl ConstantCall {
         self.energy_penalty
     }
 
+    /// Not so when the node refused the request, or the VM stopped with anything but a revert.
+    pub(crate) const fn has_run(&self) -> bool {
+        self.result.result
+    }
+
     /// `result.result` stays true on a revert, so the message is the only failure signal.
     pub(crate) fn failure(&self) -> Option<String> {
         let message = self.result.message.as_deref().unwrap_or_default();
@@ -251,7 +272,8 @@ pub(crate) fn read_message(message: &str) -> String {
 }
 
 wire_enum! {
-    /// `Transaction.Result.contractResult`, as `ret.contractRet` and `receipt.result` report it.
+    /// `Transaction.Result.contractResult`, as `ret.contractRet` and `receipt.result` report it, in
+    /// the order the protocol numbers them.
     pub(crate) enum ContractResult {
         Default => "DEFAULT",
         Success => "SUCCESS",
@@ -274,12 +296,50 @@ wire_enum! {
 }
 
 impl ContractResult {
-    pub(crate) fn classify(text: &str) -> Self {
+    fn classify(text: &str) -> Self {
         Self::parse(text.trim().to_ascii_uppercase().as_str()).unwrap_or(Self::Unclassified)
     }
 
-    pub(crate) const fn is_success(self) -> bool {
-        matches!(self, Self::Success)
+    pub(crate) const fn outcome(self) -> TxOutcome {
+        match self {
+            Self::Success => TxOutcome::Success,
+            // Protobuf's word for a field nobody set.
+            Self::Default => TxOutcome::Unknown,
+            Self::Revert
+            | Self::BadJumpDestination
+            | Self::OutOfMemory
+            | Self::PrecompiledContract
+            | Self::StackTooSmall
+            | Self::StackTooLarge
+            | Self::IllegalOperation
+            | Self::StackOverflow
+            | Self::OutOfEnergy
+            | Self::OutOfTime
+            | Self::JvmStackOverFlow
+            | Self::Unknown
+            | Self::TransferFailed
+            | Self::InvalidCode
+            | Self::Unclassified => TxOutcome::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReportedResult {
+    Name(String),
+    /// How java-tron writes a code newer than itself.
+    Number(usize),
+}
+
+impl ReportedResult {
+    pub(crate) fn named(&self) -> ContractResult {
+        match self {
+            Self::Name(name) => ContractResult::classify(name),
+            Self::Number(number) => {
+                ContractResult::ALL.get(*number).copied().unwrap_or(ContractResult::Unclassified)
+            }
+        }
     }
 }
 
@@ -292,6 +352,8 @@ pub(crate) struct TransactionInfo {
     block_timestamp: Option<i64>,
     #[serde(default)]
     fee: u64,
+    /// `SUCESS`, which java-tron leaves out, or `FAILED`.
+    result: Option<serde_json::Value>,
     #[serde(default)]
     receipt: Receipt,
     #[serde(rename = "log", default)]
@@ -311,7 +373,7 @@ pub(crate) struct EventLog {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Receipt {
-    result: Option<String>,
+    result: Option<ReportedResult>,
 }
 
 impl TransactionInfo {
@@ -335,9 +397,19 @@ impl TransactionInfo {
         &self.logs
     }
 
-    /// A native transfer's receipt has no result.
-    pub(crate) fn result(&self) -> ContractResult {
-        self.receipt.result.as_deref().map_or(ContractResult::Success, ContractResult::classify)
+    /// Only a contract call's receipt has a result.
+    pub(crate) fn result(&self) -> Option<ContractResult> {
+        self.receipt.result.as_ref().map(ReportedResult::named)
+    }
+
+    /// `is_call` when the transaction calls a contract. One whose receipt doesn't say how that went
+    /// is of unknown outcome.
+    pub(crate) fn outcome(&self, is_call: bool) -> TxOutcome {
+        if self.result.as_ref().is_some_and(|result| result == "FAILED") {
+            return TxOutcome::Failed;
+        }
+        let outcome = self.result().map_or(TxOutcome::Unknown, ContractResult::outcome);
+        if outcome == TxOutcome::Unknown && !is_call { TxOutcome::Success } else { outcome }
     }
 }
 
@@ -357,7 +429,6 @@ impl TransactionRow {
 mod tests {
     use super::*;
     use crate::fixtures::{answered, body as body_of};
-    use crate::proto::protocol::transaction::result::ContractResult as VendoredResult;
     use crate::route::Route;
     use crate::test_util::{OWNER, RECIPIENT};
 
@@ -507,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_without_a_result_is_a_native_transfer_that_succeeded() {
+    fn a_receipt_without_a_result_is_a_trx_transfer_that_succeeded() {
         let native: TransactionInfo = answered(
             Route::TransactionInfoById,
             r#"{"id":"aa","blockNumber":7,"blockTimeStamp":1,"receipt":{"net_usage":265}}"#,
@@ -515,7 +586,7 @@ mod tests {
         .decode()
         .expect("decodes");
         assert_eq!(native.height(), Some(7));
-        assert_eq!(native.result(), ContractResult::Success);
+        assert_eq!(native.outcome(false), TxOutcome::Success);
         assert_eq!(native.fee_sun(), 0);
 
         let burnt: TransactionInfo = answered(
@@ -524,8 +595,8 @@ mod tests {
         )
         .decode()
         .expect("decodes");
-        assert_eq!(burnt.result(), ContractResult::OutOfEnergy);
-        assert!(!burnt.result().is_success());
+        assert_eq!(burnt.result(), Some(ContractResult::OutOfEnergy));
+        assert_eq!(burnt.outcome(true), TxOutcome::Failed);
         assert_eq!(burnt.fee_sun(), 345_000);
 
         let unmined: TransactionInfo =
@@ -534,27 +605,66 @@ mod tests {
     }
 
     #[test]
-    fn the_contract_result_table_still_agrees_with_the_vendored_protos() {
-        let vendored: Vec<VendoredResult> = (0..=i32::from(u8::MAX))
-            .filter_map(|value| VendoredResult::try_from(value).ok())
-            .collect();
-        assert_eq!(
-            vendored.len() + 1,
-            ContractResult::COUNT,
-            "every vendored outcome, and one for a word none of them spells"
-        );
-        for outcome in vendored {
-            let name = outcome.as_str_name();
-            assert_eq!(ContractResult::parse(name).map(ContractResult::as_str), Some(name));
+    fn a_receipt_fails_a_call_at_either_level_and_by_name_or_number() {
+        for (body, outcome) in [
+            (r#"{"receipt":{"result":"SUCCESS"}}"#, TxOutcome::Success),
+            (r#"{"receipt":{"result":"REVERT"}}"#, TxOutcome::Failed),
+            (r#"{"result":"FAILED","receipt":{"result":"OUT_OF_ENERGY"}}"#, TxOutcome::Failed),
+            (r#"{"result":"FAILED","receipt":{}}"#, TxOutcome::Failed),
+            (r#"{"result":"FAILED","receipt":{"result":"DEFAULT"}}"#, TxOutcome::Failed),
+            (r#"{"receipt":{"result":"DEFAULT"}}"#, TxOutcome::Unknown),
+            (r#"{"receipt":{}}"#, TxOutcome::Unknown),
+            (r#"{"receipt":{"result":17}}"#, TxOutcome::Failed),
+            (r#"{"receipt":{"result":2}}"#, TxOutcome::Failed),
+            (r#"{"receipt":{"result":1}}"#, TxOutcome::Success),
+            (r#"{"receipt":{"result":0}}"#, TxOutcome::Unknown),
+        ] {
+            let info: TransactionInfo =
+                answered(Route::TransactionInfoById, body).decode().expect("decodes");
+            assert_eq!(info.outcome(true), outcome, "{body}");
         }
-        assert_eq!(VendoredResult::from_str_name(ContractResult::Unclassified.as_str()), None);
+    }
+
+    /// java-tron's `Transaction.Result.contractResult`, numbered from zero.
+    #[test]
+    fn a_contract_result_is_the_same_by_its_name_and_by_the_protocols_number() {
+        let table = [
+            "DEFAULT",
+            "SUCCESS",
+            "REVERT",
+            "BAD_JUMP_DESTINATION",
+            "OUT_OF_MEMORY",
+            "PRECOMPILED_CONTRACT",
+            "STACK_TOO_SMALL",
+            "STACK_TOO_LARGE",
+            "ILLEGAL_OPERATION",
+            "STACK_OVERFLOW",
+            "OUT_OF_ENERGY",
+            "OUT_OF_TIME",
+            "JVM_STACK_OVER_FLOW",
+            "UNKNOWN",
+            "TRANSFER_FAILED",
+            "INVALID_CODE",
+        ];
+        assert_eq!(table.len() + 1, ContractResult::COUNT, "and one for a word none of them is");
+        for (number, name) in table.into_iter().enumerate() {
+            let result = ContractResult::classify(name);
+            assert_eq!(result.as_str(), name);
+            assert_eq!(ReportedResult::Number(number).named(), result);
+        }
+        assert_eq!(ReportedResult::Number(table.len()).named(), ContractResult::Unclassified);
     }
 
     #[test]
     fn every_contract_result_has_one_spelling_and_only_success_succeeds() {
         for result in ContractResult::ALL {
             assert_eq!(ContractResult::parse(result.as_str()), Some(result), "{result}");
-            assert_eq!(result.is_success(), result == ContractResult::Success, "{result}");
+            let expected = match result.as_str() {
+                "SUCCESS" => TxOutcome::Success,
+                "DEFAULT" => TxOutcome::Unknown,
+                _ => TxOutcome::Failed,
+            };
+            assert_eq!(result.outcome(), expected, "{result}");
         }
         assert_eq!(ContractResult::classify(" success "), ContractResult::Success);
         assert_eq!(

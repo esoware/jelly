@@ -2,7 +2,7 @@ use jelly_core::{
     AddressError, ChainId, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
-use jelly_keypair::{Bip32Path, PathTemplate, parse_path, test_util::test_seed};
+use jelly_keypair::{Bip32Path, PathTemplate, Seed, parse_path, test_util::test_seed};
 use jelly_solana::{ENTRY, SPEC};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -16,10 +16,19 @@ const ADDRESS: &str = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk";
 
 #[derive(Deserialize)]
 struct Vectors {
+    published: Vec<Published>,
     derived: Vec<Derived>,
     raw: Vec<Raw>,
     valid: Vec<String>,
     invalid: Vec<Invalid>,
+}
+
+#[derive(Deserialize)]
+struct Published {
+    phrase: String,
+    seed: String,
+    path: String,
+    address: String,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +67,17 @@ fn address_of(material: &KeyMaterial) -> String {
 
 fn imported_address(input: &str) -> String {
     address_of(&ENTRY.import_key(input, None).expect("the key imports").material)
+}
+
+#[test]
+fn each_published_phrase_gives_its_address_at_its_path() {
+    for row in &vectors().published {
+        let bytes = hex::decode(&row.seed).expect("the vector seed is hex");
+        let seed = Seed::from_boxed(Box::new(bytes.try_into().expect("a 64-byte seed")));
+        let path = parse_path(&row.path).expect("the vector path parses");
+        let material = seed.key_material_at(SPEC.key_kind, &path).expect("a derived key");
+        assert_eq!(address_of(&material), row.address, "{} at {}", row.phrase, row.path);
+    }
 }
 
 #[test]

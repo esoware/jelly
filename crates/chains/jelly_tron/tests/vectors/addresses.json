@@ -1,8 +1,30 @@
 {
     "_source": {
+        "published": "tronprotocol/wallet-cli CryptoVectorTest.java and derivation-match.test.ts. The seeds are the phrases' own BIP-39 seeds with no passphrase, computed with Python's hashlib.",
+        "invalid": "trustwallet/wallet-core Tron/AddressTests.cpp and tronprotocol/wallet-cli address.test.ts, besides the first two.",
         "raw": "trustwallet/wallet-core CoinAddressDerivationTests.cpp, whose key is 32 bytes of 0x46, and Tron/AddressTests.cpp.",
         "keystore": "The Test Vectors section of the Web3 Secret Storage Definition. TRON reads the same document, so the address is the EVM address behind TRON's prefix byte."
     },
+    "published": [
+        {
+            "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            "seed": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+            "path": "m/44'/195'/0'/0/0",
+            "address": "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"
+        },
+        {
+            "phrase": "test test test test test test test test test test test junk",
+            "seed": "9dfc3c64c2f8bede1533b6a79f8570e5943e0b8fd1cf77107adf7b72cef42185d564a3aee24cab43f80e3c4538087d70fc824eabbad596a23c97b6ee8322ccc0",
+            "path": "m/44'/195'/0'/0/0",
+            "address": "TWer2Ygk5TEheHp3TPuYeqxmB6SsGZmaL6"
+        },
+        {
+            "phrase": "test test test test test test test test test test test junk",
+            "seed": "9dfc3c64c2f8bede1533b6a79f8570e5943e0b8fd1cf77107adf7b72cef42185d564a3aee24cab43f80e3c4538087d70fc824eabbad596a23c97b6ee8322ccc0",
+            "path": "m/44'/195'/0'/0/1",
+            "address": "TPjjvMwjPoDC32V2dGDYTkLH4E5LAtBZ6C"
+        }
+    ],
     "raw": [
         {
             "secret": "4646464646464646464646464646464646464646464646464646464646464646",
@@ -20,7 +42,12 @@
     "valid": ["TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMW"],
     "invalid": [
         { "address": "TJCnKsPa7y5okkXvQAidZBzqx3QyQ6sxMX", "why": "checksum" },
-        { "address": "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA", "why": "bitcoin" }
+        { "address": "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA", "why": "bitcoin" },
+        { "address": "175tWpb8K1S7NmH4Zx6rewF9WQrcZv245W", "why": "bitcoin" },
+        { "address": "abc", "why": "length" },
+        { "address": "2MegQ6oqSda2tTagdEzBA", "why": "length" },
+        { "address": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "why": "ethereum" },
+        { "address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwc", "why": "checksum" }
     ],
     "keystore": {
         "password": "testpassword",

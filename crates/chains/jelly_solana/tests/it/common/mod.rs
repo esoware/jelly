@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,7 +25,6 @@ use jelly_solana::{
 use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
 
@@ -157,8 +157,8 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn seed(&mut self, count: usize, prefix: &str) {
-        let top = self.rows.first().map_or(0, |(_, slot)| *slot);
+    fn seed(&mut self, count: usize, prefix: &str, above_slot: u64) {
+        let top = self.rows.first().map_or(0, |(_, slot)| *slot).max(above_slot);
         let mut fresh: Vec<(String, u64)> = (0..count)
             .map(|index| (format!("{prefix}{index:05}"), top + (count - index) as u64))
             .collect();
@@ -216,8 +216,13 @@ pub(crate) struct FakeNode {
     calls: Mutex<Vec<Call>>,
     documents: Mutex<Vec<usize>>,
     archived: Mutex<Option<Answer>>,
+    archive_lacks: Mutex<HashSet<String>>,
     archive_documents: Mutex<Vec<Vec<Method>>>,
     archive_listed: Mutex<Vec<String>>,
+    slot: AtomicU64,
+    block_height: AtomicU64,
+    /// Up to where the nodes that list signatures have their history, if not up to the tip.
+    history_slot: Mutex<Option<u64>>,
 }
 
 impl FakeNode {
@@ -227,8 +232,8 @@ impl FakeNode {
 
     /// Answers a pass needs when no fixture address has history or token accounts.
     pub(crate) fn quiet(&self) -> &Self {
-        self.always(Method::GetSlot, Answer::ok(&json!(SLOT)));
-        self.always(Method::GetBlockHeight, Answer::ok(&json!(BLOCK_HEIGHT)));
+        self.set_slot(SLOT);
+        self.set_block_height(BLOCK_HEIGHT);
         self.always(Method::GetBalance, Answer::ok(&contextual(&json!(BALANCE_LAMPORTS))));
         self.always(Method::GetSignaturesForAddress, Answer::ok(&json!([])));
         for owner in [OWNER, RECORDED, PEER] {
@@ -261,6 +266,21 @@ impl FakeNode {
         self
     }
 
+    pub(crate) fn set_slot(&self, slot: u64) -> &Self {
+        self.slot.store(slot, Ordering::SeqCst);
+        self
+    }
+
+    pub(crate) fn set_block_height(&self, block_height: u64) -> &Self {
+        self.block_height.store(block_height, Ordering::SeqCst);
+        self
+    }
+
+    pub(crate) fn reach(&self, history_slot: u64) -> &Self {
+        *self.history_slot.lock() = Some(history_slot);
+        self
+    }
+
     pub(crate) fn always(&self, method: Method, answer: Answer) -> &Self {
         self.standing.lock().insert(method, answer);
         self
@@ -272,12 +292,13 @@ impl FakeNode {
     }
 
     pub(crate) fn seed_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig");
+        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "sig", 0);
         self
     }
 
+    /// Even an address with no other history gets these in later slots than any it had elsewhere.
     pub(crate) fn prepend_signatures(&self, address: &str, count: usize) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "new");
+        self.ledgers.lock().entry(address.to_owned()).or_default().seed(count, "new", 1_000);
         self
     }
 
@@ -310,6 +331,18 @@ impl FakeNode {
         self
     }
 
+    /// Makes the archive answer `null` for one transaction it lists, as Agave does when its long-term
+    /// storage fails to look one up.
+    pub(crate) fn archive_lacks(&self, signature: &str, is_lacking: bool) -> &Self {
+        let mut lacking = self.archive_lacks.lock();
+        if is_lacking {
+            lacking.insert(signature.to_owned());
+        } else {
+            lacking.remove(signature);
+        }
+        self
+    }
+
     pub(crate) fn archive_calls(&self) -> usize {
         self.archive_documents.lock().len()
     }
@@ -333,6 +366,17 @@ impl FakeNode {
 
     pub(crate) fn first_params(&self, method: Method) -> Vec<String> {
         self.calls_to(method).iter().map(Call::first).collect()
+    }
+
+    /// The account sizes a rent minimum was asked for, in order.
+    pub(crate) fn first_rent_sizes(&self) -> Vec<u64> {
+        let calls = self.calls_to(Method::GetMinimumBalanceForRentExemption);
+        let size = |call: &Call| {
+            let params: Value =
+                serde_json::from_str(&call.params).expect("rpc parameters are json");
+            params[0].as_u64().expect("an account size")
+        };
+        calls.iter().map(size).collect()
     }
 
     pub(crate) fn count(&self, method: Method) -> usize {
@@ -382,6 +426,21 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
 
+        if let Some(reached) = *self.history_slot.lock()
+            && call.method() == Method::GetSignaturesForAddress
+            && let Ok(Value::Array(params)) = serde_json::from_str(call.params().get())
+            && params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > reached)
+        {
+            return Err(SolanaError::from_net(
+                call.method(),
+                NetError::Rpc {
+                    endpoint: endpoint(),
+                    code: -32016,
+                    message: String::from("Minimum context slot has not been reached"),
+                },
+            ));
+        }
+
         if call.method() == Method::GetSignaturesForAddress
             && let Some(address) = Self::selector(call)
             && let Some(ledger) = self.ledgers.lock().get(&address).cloned()
@@ -398,11 +457,26 @@ impl FakeNode {
             return Ok(raw(&page.to_string()));
         }
 
+        let block_height = self.block_height.load(Ordering::SeqCst);
+        if call.method() == Method::GetBlockHeight {
+            return Ok(raw(&block_height.to_string()));
+        }
+        if call.method() == Method::GetEpochInfo {
+            let slot = self.slot.load(Ordering::SeqCst);
+            let info = json!({ "absoluteSlot": slot, "blockHeight": block_height });
+            return Ok(raw(&info.to_string()));
+        }
+
         let archived = self
             .archived
             .lock()
             .clone()
-            .filter(|_| is_archive && call.method() == Method::GetTransaction);
+            .filter(|_| is_archive && call.method() == Method::GetTransaction)
+            .map(|answer| {
+                let selector = Self::selector(call).unwrap_or_default();
+                let is_lacking = self.archive_lacks.lock().contains(&selector);
+                if is_lacking { Answer::ok(&Value::Null) } else { answer }
+            });
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => Ok(raw(&json)),
@@ -598,16 +672,6 @@ pub(crate) const fn is_token_2022(token: TokenId) -> bool {
     matches!(token, TokenId::PumpSpl | TokenId::UsdgSpl | TokenId::PyusdSpl | TokenId::PaxgSpl)
 }
 
-pub(crate) const fn account_bytes(token: TokenId) -> u64 {
-    if matches!(token, TokenId::PumpSpl) {
-        175
-    } else if is_token_2022(token) {
-        187
-    } else {
-        165
-    }
-}
-
 pub(crate) fn watched(id: i64, address: &str) -> WatchedAddress {
     WatchedAddressBuilder::new(id, ChainId::Solana, address).build()
 }
@@ -652,9 +716,13 @@ pub(crate) fn contextual(value: &Value) -> Value {
 }
 
 pub(crate) fn system_account() -> Value {
+    wallet_account(BALANCE_LAMPORTS)
+}
+
+pub(crate) fn wallet_account(lamports: u64) -> Value {
     contextual(&json!({
         "owner": SYSTEM_PROGRAM,
-        "lamports": BALANCE_LAMPORTS,
+        "lamports": lamports,
         "data": ["", "base64"],
     }))
 }
@@ -726,19 +794,15 @@ pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_c
         let mint = recorded_mint(token.coin().as_str());
         node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&mint));
     }
-    // Mainnet charges 6,960 lamports a byte, counting 128 bytes of account overhead.
-    let rent_lamports = (account_bytes(token) + 128) * 6_960;
-    node.at(
-        Method::GetMinimumBalanceForRentExemption,
-        &account_bytes(token).to_string(),
-        Answer::ok(&json!(rent_lamports)),
-    );
 }
 
 pub(crate) fn recorded_mint(name: &str) -> Value {
     let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))
         .expect("the recorded mints are json");
-    contextual(recorded.get(name).expect("a recorded mint"))
+    let mut mint = recorded.get(name).expect("a recorded mint").clone();
+    // The recordings leave the balance out.
+    mint["lamports"] = json!(1);
+    contextual(&mint)
 }
 
 pub(crate) fn statuses(rows: &[Option<(u64, &str, bool)>]) -> Value {
@@ -785,31 +849,25 @@ pub(crate) fn wire(signed: &SignedTx) -> VersionedTransaction {
 }
 
 pub(crate) fn instructions(transaction: &VersionedTransaction) -> Vec<(String, String)> {
-    let message = v0_of(transaction);
-    message
-        .instructions
+    let keys = transaction.message.static_account_keys();
+    transaction
+        .message
+        .instructions()
         .iter()
         .map(|instruction| {
-            let program = message.account_keys[usize::from(instruction.program_id_index)];
+            let program = keys[usize::from(instruction.program_id_index)];
             (program.to_string(), hex::encode(&instruction.data))
         })
         .collect()
 }
 
 pub(crate) fn accounts_of(transaction: &VersionedTransaction, index: usize) -> Vec<String> {
-    let message = v0_of(transaction);
-    message.instructions[index]
+    let keys = transaction.message.static_account_keys();
+    transaction.message.instructions()[index]
         .accounts
         .iter()
-        .map(|at| message.account_keys[usize::from(*at)].to_string())
+        .map(|at| keys[usize::from(*at)].to_string())
         .collect()
-}
-
-pub(crate) fn v0_of(transaction: &VersionedTransaction) -> &v0::Message {
-    let VersionedMessage::V0(message) = &transaction.message else {
-        panic!("the adapter builds v0 messages");
-    };
-    message
 }
 
 pub(crate) fn vector(path: &[&str]) -> String {

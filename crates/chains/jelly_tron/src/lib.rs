@@ -20,7 +20,6 @@ mod params;
 mod payload;
 mod pending;
 mod preview;
-mod proto;
 mod raw;
 mod route;
 mod rpc;

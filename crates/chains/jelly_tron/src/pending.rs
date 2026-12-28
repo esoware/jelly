@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TronError;
 use crate::raw::{self, Header};
-use crate::rpc::{BlockRef, ContractResult, TransactionInfo};
+use crate::rpc::{BlockRef, TransactionInfo};
 
 /// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
 const BLOCK_MILLIS: i64 = 3_000;
@@ -42,6 +42,10 @@ impl Tracked {
         Ok(raw::decode(&raw_data)?.header)
     }
 
+    pub(crate) const fn is_call(&self) -> bool {
+        matches!(self.asset, AssetId::Token(_))
+    }
+
     fn record(&self, moved: Amount, outcome: TxOutcome, fee: Amount) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
@@ -61,17 +65,12 @@ impl Tracked {
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
-        let (outcome, moved) = if landed.result.is_success() {
-            (TxOutcome::Success, self.amount)
-        } else {
-            (TxOutcome::Failed, Amount::ZERO)
-        };
-        let mut record = self.record(moved, outcome, Amount::from(landed.fee_sun)).confirmed_at(
-            landed.height,
-            landed.timestamp_millis.map(millis_to_secs),
-            tip_height,
-        );
-        if matches!(self.asset, AssetId::Token(_)) {
+        let has_failed = landed.outcome == TxOutcome::Failed;
+        let moved = if has_failed { Amount::ZERO } else { self.amount };
+        let mut record = self
+            .record(moved, landed.outcome, Amount::from(landed.fee_sun))
+            .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height);
+        if self.is_call() {
             record = record.read_from_call();
         }
         record.build()
@@ -91,7 +90,7 @@ pub(crate) struct Landed {
     pub(crate) height: u64,
     pub(crate) timestamp_millis: Option<i64>,
     pub(crate) fee_sun: u64,
-    pub(crate) result: ContractResult,
+    pub(crate) outcome: TxOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,13 +105,18 @@ pub(crate) enum Verdict {
 }
 
 /// `is_held` while a block could still take the send.
-pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
+pub(crate) fn verdict(
+    info: &TransactionInfo,
+    is_call: bool,
+    is_held: bool,
+    tip: &BlockRef,
+) -> Verdict {
     if let Some(height) = info.height() {
         let landed = Landed {
             height,
             timestamp_millis: info.timestamp_millis(),
             fee_sun: info.fee_sun(),
-            result: info.result(),
+            outcome: info.outcome(is_call),
         };
         return Verdict::Landed { landed, is_settled: tip.has_settled(height) };
     }
@@ -154,16 +158,16 @@ mod tests {
     #[test]
     fn a_receipt_means_it_landed_and_it_settles_once_it_is_deep_enough() {
         let receipt = info(r#"{"id":"aa","blockNumber":100,"blockTimeStamp":1000,"fee":265000}"#);
-        let shallow = verdict(&receipt, false, &tip(100, 0));
+        let shallow = verdict(&receipt, false, false, &tip(100, 0));
         let Verdict::Landed { landed, is_settled } = shallow else {
             panic!("a receipt is a landing");
         };
         assert_eq!(landed.height, 100);
         assert_eq!(landed.fee_sun, 265_000);
-        assert_eq!(landed.result, ContractResult::Success);
+        assert_eq!(landed.outcome, TxOutcome::Success);
         assert!(!is_settled, "one block deep is not solidified");
 
-        let deep = verdict(&receipt, false, &tip(118, 0));
+        let deep = verdict(&receipt, false, false, &tip(118, 0));
         assert!(matches!(deep, Verdict::Landed { is_settled: true, .. }));
     }
 
@@ -179,16 +183,14 @@ mod tests {
             built_on + 65_737,
             "the block's low bits come round again, which only makes the wait longer"
         );
+        let before_wrap = Header { ref_block_bytes: [0xff, 0xf0], ..header };
+        assert_eq!(last_height(&before_wrap, &tip(0x1_0002, 0)), 0xfff0 + 201);
     }
 
     #[test]
     fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
-        let landed = Landed {
-            height: 9,
-            timestamp_millis: None,
-            fee_sun: 0,
-            result: ContractResult::Success,
-        };
+        let landed =
+            Landed { height: 9, timestamp_millis: None, fee_sun: 0, outcome: TxOutcome::Success };
         let token =
             Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
         assert!(token.landed_record(&landed, 9).is_from_call);
@@ -198,12 +200,8 @@ mod tests {
     #[test]
     fn a_send_to_the_spending_address_itself_is_reported_as_one() {
         let entry = Tracked { recipient: String::from("TOwner"), ..tracked("aa", 7) };
-        let landed = Landed {
-            height: 1,
-            timestamp_millis: None,
-            fee_sun: 0,
-            result: ContractResult::Success,
-        };
+        let landed =
+            Landed { height: 1, timestamp_millis: None, fee_sun: 0, outcome: TxOutcome::Success };
         assert_eq!(entry.landed_record(&landed, 1).direction, TxDirection::SelfTransfer);
         assert_eq!(entry.expired_record(9).direction, TxDirection::SelfTransfer);
     }

@@ -10,11 +10,13 @@ use crate::preview::sol_text;
 
 pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
-const INVALID_PARAMS: i64 = -32602;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const PREFLIGHT_FAILED: i64 = -32002;
 pub(crate) const SIGNATURE_VERIFY_FAILED: i64 = -32003;
 const SIGNATURE_LENGTH_MISMATCH: i64 = -32013;
 const UNSUPPORTED_TRANSACTION_VERSION: i64 = -32015;
+pub(crate) const NODE_UNHEALTHY: i64 = -32005;
+pub(crate) const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
 /// Agave's `FilterTransactionNotFound`.
 pub(crate) const ANCHOR_NOT_FOUND: i64 = -32020;
 
@@ -63,6 +65,18 @@ pub enum SolanaError {
     AmountTooLarge,
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
+    #[error(
+        "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
+        sol_text(*lamports),
+        sol_text(*minimum)
+    )]
+    LeftoverBelowRent { lamports: u64, minimum: u64 },
+    #[error(
+        "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
+        sol_text(*lamports),
+        sol_text(*minimum)
+    )]
+    NewAccountBelowRent { lamports: u64, minimum: u64 },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
@@ -197,6 +211,8 @@ impl SolanaError {
             | Self::AmountZero
             | Self::AmountTooLarge
             | Self::InsufficientFunds { .. }
+            | Self::LeftoverBelowRent { .. }
+            | Self::NewAccountBelowRent { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
@@ -240,6 +256,8 @@ impl SolanaError {
             | Self::AmountZero
             | Self::AmountTooLarge
             | Self::InsufficientFunds { .. }
+            | Self::LeftoverBelowRent { .. }
+            | Self::NewAccountBelowRent { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
             | Self::PriorityFeeAboveMaximum
@@ -269,10 +287,11 @@ const fn code_outcome(code: i64) -> Outcome {
     match code {
         PARSE_ERROR
         | INVALID_REQUEST
-        | INVALID_PARAMS
         | SIGNATURE_VERIFY_FAILED
         | SIGNATURE_LENGTH_MISMATCH
         | UNSUPPORTED_TRANSACTION_VERSION => Outcome::Fail,
+        // Agave answers its own storage errors with it.
+        INVALID_PARAMS => Outcome::Skip,
         _ => Outcome::Rotate,
     }
 }
@@ -329,6 +348,8 @@ impl From<SolanaError> for ChainError {
             | SolanaError::PayerNotAWallet
             | SolanaError::AmountZero
             | SolanaError::AmountTooLarge
+            | SolanaError::LeftoverBelowRent { .. }
+            | SolanaError::NewAccountBelowRent { .. }
             | SolanaError::NotAnInteger { .. }
             | SolanaError::Overflow { .. }
             | SolanaError::PriorityFeeAboveMaximum
@@ -382,9 +403,10 @@ mod tests {
 
     #[test]
     fn an_availability_code_rotates_and_a_malformed_request_stops_the_walk() {
-        for code in [-32700, -32600, -32602, -32003, -32013, -32015] {
+        for code in [-32700, -32600, -32003, -32013, -32015] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
         }
+        assert_eq!(classify(&rpc(-32602, "BlockCleanedUp")), Outcome::Skip);
         for code in [-32601, -32005, -32004, -32010, -32011, -32603, 429] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Rotate, "{code}");
         }
@@ -397,7 +419,10 @@ mod tests {
             ChainError::from(SolanaError::PayerNotWatched),
             ChainError::InvalidInput { .. }
         ));
-        assert!(matches!(ChainError::from(unreadable(Method::GetSlot, 1, 1)), ChainError::Rpc(_)));
+        assert!(matches!(
+            ChainError::from(unreadable(Method::GetBlockHeight, 1, 1)),
+            ChainError::Rpc(_)
+        ));
         assert!(matches!(
             ChainError::from(SolanaError::ForeignFeeSelection),
             ChainError::Unsupported(_)
@@ -439,12 +464,15 @@ mod tests {
     fn a_failure_with_no_endpoint_still_survives_the_round_trip() {
         let net = NetError::from(SolanaError::AmountZero);
         assert!(matches!(net, NetError::Config { .. }));
-        assert!(matches!(SolanaError::from_net(Method::GetSlot, net), SolanaError::AmountZero));
+        assert!(matches!(
+            SolanaError::from_net(Method::GetBlockHeight, net),
+            SolanaError::AmountZero
+        ));
     }
 
     #[test]
     fn an_unreadable_answer_rotates_and_a_request_this_build_will_not_make_does_not() {
-        assert_eq!(unreadable(Method::GetSlot, 1, 1).outcome(), Outcome::Rotate);
+        assert_eq!(unreadable(Method::GetBlockHeight, 1, 1).outcome(), Outcome::Rotate);
         assert_eq!(SolanaError::AmountZero.outcome(), Outcome::Fail);
     }
 }
