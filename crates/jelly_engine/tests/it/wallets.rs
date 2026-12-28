@@ -246,6 +246,17 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
 }
 
 #[tokio::test]
+async fn white_space_inside_a_wallet_name_is_one_space() {
+    let harness = harness().await;
+    let created = harness.seed_wallet("cold  storage\u{a0}box").await;
+    assert_eq!(created.wallet.name, "cold storage box");
+
+    let id = created.wallet.id;
+    harness.engine.update_wallet(id, "a \t b", WalletColor::default()).await.unwrap();
+    harness.engine.delete_wallet(id, "a b").await.unwrap();
+}
+
+#[tokio::test]
 async fn deleting_the_open_wallet_needs_its_name_and_locks_it() {
     let harness = harness().await;
     let created = harness.seed_wallet("doomed").await;
@@ -578,6 +589,23 @@ async fn settings_do_not_need_an_open_wallet() {
     harness.engine.set_auto_lock_minutes(settings.auto_lock_minutes + 1).await.unwrap();
     let after = harness.engine.app_settings().await;
     assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes + 1);
+}
+
+#[tokio::test]
+async fn the_settings_name_the_wallet_opened_last() {
+    let harness = harness().await;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, None);
+    let first = harness.seed_wallet("first").await.wallet.id;
+    let second = harness.seed_wallet("second").await.wallet.id;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(second));
+
+    let refused = harness.engine.unlock_wallet(first, secret("wrong"), None).await;
+    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(second));
+
+    harness.engine.unlock_wallet(first, secret(PASSWORD), None).await.unwrap();
+    harness.engine.lock_wallet().await;
+    assert_eq!(harness.engine.app_settings().await.last_wallet_id, Some(first));
 }
 
 #[derive(Debug, Default)]

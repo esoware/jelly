@@ -150,6 +150,7 @@ impl WalletEngine {
         self.verify_passphrase(&session).await?;
 
         self.install_session(session, row.name);
+        self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
         Ok(())
     }
@@ -314,8 +315,18 @@ impl WalletEngine {
         let session =
             Session::new(wallet_id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
         self.install_session(Arc::new(session), record.name.clone());
+        self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
         Ok(record)
+    }
+
+    /// Logged and not reported, since the wallet is open either way.
+    async fn remember_opened(&self, wallet_id: i64) {
+        let written =
+            self.inner.settings.update(|settings| settings.last_wallet_id = Some(wallet_id));
+        if let Err(error) = written.await {
+            tracing::warn!(target: TARGET, %error, "could not remember the opened wallet");
+        }
     }
 
     /// A failure leaves the wallet usable, so it's logged instead of reported as an unlock
@@ -412,11 +423,12 @@ fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
 }
 
 fn wallet_name(name: &str) -> Result<String, CoreError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    // Deleting a wallet asks for its name, and a page shows a run of white space as one space.
+    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
         return Err(CoreError::invalid_input("Name the wallet."));
     }
-    Ok(trimmed.to_owned())
+    Ok(collapsed)
 }
 
 #[cfg(test)]

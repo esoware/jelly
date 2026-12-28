@@ -66,7 +66,7 @@ export function TypedConfirmDialog({
                 hint={
                     <>
                         Type{" "}
-                        <span className="font-mono font-semibold break-all text-fg">
+                        <span className="font-mono font-semibold break-all whitespace-pre-wrap text-fg">
                             {confirmationText}
                         </span>{" "}
                         to confirm.

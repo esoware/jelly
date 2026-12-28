@@ -60,6 +60,8 @@ pub struct AppSettings {
     pub fiat_currency: FiatCurrency,
     /// Amounts are entered in units while the price feed is off, whatever this says.
     pub amount_entry: AmountEntry,
+    /// Can name a wallet that is deleted by now.
+    pub last_wallet_id: Option<i64>,
 }
 
 impl From<&StoredSettings> for AppSettings {
@@ -76,6 +78,7 @@ impl From<&StoredSettings> for AppSettings {
             shown_tokens: stored.shown_tokens.iter().copied().collect(),
             fiat_currency: stored.fiat_currency,
             amount_entry: stored.amount_entry,
+            last_wallet_id: stored.last_wallet_id,
         }
     }
 }
@@ -96,6 +99,7 @@ pub(crate) struct StoredSettings {
     shown_tokens: BTreeSet<Token>,
     fiat_currency: FiatCurrency,
     amount_entry: AmountEntry,
+    pub(crate) last_wallet_id: Option<i64>,
 }
 
 fn serialize_api_key<'a, S: Serializer>(
@@ -122,6 +126,7 @@ impl Default for StoredSettings {
             shown_tokens: BTreeSet::new(),
             fiat_currency: FiatCurrency::Usd,
             amount_entry: AmountEntry::Fiat,
+            last_wallet_id: None,
         }
     }
 }

@@ -218,6 +218,8 @@ export type AppSettings = {
 	fiatCurrency: FiatCurrency,
 	/**  Amounts are entered in units while the price feed is off, whatever this says. */
 	amountEntry: AmountEntry,
+	/**  Can name a wallet that is deleted by now. */
+	lastWalletId: number | null,
 };
 
 export type AssetHistory = {

@@ -153,6 +153,10 @@ function applyLockState(client: QueryClient, router: RegisteredRouter, state: Lo
         return
     }
 
+    const { walletId } = state
+    client.setQueryData(settingQueries.all().queryKey, (settings) =>
+        settings === undefined ? settings : { ...settings, lastWalletId: walletId },
+    )
     void client.invalidateQueries({ queryKey: walletKeys.root, refetchType: "none" })
     startUnlockedSession(client)
     void followLockState(router, state)
