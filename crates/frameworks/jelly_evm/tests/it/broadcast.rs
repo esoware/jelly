@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, ErrorCode, RawTx, RetryPolicy,
-    SignedTx, TxId, TxOutcome,
+    SignedTx, TxId, TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
@@ -557,4 +557,83 @@ async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() 
         "the sent set is saved before the bytes go out, since a crash or a failed write here \
          frees the nonce of a payment that is already on its way"
     );
+}
+
+/// Refuses the payment while a pass waits for its receipts.
+#[derive(Debug, Default)]
+struct RefusesDuringPass {
+    inner: Arc<FakeNode>,
+    offered: Notify,
+    looked: Notify,
+    refused: Notify,
+    has_looked: AtomicBool,
+}
+
+impl RefusesDuringPass {
+    async fn look(&self, calls: &[RpcCall]) {
+        let is_lookup = calls.iter().any(|call| call.method() == Method::GetTransactionReceipt);
+        if is_lookup && !self.has_looked.swap(true, Ordering::SeqCst) {
+            self.looked.notify_one();
+            self.refused.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl EvmNode for RefusesDuringPass {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.look(std::slice::from_ref(call)).await;
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.look(calls).await;
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.offered.notify_one();
+        self.looked.notified().await;
+        self.inner.broadcast(call).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_payment_refused_during_a_pass_leaves_no_pending_row() {
+    let node = FakeNode::new();
+    let slow =
+        Arc::new(RefusesDuringPass { inner: Arc::clone(&node), ..RefusesDuringPass::default() });
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<RefusesDuringPass>::clone(&slow), cursors, &clock).await;
+    node.on(
+        Method::SendRawTransaction,
+        Answer::refused("insufficient funds for gas * price + value"),
+    );
+
+    let events = FakeEventSink::new();
+    let budget = Duration::from_secs(60);
+    let pass = async {
+        slow.offered.notified().await;
+        adapter.sync(clock.deadline_in(budget), &events).await
+    };
+    let broadcast = async {
+        let sent = adapter.broadcast(&signed).await;
+        slow.refused.notify_one();
+        sent
+    };
+    let (sent, synced) = tokio::join!(broadcast, pass);
+    synced.expect("the pass syncs");
+    assert!(matches!(sent, Err(ChainError::Rejected(_))), "the user is told it failed: {sent:?}");
+    assert_eq!(adapter.in_flight(), 0, "and nothing follows it");
+    for _ in 0..5 {
+        clock.advance(Duration::from_hours(1));
+        adapter.sync(clock.deadline_in(budget), &events).await.expect("a later pass syncs");
+    }
+    let mut about = events.drain();
+    about.retain(
+        |event| matches!(event, WalletEvent::TxDetected(record) if record.txid == signed.txid),
+    );
+    assert!(about.is_empty(), "a row nothing ever ends: {about:#?}");
 }

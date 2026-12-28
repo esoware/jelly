@@ -169,6 +169,25 @@ impl EvmAdapter {
 const EARLY_WAKE: Duration = Duration::from_secs(2);
 const EARLY_WAKES: u8 = 5;
 
+/// Ends the first attempt of a send also when the broadcast is dropped halfway.
+struct FirstAttempt<'a> {
+    ledger: &'a Mutex<Ledger>,
+    txid: B256,
+}
+
+impl<'a> FirstAttempt<'a> {
+    fn begin(ledger: &'a Mutex<Ledger>, txid: B256) -> Option<Self> {
+        let is_first = ledger.lock().begin_attempt(txid);
+        is_first.then(|| Self { ledger, txid })
+    }
+}
+
+impl Drop for FirstAttempt<'_> {
+    fn drop(&mut self) {
+        self.ledger.lock().end_first_attempt(self.txid);
+    }
+}
+
 fn txid_of(txid: &TxId) -> Result<B256, EvmError> {
     txid.value().parse::<B256>().map_err(|_| EvmError::NotATxid)
 }
@@ -343,6 +362,7 @@ impl ChainAdapter for EvmAdapter {
             return Err(EvmError::ForeignChain { chain: tx.chain() }.into());
         }
         let txid = txid_of(&tx.txid)?;
+        let _first_attempt = FirstAttempt::begin(&self.ledger, txid);
         if let Err(stopped) = self.reserve(txid).await {
             // An earlier attempt may have reached a node.
             return Err(if self.ledger.lock().was_sent(txid) {

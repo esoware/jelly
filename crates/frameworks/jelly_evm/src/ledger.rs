@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::{Address, B256, Bytes};
 use jelly_core::AssetId;
@@ -154,11 +154,19 @@ pub(crate) struct Ledger {
     /// still counts as free. A restart lowers it to the judged nonce, which clears one a deep
     /// reorg made wrong.
     settled_to: BTreeMap<Address, u64>,
+    /// Sends whose first attempt no endpoint has answered yet. One that is refused was never a
+    /// payment.
+    first_attempts: BTreeSet<B256>,
 }
 
 impl Ledger {
     pub(crate) const fn new() -> Self {
-        Self { entries: Vec::new(), settled: Vec::new(), settled_to: BTreeMap::new() }
+        Self {
+            entries: Vec::new(),
+            settled: Vec::new(),
+            settled_to: BTreeMap::new(),
+            first_attempts: BTreeSet::new(),
+        }
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -328,6 +336,19 @@ impl Ledger {
         };
         *attempts = attempts.saturating_add(1);
         true
+    }
+
+    /// Whether this is the first one.
+    pub(crate) fn begin_attempt(&mut self, txid: B256) -> bool {
+        !self.was_sent(txid) && self.first_attempts.insert(txid)
+    }
+
+    pub(crate) fn end_first_attempt(&mut self, txid: B256) {
+        self.first_attempts.remove(&txid);
+    }
+
+    pub(crate) fn is_in_first_attempt(&self, txid: B256) -> bool {
+        self.first_attempts.contains(&txid)
     }
 
     /// `None` when a later send took the same nonce, because the user took this one back.
