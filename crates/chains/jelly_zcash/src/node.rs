@@ -32,6 +32,9 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
     /// The next [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
+    fn endpoint_count(&self) -> usize {
+        1
+    }
 }
 
 /// Every read goes to an endpoint that has this block, so one that is behind can't hide a
@@ -209,6 +212,10 @@ impl ZcashNode for PooledNode {
 
     fn expect_height(&self, height: u32) {
         self.view.write().expected_height = height;
+    }
+
+    fn endpoint_count(&self) -> usize {
+        self.pool.endpoints().len()
     }
 }
 

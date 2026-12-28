@@ -308,12 +308,14 @@ impl ZcashClient {
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
         let mut status = self.status().await?;
+        let mut turns_left = self.node.endpoint_count();
         while self.fresh_age_secs(&self.tip_at(status.height).await?, clock).await?.is_none() {
             self.node.expect_height(status.height + 1);
             let next = self.status().await?;
-            if next.height <= status.height {
+            if next.height <= status.height || turns_left == 0 {
                 return Err(NOT_UP_TO_DATE);
             }
+            turns_left -= 1;
             status = next;
         }
         let Status { height, backend_height, next_branch } = status;

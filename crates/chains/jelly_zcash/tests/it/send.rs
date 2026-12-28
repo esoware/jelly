@@ -1,8 +1,14 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxPayload,
-    TxRequest, TxWarningKind, test_util::assert_refused,
+    TxRequest, TxWarningKind,
+    test_util::{FakeClock, MemoryCursorStore, assert_refused},
 };
 use jelly_keypair::Secp256k1Key;
+use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::consensus::BranchId;
@@ -10,7 +16,7 @@ use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
     HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, document, key, pay_to_owner_pubkey, request,
-    transaction,
+    transaction, watched,
 };
 
 #[tokio::test]
@@ -298,6 +304,44 @@ async fn stale_nodes_unknown_upgrades_and_shielded_destinations_fail_closed() {
              supported.",
         );
     }
+}
+
+/// Reports a higher block at every look, and always serves an old one.
+#[derive(Debug)]
+struct RisingNode {
+    node: Arc<Node>,
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl ZcashNode for RisingNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let reads = self.reads.fetch_add(1, Ordering::SeqCst);
+        assert!(reads < 100, "the signing tip is still being looked for");
+        if matches!(route, Route::Status) {
+            self.node.state.lock().height += 1;
+        }
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_server_that_keeps_counting_up_does_not_hold_up_a_send_for_good() {
+    let node = Node::new();
+    node.state.lock().block_age_secs = 3_500;
+    let rising = RisingNode { node: Arc::clone(&node), reads: AtomicUsize::new(0) };
+    let cursors = Arc::<MemoryCursorStore>::clone(&node.cursors);
+    let adapter =
+        ZcashAdapter::new(Arc::new(rising), cursors, Arc::<FakeClock>::clone(&node.clock));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    assert_refused(
+        &adapter.quote_fee(&request()).await.unwrap_err(),
+        "The Zcash endpoint is not up to date. Try again shortly.",
+    );
 }
 
 #[tokio::test]
