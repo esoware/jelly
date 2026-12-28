@@ -14,6 +14,9 @@ const BACKOFF_FLOOR: Duration = Duration::from_secs(30);
 
 const BACKOFF_CEILING: Duration = Duration::from_mins(15);
 
+/// The user may be back online any moment, and a try costs the provider nothing.
+const UNREACHABLE_CEILING: Duration = Duration::from_mins(2);
+
 const MAX_SHIFT: u32 = 16;
 
 #[derive(Debug, Default)]
@@ -23,23 +26,23 @@ pub(crate) struct Schedule {
 
 impl Schedule {
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
-        if report.is_failure() {
-            return self.backoff(report.retry_after);
+        if report.is_failure {
+            return self.backoff(report.retry_after, report.is_unreachable);
         }
         self.failures = 0;
         POLL_INTERVAL + full_jitter(POLL_INTERVAL / 4)
     }
 
-    pub(crate) fn backoff(&mut self, retry_after: Option<Duration>) -> Duration {
+    pub(crate) fn backoff(
+        &mut self,
+        retry_after: Option<Duration>,
+        is_unreachable: bool,
+    ) -> Duration {
         self.failures += 1;
-        let span = self.backoff_span();
-        let jittered = BACKOFF_FLOOR + full_jitter(span);
+        let ceiling = if is_unreachable { UNREACHABLE_CEILING } else { BACKOFF_CEILING };
+        let top = (BACKOFF_FLOOR * (1 << self.failures.min(MAX_SHIFT))).min(ceiling);
+        let jittered = BACKOFF_FLOOR + full_jitter(top.saturating_sub(BACKOFF_FLOOR));
         retry_after.map_or(jittered, |asked| asked.max(jittered))
-    }
-
-    fn backoff_span(&self) -> Duration {
-        let top = BACKOFF_FLOOR * (1 << self.failures.min(MAX_SHIFT));
-        top.min(BACKOFF_CEILING).saturating_sub(BACKOFF_FLOOR)
     }
 }
 
@@ -48,14 +51,13 @@ mod tests {
     use std::iter::repeat_with;
 
     use super::*;
-    use crate::feed::PassOutcome;
 
     fn answered() -> PassReport {
-        PassReport { outcome: PassOutcome::Answered, quoted: 9, moved: 15, ..PassReport::default() }
+        PassReport::default()
     }
 
     fn nothing_answered(retry_after: Option<Duration>) -> PassReport {
-        PassReport { outcome: PassOutcome::Failed, retry_after, ..PassReport::default() }
+        PassReport { is_failure: true, retry_after, ..PassReport::default() }
     }
 
     #[test]
@@ -84,13 +86,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_whose_every_answer_was_unusable_backs_off() {
+    fn a_provider_out_of_reach_is_tried_again_within_two_minutes() {
         let mut schedule = Schedule::default();
-        let unusable =
-            PassReport { outcome: PassOutcome::Answered, rejected: 9, ..PassReport::default() };
-        assert!(unusable.is_failure());
-        assert!(schedule.next_delay(unusable) >= BACKOFF_FLOOR);
-        assert_eq!(schedule.failures, 1);
+        let offline = PassReport { is_unreachable: true, ..nothing_answered(None) };
+        let longest = repeat_with(|| schedule.next_delay(offline)).take(84).max();
+        assert!(longest > Some(Duration::from_secs(60)), "{longest:?}");
+        assert!(longest <= Some(UNREACHABLE_CEILING), "{longest:?}");
     }
 
     #[test]

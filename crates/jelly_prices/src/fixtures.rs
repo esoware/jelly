@@ -5,8 +5,9 @@ use jelly_net::{NetError, RetryAfter};
 use serde_json::json;
 use tokio::task::yield_now;
 
-use crate::candle::Market;
+use crate::candle::{CandleInterval, Market};
 use crate::error::PriceError;
+use crate::fetch::PriceRequest;
 use crate::quote::QuoteRequest;
 use crate::ticker::Ticker;
 
@@ -38,6 +39,22 @@ pub(crate) fn ohlc_body(pair: &str, rows: &[(i64, [&str; 4])]) -> String {
         .collect();
     let last_unix_secs = rows.last().map_or(0, |&(open_unix_secs, _)| open_unix_secs);
     json!({ "error": [], "result": { pair: candles, "last": last_unix_secs } }).to_string()
+}
+
+/// `None` for a request that isn't for candles.
+pub(crate) fn candles_asked(request: &PriceRequest) -> Option<(Market, CandleInterval)> {
+    let (_, query) = request.url().split_once("/OHLC?pair=")?;
+    let (pair, minutes) = query.split_once("&interval=").expect("an interval");
+    let assets = Ticker::all().map(Market::Asset);
+    let market = assets
+        .chain(rated_currencies().into_iter().map(Market::Rate))
+        .find(|&market| kraken_market_key(market) == pair)
+        .expect("a pair of the table");
+    let interval = CandleInterval::ALL
+        .into_iter()
+        .find(|interval| (interval.secs() / 60).to_string() == minutes)
+        .expect("a known interval");
+    Some((market, interval))
 }
 
 pub(crate) fn kraken_market_key(market: Market) -> &'static str {

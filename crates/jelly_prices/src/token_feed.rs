@@ -5,7 +5,7 @@ use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
-use crate::feed::{PassOutcome, PassReport, PriceFeed};
+use crate::feed::{PassReport, PriceFeed};
 use crate::fetch::Fetch;
 use crate::llama::TokenQuoteRequest;
 use crate::schedule::Schedule;
@@ -62,38 +62,30 @@ impl TokenPoller {
     }
 
     async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
-        let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
-        let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
-        let mut missing = 0;
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "the token price pass didn't run");
-                return failed;
+                return PassReport::FAILED;
             }
         };
+        let (mut quoted, mut missing) = (0, 0);
         for request in requests {
-            let answer = self.fetch.fetch_tokens(request).await;
+            let answer = self.fetch.fetch(request.request()).await;
             match answer.and_then(|body| request.decode(&body)) {
                 Ok(prices) => {
-                    report.quoted += prices.len();
+                    quoted += prices.len();
                     missing += request.len() - prices.len();
                     self.feed.publish_tokens(&prices, now_unix_secs);
                 }
                 Err(error) => {
-                    let retry_after = error.retry_after(now_unix_secs);
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    return PassReport { retry_after, ..failed };
+                    return PassReport::failed(&error, now_unix_secs);
                 }
             }
         }
-        tracing::debug!(
-            target: TARGET,
-            quoted = report.quoted,
-            missing,
-            "a token price pass finished"
-        );
-        report
+        tracing::debug!(target: TARGET, quoted, missing, "a token price pass finished");
+        PassReport::default()
     }
 }
 
@@ -109,11 +101,10 @@ mod tests {
 
     use super::*;
     use crate::book::DISCARD_AFTER;
-    use crate::candle::CandleRequest;
     use crate::error::PriceError;
+    use crate::fetch::{PriceRequest, Provider};
     use crate::fixtures::{rate_limited, settle};
     use crate::prices::Prices;
-    use crate::quote::QuoteRequest;
 
     fn token(byte: u8) -> CustomToken {
         CustomToken::new(ChainId::Ethereum, &format!("0x{byte:040x}"), 18).unwrap()
@@ -139,15 +130,13 @@ mod tests {
 
     #[async_trait]
     impl Fetch for TokenFetch {
-        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
-            Err(self.kraken_retry_after.lock().map_or(PriceError::Refused, rate_limited))
-        }
-
-        async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
-            Err(PriceError::Refused)
-        }
-
-        async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
+        async fn fetch(&self, request: &PriceRequest) -> Result<String, PriceError> {
+            if request.provider() == Provider::Kraken {
+                return Err(self
+                    .kraken_retry_after
+                    .lock()
+                    .map_or(PriceError::Refused, rate_limited));
+            }
             self.asked.lock().push(request.url().to_owned());
             let held_answer = self.held_answer.lock().take();
             if let Some(held_answer) = held_answer {
