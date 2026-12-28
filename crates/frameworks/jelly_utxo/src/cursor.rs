@@ -1,19 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, Txid};
 use jelly_core::{Amount, TxDirection, confirmations};
-use jelly_electrum::{HistoryDigest, HistoryEntry};
+use jelly_electrum::HistoryEntry;
 
 use crate::pass::CONFIRMATION_WATCH_DEPTH;
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64};
 
-/// Any version but these two decodes as unreadable state, not as a missing cursor.
-const CURSOR_VERSION: u32 = 7;
+/// Any version but these decodes as unreadable state, not as a missing cursor.
+const CURSOR_VERSION: u32 = 8;
+
+/// Kept a hash of the history, and not since when a transaction went unlisted.
+const DIGEST_VERSION: u32 = 7;
 
 /// Didn't say which transactions the wallet's addresses share, so each of those is read again.
 const UNSHARED_VERSION: u32 = 6;
+
+const DIGEST_BYTES: usize = 32;
 
 const COIN_BYTES: usize = 1 + 32 + 4 + 8 + 4;
 const PENDING_BYTES: usize = 32 + 1 + 4;
@@ -21,7 +26,13 @@ const FEE_BYTES: usize = 8;
 const HEIGHT_BYTES: usize = 4;
 const OUTPOINT_BYTES: usize = 32 + 4;
 
+const WHOLE: u8 = 0;
+const MISSTATED: u8 = 1;
 const PARTIAL: u8 = 2;
+
+/// What versions 6 and 7 write for a history that is whole, before its digest. They leave the
+/// digest out when a coin was misstated, and also when the history is empty.
+const DIGESTED: u8 = 1;
 
 const CONFIRMED: u8 = 0b001;
 const COINBASE: u8 = 0b010;
@@ -34,6 +45,7 @@ const OUTGOING: u8 = 1;
 const SELF_TRANSFER: u8 = 2;
 const HAS_FEE: u8 = 0b100;
 const MINED: u8 = 0b1000;
+const UNLISTED: u8 = 0b1_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorUtxo {
@@ -53,21 +65,32 @@ pub(crate) struct CursorPending {
     /// The whole transaction's, whoever paid it.
     pub(crate) fee: Option<Amount>,
     pub(crate) height: Option<u32>,
+    /// The tip of the first pass in which no history of the wallet listed it.
+    pub(crate) unlisted_since: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Whole,
+    /// All of the history, but a server misstated a coin, so another has to list them again.
+    Misstated,
+    /// Every coin but only part of the history.
+    Partial,
 }
 
 /// On disk, little-endian throughout:
 ///
 /// ```text
 /// version   u32
-/// flags     u8            0: no digest, 1: a digest follows, 2: partial, without one
-/// digest    [u8; 32]      present only when flags is 1
+/// coverage  u8            0: whole, 1: whole but for a misstated coin, 2: partial
 /// count     u32
 /// coins     count * { flags u8, txid [u8; 32], vout u32, value u64, height u32 }
 /// count     u32
 /// history   count * { txid [u8; 32], height u32 }
 /// count     u32
 /// pending   count * { txid [u8; 32], flags u8, fee u64 if flagged, height u32 if flagged,
-///                     count u32, spends count * { txid [u8; 32], vout u32 } }
+///                     unlisted since u32 if flagged, count u32,
+///                     spends count * { txid [u8; 32], vout u32 } }
 /// count     u32
 /// shared    count * { txid [u8; 32], address id i64 }
 /// ```
@@ -75,33 +98,30 @@ pub(crate) struct CursorPending {
 /// Coin flag bits are 0 for confirmed, 1 for coinbase, 2 for peg-out, 3 for the wallet's
 /// own transaction, and 4 for tokens. A history height of zero means the mempool, since
 /// no wallet's history holds the genesis block. The low two pending flag bits are the
-/// direction, 0 for incoming, 1 for outgoing, and 2 for a self-transfer. Bit 2 is for a fee and
-/// bit 3 for a height.
+/// direction, 0 for incoming, 1 for outgoing, and 2 for a self-transfer. Bit 2 is for a fee, bit 3
+/// for a height, and bit 4 for the tip since which it is unlisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncCursor {
-    /// Not the protocol's `status` hash, since servers order entries within a block
-    /// differently and a failover would invalidate every cursor.
-    digest: Option<HistoryDigest>,
-    /// Holds every coin but only part of the history, so no history matches it.
-    is_partial: bool,
+    coverage: Coverage,
     coins: Vec<CursorUtxo>,
     seen: BTreeMap<Txid, Option<u32>>,
     pending: Vec<CursorPending>,
     /// The wallet's other addresses in each seen transaction when it was read. They decide what
     /// this address's record says it moved and paid.
     shared: BTreeSet<(Txid, i64)>,
+    /// Mined of late, by a version that didn't check who signed for it, so it is read again. Never
+    /// stored.
+    unchecked: BTreeSet<Txid>,
 }
 
 impl SyncCursor {
     pub(crate) fn new(
-        digest: Option<HistoryDigest>,
         coins: &[Utxo],
         history: &[HistoryEntry],
         pending: Vec<CursorPending>,
     ) -> Self {
         Self {
-            digest,
-            is_partial: false,
+            coverage: Coverage::Whole,
             coins: coins
                 .iter()
                 .map(|coin| CursorUtxo {
@@ -115,6 +135,7 @@ impl SyncCursor {
             seen: history.iter().map(|item| (item.txid, item.height)).collect(),
             pending,
             shared: BTreeSet::new(),
+            unchecked: BTreeSet::new(),
         }
     }
 
@@ -141,8 +162,7 @@ impl SyncCursor {
 
     /// Leaves `txids` for the next round to read again.
     pub(crate) fn forget(&mut self, txids: &BTreeSet<Txid>) {
-        self.digest = None;
-        self.is_partial = true;
+        self.coverage = Coverage::Partial;
         self.coins.retain(|coin| !txids.contains(&coin.outpoint.txid));
         self.seen.retain(|txid, _| !txids.contains(txid));
         self.settle(txids);
@@ -154,8 +174,8 @@ impl SyncCursor {
         self.pending.retain(|tx| !unsigned.contains_key(&tx.txid));
         let count = self.coins.len();
         self.coins.retain(|coin| unsigned.get(&coin.outpoint.txid) != Some(&None));
-        if self.coins.len() < count {
-            self.digest = None;
+        if self.coins.len() < count && self.coverage == Coverage::Whole {
+            self.coverage = Coverage::Misstated;
         }
     }
 
@@ -163,20 +183,39 @@ impl SyncCursor {
         self.pending.retain(|tx| !txids.contains(&tx.txid));
     }
 
+    /// `history` leaves out some of what the server listed.
     pub(crate) fn partial(
         coins: &[Utxo],
         history: &[HistoryEntry],
         pending: Vec<CursorPending>,
     ) -> Self {
-        Self { is_partial: true, ..Self::new(None, coins, history, pending) }
+        Self { coverage: Coverage::Partial, ..Self::new(coins, history, pending) }
     }
 
-    pub(crate) const fn is_partial(&self) -> bool {
-        self.is_partial
+    /// `coins` leaves out one the server listed.
+    pub(crate) fn misstated(
+        coins: &[Utxo],
+        history: &[HistoryEntry],
+        pending: Vec<CursorPending>,
+    ) -> Self {
+        Self { coverage: Coverage::Misstated, ..Self::new(coins, history, pending) }
     }
 
-    pub(crate) fn is_seen_at(&self, txid: Txid, height: u32) -> bool {
-        self.seen.get(&txid) == Some(&Some(height))
+    pub(crate) fn is_partial(&self) -> bool {
+        self.coverage == Coverage::Partial
+    }
+
+    pub(crate) fn is_seen(&self, item: &HistoryEntry) -> bool {
+        self.seen.get(&item.txid) == Some(&item.height) && !self.unchecked.contains(&item.txid)
+    }
+
+    /// Notes which pending transactions no history of the wallet lists, as `heights` has them all.
+    pub(crate) fn note_listed(&mut self, heights: &HashMap<Txid, Option<u32>>, tip_height: u32) {
+        for tx in &mut self.pending {
+            let is_listed = heights.contains_key(&tx.txid);
+            tx.unlisted_since =
+                if is_listed { None } else { tx.unlisted_since.or(Some(tip_height)) };
+        }
     }
 
     pub(crate) fn mined(&self) -> impl Iterator<Item = (Txid, u32)> {
@@ -204,11 +243,6 @@ impl SyncCursor {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) const fn digest(&self) -> Option<HistoryDigest> {
-        self.digest
-    }
-
     pub(crate) fn coins(&self) -> &[CursorUtxo] {
         &self.coins
     }
@@ -225,8 +259,12 @@ impl SyncCursor {
         true
     }
 
-    pub(crate) fn matches(&self, digest: Option<HistoryDigest>) -> bool {
-        !self.is_partial && self.digest == digest
+    /// Whether every server that lists `history` agrees with all that is stored here. No digest of
+    /// the protocol's helps, since servers order the entries within a block differently.
+    pub(crate) fn matches(&self, history: &[HistoryEntry]) -> bool {
+        self.coverage == Coverage::Whole
+            && self.seen.len() == history.len()
+            && history.iter().all(|item| self.is_seen(item))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -250,10 +288,11 @@ impl SyncCursor {
         };
         let mut encoded = Vec::new();
         encoded.extend_from_slice(&CURSOR_VERSION.to_le_bytes());
-        encoded.push(if self.is_partial { PARTIAL } else { u8::from(self.digest.is_some()) });
-        if let Some(digest) = self.digest {
-            encoded.extend_from_slice(digest.as_bytes());
-        }
+        encoded.push(match self.coverage {
+            Coverage::Whole => WHOLE,
+            Coverage::Misstated => MISSTATED,
+            Coverage::Partial => PARTIAL,
+        });
         encoded.extend_from_slice(&count(self.coins.len()).to_le_bytes());
         for coin in &self.coins {
             let origin = match coin.origin {
@@ -288,11 +327,12 @@ impl SyncCursor {
             let fee = tx.fee.and_then(|fee| to_u64(fee).ok());
             let fee_bit = if fee.is_some() { HAS_FEE } else { 0 };
             let mined_bit = if tx.height.is_some() { MINED } else { 0 };
-            encoded.push(direction | fee_bit | mined_bit);
+            let unlisted_bit = if tx.unlisted_since.is_some() { UNLISTED } else { 0 };
+            encoded.push(direction | fee_bit | mined_bit | unlisted_bit);
             if let Some(fee) = fee {
                 encoded.extend_from_slice(&fee.to_le_bytes());
             }
-            if let Some(height) = tx.height {
+            for height in [tx.height, tx.unlisted_since].into_iter().flatten() {
                 encoded.extend_from_slice(&height.to_le_bytes());
             }
             encoded.extend_from_slice(&count(tx.spends.len()).to_le_bytes());
@@ -312,13 +352,17 @@ impl SyncCursor {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { bytes };
         let version = u32::from_le_bytes(reader.take::<4>()?);
-        if !matches!(version, CURSOR_VERSION | UNSHARED_VERSION) {
-            return None;
-        }
         let [flags] = reader.take::<1>()?;
-        let digest = match flags {
-            0 | PARTIAL => None,
-            1 => Some(HistoryDigest::from_bytes(reader.take::<{ HistoryDigest::LEN }>()?)),
+        let coverage = match (version, flags) {
+            (CURSOR_VERSION, WHOLE) => Coverage::Whole,
+            (CURSOR_VERSION, MISSTATED) | (DIGEST_VERSION | UNSHARED_VERSION, 0) => {
+                Coverage::Misstated
+            }
+            (DIGEST_VERSION | UNSHARED_VERSION, DIGESTED) => {
+                reader.take::<DIGEST_BYTES>()?;
+                Coverage::Whole
+            }
+            (CURSOR_VERSION | DIGEST_VERSION | UNSHARED_VERSION, PARTIAL) => Coverage::Partial,
             _ => return None,
         };
         let count = u32::from_le_bytes(reader.take::<4>()?) as usize;
@@ -365,7 +409,7 @@ impl SyncCursor {
         for _ in 0..pending_count {
             let txid = Txid::from_byte_array(reader.take::<32>()?);
             let [flags] = reader.take::<1>()?;
-            let direction = match flags & !(HAS_FEE | MINED) {
+            let direction = match flags & !(HAS_FEE | MINED | UNLISTED) {
                 INCOMING => TxDirection::Incoming,
                 OUTGOING => TxDirection::Outgoing,
                 SELF_TRANSFER => TxDirection::SelfTransfer,
@@ -381,6 +425,11 @@ impl SyncCursor {
             } else {
                 Some(u32::from_le_bytes(reader.take::<HEIGHT_BYTES>()?))
             };
+            let unlisted_since = if flags & UNLISTED == 0 {
+                None
+            } else {
+                Some(u32::from_le_bytes(reader.take::<HEIGHT_BYTES>()?))
+            };
             let spend_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
             if reader.remaining() < spend_count.checked_mul(OUTPOINT_BYTES)? {
                 return None;
@@ -391,10 +440,10 @@ impl SyncCursor {
                 let vout = u32::from_le_bytes(reader.take::<4>()?);
                 spends.push(OutPoint { txid, vout });
             }
-            pending.push(CursorPending { txid, direction, spends, fee, height });
+            pending.push(CursorPending { txid, direction, spends, fee, height, unlisted_since });
         }
         let mut shared = BTreeSet::new();
-        if version == CURSOR_VERSION {
+        if version != UNSHARED_VERSION {
             for _ in 0..u32::from_le_bytes(reader.take::<4>()?) {
                 let txid = Txid::from_byte_array(reader.take::<32>()?);
                 if !shared.insert((txid, i64::from_le_bytes(reader.take::<8>()?))) {
@@ -405,7 +454,12 @@ impl SyncCursor {
         if reader.remaining() != 0 {
             return None;
         }
-        Some(Self { digest, is_partial: flags == PARTIAL, coins, seen, pending, shared })
+        let unchecked = if version == CURSOR_VERSION {
+            BTreeSet::new()
+        } else {
+            pending.iter().filter(|tx| tx.height.is_some()).map(|tx| tx.txid).collect()
+        };
+        Some(Self { coverage, coins, seen, pending, shared, unchecked })
     }
 }
 
@@ -428,6 +482,7 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use jelly_core::ScriptKind;
+    use serde_json::Value;
 
     use super::*;
     use crate::fixtures::{BITCOIN, LITECOIN, confirmed, incoming, unconfirmed};
@@ -446,7 +501,6 @@ mod tests {
             incoming(&ours, 5, 1_000),
         ];
         let history = [entry(3, Some(TIP - 5)), entry(4, None)];
-        let digest = HistoryDigest::from_bytes([9u8; 32]);
         let pending = vec![CursorPending {
             txid: fixture_txid(4),
             direction: TxDirection::SelfTransfer,
@@ -456,26 +510,24 @@ mod tests {
             ],
             fee: None,
             height: None,
+            unlisted_since: None,
         }];
-        let mut cursor = SyncCursor::new(Some(digest), &coins, &history, pending.clone());
+        let mut cursor = SyncCursor::new(&coins, &history, pending.clone());
         cursor.share(&BTreeSet::from([(fixture_txid(3), 8), (fixture_txid(9), 8)]));
         assert_eq!(cursor.shared, BTreeSet::from([(fixture_txid(3), 8)]), "only what it has seen");
 
         let bytes = cursor.encode();
         let back = SyncCursor::decode(&bytes).expect("it decodes");
         assert_eq!(back, cursor);
-        assert_eq!(back.digest(), Some(digest));
         assert_eq!(back.balance(), units(123_456 + 7_890 + 1_000));
         assert_eq!(back.restore(ours.script()), coins);
         assert_eq!(back.pending(), pending.as_slice());
-        assert!(back.matches(Some(digest)));
-        assert!(!back.matches(None));
-        assert!(back.is_seen_at(fixture_txid(3), TIP - 5));
-        assert!(!back.is_seen_at(fixture_txid(3), TIP - 4), "seen, but at another height");
-        assert!(!back.is_seen_at(fixture_txid(4), TIP - 5), "seen only in the mempool");
-        assert!(!back.is_seen_at(fixture_txid(5), TIP - 5), "never seen");
+        assert!(back.is_seen(&history[0]) && back.is_seen(&history[1]));
+        assert!(!back.is_seen(&entry(3, Some(TIP - 4))), "seen, but at another height");
+        assert!(!back.is_seen(&entry(4, Some(TIP - 5))), "seen only in the mempool");
+        assert!(!back.is_seen(&entry(5, None)), "never seen");
 
-        assert_eq!(bytes.len(), 4 + 1 + 32 + 4 + 3 * 49 + 4 + 2 * 36 + 4 + 37 + 2 * 36 + 4 + 40);
+        assert_eq!(bytes.len(), 4 + 1 + 4 + 3 * 49 + 4 + 2 * 36 + 4 + 37 + 2 * 36 + 4 + 40);
 
         assert!(SyncCursor::decode(b"").is_none());
         assert!(SyncCursor::decode(b"not a cursor").is_none());
@@ -488,26 +540,71 @@ mod tests {
         assert!(SyncCursor::decode(&wrong_version).is_none());
     }
 
+    /// Servers order the entries within a block, and those in the mempool, as they like.
     #[test]
-    fn a_pending_transaction_keeps_the_fee_and_the_height_it_was_read_with() {
-        let pending = [
-            (None, None),
-            (Some(units(700)), None),
-            (None, Some(TIP)),
-            (Some(units(0)), Some(TIP)),
-        ]
-        .into_iter()
-        .zip(1..)
-        .map(|((fee, height), seed)| CursorPending {
-            txid: fixture_txid(seed),
-            direction: TxDirection::Outgoing,
-            spends: vec![OutPoint { txid: fixture_txid(9), vout: 0 }],
-            fee,
-            height,
-        })
-        .collect();
-        let cursor = SyncCursor::new(None, &[], &[], pending);
+    fn only_a_whole_cursor_matches_and_only_the_history_it_was_read_from() {
+        let history = [entry(3, Some(TIP)), entry(4, Some(TIP)), entry(5, None)];
+        let mut reversed = history;
+        reversed.reverse();
+        let whole = SyncCursor::new(&[], &history, Vec::new());
+        assert!(whole.matches(&history) && whole.matches(&reversed));
+        for other in [
+            vec![history[0], history[1]],
+            vec![history[0], history[1], entry(5, Some(TIP))],
+            vec![history[0], history[1], entry(6, None)],
+            [history.as_slice(), &[entry(6, None)]].concat(),
+        ] {
+            assert!(!whole.matches(&other), "{other:?}");
+        }
+        for build in [SyncCursor::partial, SyncCursor::misstated] {
+            for read in [&history[..], &[]] {
+                let cursor = build(&[], read, Vec::new());
+                assert!(!cursor.matches(read), "{cursor:?}");
+                assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_transaction_keeps_what_it_was_read_with() {
+        let mut pending = Vec::new();
+        for fee in [None, Some(units(0)), Some(units(700))] {
+            for height in [None, Some(TIP)] {
+                for unlisted_since in [None, Some(TIP - 3)] {
+                    pending.push(CursorPending {
+                        txid: fixture_txid(pending.len()),
+                        direction: TxDirection::Outgoing,
+                        spends: vec![OutPoint { txid: fixture_txid(9), vout: 0 }],
+                        fee,
+                        height,
+                        unlisted_since,
+                    });
+                }
+            }
+        }
+        let cursor = SyncCursor::new(&[], &[], pending);
         assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
+    }
+
+    #[test]
+    fn a_transaction_is_unlisted_since_the_first_pass_that_misses_it() {
+        let pending = CursorPending {
+            txid: fixture_txid(1),
+            direction: TxDirection::Incoming,
+            spends: Vec::new(),
+            fee: None,
+            height: None,
+            unlisted_since: None,
+        };
+        let mut cursor = SyncCursor::new(&[], &[], vec![pending]);
+        let listed = HashMap::from([(fixture_txid(1), None)]);
+        let steps =
+            [(false, 10, Some(10)), (false, 12, Some(10)), (true, 13, None), (false, 14, Some(14))];
+        for (is_listed, tip_height, expected) in steps {
+            let heights = if is_listed { listed.clone() } else { HashMap::new() };
+            cursor.note_listed(&heights, tip_height);
+            assert_eq!(cursor.pending()[0].unlisted_since, expected, "{tip_height}");
+        }
     }
 
     /// Written by v0.4.0's encoder.
@@ -536,13 +633,74 @@ mod tests {
             spends: vec![OutPoint { txid: fixture_txid(6), vout: 2 }],
             fee: None,
             height: None,
+            unlisted_since: None,
         };
-        let digest = HistoryDigest::from_bytes([9u8; 32]);
         let bytes = hex::decode(UNSHARED_CURSOR).unwrap();
         let back = SyncCursor::decode(&bytes).expect("the version before still reads");
-        assert_eq!(back, SyncCursor::new(Some(digest), &[coin], &history, vec![pending]));
+        assert_eq!(back, SyncCursor::new(&[coin], &history, vec![pending]));
         let shared = BTreeSet::from([(fixture_txid(4), 8)]);
         assert_eq!(back.reshared(&history, &shared), BTreeSet::from([fixture_txid(4)]));
+    }
+
+    const RELEASED: &str = include_str!("../tests/vectors/released_cursors.json");
+
+    fn released(version: &str, name: &str) -> SyncCursor {
+        let file: Value = serde_json::from_str(RELEASED).unwrap();
+        let rows = file[version].as_array().unwrap();
+        let row = rows.iter().find(|row| row["name"] == name).unwrap();
+        let bytes = hex::decode(row["cursor"].as_str().unwrap()).unwrap();
+        SyncCursor::decode(&bytes).unwrap_or_else(|| panic!("{version} {name}"))
+    }
+
+    #[test]
+    fn a_cursor_a_released_version_wrote_says_what_it_said_there() {
+        for version in ["0.4.0", "0.5.0"] {
+            // Only 0.5.0 noted a misstated coin, and that a mined transaction can be taken back.
+            let has_to_read =
+                |name| version == "0.5.0" && ["misstated", "forged_mined"].contains(&name);
+            for (name, coins, heights) in [
+                ("settled", vec![(500_000, Some(799_900))], vec![Some(799_900)]),
+                ("misstated", vec![], vec![Some(799_900)]),
+                ("incoming", vec![(500_000, None)], vec![None]),
+                ("send", vec![(399_000, None)], vec![None, Some(799_900)]),
+                ("send_unlisted", vec![(500_000, Some(799_900))], vec![Some(799_900)]),
+                ("forged_pending", vec![(390_000, None)], vec![None, None, Some(799_900)]),
+                (
+                    "forged_mined",
+                    vec![(390_000, Some(799_998))],
+                    vec![None, Some(799_900), Some(799_998)],
+                ),
+                ("shared", vec![(60_000, Some(799_900))], vec![Some(799_900)]),
+            ] {
+                let cursor = released(version, name);
+                let held = cursor.coins().iter();
+                let held: Vec<(u64, Option<u32>)> =
+                    held.map(|coin| (to_u64(coin.value).unwrap(), coin.height)).collect();
+                assert_eq!(held, coins, "{version} {name}");
+                let history = cursor.history();
+                let mut seen: Vec<Option<u32>> = history.iter().map(|item| item.height).collect();
+                seen.sort_unstable();
+                assert_eq!(seen, heights, "{version} {name}");
+                assert_eq!(cursor.matches(&history), !has_to_read(name), "{version} {name}");
+                assert_eq!(cursor.shared.is_empty(), version == "0.4.0" || name != "shared");
+                assert!(cursor.pending().iter().all(|tx| tx.unlisted_since.is_none()));
+                let rewritten = SyncCursor { unchecked: BTreeSet::new(), ..cursor };
+                assert_eq!(SyncCursor::decode(&rewritten.encode()), Some(rewritten), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_cursor_of_an_older_version_is_still_partial() {
+        let whole = SyncCursor::new(&[], &[entry(3, Some(TIP))], Vec::new()).encode();
+        let mut older = whole;
+        older[..4].copy_from_slice(&DIGEST_VERSION.to_le_bytes());
+        older[4] = PARTIAL;
+        assert!(SyncCursor::decode(&older).expect("it reads").is_partial());
+        older[4] = DIGESTED;
+        assert!(SyncCursor::decode(&older).is_none(), "a digest has to follow");
+        older[4] = 3;
+        assert!(SyncCursor::decode(&older).is_none());
     }
 
     #[test]
@@ -557,9 +715,10 @@ mod tests {
             spends: Vec::new(),
             fee: None,
             height: None,
+            unlisted_since: None,
         });
         let seen = [mined(3), mined(4), mined(6)];
-        let mut cursor = SyncCursor::new(None, &coins, &seen, pending.to_vec());
+        let mut cursor = SyncCursor::new(&coins, &seen, pending.to_vec());
         cursor.share(&BTreeSet::from([3, 4, 6].map(|seed| (fixture_txid(seed), 8))));
         // Transaction 6 left every history, and only its pending entry can tell it was replaced.
         let shared = BTreeSet::from([3, 4, 5].map(|seed| (fixture_txid(seed), 9)));
@@ -570,8 +729,8 @@ mod tests {
 
         cursor.forget(&BTreeSet::from([fixture_txid(4)]));
         assert!(cursor.is_partial());
-        assert!(cursor.is_seen_at(fixture_txid(3), TIP));
-        assert!(!cursor.is_seen_at(fixture_txid(4), TIP));
+        assert!(cursor.is_seen(&mined(3)));
+        assert!(!cursor.is_seen(&mined(4)));
         assert_eq!(cursor.balance(), units(1_000), "its coin is verified again");
         assert_eq!(cursor.pending(), &pending[1..]);
         assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
@@ -593,14 +752,14 @@ mod tests {
                 )
             })
             .collect();
-        let cursor = SyncCursor::new(None, &coins, &[], Vec::new());
+        let cursor = SyncCursor::new(&coins, &[], Vec::new());
         let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(ours.script()), coins);
     }
 
     #[test]
     fn a_coin_count_larger_than_the_bytes_is_refused_before_anything_is_allocated() {
-        let mut bytes = SyncCursor::new(None, &[], &[], Vec::new()).encode();
+        let mut bytes = SyncCursor::new(&[], &[], Vec::new()).encode();
         bytes[4 + 1..4 + 1 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SyncCursor::decode(&bytes).is_none());
     }
@@ -613,20 +772,21 @@ mod tests {
             spends: Vec::new(),
             fee: None,
             height: None,
+            unlisted_since: None,
         }];
-        let mut bytes = SyncCursor::new(None, &[], &[], pending).encode();
+        let mut bytes = SyncCursor::new(&[], &[], pending).encode();
         let spend_count = bytes.len() - 2 * 4;
         bytes[spend_count..spend_count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SyncCursor::decode(&bytes).is_none());
     }
 
     #[test]
-    fn an_empty_history_has_a_cursor_with_no_digest() {
-        let cursor = SyncCursor::new(None, &[], &[], Vec::new());
+    fn an_empty_history_has_a_cursor_that_matches_it() {
+        let cursor = SyncCursor::new(&[], &[], Vec::new());
         let bytes = cursor.encode();
         assert_eq!(bytes.len(), 4 + 1 + 4 + 4 + 4 + 4);
         assert_eq!(SyncCursor::decode(&bytes), Some(cursor.clone()));
-        assert!(cursor.matches(None));
+        assert!(cursor.matches(&[]));
         assert_eq!(cursor.balance(), Amount::ZERO);
         assert!(cursor.coins().is_empty());
     }

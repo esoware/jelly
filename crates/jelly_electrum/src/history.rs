@@ -1,9 +1,7 @@
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 use bitcoin::Txid;
 use serde::{Deserialize, Deserializer};
-use sha2::{Digest as _, Sha256};
 
 /// A mempool transaction is listed at 0, or at -1 when it spends an unconfirmed one.
 pub(crate) fn mined_height(listed: i32) -> Option<u32> {
@@ -43,44 +41,8 @@ pub(crate) fn without_repeats(mut listed: Vec<HistoryEntry>) -> Option<Vec<Histo
     Some(listed)
 }
 
-/// Electrum's status hash depends on intra-block and mempool order, which servers
-/// disagree on, so this sorts first.
-///
-/// Disk format. Sync cursors store it, so changing [`HistoryDigest::of`] costs every
-/// address one full pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistoryDigest([u8; Self::LEN]);
-
-impl HistoryDigest {
-    pub const LEN: usize = 32;
-
-    pub fn of(history: &[HistoryEntry]) -> Option<Self> {
-        if history.is_empty() {
-            return None;
-        }
-        let mut sorted_entries: Vec<&HistoryEntry> = history.iter().collect();
-        sorted_entries
-            .sort_unstable_by_key(|entry| (entry.height.is_none(), entry.height, entry.txid));
-        let mut preimage = String::new();
-        for entry in sorted_entries {
-            let _ = write!(preimage, "{}:{}:", entry.txid, entry.height.unwrap_or(0));
-        }
-        Some(Self(Sha256::digest(preimage.as_bytes()).into()))
-    }
-
-    pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
-        &self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use bitcoin::hashes::Hash as _;
-
     use super::*;
 
     #[test]
@@ -90,21 +52,5 @@ mod tests {
         {
             assert_eq!(mined_height(listed), height, "{listed}");
         }
-    }
-
-    #[test]
-    fn the_digest_a_cursor_stores_never_moves() {
-        let entry =
-            |byte: u8, height| HistoryEntry { txid: Txid::from_byte_array([byte; 32]), height };
-        // SHA-256 of `22..22:100:11..11:0:`.
-        let stored = "9deaeb2d0a32f087b5a4de3a88d1609584383546a2d5362ec1e68d8782197785";
-        let history = [entry(0x11, None), entry(0x22, Some(100))];
-        let digest = HistoryDigest::of(&history).expect("a history");
-        assert_eq!(hex::encode(digest.as_bytes()), stored);
-    }
-
-    #[test]
-    fn an_empty_history_has_no_digest() {
-        assert_eq!(HistoryDigest::of(&[]), None);
     }
 }

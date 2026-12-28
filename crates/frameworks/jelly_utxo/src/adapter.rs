@@ -125,8 +125,18 @@ impl UtxoAdapter {
         let resolved = watched::resolve(&self.params, addresses)?;
         let watched = self.watch_set();
         let admitted = resolved.iter().filter(|entry| !watched.contains(entry));
-        self.load_cursors(admitted).await.inspect_err(|error| self.block_if_unreadable(error))?;
-        self.state.write().retain(&resolved);
+        let stored = self
+            .load_cursors(admitted.clone())
+            .await
+            .inspect_err(|error| self.block_if_unreadable(error))?;
+        let mut state = self.state.write();
+        state.retain(&resolved);
+        for entry in admitted {
+            if let Some(cursor) = stored.get(&entry.address_id) {
+                state.adopt(entry, cursor);
+            }
+        }
+        drop(state);
         *self.watched.write() = Arc::from(resolved);
         Ok(())
     }
@@ -163,7 +173,7 @@ impl UtxoAdapter {
     }
 
     async fn plan(&self, sources: Vec<Watched>, request: &TxRequest) -> Result<Plan, UtxoError> {
-        let holdings = self.holdings(&sources).await?;
+        let holdings = self.holdings(&sources);
         Plan::resolve(&self.params, &self.client, sources, holdings, request).await
     }
 
@@ -209,9 +219,8 @@ impl UtxoAdapter {
     }
 
     /// A rebuilt payment can have the same txid, so a refused one may already be on another server.
-    async fn can_be_pending(&self, tx: &SignedTx) -> bool {
-        let Ok(txid) = tx.txid.value().parse::<Txid>() else { return false };
-        self.unsettled().await.map_or(true, |unsettled| unsettled.contains(&txid))
+    fn can_be_pending(&self, tx: &SignedTx) -> bool {
+        tx.txid.value().parse::<Txid>().is_ok_and(|txid| self.unsettled().contains(&txid))
     }
 }
 
@@ -233,9 +242,8 @@ impl ChainAdapter for UtxoAdapter {
         // A pass that fails waits out its backoff.
         self.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
-        let pending = self.state.read().pending_by_address();
         let cutoff = deadline.cutoff(self.clock.as_ref());
-        let running = self.run_pass(&watched, pending, &mut fetched, deadline, events);
+        let running = self.run_pass(&watched, &mut fetched, deadline, events);
         let passed = timeout(cutoff, running)
             .await
             .unwrap_or(Ok(None))
@@ -300,7 +308,7 @@ impl ChainAdapter for UtxoAdapter {
         let is_unresolved =
             error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
                 || matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
-                || self.can_be_pending(tx).await;
+                || self.can_be_pending(tx);
         let error = error.into_chain_error(self.params.chain);
         Err(if is_unresolved { ChainError::unresolved(error) } else { error })
     }
@@ -404,7 +412,7 @@ mod tests {
         adapter.set_watch_set(&[watched]).await.unwrap();
         let script = ours.script().clone();
         let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
-        adapter.state.write().record(7, vec![coin], &[], Arc::default(), true);
+        adapter.state.write().record(7, vec![coin], &[], true);
         adapter.claims.claim(txid, &[spent], units(1_000)).unwrap();
 
         let adapter = Arc::new(adapter);
@@ -419,7 +427,7 @@ mod tests {
             while !pass.is_finished() && adapter.state.try_read().is_some() {
                 thread::sleep(Duration::from_millis(1));
             }
-            (pass, reading.spendable(7, &adapter.claims).unwrap())
+            (pass, reading.spendable(7, &adapter.claims))
         };
         pass.await.unwrap().unwrap();
         assert!(

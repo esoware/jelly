@@ -112,8 +112,8 @@ impl UtxoAdapter {
         let original = self.pending_original(txid).await?;
         let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
-                let unsettled = self.unsettled().await?;
-                let decoded = self.state.read().decoded();
+                let unsettled = self.unsettled();
+                let decoded = self.state.read().decoded().clone();
                 let mut eviction = unsettled.eviction(original.txid(), |tx, taken| {
                     is_descendant_signed(tx, decoded.get(&tx.txid).map(Arc::as_ref), taken)
                 });
@@ -142,7 +142,7 @@ impl UtxoAdapter {
             }
             Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
-        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources).await?;
+        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources);
         if let Bumping::Child(ref child) = bumping {
             // No pass has listed the change of a send just made.
             let change = child.change();
@@ -231,7 +231,8 @@ impl UtxoAdapter {
         unsettled: &Unsettled,
         spends: &[OutPoint],
     ) -> Option<Vec<Unconfirmed>> {
-        let decoded = self.state.read().decoded();
+        let state = self.state.read();
+        let decoded = state.decoded();
         unsettled
             .ancestors(spends)
             .into_iter()

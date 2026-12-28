@@ -1,7 +1,7 @@
 use bitcoin::consensus::deserialize;
 use bitcoin::{Transaction, Txid};
 use jelly_electrum::{
-    ElectrumError, HistoryDigest, HistoryEntry, Method, Tip,
+    ElectrumError, HistoryEntry, Method, Tip,
     test_util::{Answer, FakeElectrum},
 };
 use jelly_net::NetError;
@@ -142,42 +142,6 @@ mod scripts {
             asked.first().map(|call| call.params.clone()),
             Some(format!("[\"{published}\"]"))
         );
-    }
-
-    #[tokio::test]
-    async fn the_digest_survives_the_order_a_server_chose() {
-        let recorded = rows(&vector(HISTORY), "/result");
-        let mut reversed = recorded.clone();
-        reversed.reverse();
-
-        let fake = FakeElectrum::new();
-        fake.on(Method::GetHistory, Answer::Result(serde_json::Value::Array(recorded).to_string()));
-        fake.on(Method::GetHistory, Answer::Result(serde_json::Value::Array(reversed).to_string()));
-        let client = fake.client().await.expect("the fake negotiates");
-
-        let first = client.histories(&[script()]).await.expect("a history");
-        let second = client.histories(&[script()]).await.expect("a history");
-        let digest = |answered: &[Result<Vec<HistoryEntry>, ElectrumError>]| {
-            HistoryDigest::of(answered[0].as_ref().expect("one script, one history"))
-        };
-        assert_eq!(digest(&first), digest(&second));
-        assert!(digest(&first).is_some());
-    }
-
-    #[tokio::test]
-    async fn the_digest_moves_when_a_confirmation_lands() {
-        let fake = FakeElectrum::new();
-        let pending = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":0}}]"#);
-        let mined = format!(r#"[{{"tx_hash":"{GENESIS_COINBASE_TXID}","height":2473}}]"#);
-        fake.on(Method::GetHistory, Answer::Result(pending));
-        fake.on(Method::GetHistory, Answer::Result(mined));
-        let client = fake.client().await.expect("the fake negotiates");
-
-        let before = client.histories(&[script()]).await.expect("a history");
-        let after = client.histories(&[script()]).await.expect("a history");
-        let [before, after] =
-            [&before[0], &after[0]].map(|listed| listed.as_ref().expect("one script, one history"));
-        assert_ne!(HistoryDigest::of(before), HistoryDigest::of(after));
     }
 
     #[tokio::test]

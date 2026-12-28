@@ -187,6 +187,7 @@ impl UtxoClient {
         &self,
         watched: &[WatchedScript<'_>],
         horizon: Horizon,
+        fetched: &Fetched,
     ) -> Result<Snapshot, UtxoError> {
         let set_aside: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
         let whole = self
@@ -196,7 +197,7 @@ impl UtxoClient {
                     let detail = "it is behind a block the wallet has seen";
                     return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
                 }
-                let snapshot = Snapshot::fetch(&client, watched, tip)
+                let snapshot = Snapshot::fetch(&client, watched, tip, fetched)
                     .await
                     .map_err(|error| UtxoError::from_server(client.label(), error))?;
                 let detail = if horizon.is_stale(tip) {

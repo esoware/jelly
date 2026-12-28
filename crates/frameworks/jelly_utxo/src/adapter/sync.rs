@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use jelly_core::{
@@ -14,7 +13,7 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, PendingTx, Round, WatchedScript};
+use crate::pass::{self, AddressPass, Fetched, Round, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -33,7 +32,6 @@ impl UtxoAdapter {
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
-        mut pending: BTreeMap<i64, Arc<[PendingTx]>>,
         fetched: &mut Fetched,
         deadline: Deadline,
         events: &dyn EventSink,
@@ -48,7 +46,6 @@ impl UtxoAdapter {
                     address_id: entry.address_id,
                     script: &entry.script,
                     cursor: stored.remove(&entry.address_id),
-                    pending: pending.remove(&entry.address_id).unwrap_or_default(),
                     has_listed_coins: state.has_listed_coins(entry.address_id),
                 })
                 .collect()
@@ -66,11 +63,11 @@ impl UtxoAdapter {
             now_unix_seconds: self.clock.now_secs().ok(),
             block_interval_seconds: params.block_interval_seconds,
         };
-        let mut snapshot = self.client.snapshot(&scripts, horizon).await?;
+        let mut snapshot = self.client.snapshot(&scripts, horizon, fetched).await?;
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
-            let mut round = snapshot.next_round(&scripts, ROUND_TXS);
+            let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
             if !self.fetch_round(&round, fetched, deadline).await? {
                 self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip.height);
@@ -83,7 +80,6 @@ impl UtxoAdapter {
                 round.leave_out(&unread);
             }
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
-            fetched.keep_later(&round);
             for txid in &outcome.unsigned {
                 tracing::warn!(
                     target: TARGET,
@@ -96,7 +92,8 @@ impl UtxoAdapter {
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;
             let live = outcome.live_outpoints();
-            let mut state = ChainState::at_tip(outcome.tip_height);
+            fetched.keep_later(&round, outcome.decoded);
+            let mut state = ChainState::at_tip(outcome.tip_height, fetched.decoded.clone());
             for pass in outcome.addresses {
                 let entry = &mut scripts[pass.index];
                 let history = &snapshot.histories[pass.index];
@@ -113,23 +110,17 @@ impl UtxoAdapter {
                 if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
-                let kept: Arc<[PendingTx]> = pass.pending.into();
-                let has_listed_coins = pass.has_listed_coins;
-                state.record(
-                    pass.address_id,
-                    pass.coins,
-                    history,
-                    Arc::clone(&kept),
-                    has_listed_coins,
-                );
+                state.record(pass.address_id, pass.coins, history, pass.has_listed_coins);
                 state.remember(pass.cursor.pending());
                 entry.cursor = Some(pass.cursor);
-                entry.pending = kept;
-                entry.has_listed_coins = has_listed_coins;
+                entry.has_listed_coins = pass.has_listed_coins;
             }
-            *self.state.write() = state;
-            // After the state, or a build could read a spent coin whose claim is already gone.
-            self.claims.retain_live(&live);
+            {
+                // Both at once, or a build could read a spent coin whose claim is already gone.
+                let mut published = self.state.write();
+                *published = state;
+                self.claims.retain_live(&live);
+            }
             if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
                 self.is_behind.store(!is_caught_up, Ordering::Release);
                 return Ok(Some(progress));
