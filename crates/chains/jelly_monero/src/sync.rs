@@ -18,7 +18,7 @@ use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::error::MoneroError;
-use crate::node::{BlockSource, MoneroNode};
+use crate::node::{MoneroNode, NodeChoice};
 use crate::params::{ASSET, BLOCKS_A_DAY, CHAIN, REORG_WINDOW};
 use crate::pending::follow_up;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
@@ -129,11 +129,11 @@ pub(crate) async fn run(
         return Err(error);
     }
     recheck_indexes(pass).await;
+    pass.state.lock().release_orphaned_spends();
     follow_up(pass, has_acknowledged).await?;
 
     let (synced, balances) = {
-        let mut guard = pass.state.lock();
-        guard.release_orphaned_spends();
+        let guard = pass.state.lock();
         let now_secs = timelock_now_secs(pass.clock.as_ref());
         (guard.synced_height(), guard.balances(guard.tip_height(), now_secs))
     };
@@ -305,13 +305,13 @@ async fn recheck_indexes(pass: &Pass<'_>) {
     let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
         let mut has_answer = false;
-        for source in [BlockSource::Only(&ring_endpoint), BlockSource::AnyBut(&ring_endpoint)] {
+        for choice in [NodeChoice::Only(&ring_endpoint), NodeChoice::AnyBut(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
             }
             // The sends are followed up next, whatever a slow node does here.
             let left = pass.deadline.remaining(pass.clock.as_ref());
-            let Ok(answer) = timeout(left, reread(pass, &output, source)).await else { return };
+            let Ok(answer) = timeout(left, reread(pass, &output, choice)).await else { return };
             match answer {
                 Ok(Some(is_corrected)) => {
                     has_answer = true;
@@ -343,7 +343,7 @@ async fn recheck_indexes(pass: &Pass<'_>) {
 async fn reread(
     pass: &Pass<'_>,
     output: &DoubtedOutput,
-    source: BlockSource<'_>,
+    choice: NodeChoice<'_>,
 ) -> Result<Option<bool>, MoneroError> {
     let request_blocks = pass.config.batch_blocks;
     let (restore_height, tip, lookahead) = {
@@ -352,7 +352,7 @@ async fn reread(
     };
     let from = (output.height - output.height % request_blocks).max(restore_height);
     let to = (from + request_blocks - 1).min(tip);
-    let blocks = pass.node.blocks_from(source, from..=to).await?;
+    let blocks = pass.node.blocks_from(choice, from..=to).await?;
     let account = Arc::clone(pass.account);
     let scanned = spawn_blocking(move || {
         scan_blocks(scanner_for(&account, lookahead), &account, blocks).map(|(_, scanned)| scanned)

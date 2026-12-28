@@ -22,7 +22,10 @@ const SCAN_VERSION: u16 = 3;
 const OLDEST_SCAN_VERSION: u16 = 2;
 
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
-const SENDS_VERSION: u16 = 2;
+const SENDS_VERSION: u16 = 3;
+
+/// Without the height a send was first offered to another node at.
+const SENDS_VERSION_WITHOUT_OFFERS: u16 = 2;
 
 const SENDS_VERSION_WITHOUT_SENDERS: u16 = 1;
 
@@ -48,8 +51,8 @@ const IS_REPORTED: u8 = 1 << 2;
 // Sends blob, after its own magic and version:
 //
 //   account public spend key (32), in-flight count (4), then per send:
-//     transaction id (32), send height (8), amount (8),
-//     subaddress major (4) and minor (4),
+//     transaction id (32), send height (8), height another node was first offered it
+//     at (8), or zero, amount (8), subaddress major (4) and minor (4),
 //     key-image count (4) and 32 bytes each, recipient length (2) and its utf-8
 //     bytes, ring endpoint length (2) and its utf-8 bytes, signed transaction
 //     length (4) and its bytes.
@@ -65,7 +68,7 @@ const SCAN_HEADER_BYTES: usize = 82;
 const BLOCK_REF_BYTES: usize = 40;
 const OUTPUT_BOOKKEEPING_BYTES: usize = 49;
 const SENDS_HEADER_BYTES: usize = 46;
-const SEND_FIXED_BYTES: usize = 68;
+const SEND_FIXED_BYTES: usize = 76;
 const TERMINAL_FIXED_BYTES: usize = 59;
 const SENDER_BYTES: usize = 40;
 const RING_FIXED_BYTES: usize = 33;
@@ -164,6 +167,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
     for send in sends.in_flight() {
         encoded.extend_from_slice(&send.txid);
         encoded.extend_from_slice(&send.sent_at_height.to_le_bytes());
+        encoded.extend_from_slice(&send.offered_at_height.unwrap_or_default().to_le_bytes());
         encoded.extend_from_slice(&send.amount_piconero.to_le_bytes());
         encoded.extend_from_slice(&send.subaddress.major.to_le_bytes());
         encoded.extend_from_slice(&send.subaddress.minor.to_le_bytes());
@@ -314,6 +318,11 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     for _ in 0..send_count {
         let txid = reader.array32()?;
         let sent_at_height = reader.u64()?;
+        let offered_at_height = if version > SENDS_VERSION_WITHOUT_OFFERS {
+            Some(reader.u64()?).filter(|&height| height > 0)
+        } else {
+            None
+        };
         let amount_piconero = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
         let image_count = reader.u32()? as usize;
@@ -337,6 +346,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             recipient,
             subaddress,
             endpoint,
+            offered_at_height,
         });
     }
     let terminal_count = reader.u32()? as usize;
@@ -535,6 +545,7 @@ mod tests {
             recipient: "4BBB".to_owned(),
             subaddress: Subaddress::new(0, 3),
             endpoint: "https://node.invalid:18081".to_owned(),
+            offered_at_height: None,
         });
         state.retire_failed(&[0xde; 32]);
         state.note_block(BlockRef { height: 2_400_498, hash: [0xa1; 32] });
@@ -548,6 +559,7 @@ mod tests {
             recipient: "4AAA".to_owned(),
             subaddress: Subaddress::new(1, 2),
             endpoint: "https://node.invalid:18081".to_owned(),
+            offered_at_height: Some(2_400_495),
         });
         state.sends_mut().remember_rings(BTreeMap::from([
             ([1; 32], (0..16).map(|member| member * 1_000 + 7).collect()),
@@ -609,14 +621,19 @@ mod tests {
         sends: String,
     }
 
+    /// The scan and the sends as release 0.5.0 wrote them.
+    fn released_blobs() -> (Vec<u8>, Vec<u8>) {
+        let released: ReleasedBlobs =
+            serde_json::from_str(include_str!("../tests/fixtures/released_blobs.json"))
+                .expect("the fixture parses");
+        (hex::decode(released.scan).expect("hex"), hex::decode(released.sends).expect("hex"))
+    }
+
     /// The library calls `WalletOutput::write` no format of the Monero protocol, so an upgrade
     /// could change it.
     #[test]
     fn the_blobs_release_0_5_0_wrote_hold_what_it_put_in_them() {
-        let released: ReleasedBlobs =
-            serde_json::from_str(include_str!("../tests/fixtures/released_blobs.json"))
-                .expect("the fixture parses");
-        let scan = hex::decode(released.scan).expect("hex");
+        let (scan, sends) = released_blobs();
         let state = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
         assert_eq!(
             (state.restore_height(), state.next_height(), state.tip_height()),
@@ -669,7 +686,6 @@ mod tests {
             ]
         );
 
-        let sends = hex::decode(released.sends).expect("hex");
         let sends = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
         let image = <[u8; 32]>::try_from(hex::decode(kept).expect("hex")).expect("a key image");
         let in_flight: Vec<_> = sends.in_flight().cloned().collect();
@@ -684,6 +700,7 @@ mod tests {
                 recipient: "4AAA".to_owned(),
                 subaddress: Subaddress::new(0, 2),
                 endpoint: "https://user:secret@node.invalid:18081".to_owned(),
+                offered_at_height: None,
             }]
         );
         assert_eq!(
@@ -779,15 +796,19 @@ mod tests {
         let restored = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), state.outputs().len());
 
-        let mut sends = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        // Version 1 of the sends has no senders, and otherwise the layout of version 2.
+        let mut sends = released_blobs().1;
+        let newer = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
+        assert_eq!(newer.senders().len(), 1);
         sends[8..10].copy_from_slice(&1u16.to_le_bytes());
-        let ring_bytes: usize =
-            state.sends().rings().values().map(|ring| RING_FIXED_BYTES + ring.len() * 8).sum();
-        let sender_count_at = sends.len() - ring_bytes - 8;
-        sends.drain(sender_count_at..sender_count_at + 4);
-        let restored = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
-        assert_eq!(restored.rings(), state.sends().rings());
-        assert_eq!(restored.in_flight_count(), 1);
+        let one_ring_bytes = 4 + RING_FIXED_BYTES + 16 * 8;
+        let sender_count_at = sends.len() - one_ring_bytes - SENDER_BYTES - 4;
+        sends.drain(sender_count_at..sender_count_at + 4 + SENDER_BYTES);
+        let older = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
+        assert!(older.senders().is_empty());
+        assert_eq!(older.rings(), newer.rings());
+        assert_eq!(older.terminal(), newer.terminal());
+        assert!(older.in_flight().eq(newer.in_flight()));
     }
 
     #[test]
@@ -815,7 +836,7 @@ mod tests {
     #[test]
     fn counts_in_a_sends_blob_cannot_allocate_more_than_the_blob_holds() {
         let blob = encode_sends(PUBLIC_SPEND, state().sends()).unwrap();
-        for count_at in [42, 102] {
+        for count_at in [42, 110] {
             let mut damaged = blob.clone();
             damaged[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_refused(

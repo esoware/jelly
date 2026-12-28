@@ -282,7 +282,7 @@ mod tests {
     use crate::broadcast::BroadcastReply;
     use crate::fee::FeeLadder;
     use crate::fixtures::recorded_outputs;
-    use crate::node::BlockSource;
+    use crate::node::{Answered, NodeChoice};
 
     /// Holds one real output and makes up the rest.
     #[derive(Debug)]
@@ -307,7 +307,7 @@ mod tests {
 
         async fn blocks_from(
             &self,
-            _source: BlockSource<'_>,
+            _choice: NodeChoice<'_>,
             _range: RangeInclusive<u64>,
         ) -> Result<Vec<ScannableBlock>, MoneroError> {
             unreachable!("a ring asks for members only")
@@ -346,9 +346,9 @@ mod tests {
 
         async fn is_known(
             &self,
-            _endpoint: Option<&str>,
+            _choice: NodeChoice<'_>,
             _txid: [u8; 32],
-        ) -> Result<bool, MoneroError> {
+        ) -> Result<Answered<bool>, MoneroError> {
             unreachable!("a ring asks for members only")
         }
     }

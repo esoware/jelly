@@ -249,6 +249,14 @@ impl Sends {
         self.resent_at.insert(txid, tip) != Some(tip)
     }
 
+    /// Returns whether it was the first.
+    pub(crate) fn note_offer(&mut self, txid: &[u8; 32], tip: u64) -> bool {
+        let Some(send) = self.in_flight.get_mut(txid) else { return false };
+        let is_first = send.offered_at_height.is_none();
+        send.offered_at_height.get_or_insert(tip);
+        is_first
+    }
+
     pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
         let mut has_changed = false;
         for (key_image, positions) in chosen {
@@ -581,11 +589,15 @@ impl ScanState {
     /// An orphaned transaction can still be mined again while a mempool holds it.
     pub(crate) fn release_orphaned_spends(&mut self) {
         let Some(scanned) = self.recent_blocks.back().map(|last| last.height) else { return };
+        self.release_spends(|spend| {
+            spend.is_orphaned && scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS
+        });
+    }
+
+    fn release_spends(&mut self, is_over: impl Fn(Spend) -> bool) {
         let mut has_released = false;
         for output in &mut self.outputs {
-            if output.spend.is_some_and(|spend| {
-                spend.is_orphaned && scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS
-            }) {
+            if output.spend.is_some_and(&is_over) {
                 output.spend = None;
                 has_released = true;
             }
@@ -694,6 +706,25 @@ impl ScanState {
         }
     }
 
+    /// Nothing else can land for them. Without this their coins would wait for
+    /// [`ScanState::release_orphaned_spends`].
+    pub(crate) fn release_spends_of_failed_sends(&mut self) {
+        let failed: HashSet<[u8; 32]> = self
+            .sends
+            .terminal
+            .iter()
+            .filter(|send| send.is_failed)
+            .map(|send| send.txid)
+            .collect();
+        self.release_spends(|spend| spend.is_orphaned && failed.contains(&spend.txid));
+    }
+
+    pub(crate) fn has_orphaned_spend(&self, txid: &[u8; 32]) -> bool {
+        self.outputs.iter().any(|output| {
+            output.spend.is_some_and(|spend| spend.is_orphaned && spend.txid == *txid)
+        })
+    }
+
     /// A send abandoned for its budget can still land.
     pub(crate) fn mark_landed_terminal_sends(&mut self) {
         for send in &mut self.sends.terminal {
@@ -703,18 +734,20 @@ impl ScanState {
         }
     }
 
-    /// An output spent [`REORG_WINDOW`] blocks deep can't be spent again.
+    /// Whether a block is too deep for a reorganization to remove.
+    pub(crate) fn is_buried(&self, height: u64) -> bool {
+        self.tip_height().saturating_sub(height) >= REORG_WINDOW
+    }
+
+    /// An output whose spend is buried can't be spent again.
     pub(crate) fn prune_rings(&mut self) -> bool {
-        let tip = self.tip_height();
-        let rings = &mut self.sends.rings;
+        let mut rings = mem::take(&mut self.sends.rings);
         let before = rings.len();
-        let by_key_image = &self.by_key_image;
-        let outputs = &self.outputs;
         rings.retain(|key_image, _| {
-            let spend = by_key_image.get(key_image).and_then(|&index| outputs[index].mined_spend());
-            spend.is_none_or(|spend| tip.saturating_sub(spend.height) < REORG_WINDOW)
+            self.spend_of(key_image).is_none_or(|spend| !self.is_buried(spend.height))
         });
-        rings.len() != before
+        self.sends.rings = rings;
+        self.sends.rings.len() != before
     }
 
     pub(crate) fn spend_of(&self, key_image: &[u8; 32]) -> Option<Spend> {

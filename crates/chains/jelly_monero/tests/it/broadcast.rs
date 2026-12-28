@@ -137,10 +137,17 @@ async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out(
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     let landed = harness.tip + 1;
-    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    let chain = || base_chain(harness.height).landed(landed, 1, &signed);
+    harness.node.serve(chain().finish());
     harness.node.set_tip(landed);
     harness.sync().await;
-    assert_eq!(in_flight(&harness.adapter), 0, "the scan settled it");
+    assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
+    assert_eq!(harness.node.published().len(), 1, "a mined send isn't sent again");
+
+    harness.node.serve(chain().run(landed + 1, 128, 1).finish());
+    harness.node.set_tip(landed + 128);
+    harness.sync().await;
+    assert_eq!(in_flight(&harness.adapter), 0, "no reorganization can undo it");
     let error = harness.adapter.broadcast(&signed).await.expect_err("it is no longer in flight");
     assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
 }

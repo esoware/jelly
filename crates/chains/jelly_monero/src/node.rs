@@ -17,10 +17,18 @@ use crate::fee::FeeLadder;
 
 const TARGET: &str = "jelly::monero::node";
 
+/// Endpoints go by their URL, the canonical one.
 #[derive(Debug, Clone, Copy)]
-pub enum BlockSource<'a> {
+pub enum NodeChoice<'a> {
+    Any,
     Only(&'a str),
     AnyBut(&'a str),
+}
+
+#[derive(Debug)]
+pub struct Answered<T> {
+    pub value: T,
+    pub endpoint: String,
 }
 
 /// The library's `Provides*` traits return `impl Trait` and can't be trait objects.
@@ -38,7 +46,7 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     /// For a second opinion, since nothing in a block proves the output positions a node gives.
     async fn blocks_from(
         &self,
-        source: BlockSource<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
     ) -> Result<Vec<ScannableBlock>, MoneroError>;
 
@@ -68,7 +76,11 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
 
     /// In a block or in the node's pool. Scanning sees only blocks, so only this tells
     /// a send still in a mempool from a forgotten one.
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError>;
+    async fn is_known(
+        &self,
+        choice: NodeChoice<'_>,
+        txid: [u8; 32],
+    ) -> Result<Answered<bool>, MoneroError>;
 }
 
 pub(crate) struct PooledNode {
@@ -84,6 +96,29 @@ impl fmt::Debug for PooledNode {
 impl PooledNode {
     pub(crate) const fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Self {
         Self { pool }
+    }
+
+    async fn ask<T, F, Fut>(
+        &self,
+        choice: NodeChoice<'_>,
+        operation: &'static str,
+        read: F,
+    ) -> Result<T, NetError>
+    where
+        T: Send,
+        F: Fn(Arc<DaemonEndpoint>) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<T, NetError>> + Send,
+    {
+        match choice {
+            NodeChoice::Any => self.pool.call(operation, classify, read).await,
+            NodeChoice::Only(url) => self.pool.call_at(url, operation, classify, read).await,
+            NodeChoice::AnyBut(url) => {
+                let standing = |endpoint: &Endpoint| {
+                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
+                };
+                self.pool.call_ranked(operation, classify, standing, read).await
+            }
+        }
     }
 }
 
@@ -118,22 +153,13 @@ impl MoneroNode for PooledNode {
 
     async fn blocks_from(
         &self,
-        source: BlockSource<'_>,
+        choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
     ) -> Result<Vec<ScannableBlock>, MoneroError> {
-        const OPERATION: &str = "monero.blocks_from";
         let from = height_index(*range.start())?;
         let to = height_index(*range.end())?;
         let read = async |node: Arc<DaemonEndpoint>| node.scannable_blocks(from..=to).await;
-        Ok(match source {
-            BlockSource::Only(url) => self.pool.call_at(url, OPERATION, classify, read).await?,
-            BlockSource::AnyBut(url) => {
-                let standing = |endpoint: &Endpoint| {
-                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
-                };
-                self.pool.call_ranked(OPERATION, classify, standing, read).await?
-            }
-        })
+        Ok(self.ask(choice, "monero.blocks_from", read).await?)
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -196,12 +222,16 @@ impl MoneroNode for PooledNode {
         })
     }
 
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
-        let ask = async |node: Arc<DaemonEndpoint>| node.is_known(txid).await;
-        Ok(match endpoint {
-            Some(url) => self.pool.call_at(url, "monero.is_known", classify, ask).await?,
-            None => self.pool.call("monero.is_known", classify, ask).await?,
-        })
+    async fn is_known(
+        &self,
+        choice: NodeChoice<'_>,
+        txid: [u8; 32],
+    ) -> Result<Answered<bool>, MoneroError> {
+        let read = async |node: Arc<DaemonEndpoint>| {
+            let value = node.is_known(txid).await?;
+            Ok(Answered { value, endpoint: node.url().to_owned() })
+        };
+        Ok(self.ask(choice, "monero.is_known", read).await?)
     }
 }
 

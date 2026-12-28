@@ -302,6 +302,7 @@ impl MoneroAdapter {
                 recipient,
                 subaddress,
                 endpoint,
+                offered_at_height: None,
             });
         }
         let mut attempt = FirstAttempt { state: &self.state, txid, is_reserved: false };
@@ -421,26 +422,26 @@ impl ChainAdapter for MoneroAdapter {
         let transaction = parse_signed(tx.raw.as_bytes())?;
         let txid = transaction.hash();
 
-        let (first_attempt, endpoint) =
-            if let Some((attempt, endpoint)) = self.reserve(&txid).await? {
-                (Some(attempt), endpoint)
-            } else {
-                let guard = self.state.lock();
-                let sends = guard.sends();
-                let endpoint = sends
-                    .to_follow_up()
-                    .find(|send| send.txid == txid)
-                    .map(|send| send.endpoint.clone())
-                    .ok_or_else(|| {
-                        // It may have landed, or may yet if its first attempt is still out.
-                        if sends.sent_from(&txid).is_some() {
-                            ChainError::unresolved(MoneroError::NotSignedHere)
-                        } else {
-                            MoneroError::NotSignedHere.into()
-                        }
-                    })?;
-                (None, endpoint)
-            };
+        let (first_attempt, endpoint) = if let Some((attempt, endpoint)) =
+            self.reserve(&txid).await?
+        {
+            (Some(attempt), endpoint)
+        } else {
+            let guard = self.state.lock();
+            let sends = guard.sends();
+            let send = sends.to_follow_up().find(|send| send.txid == txid).ok_or_else(|| {
+                // It may have landed, or may yet if its first attempt is still out.
+                if sends.sent_from(&txid).is_some() {
+                    ChainError::unresolved(MoneroError::NotSignedHere)
+                } else {
+                    MoneroError::NotSignedHere.into()
+                }
+            })?;
+            if send.has_landed(&guard) {
+                return Ok(TxId::new(CHAIN, hex::encode(txid)));
+            }
+            (None, send.endpoint.clone())
+        };
 
         let Delivery { reply, can_be_held_elsewhere } =
             broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction)
@@ -594,6 +595,7 @@ mod tests {
             recipient: "4AAA".to_owned(),
             subaddress: Subaddress::PRIMARY,
             endpoint: busy.url().to_owned(),
+            offered_at_height: None,
         });
 
         let raw = RawTx::from_bytes(tx.serialize());

@@ -21,8 +21,8 @@ use jelly_core::{
 use jelly_keypair::{PathTemplate, test_util::test_seed};
 pub(crate) use jelly_monero::test_util::{Recorded, recorded, recorded_block};
 use jelly_monero::{
-    BlockSource, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter,
-    MoneroConfig, MoneroError, MoneroKeys, MoneroNode, OutputPlace, SPEC,
+    Answered, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter, MoneroConfig,
+    MoneroError, MoneroKeys, MoneroNode, NodeChoice, OutputPlace, SPEC,
 };
 use jelly_net::NetError;
 use monero_address::SubaddressIndex;
@@ -38,6 +38,7 @@ use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
+pub(crate) const OTHER_ENDPOINT: &str = "https://other.invalid:18081";
 
 /// The recorded block's outputs are the first two on its chain.
 const FIRST_RINGCT_BLOCK: u64 = 5;
@@ -253,6 +254,8 @@ pub(crate) struct FakeNode {
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
+    /// What the ring node says it holds, whatever the network does.
+    withheld_txids: Mutex<HashSet<[u8; 32]>>,
     refusal: Mutex<Option<Rejection>>,
     ring_endpoints: Mutex<Vec<String>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
@@ -305,6 +308,7 @@ impl FakeNode {
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
+            withheld_txids: Mutex::new(HashSet::new()),
             refusal: Mutex::new(None),
             ring_endpoints: Mutex::new(Vec::new()),
             broadcast_endpoints: Mutex::new(Vec::new()),
@@ -369,6 +373,12 @@ impl FakeNode {
 
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
+    }
+
+    /// The ring node goes on claiming it, and no other node has it.
+    pub(crate) fn withhold(&self, txid: [u8; 32]) {
+        self.withheld_txids.lock().insert(txid);
+        self.forget(&txid);
     }
 
     pub(crate) fn refuse_with(&self, refusal: Option<Rejection>) {
@@ -475,7 +485,7 @@ impl MoneroNode for FakeNode {
 
     async fn blocks_from(
         &self,
-        _source: BlockSource<'_>,
+        _choice: NodeChoice<'_>,
         range: RangeInclusive<u64>,
     ) -> Result<Vec<ScannableBlock>, MoneroError> {
         self.blocks(range).await
@@ -545,10 +555,21 @@ impl MoneroNode for FakeNode {
         Ok(BroadcastReply::Accepted)
     }
 
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
-        self.known_endpoints.lock().push(endpoint.map(str::to_owned));
-        self.refuse_named(endpoint)?;
-        Ok(self.known_txids.lock().contains(&txid))
+    async fn is_known(
+        &self,
+        choice: NodeChoice<'_>,
+        txid: [u8; 32],
+    ) -> Result<Answered<bool>, MoneroError> {
+        let (asked, endpoint) = match choice {
+            NodeChoice::Any => (None, OTHER_ENDPOINT),
+            NodeChoice::Only(url) => (Some(url), url),
+            NodeChoice::AnyBut(_) => (Some(OTHER_ENDPOINT), OTHER_ENDPOINT),
+        };
+        self.known_endpoints.lock().push(asked.map(str::to_owned));
+        self.refuse_named(asked)?;
+        let is_claimed = endpoint == ENDPOINT && self.withheld_txids.lock().contains(&txid);
+        let value = is_claimed || self.known_txids.lock().contains(&txid);
+        Ok(Answered { value, endpoint: endpoint.to_owned() })
     }
 }
 
