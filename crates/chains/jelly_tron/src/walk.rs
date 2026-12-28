@@ -201,7 +201,7 @@ impl AddressWalk<'_> {
             {
                 self.block(block).await?;
                 if let Some(millis) = block.first().and_then(Row::timestamp_millis) {
-                    cursor.advance(millis + 1, tip_millis);
+                    cursor.advance(millis.saturating_add(1), tip_millis);
                 }
             }
             let Some(next_millis) = next_millis else { break };

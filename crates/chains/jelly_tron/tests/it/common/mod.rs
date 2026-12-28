@@ -1,6 +1,7 @@
 //! A script matches a `Route` and an optional needle in the request. The longest needle wins,
 //! and queued answers go out in order, then the last one repeats.
 
+use jelly_core::test_util::JsonChange;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -195,6 +196,7 @@ struct Script {
 struct State {
     scripts: Vec<Script>,
     calls: Vec<Call>,
+    change: Option<JsonChange>,
 }
 
 #[derive(Debug, Default)]
@@ -237,6 +239,10 @@ impl FakeNode {
         }
         drop(state);
         Arc::clone(self)
+    }
+
+    pub(crate) fn change_answer(&self, change: JsonChange) {
+        self.state.lock().change = Some(change);
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
@@ -283,7 +289,14 @@ impl FakeNode {
         } else {
             script.queue.front().cloned()
         };
-        answer.expect("every script holds an answer")
+        let answer = answer.expect("every script holds an answer");
+        if let Answer::Body(text) = &answer
+            && state.change.is_some()
+        {
+            let answer = serde_json::from_str(text).expect("a scripted answer is json");
+            return Answer::Body(JsonChange::answer(&mut state.change, answer).to_string());
+        }
+        answer
     }
 }
 
