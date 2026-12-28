@@ -8,13 +8,14 @@ use jelly_core::{
     TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
-use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, PooledNode, RpcCall};
+use jelly_net::test_util::LoopbackHttp;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
-    fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
+    fixture, http_pool, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
 };
 
 #[tokio::test]
@@ -169,10 +170,28 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     );
 }
 
+/// An account another wallet delegated takes one pending transaction at a time.
+#[tokio::test]
+async fn bug_a_second_send_from_a_delegated_account_is_refused_and_not_sent_later() {
+    for message in [
+        "in-flight transaction limit reached for delegated accounts",
+        "gapped-nonce tx from delegated accounts",
+    ] {
+        let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused(message));
+        let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
+        assert!(
+            matches!(error, ChainError::Rejected(ref rejection)
+                if rejection.retry == RetryPolicy::DidNotLand),
+            "a user told that it may still go through pays again: {error:?}"
+        );
+        assert_eq!(harness.adapter.in_flight(), 0, "{message}");
+    }
+}
+
 #[tokio::test]
 async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
     for message in [
-        "nonce too low: address 0xab, tx: 3 state: 5",
         "insufficient funds for gas * price + value",
         "intrinsic gas too low",
         "transaction underpriced",
@@ -190,6 +209,108 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
             harness.adapter.in_flight(),
             0,
             "{message}: a transaction that can never confirm holds nothing"
+        );
+    }
+}
+
+/// A gateway can send a node's refusal under an HTTP status of its own.
+#[tokio::test]
+async fn a_refusal_sent_under_an_http_error_status_still_decides_the_payment() {
+    for (message, is_released) in
+        [("insufficient funds for transfer", true), (NONCE_TOO_LOW, false)]
+    {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "error": { "code": -32_000, "message": message },
+        });
+        let service = LoopbackHttp::start(move |_| ("500 Internal Server Error", body.to_string()))
+            .await
+            .expect("a loopback service");
+        let pool = http_pool(ChainId::Ethereum, &[service.url()]);
+        let clock = Arc::new(FakeClock::default());
+        let sending = PooledNode::new(ETHEREUM, pool, Arc::<FakeClock>::clone(&clock))
+            .expect("a node over the service");
+        let node = FakeNode::new();
+        let asked = Arc::new(BroadcastsElsewhere { inner: Arc::clone(&node), sending });
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let (adapter, signed) = signed_payment(&node, asked, cursors, &clock).await;
+
+        let refused = adapter.broadcast(&signed).await;
+        assert_eq!(
+            matches!(refused, Err(ChainError::Rejected(_))),
+            is_released,
+            "{message}: {refused:?}"
+        );
+        assert_eq!(adapter.in_flight(), usize::from(!is_released), "{message}");
+    }
+}
+
+#[derive(Debug)]
+struct BroadcastsElsewhere {
+    inner: Arc<FakeNode>,
+    sending: PooledNode,
+}
+
+#[async_trait]
+impl EvmNode for BroadcastsElsewhere {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.sending.broadcast(call).await
+    }
+}
+
+const NONCE_TOO_LOW: &str = "nonce too low: next nonce 8, tx nonce 7";
+
+/// A gateway can deliver the bytes twice and pass on the refusal of the second copy.
+#[tokio::test]
+async fn bug_a_payment_whose_own_nonce_is_refused_as_used_is_sent_when_a_node_has_it_mined() {
+    for has_receipt in [true, false] {
+        let (harness, signed) = signed().await;
+        let receipt = receipt_for(signed.txid.value(), TIP);
+        harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+        harness.node.on(
+            Method::GetTransactionReceipt,
+            Answer::ok(if has_receipt { &receipt } else { "null" }),
+        );
+        let mined = format!(r#"{{"hash":"{}","blockNumber":"{TIP:#x}"}}"#, signed.txid.value());
+        harness.node.on(Method::GetTransactionByHash, Answer::ok(&mined));
+
+        let sent = harness.adapter.broadcast(&signed).await;
+        assert_eq!(sent.expect("the payment took the nonce itself"), signed.txid);
+        assert_eq!(harness.adapter.in_flight(), 1, "its receipt is still to come");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_payment_whose_nonce_is_refused_as_used_is_kept_when_no_node_has_it_yet() {
+    let pending = Answer::ok(r#"{"blockNumber":null}"#);
+    for known in [Answer::ok("null"), pending, Answer::Unreachable] {
+        let (harness, signed) = signed().await;
+        harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+        harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.on(Method::GetTransactionByHash, known);
+
+        let refused = harness.adapter.broadcast(&signed).await;
+        assert!(
+            matches!(refused, Err(ChainError::Unresolved(_))),
+            "the node asked can trail the one that has it, and a user told that it failed pays \
+             again: {refused:?}"
+        );
+        assert_eq!(harness.stored_txids().await, [signed.txid.value()]);
+
+        let mut next = payment(PEER, 7);
+        next.nonce = None;
+        let next = harness.adapter.build_tx(&next).await.unwrap();
+        assert_eq!(
+            detail(&next.preview.details, "Nonce"),
+            "8",
+            "the node still counts seven, and one of its refusals says seven is spent"
         );
     }
 }
@@ -262,9 +383,9 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
     harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
 
-    harness
-        .node
-        .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
+    harness.node.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
+    harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.on(Method::GetTransactionByHash, Answer::ok("null"));
     let retried = harness.adapter.broadcast(&signed).await;
     assert!(
         matches!(retried, Err(ChainError::Unresolved(_))),
@@ -375,8 +496,7 @@ impl EvmNode for SlowFirstSend {
             self.asked.notify_one();
             self.released.notified().await;
             if !self.inner.calls_to(Method::SendRawTransaction).is_empty() {
-                let refusal = Answer::refused("nonce too low: next nonce 8, tx nonce 7");
-                self.inner.on(Method::SendRawTransaction, refusal);
+                self.inner.on(Method::SendRawTransaction, Answer::refused(NONCE_TOO_LOW));
             }
         }
         self.inner.broadcast(call).await

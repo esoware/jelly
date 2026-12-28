@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirection, TxRecord};
 
+use crate::client::Parent;
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
-use crate::history::NativeRow;
 use crate::rpc::TransactionInfo;
 
 /// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
@@ -44,8 +44,7 @@ pub(crate) struct Gate {
 pub(crate) struct Lookups {
     /// Only of settled transactions.
     pub(crate) receipts: HashMap<String, TransactionInfo>,
-    /// `None` for one the sender's history doesn't list.
-    pub(crate) parents: HashMap<String, Option<NativeRow>>,
+    pub(crate) parents: HashMap<String, Parent>,
 }
 
 impl Lookups {

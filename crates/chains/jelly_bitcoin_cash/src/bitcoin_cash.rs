@@ -73,6 +73,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     // Bitcoin Cash has no replacement, so only mempool limiting uses this.
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
+    max_stated_floor: FeeRate::from_sat_per_kwu(12_500),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
     // Blocks hold 32 MB or more, and every wallet pays the 1 sat/B floor.
@@ -91,17 +92,10 @@ pub const PARAMS: UtxoParams = UtxoParams {
     block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
-    address_notes: &[
-        AddressNote {
-            prefix: "1",
-            message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-        AddressNote {
-            prefix: "3",
-            message: "This legacy 3... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-    ],
-    address_refusals: &[],
+    address_notes: &[AddressNote {
+        prefix: "1",
+        message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
+    }],
     fee_ceiling: Amount::from_base_units(2_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
 };
@@ -110,7 +104,8 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
     // Electron Cash also writes Bitcoin's version byte.
-    wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
+    wif: WifFormat { version: 0x80, has_script_versions: true, name: "Bitcoin WIF key" },
+    xpub_version: [0x04, 0x88, 0xb2, 0x1e],
     is_scheme_prefix: true,
     default_endpoints: include_str!("../endpoints.json"),
 };

@@ -21,7 +21,9 @@ const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 
 const SENDS_SLOT: ReservationSlot = ReservationSlot::TronSends;
 
-const SCAN_VERSION: u8 = 1;
+const SCAN_VERSION: u8 = 2;
+/// Its native stream passed over a call that only burned TRX.
+const TRANSFERS_ONLY_SCAN_VERSION: u8 = 1;
 const SENDS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,8 +74,13 @@ impl ScanWire {
 
     fn decode(bytes: &[u8]) -> Option<StreamCursors> {
         let wire: Self = serde_json::from_slice(bytes).ok()?;
-        (wire.version == SCAN_VERSION).then_some(StreamCursors {
-            native: wire.native,
+        let native = match wire.version {
+            SCAN_VERSION => wire.native,
+            TRANSFERS_ONLY_SCAN_VERSION => StreamCursor::default(),
+            _ => return None,
+        };
+        Some(StreamCursors {
+            native,
             token: wire.token,
             internal: wire.internal,
             custom_tokens: wire.custom_tokens,
@@ -279,9 +286,9 @@ impl States {
     /// Two payments alike in everything but this would have one id, and the network would take the
     /// second for the first.
     ///
-    /// java-tron never judges the field. It is never past the head's, since the end of a send's
-    /// window is worked out from it.
-    pub(crate) fn claim_timestamp(&self, head_millis: i64) -> i64 {
+    /// java-tron never judges the field. It is never past the reference block's, since the end of a
+    /// send's window is counted from that block.
+    pub(crate) fn claim_timestamp(&self, reference_millis: i64) -> i64 {
         let stored: Vec<i64> = self
             .addresses
             .lock()
@@ -291,7 +298,7 @@ impl States {
             .collect();
         let mut claimed = self.claimed_millis.lock();
         claimed.extend(stored);
-        let mut timestamp_millis = head_millis;
+        let mut timestamp_millis = reference_millis;
         while !claimed.insert(timestamp_millis) {
             timestamp_millis -= 1;
         }
@@ -333,6 +340,21 @@ impl States {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn is_followed(&self, txid: &str) -> bool {
+        let addresses = self.addresses.lock();
+        let mut pending = addresses.values().flat_map(|state| &state.pending);
+        pending.any(|held| held.is_sent && held.txid == txid)
+    }
+
+    /// Whether an earlier send can still take from the balance the head reports.
+    pub(crate) fn has_open_send(&self, address_id: i64, head_millis: i64) -> bool {
+        self.addresses.lock().get(&address_id).is_some_and(|state| {
+            state.pending.iter().any(|held| {
+                held.is_sent && held.height.is_none() && held.expiration_millis > head_millis
+            })
+        })
     }
 
     pub(crate) fn has_sent(&self, txid: &str) -> bool {
@@ -465,6 +487,38 @@ mod tests {
         assert_eq!(fresh.cursor(7, Stream::Token), token);
         assert_eq!(fresh.pending().len(), 1);
         assert_eq!(fresh.pending_count(), 1);
+    }
+
+    /// Written by version 0.5.0.
+    #[tokio::test]
+    async fn a_scan_that_passed_over_burned_trx_reads_only_the_native_stream_again() {
+        const STREAM: &str = r#"{"newest":"aa","newestMs":7,"resume":null,"backfill":"Fp1/9",
+            "complete":true}"#;
+        let custom = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
+        let store = Arc::new(MemoryCursorStore::new());
+        let tokens = TokenTable::new(&[custom]);
+        let [key] = tokens.custom_keys().try_into().unwrap();
+        let stored = |version: u8| {
+            format!(
+                r#"{{"version":{version},"native":{STREAM},"token":{STREAM},"internal":{STREAM},
+                    "customTokens":["{key}"]}}"#
+            )
+        };
+        let known: StreamCursor = serde_json::from_str(STREAM).unwrap();
+        for (version, native, other) in [
+            (1, StreamCursor::default(), known.clone()),
+            (2, known.clone(), known.clone()),
+            (3, StreamCursor::default(), StreamCursor::default()),
+        ] {
+            let bytes = CursorBytes::copied(stored(version).as_bytes());
+            store.advance(CursorScope::Address(7), SCAN_STREAM, bytes).await.unwrap();
+            let states = States::new(Arc::<MemoryCursorStore>::clone(&store), &tokens);
+            states.load(&[7]).await.unwrap();
+            assert_eq!(states.cursor(7, Stream::Native), native, "version {version}");
+            assert_eq!(states.cursor(7, Stream::Token), other, "version {version}");
+            assert_eq!(states.cursor(7, Stream::Internal), other, "version {version}");
+            assert_eq!(states.is_complete(7), version == 2);
+        }
     }
 
     #[tokio::test]

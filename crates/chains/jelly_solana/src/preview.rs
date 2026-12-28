@@ -96,17 +96,22 @@ fn token_details(plan: &Plan) -> Vec<TxDetail> {
 }
 
 fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
-    let mut details = Vec::new();
-    if let VersionedMessage::V0(message) = payload.message() {
-        details.push(TxDetail::new("Message version", "v0"));
-        details.push(TxDetail::new("Account keys", message.account_keys.len().to_string()));
-        details.extend(program::decode_message(message).into_iter().map(|decoded| {
-            TxDetail::new(
-                format!("Instruction {}", decoded.index),
-                format!("{}: {}", decoded.program, decoded.summary),
-            )
-        }));
-    }
+    let message = payload.message();
+    let version = match message {
+        VersionedMessage::Legacy(_) => "legacy",
+        VersionedMessage::V0(_) => "v0",
+        VersionedMessage::V1(_) => "v1",
+    };
+    let mut details = vec![
+        TxDetail::new("Message version", version),
+        TxDetail::new("Account keys", message.static_account_keys().len().to_string()),
+    ];
+    details.extend(program::decode_message(message).into_iter().map(|decoded| {
+        TxDetail::new(
+            format!("Instruction {}", decoded.index),
+            format!("{}: {}", decoded.program, decoded.summary),
+        )
+    }));
     details.push(TxDetail::new(
         "Serialized size",
         format!("{} bytes", sign::signed_size(payload.message_bytes().len())),
@@ -173,34 +178,14 @@ fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
 
 fn rent_warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
-    let is_native = matches!(plan.route.leg, Leg::Native);
-    if plan.should_send_max && is_native {
+    if plan.should_send_max && matches!(plan.route.leg, Leg::Native) {
         warnings.push(TxWarning::new(
             TxWarningKind::RentExemption,
             "This empties the account. Solana may remove it, but you can fund the same address again.",
         ));
-    } else if remainder > 0 && remainder < plan.account_rent.lamports() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "This leaves {}, below the {} rent minimum. The network will reject this transfer.",
-                sol_text(remainder),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
     }
-    if is_native
-        && !plan.route.has_destination_account
-        && plan.amount < plan.account_rent.lamports()
-    {
-        warnings.push(TxWarning::new(
-            TxWarningKind::RentExemption,
-            format!(
-                "The recipient needs a new account. The network will reject {} because it is below the {} rent minimum.",
-                sol_text(plan.amount),
-                sol_text(plan.account_rent.lamports())
-            ),
-        ));
+    if let Some(shortfall) = plan.rent_shortfall(remainder) {
+        warnings.push(TxWarning::new(TxWarningKind::RentExemption, shortfall.to_string()));
     }
     warnings
 }

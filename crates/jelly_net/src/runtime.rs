@@ -50,6 +50,11 @@ impl NetRuntime {
         connector: Arc<dyn Connect<C>>,
         endpoints: Vec<Endpoint>,
     ) -> Pool<C> {
+        if transport == Transport::HistoryApi {
+            for endpoint in &endpoints {
+                self.pacer.note_history_service(endpoint.url());
+            }
+        }
         Pool::new(Arc::clone(self), chain, transport, connector, endpoints)
     }
 }

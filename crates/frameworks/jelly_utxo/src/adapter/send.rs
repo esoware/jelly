@@ -12,6 +12,7 @@ use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
 use crate::build::{BuildRequest, BuiltTx, build_tx};
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
@@ -23,7 +24,7 @@ use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
-    /// Never empty. Change goes to the first.
+    /// Never empty.
     sources: Vec<Watched>,
     to: String,
     to_script: ScriptBuf,
@@ -105,7 +106,7 @@ pub(super) fn build(
     match build_from(free) {
         Err(
             UtxoError::InsufficientFunds { .. }
-            | UtxoError::Unconfirmed { .. }
+            | UtxoError::Held { .. }
             | UtxoError::TooManyInputs { .. }
             | UtxoError::Dust { .. },
         ) if !contested.is_empty() => build_from(&[free.as_slice(), contested].concat()),
@@ -120,11 +121,14 @@ pub(super) fn unsigned(
     built: &BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
+    waiting: Waiting,
 ) -> Result<UnsignedTx, UtxoError> {
     let quote = PreviewQuote {
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
+        is_market_read: fee_context.is_market_read,
         evicted,
+        waiting,
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;

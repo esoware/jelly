@@ -333,12 +333,20 @@ pub enum KeyError {
     LooksLikeAddress,
     #[error("This is a seed phrase, not a private key. Restore it as a wallet instead.")]
     SeedPhrase,
-    #[error("Jelly does not support uncompressed private keys.")]
+    #[error(
+        "Jelly does not support uncompressed private keys. Use a wallet that does to send the \
+         funds to an address in Jelly."
+    )]
     UncompressedKey,
     #[error("The secret's checksum is incorrect. Check its characters and their order.")]
     SecretChecksum,
     #[error("This secret opens an Ed25519 account, which Jelly does not support on {}.", chain.display_name())]
     Ed25519Unsupported { chain: ChainId },
+    #[error(
+        "This key is encrypted with BIP-38, which Jelly does not support. Use a wallet that does \
+         to send the funds to an address in Jelly."
+    )]
+    Bip38Key,
     #[error("Enter the password for this encrypted key.")]
     PasswordRequired,
     #[error("The password is incorrect.")]
@@ -405,6 +413,7 @@ impl From<KeyError> for CoreError {
             | KeyError::UncompressedKey
             | KeyError::SecretChecksum
             | KeyError::Ed25519Unsupported { .. }
+            | KeyError::Bip38Key
             | KeyError::PasswordRequired
             | KeyError::WrongChain { .. }
             | KeyError::KeystoreMalformed

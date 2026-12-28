@@ -12,7 +12,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Avalanche,
     // An accepted block never reorgs, and a node has a receipt only once the block has run.
     settled_confirmations: 1,
-    poll_secs: 8,
+    poll_secs: 6,
     custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(220_000_000_000_000_000),
@@ -23,6 +23,7 @@ pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 43_114,
+    custom_fee: SPEC.custom_fee,
     // Issuer deployments, not bridged copies such as USDC.e. PYUSD0 is out because
     // LayerZero issues it, not Paxos. LINK and WETH have no issuer deployment here, so
     // they're the Avalanche Bridge's LINK.e and WETH.e.
@@ -42,16 +43,18 @@ pub const PARAMS: EvmParams = EvmParams {
     fee_history_blocks: 60,
     min_priority_fee_wei: 0,
     // The most the node's fee oracle suggests.
-    max_priority_fee_wei: Some(150),
+    max_priority_fee_wei: 150,
+    new_slot_gas: 20_000,
     // Only the block's own limit applies.
     max_tx_gas: None,
     // Execution settles at least five seconds after a block runs. The rest covers a
     // public node lagging the one that reported the tip.
     confirmations_target: 10,
+    reads_balances_at_tip: false,
+    max_rescan_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
-    // LINK.e's deployment, the oldest supported contract.
-    backfill_floor: 2_749_890,
+    backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,
     has_keyless_history: true,

@@ -4,7 +4,7 @@ wire_enum! {
     pub enum Method {
         GetGenesisHash => "getGenesisHash",
         GetFirstAvailableBlock => "getFirstAvailableBlock",
-        GetSlot => "getSlot",
+        GetEpochInfo => "getEpochInfo",
         GetBlockHeight => "getBlockHeight",
         GetBalance => "getBalance",
         GetAccountInfo => "getAccountInfo",

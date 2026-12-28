@@ -105,12 +105,27 @@ async fn mempool_info_without_an_incremental_fee_keeps_the_floors_it_states() {
 }
 
 #[tokio::test]
-async fn a_server_below_protocol_one_point_six_has_no_mempool_info() {
+async fn a_server_below_protocol_one_point_six_is_asked_for_its_relay_fee() {
+    // A node with no relay fee to state answers -1, as with an estimate.
+    for (answer, stated) in [("1e-05", Some(250)), ("0.00001", Some(250)), ("-1", None)] {
+        let fake = FakeElectrum::new();
+        fake.always(Method::ServerVersion, old_server_version());
+        fake.always(Method::RelayFee, Answer::Result(answer.to_owned()));
+        let client = fake.client().await.expect("the fake negotiates");
+        assert_eq!(client.protocol().await, Some(ProtocolVersion::V1_4));
+        let info = client.mempool_info().await.expect("the relay fee");
+        assert_eq!(info.relay_floor(), stated.map(FeeRate::from_sat_per_kwu), "{answer}");
+        assert_eq!((info.mempool_min_fee, info.incremental_relay_fee), (None, None));
+        assert!(!fake.has_been_called(Method::MempoolInfo), "the server lacks the method");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_fee_that_is_not_a_number_is_refused() {
     let fake = FakeElectrum::new();
     fake.always(Method::ServerVersion, old_server_version());
+    fake.always(Method::RelayFee, Answer::Result("null".to_owned()));
     let client = fake.client().await.expect("the fake negotiates");
-    assert_eq!(client.protocol().await, Some(ProtocolVersion::V1_4));
-    let error = client.mempool_info().await.expect_err("the method is gated");
-    assert!(matches!(error, ElectrumError::MethodUnavailable { .. }), "{error}");
-    assert!(!fake.has_been_called(Method::MempoolInfo), "the call never reached the wire");
+    let error = client.mempool_info().await.expect_err("null is no rate");
+    assert!(matches!(error, ElectrumError::Protocol { method: Method::RelayFee, .. }), "{error}");
 }

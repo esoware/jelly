@@ -3,6 +3,7 @@ use jelly_core::{
     Amount, AssetId, FeeRate, ScriptKind, TxDetail, TxPreview, TxWarning, TxWarningKind,
 };
 
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::fee::rate_for;
 use crate::params::UtxoParams;
@@ -18,7 +19,9 @@ const LOW_RATE_DIVISOR: u64 = 2;
 pub(crate) struct PreviewQuote {
     pub(crate) fast: FeeRate,
     pub(crate) slow_market: FeeRate,
+    pub(crate) is_market_read: bool,
     pub(crate) evicted: usize,
+    pub(crate) waiting: Waiting,
     pub(crate) left_out: LeftOut,
 }
 
@@ -61,7 +64,12 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
         .enumerate()
         .map(|(index, txout)| PreviewOutput {
             script_pubkey: txout.script_pubkey.as_script(),
-            address: params.address_of(txout.script_pubkey.as_script()),
+            // One script has several spellings, and the user compares it with the one they gave.
+            address: if Some(index) == recipient_index {
+                Some(intent.to.clone())
+            } else {
+                params.address_of(txout.script_pubkey.as_script())
+            },
             value: value_of(txout),
             is_change: Some(index) != recipient_index
                 && txout.script_pubkey == change_script_pubkey,
@@ -131,12 +139,32 @@ fn warnings(
         ));
     }
 
-    if !quote.left_out.unconfirmed.is_zero() {
+    let held = quote.left_out.held;
+    if !held.unconfirmed.is_zero() {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
                 "This leaves out {} from payments that are not confirmed yet. Send it once they confirm.",
-                params.chain.format_amount(quote.left_out.unconfirmed)
+                params.chain.format_amount(held.unconfirmed)
+            ),
+        ));
+    }
+    if !held.maturing.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "This leaves out {} that the network locks for {}.",
+                params.chain.format_amount(held.maturing),
+                held.wait()
+            ),
+        ));
+    }
+    if !held.below_fee.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "This leaves out {} in coins worth less than the fee to spend them.",
+                params.chain.format_amount(held.below_fee)
             ),
         ));
     }
@@ -173,6 +201,7 @@ fn warnings(
     }
 
     warnings.extend(rate_warning(params, decoded, quote, intent.pays_for.is_some()));
+    warnings.extend(waiting_warning(params, decoded, quote.waiting));
 
     if let Some(replaced) = intent.replaces {
         warnings.push(TxWarning::new(
@@ -228,13 +257,19 @@ pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarnin
     )
 }
 
-/// A child's own rate is high by design.
 fn rate_warning(
     params: &UtxoParams,
     decoded: &DecodedTx<'_>,
     quote: PreviewQuote,
     is_child: bool,
 ) -> Option<TxWarning> {
+    if !quote.is_market_read {
+        return Some(TxWarning::new(
+            TxWarningKind::Other,
+            "The current network fees could not be read. This fee may be too low to confirm.",
+        ));
+    }
+    // A child's own rate is high by design.
     if is_child {
         return None;
     }
@@ -258,6 +293,34 @@ fn rate_warning(
         ));
     }
     None
+}
+
+fn waiting_warning(
+    params: &UtxoParams,
+    decoded: &DecodedTx<'_>,
+    waiting: Waiting,
+) -> Option<TxWarning> {
+    let message = match waiting {
+        Waiting::Nothing => return None,
+        Waiting::Slower { rate } => {
+            let advice = if params.bump_method.is_some() {
+                " Speed up the earlier one first."
+            } else {
+                ""
+            };
+            format!(
+                "This waits for an earlier unconfirmed transaction that pays a lower fee. Together they pay {}, so it confirms later than {} would.{advice}",
+                params.format_rate(rate),
+                params.format_rate(decoded.rate)
+            )
+        }
+        Waiting::Lifting { fee } => format!(
+            "This includes {} for an earlier unconfirmed transaction that it waits for, so that both confirm at the rate you chose.",
+            params.chain.format_amount(fee)
+        ),
+        Waiting::Unknown => "This waits for an earlier unconfirmed transaction, so it can take longer if that one pays a lower fee.".to_owned(),
+    };
+    Some(TxWarning::new(TxWarningKind::Other, message))
 }
 
 fn flatten(
@@ -563,7 +626,7 @@ mod tests {
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let rendered = preview(&scene.params, &built.payload, FLOOR_QUOTE).unwrap();
         let size = rendered.details.iter().find(|detail| detail.label == "Size").unwrap();
-        assert_eq!(size.value, "226 bytes");
+        assert_eq!(size.value, "225 bytes");
         assert!(rendered.details.iter().all(|detail| detail.label != "Virtual size"));
     }
 

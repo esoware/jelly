@@ -32,15 +32,28 @@ wire_enum! {
     }
 }
 
+/// A node behind `min_context_slot` refuses the read. One that doesn't know the field ignores it.
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CommitmentQuery {
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
+}
+
+impl CommitmentQuery {
+    pub(crate) const fn at(commitment: Commitment) -> Self {
+        Self { commitment, min_context_slot: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -49,6 +62,8 @@ pub(crate) struct PageQuery<'a> {
     pub(crate) commitment: Commitment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<&'a str>,
+    #[serde(rename = "minContextSlot", skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 /// Without `searchTransactionHistory`, `getSignatureStatuses` checks only a recent cache.
@@ -56,6 +71,8 @@ pub(crate) struct PageQuery<'a> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatusQuery {
     pub(crate) search_transaction_history: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 /// Without `maxSupportedTransactionVersion` a node refuses every versioned transaction. A
@@ -66,6 +83,8 @@ pub(crate) struct TxQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
     pub(crate) max_supported_transaction_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -99,6 +118,13 @@ pub(crate) struct ReadContext {
     pub(crate) slot: u64,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EpochInfo {
+    pub(crate) absolute_slot: u64,
+    pub(crate) block_height: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BlockhashInfo {
@@ -109,6 +135,7 @@ pub(crate) struct BlockhashInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawAccount {
+    pub(crate) lamports: u64,
     #[serde(deserialize_with = "base58_pubkey")]
     pub(crate) owner: Pubkey,
     /// `None` unless it arrived as valid base64.
@@ -208,6 +235,12 @@ pub(crate) struct TransactionRow {
     pub(crate) meta: Option<TransactionMeta>,
 }
 
+impl TransactionRow {
+    pub(crate) fn has_failed(&self) -> bool {
+        self.meta.as_ref().is_some_and(|metadata| metadata.err.is_some())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedTransaction {
     pub(crate) message: ParsedMessage,
@@ -254,6 +287,16 @@ pub(crate) struct ParsedInfo {
     pub(crate) amount: Option<String>,
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) token_amount: Option<UiTokenAmount>,
+    /// With `mint` and `owner`, from the instruction that opens a token account.
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) account: Option<String>,
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) mint: Option<String>,
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) owner: Option<String>,
+    /// Those inside a token `batch`.
+    #[serde(default)]
+    pub(crate) instructions: Vec<ParsedBody>,
 }
 
 impl ParsedInfo {
@@ -286,6 +329,9 @@ pub(crate) struct TransactionMeta {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct InnerInstructions {
+    /// Which of the message's instructions made these calls.
+    #[serde(default)]
+    pub(crate) index: usize,
     #[serde(default)]
     pub(crate) instructions: Vec<ParsedInstruction>,
 }
@@ -393,15 +439,20 @@ mod tests {
 
     #[test]
     fn a_page_omits_the_anchors_it_does_not_have() {
-        let bare = PageQuery { limit: 10, commitment: Commitment::Finalized, before: None };
+        let bare = PageQuery {
+            limit: 10,
+            commitment: Commitment::Finalized,
+            before: None,
+            min_context_slot: None,
+        };
         assert_eq!(
             serde_json::to_string(&bare).expect("it serializes"),
             r#"{"limit":10,"commitment":"finalized"}"#
         );
-        let anchored = PageQuery { before: Some("a"), ..bare };
+        let anchored = PageQuery { before: Some("a"), min_context_slot: Some(7), ..bare };
         assert_eq!(
             serde_json::to_string(&anchored).expect("it serializes"),
-            r#"{"limit":10,"commitment":"finalized","before":"a"}"#
+            r#"{"limit":10,"commitment":"finalized","before":"a","minContextSlot":7}"#
         );
     }
 
@@ -487,20 +538,24 @@ mod tests {
 
     #[test]
     fn an_account_hands_over_its_data_only_when_it_arrived_as_base64() {
-        let account: RawAccount =
-            parse(r#"{"data":["AQID","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let account: RawAccount = parse(
+            r#"{"lamports":1,"data":["AQID","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(account.data, Some(vec![1, 2, 3]));
-        let parsed: RawAccount =
-            parse(r#"{"data":["AQID","jsonParsed"],"owner":"11111111111111111111111111111111"}"#);
+        let parsed: RawAccount = parse(
+            r#"{"lamports":1,"data":["AQID","jsonParsed"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(parsed.data, None, "only base64 is read as bytes");
-        let broken: RawAccount =
-            parse(r#"{"data":["not base64","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let broken: RawAccount = parse(
+            r#"{"lamports":1,"data":["not base64","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(broken.data, None);
-        let escaped: RawAccount =
-            parse(r#"{"data":["\u0041QID","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let escaped: RawAccount = parse(
+            r#"{"lamports":1,"data":["\u0041QID","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(escaped.data, Some(vec![1, 2, 3]));
         serde_json::from_str::<RawAccount>(
-            r#"{"data":["AQID","base58"],"owner":"11111111111111111111111111111111"}"#,
+            r#"{"lamports":1,"data":["AQID","base58"],"owner":"11111111111111111111111111111111"}"#,
         )
         .expect_err("an encoding this build never asks for is no account");
     }
@@ -516,11 +571,14 @@ mod tests {
         )
         .unwrap_err();
 
-        let account: RawAccount =
-            parse(r#"{"data":["","base64"],"owner":"11111111111111111111111111111111"}"#);
+        let account: RawAccount = parse(
+            r#"{"lamports":1,"data":["","base64"],"owner":"11111111111111111111111111111111"}"#,
+        );
         assert_eq!(account.owner, SYSTEM_PROGRAM);
-        serde_json::from_str::<RawAccount>(r#"{"data":["","base64"],"owner":"not an address"}"#)
-            .unwrap_err();
+        serde_json::from_str::<RawAccount>(
+            r#"{"lamports":1,"data":["","base64"],"owner":"not an address"}"#,
+        )
+        .unwrap_err();
     }
 
     #[test]

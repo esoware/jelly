@@ -70,6 +70,13 @@ pub(super) fn spenders(
     Ok(spenders)
 }
 
+/// What a send of the wallet paid somebody else.
+pub(super) fn first_unwatched(watched: &[Watched], original: &Original) -> Option<usize> {
+    original.tx().output.iter().position(|txout| {
+        !watched.iter().any(|entry| entry.script.script_pubkey() == txout.script_pubkey.as_script())
+    })
+}
+
 pub(super) fn sources_led_by(first: Option<&Watched>, spenders: Vec<Watched>) -> Vec<Watched> {
     let mut sources: Vec<Watched> = first.into_iter().cloned().collect();
     for spender in spenders {

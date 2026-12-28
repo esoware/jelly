@@ -255,6 +255,16 @@ impl SolanaToken {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
     }
 
+    /// `None` for an account that was closed or changed hands, which one that isn't associated can.
+    pub(crate) fn balance_in_other(
+        self,
+        owner: &Pubkey,
+        account: Option<&RawAccount>,
+    ) -> Option<u64> {
+        let held = TokenAccount::read(account?)?;
+        (held.is_of(self) && held.owner == *owner).then_some(held.amount)
+    }
+
     pub(crate) fn spendable_by(
         self,
         owner: &Pubkey,
@@ -492,9 +502,11 @@ mod tests {
     }
 
     fn recorded_mint(name: &str) -> RawAccount {
-        let recorded: Value =
+        let mut recorded: Value =
             serde_json::from_str(include_str!("../tests/fixtures/mints.json")).unwrap();
-        serde_json::from_value(recorded[name].clone()).unwrap()
+        // The recordings leave the balance out.
+        recorded[name]["lamports"] = 1.into();
+        serde_json::from_value(recorded[name].take()).unwrap()
     }
 
     fn mint_data(account: &mut RawAccount) -> &mut Vec<u8> {
@@ -616,7 +628,7 @@ mod tests {
     #[test]
     fn an_associated_address_is_nothing_lamports_or_this_tokens_account() {
         assert_eq!(usdc().associated(None).unwrap(), None);
-        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().associated(Some(&funded)).unwrap(), None, "lamports are no account");
         let held = token_account(&usdc(), &PEER, 3, TokenState::default());
         assert_eq!(usdc().associated(Some(&held)).unwrap().map(|held| held.amount), Some(3));
@@ -636,7 +648,7 @@ mod tests {
 
     #[test]
     fn an_associated_address_holding_only_lamports_holds_no_tokens() {
-        let funded = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let funded = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         assert_eq!(usdc().balance_of(&OWNER, Some(&funded)).expect("a balance"), None);
     }
 
@@ -707,7 +719,7 @@ mod tests {
 
     #[test]
     fn a_program_address_is_refused() {
-        let vault = RawAccount { owner: Pubkey::new_unique(), data: Some(Vec::new()) };
+        let vault = RawAccount { lamports: 1, owner: Pubkey::new_unique(), data: Some(Vec::new()) };
         for account in [None, Some(&vault)] {
             let refused = credited(OFF_CURVE, account, None).expect_err("a program address");
             assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
@@ -738,7 +750,7 @@ mod tests {
 
     #[test]
     fn only_a_mint_jelly_can_send_has_facts() {
-        let wallet = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let wallet = RawAccount { lamports: 1, owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         let holding = token_account(&usdc(), &PEER, 7, TokenState::default());
         for no_mint in [&wallet, &holding] {
             assert_eq!(facts(no_mint, None).unwrap(), None);
@@ -783,5 +795,18 @@ mod tests {
             };
             assert_eq!(listed(token).account_of(&owner).to_string(), expected, "{owner} {mint}");
         }
+    }
+
+    #[test]
+    fn a_token_2022_associated_address_matches_the_published_one() {
+        let root: Value = serde_json::from_str(VECTORS).unwrap();
+        let row = &root["token2022AssociatedAddress"];
+        let text = |field: &str| row[field].as_str().unwrap();
+        let owner: Pubkey = text("owner").parse().unwrap();
+        let mint: Pubkey = text("mint").parse().unwrap();
+        let custom = CustomToken::new(CHAIN, text("mint"), 6).unwrap();
+        let token = SolanaToken::custom(custom, mint, &recorded_mint("paxg")).unwrap();
+        assert!(token.is_token_2022(), "the mint's account belongs to Token-2022");
+        assert_eq!(token.account_of(&owner).to_string(), text("address"));
     }
 }

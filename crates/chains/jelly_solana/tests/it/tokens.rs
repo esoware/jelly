@@ -17,6 +17,7 @@ const BONK: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 const BONK_METAPLEX: &str = "FDZZbyY9XGpL3CNKUZxLk3wFTTQYL3TkDiDzqxrizcPN";
 /// The sender in `TX_USDC_TRANSFER`.
 const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
+const SENDER_USDC_ACCOUNT: &str = "3CyvkcTDAB4XuZAARv1YRL725CrfAqsWpj7oRERXTKbC";
 
 fn bonk() -> CustomToken {
     CustomToken::new(ChainId::Solana, BONK, 5).expect("a spelled mint")
@@ -52,7 +53,9 @@ async fn sending(
     for account in [SENDER, &bonk_account(SENDER)] {
         harness.node.seed_signatures(account, count);
     }
-    let transfer = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
+    let transfer = TX_USDC_TRANSFER
+        .replace(USDC_MINT, BONK)
+        .replace(SENDER_USDC_ACCOUNT, &bonk_account(SENDER));
     harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
     harness.watch(&[common::watched(7, SENDER)]).await.expect("the sender is watched");
     harness
@@ -102,6 +105,8 @@ async fn adding_a_token_leaves_the_history_already_read_alone() {
     assert!(before.sync().await.unwrap().is_history_complete);
 
     let after = carrying(&cursors, 1);
+    // Not held any more, and the owner's walk went by without looking out for it.
+    after.node.at(Method::GetAccountInfo, &bonk_account(OWNER), Answer::ok(&missing_account()));
     after.watch_owner().await.unwrap();
     assert!(after.sync().await.unwrap().is_history_complete);
     let walked = after.node.first_params(Method::GetSignaturesForAddress);
@@ -115,8 +120,14 @@ async fn removing_a_token_records_the_sol_its_transfers_cost_until_it_is_added_a
         [(&[bonk()][..], bonk_asset()), (&[], common::native()), (&[bonk()], bonk_asset())]
     {
         let harness = sending(tokens, &cursors, 1).await;
+        let mut recorded: Vec<AssetId> = Vec::new();
+        // The owner's history names the token's account, so the next pass reads that too.
+        for _ in 0..2 {
+            harness.sync().await.unwrap();
+            recorded.extend(harness.records().iter().map(|record| record.asset));
+        }
         assert!(harness.sync().await.unwrap().is_history_complete);
-        let recorded: Vec<AssetId> = harness.records().iter().map(|record| record.asset).collect();
+        recorded.dedup();
         assert_eq!(recorded, [asset], "{tokens:?}");
     }
 }

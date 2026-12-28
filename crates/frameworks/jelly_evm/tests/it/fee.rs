@@ -1,12 +1,13 @@
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TokenId, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TokenId,
+    WalletEvent,
 };
 use jelly_evm::Method;
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER,
-    SHEET_ENTRIES, Setup, custom_fee, detail, evm_fee, quantity, request, sheet, sheet_index, usdt,
-    word,
+    SHEET_ENTRIES, Setup, aggregate, custom_fee, detail, evm_fee, quantity, request, sheet,
+    sheet_index, usdt, word,
 };
 
 fn preflight(harness: &Harness, nonce: u64, native_wei: u128, key: &str) {
@@ -19,9 +20,9 @@ fn preflight(harness: &Harness, nonce: u64, native_wei: u128, key: &str) {
 
 /// The recorded history's three columns have medians of 1, 2 and 3 gwei over a
 /// predicted 12 gwei base fee.
-const SLOW_TIP_WEI: u128 = 940_000_000;
-const NORMAL_TIP_WEI: u128 = 1_940_000_000;
-const FAST_TIP_WEI: u128 = 2_940_000_000;
+const SLOW_TIP_WEI: u128 = GWEI;
+const NORMAL_TIP_WEI: u128 = 2 * GWEI;
+const FAST_TIP_WEI: u128 = 3 * GWEI;
 
 #[tokio::test]
 async fn a_normal_quote_pays_the_normal_level() {
@@ -32,7 +33,7 @@ async fn a_normal_quote_pays_the_normal_level() {
     let quote = harness.adapter.quote_fee(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
     assert_eq!(
         custom_fee(&quote),
-        (21_000, 14_400_000_000 + NORMAL_TIP_WEI, NORMAL_TIP_WEI),
+        (21_000, 24 * GWEI + NORMAL_TIP_WEI, NORMAL_TIP_WEI),
         "a transfer that runs no code uses exactly its intrinsic gas, so it is not padded"
     );
     assert_eq!(quote.fee.base_units(), 21_000 * (12 * GWEI + NORMAL_TIP_WEI));
@@ -68,8 +69,8 @@ async fn a_level_quote_pays_that_levels_pair_and_a_level_build_matches_it() {
     preflight(&harness, 7, 5 * ETH, "result");
 
     for (level, cap, tip) in [
-        (FeeLevel::Slow, 13_200_000_000 + SLOW_TIP_WEI, SLOW_TIP_WEI),
-        (FeeLevel::Fast, 15 * GWEI + FAST_TIP_WEI, FAST_TIP_WEI),
+        (FeeLevel::Slow, 24 * GWEI + SLOW_TIP_WEI, SLOW_TIP_WEI),
+        (FeeLevel::Fast, 24 * GWEI + FAST_TIP_WEI, FAST_TIP_WEI),
     ] {
         let mut request = request(PEER, ETHEREUM.native(), ETH);
         request.fee = FeeSelection::Level { level };
@@ -97,7 +98,7 @@ async fn a_c_chain_quote_tips_what_its_own_oracle_would_over_its_base_fee() {
     let quote = harness.adapter.quote_fee(&request(PEER, AVALANCHE.native(), ETH)).await.unwrap();
     let base_fee = 2_503_533_220;
     let tip = 150;
-    assert_eq!(custom_fee(&quote), (21_000, 3_004_239_864 + tip, tip));
+    assert_eq!(custom_fee(&quote), (21_000, 2 * base_fee + tip, tip));
     assert_eq!(quote.fee.base_units(), 21_000 * (base_fee + tip));
     assert!(quote.levels.iter().all(|row| row.fee == quote.fee), "{:?}", quote.levels);
 }
@@ -109,11 +110,12 @@ async fn a_quote_costs_one_batch_and_one_estimate() {
     preflight(&harness, 7, 5 * ETH, "result");
     harness.adapter.quote_fee(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
 
-    assert_eq!(harness.node.calls_to(Method::GetTransactionCount).len(), 1);
+    let counts = harness.node.calls_to(Method::GetTransactionCount);
+    assert_eq!(counts.len(), 2, "the pending count and the mined one: {counts:?}");
     assert_eq!(harness.node.calls_to(Method::GetBalance).len(), 1);
     assert_eq!(harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(harness.node.calls_to(Method::EstimateGas).len(), 1);
-    assert_eq!(harness.node.calls().len(), 4);
+    assert_eq!(harness.node.calls().len(), 5);
     assert_eq!(harness.node.batch_count(), 1);
 }
 
@@ -139,6 +141,44 @@ async fn a_send_max_quote_leaves_the_worst_case_behind() {
     let (limit, cap, _) = custom_fee(&quote);
     let worst = u128::from(limit) * cap;
     assert_eq!(quote.max_amount.map(Amount::base_units), Some(ETH - worst));
+}
+
+/// A contract's `receive` code, or a new account after EIP-2780.
+#[tokio::test]
+async fn a_send_max_whose_recipient_costs_more_gas_leaves_the_padded_limit_behind() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(204_600)));
+
+    let mut request = request(PEER, ETHEREUM.native(), 0);
+    request.amount = SendAmount::Max;
+    let quote = harness.adapter.quote_fee(&request).await.unwrap();
+    let (limit, cap, _) = custom_fee(&quote);
+    assert_eq!(limit, 245_520, "the estimate and a fifth again");
+    let left = ETH - u128::from(limit) * cap;
+    assert_eq!(quote.max_amount.map(Amount::base_units), Some(left));
+
+    let built = harness.adapter.build_tx(&request).await.expect("the balance covers it exactly");
+    assert_eq!(built.preview.amount.base_units(), left);
+}
+
+/// A node given a price caps the gas by what the balance can pay, and its refusal then reads as a
+/// revert.
+#[tokio::test]
+async fn an_estimate_names_no_price_even_when_the_fee_is_set_by_hand() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    preflight(&harness, 3, 5 * ETH, "result");
+
+    let mut request = request(PEER, ETHEREUM.native(), ETH);
+    request.fee = evm_fee(None, Some(99 * GWEI), Some(3 * GWEI));
+    harness.adapter.quote_fee(&request).await.unwrap();
+    let estimates = harness.node.calls_to(Method::EstimateGas);
+    let [estimate] = estimates.as_slice() else { panic!("one estimate: {estimates:?}") };
+    for price in ["gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"] {
+        assert!(!estimate.params.contains(price), "{price}: {}", estimate.params);
+    }
 }
 
 #[tokio::test]
@@ -235,12 +275,61 @@ async fn a_gas_limit_set_by_hand_is_used_and_named() {
     request.fee = evm_fee(Some(30_000), None, None);
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 30_000);
-    assert!(
-        harness.node.calls_to(Method::EstimateGas).is_empty(),
-        "a limit set by hand needs no estimate"
-    );
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(detail(&unsigned.preview.details, "Gas limit source"), "Set by hand");
+}
+
+/// A payment to an address nobody has used needs 204,600 gas from Glamsterdam on.
+#[tokio::test]
+async fn a_gas_limit_set_by_hand_below_the_estimate_is_called_out() {
+    let short = "The network expects this to need 204600 gas. With a limit of 21000, it is likely to fail and still cost its fee.";
+    let fails = "The network expects this transaction to fail. It would still cost its fee.";
+    let revert = Answer::Error { code: 3, message: "execution reverted".to_owned() };
+    for network in [ETHEREUM, BASE] {
+        for (estimate, warned) in [
+            (Answer::ok(&quantity(204_600)), Some(short)),
+            (Answer::ok(&quantity(21_000)), None),
+            (revert.clone(), Some(fails)),
+            (Answer::Unreachable, None),
+            (Answer::refused("the method does not exist"), None),
+        ] {
+            let harness = Harness::new(Setup::on(network));
+            harness.watch(&[common::watched(7, network.chain, OWNER)]).await.unwrap();
+            preflight(&harness, 0, 5 * ETH, "result");
+            harness.node.always(Method::EstimateGas, estimate.clone());
+            let mut ask = request(PEER, network.native(), ETH);
+            ask.fee = evm_fee(Some(21_000), None, None);
+            let unsigned = harness.adapter.build_tx(&ask).await.expect("the limit is the user's");
+            assert_eq!(detail(&unsigned.preview.details, "Gas limit"), "21000");
+            let said: Vec<&str> =
+                unsigned.preview.warnings.iter().map(|warning| warning.message.as_str()).collect();
+            let expected: Vec<&str> = warned.into_iter().collect();
+            assert_eq!(said, expected, "{:?}: {estimate:?}", network.chain);
+        }
+    }
+}
+
+/// Ethereum's builders skip less than 0.1 gwei.
+#[tokio::test]
+async fn a_price_that_leaves_block_producers_next_to_nothing_is_called_out() {
+    for (cap, tip, is_warned) in [
+        (13 * GWEI, 0, true),
+        (12 * GWEI, 2 * GWEI, true),
+        (12 * GWEI + GWEI / 10, 2 * GWEI, false),
+        (13 * GWEI, GWEI / 10, false),
+    ] {
+        let harness = Harness::ethereum();
+        harness.watch_owner().await.unwrap();
+        preflight(&harness, 0, 5 * ETH, "result");
+        let mut ask = request(PEER, ETHEREUM.native(), ETH);
+        ask.fee = evm_fee(None, Some(cap), Some(tip));
+        let unsigned = harness.adapter.build_tx(&ask).await.unwrap();
+        let has_said = unsigned.preview.warnings.iter().any(|warning| {
+            warning.message.contains("per gas from this")
+                && warning.message.ends_with("The transaction may wait a long time.")
+        });
+        assert_eq!(has_said, is_warned, "{cap} {tip}: {:?}", unsigned.preview.warnings);
+    }
 }
 
 #[tokio::test]
@@ -325,9 +414,52 @@ async fn a_token_quote_pads_the_estimate_and_reads_the_token_balance() {
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(65_000)));
 
     let quote = harness.adapter.quote_fee(&request(PEER, usdt(), 2_500_000)).await.unwrap();
-    assert_eq!(custom_fee(&quote).0, 78_000, "the estimate and a fifth again");
+    assert_eq!(custom_fee(&quote).0, 65_000 + 97_920, "the estimate and a new slot's cost");
     assert_eq!(harness.node.calls_to(Method::Call).len(), 1, "one balanceOf");
     assert_eq!(harness.node.batch_count(), 1, "inside the batch");
+}
+
+/// The recipient can empty its balance after the estimate, and the transfer then writes a new slot.
+#[tokio::test]
+async fn bug_a_token_transfer_has_the_gas_to_fill_an_empty_balance() {
+    for (network, token, new_slot) in [
+        (ETHEREUM, TokenId::UsdtErc20, 97_920),
+        (BASE, TokenId::UsdcBase, 20_000),
+        (ARBITRUM, TokenId::UsdtArbitrum, 20_000),
+        (AVALANCHE, TokenId::UsdtAvalanche, 20_000),
+    ] {
+        for estimate in [41_000, 46_109, 65_000, 300_000] {
+            let harness = Harness::new(Setup::on(network));
+            harness.watch(&[common::watched(7, network.chain, OWNER)]).await.unwrap();
+            preflight(&harness, 0, 5 * ETH, "result");
+            if network.has_l1_data_fee {
+                harness.node.on(Method::Call, Answer::ok(&aggregate(&[Some(1), Some(0), Some(0)])));
+            }
+            harness.node.always(Method::EstimateGas, Answer::ok(&quantity(estimate)));
+            let ask = request(PEER, AssetId::Token(token.into()), 1);
+            let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+            let limit = u128::from(custom_fee(&quote).0);
+            let padding = (estimate / 5).max(new_slot);
+            assert_eq!(limit, estimate + padding, "{:?} at {estimate}", network.chain);
+        }
+    }
+}
+
+/// EIP-2780 prices a call from 15,000 gas, and code can still run in it.
+#[tokio::test]
+async fn bug_a_cheap_call_is_padded_and_a_plain_payment_is_not() {
+    for (estimate, data, limit) in
+        [(18_500, Some("0xdeadbeef"), 22_200), (15_000, None, 18_000), (21_000, None, 21_000)]
+    {
+        let harness = Harness::ethereum();
+        harness.watch_owner().await.unwrap();
+        preflight(&harness, 0, 5 * ETH, "result");
+        harness.node.always(Method::EstimateGas, Answer::ok(&quantity(estimate)));
+        let mut ask = request(PEER, ETHEREUM.native(), ETH);
+        ask.data = data.map(str::to_owned);
+        let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+        assert_eq!(custom_fee(&quote).0, limit, "estimated at {estimate}");
+    }
 }
 
 #[tokio::test]
@@ -386,13 +518,58 @@ async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
     );
 
     let asked = harness.node.calls_to(Method::Call);
-    let [oracle] = asked.as_slice() else { panic!("one oracle read: {asked:?}") };
+    let [_operator_fee, oracle] = asked.as_slice() else {
+        panic!("one read of the fees by gas and one by size: {asked:?}")
+    };
     let params = oracle.params.to_ascii_lowercase();
     assert!(params.contains(r#""to":"0x420000000000000000000000000000000000000f""#), "{params}");
     assert!(
-        params.contains(&format!("0xf1c7a58b{:064x}", 52)),
-        "the oracle prices the 52 unsigned bytes of the payment: {params}"
+        params.contains(&format!("0xf1c7a58b{:064x}", 54)),
+        "the oracle prices the 52 unsigned bytes of the payment at the highest gas limit: {params}"
     );
+}
+
+/// No shipped network charges one today.
+#[tokio::test]
+async fn an_operator_fee_is_paid_and_one_nobody_can_read_counts_as_zero() {
+    let usdc = AssetId::Token(TokenId::UsdcBase.into());
+    let charged = |gas: u128| gas * 3 * 100 + 7;
+    for (row, fee_of) in [
+        (vec![Some(3), Some(7)], Some(charged as fn(u128) -> u128)),
+        (vec![None, None], None),
+        (Vec::new(), None),
+    ] {
+        let harness = Harness::new(Setup::on(BASE));
+        harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+        preflight(&harness, 0, ETH, "result");
+        harness.node.on(Method::Call, Answer::ok(&aggregate(&row)));
+
+        let mut ask = request(PEER, BASE.native(), 0);
+        ask.amount = SendAmount::Max;
+        let quote = harness.adapter.quote_fee(&ask).await.unwrap();
+        let (limit, cap, tip) = custom_fee(&quote);
+        let operator_wei = fee_of.map_or(0, |fee_of| fee_of(21_000));
+        assert_eq!(limit, 21_000);
+        assert_eq!(
+            quote.fee.base_units(),
+            21_000 * (12 * GWEI + tip) + L1_FEE_WEI + operator_wei,
+            "{row:?}"
+        );
+        let reserved = 21_000 * cap + 2 * L1_FEE_WEI + operator_wei;
+        let everything = quote.max_amount.map(Amount::base_units);
+        assert_eq!(everything, Some(ETH - reserved), "{row:?}");
+    }
+
+    let harness = Harness::new(Setup::on(BASE));
+    harness.watch(&[common::watched(7, BASE.chain, OWNER)]).await.unwrap();
+    preflight(&harness, 0, ETH, "result");
+    harness.node.on(Method::Call, Answer::ok(&aggregate(&[Some(50), Some(3), Some(7)])));
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(40_000)));
+    let quote = harness.adapter.quote_fee(&request(PEER, usdc, 50)).await.unwrap();
+    let (_, _, tip) = custom_fee(&quote);
+    let gas_wei = 40_000 * (12 * GWEI + tip);
+    assert_eq!(quote.fee.base_units(), gas_wei + L1_FEE_WEI + charged(40_000));
+    assert_eq!(harness.node.calls().len(), 7, "five in the first batch, which is Sentio's limit");
 }
 
 #[tokio::test]

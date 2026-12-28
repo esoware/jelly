@@ -50,10 +50,11 @@ impl BroadcastCode {
             Self::DupTransactionError => RejectionKind::AlreadyKnown,
             Self::TaposError | Self::TransactionExpirationError => RejectionKind::StaleReference,
             Self::ContractExeError => RejectionKind::Reverted,
+            // Neither pool covers the points, and the balance can't pay for them.
+            Self::BandwidthError => RejectionKind::InsufficientFunds,
             Self::Success
             | Self::SigError
             | Self::ContractValidateError
-            | Self::BandwidthError
             | Self::TooBigTransactionError
             | Self::ServerBusy
             | Self::NoConnection
@@ -84,42 +85,62 @@ impl BroadcastCode {
         }
     }
 
+    /// Whether java-tron can answer this after it took the transaction into its pool. It does so when
+    /// it finds no peer to relay to, or when anything throws.
+    const fn can_be_held(self) -> bool {
+        match self {
+            Self::NotEnoughEffectiveConnection | Self::OtherError | Self::Unclassified => true,
+            Self::Success
+            | Self::SigError
+            | Self::ContractValidateError
+            | Self::ContractExeError
+            | Self::BandwidthError
+            | Self::DupTransactionError
+            | Self::TaposError
+            | Self::TooBigTransactionError
+            | Self::TransactionExpirationError
+            | Self::ServerBusy
+            | Self::NoConnection
+            | Self::BlockUnsolidified => false,
+        }
+    }
+
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = self.as_str().to_owned();
         let words = message.map_or_default(read_message);
+        let is_balance_low =
+            self == Self::ContractValidateError && words.contains("balance is not sufficient");
+        let kind = if is_balance_low { RejectionKind::InsufficientFunds } else { self.kind() };
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);
             detail.push(')');
         }
-        Rejection::new(self.kind(), self.retry(), detail)
+        Rejection::new(kind, self.retry(), detail)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
     Accepted { txid: Option<String> },
-    Refused(Rejection),
+    Refused { rejection: Rejection, can_be_held: bool },
 }
 
 impl BroadcastReply {
     /// `code` overrides `result`, since some gateways omit `result` on a refusal and others
     /// set it false beside a success code.
-    fn read(answer: &Answered) -> Result<Self, TronError> {
+    pub(crate) fn read(answer: &Answered) -> Result<Self, TronError> {
         let reply: Response = answer.decode()?;
-        match (reply.result, reply.code.as_deref()) {
-            (_, Some(code)) => {
-                let code = BroadcastCode::classify(code);
-                if code.is_accepted() {
-                    return Ok(Self::Accepted { txid: reply.txid });
-                }
-                Ok(Self::Refused(code.into_rejection(reply.message.as_deref())))
-            }
-            (Some(true), None) => Ok(Self::Accepted { txid: reply.txid }),
-            (_, None) => Ok(Self::Refused(
-                BroadcastCode::OtherError.into_rejection(reply.message.as_deref()),
-            )),
+        let code = match (reply.result, reply.code.as_deref()) {
+            (_, Some(code)) => BroadcastCode::classify(code),
+            (Some(true), None) => BroadcastCode::Success,
+            (_, None) => BroadcastCode::OtherError,
+        };
+        if code.is_accepted() {
+            return Ok(Self::Accepted { txid: reply.txid });
         }
+        let rejection = code.into_rejection(reply.message.as_deref());
+        Ok(Self::Refused { rejection, can_be_held: code.can_be_held() })
     }
 }
 
@@ -131,14 +152,6 @@ struct Response {
     txid: Option<String>,
 }
 
-pub(crate) fn is_turned_away(answer: &Answered) -> bool {
-    matches!(
-        BroadcastReply::read(answer),
-        Ok(BroadcastReply::Refused(rejection))
-            if rejection.retry == RetryPolicy::TryAnotherEndpoint
-    )
-}
-
 pub(crate) async fn deliver(
     client: &TronClient,
     signed: &[u8],
@@ -146,17 +159,14 @@ pub(crate) async fn deliver(
     let (raw_data, signature) = raw::signed_parts(signed)?;
     let json = json_body(&raw_data, &signature)?;
     let answer = client.broadcast(signed, json).await?;
-    let reply = BroadcastReply::read(&answer)?;
-    Ok(match reply {
-        // java-tron answers `NOT_ENOUGH_EFFECTIVE_CONNECTION` after it took a transaction into its
-        // pool, so an endpoint that turned the bytes away can still have them mined.
-        BroadcastReply::Refused(rejection)
-            if answer.is_reoffer() && rejection.retry.proves_absent() =>
+    Ok(match BroadcastReply::read(&answer)? {
+        BroadcastReply::Refused { rejection, can_be_held }
+            if answer.can_be_held() && rejection.retry.proves_absent() =>
         {
-            let retry = RetryPolicy::TryAnotherEndpoint;
-            BroadcastReply::Refused(Rejection { retry, ..rejection })
+            let rejection = Rejection { retry: RetryPolicy::TryAnotherEndpoint, ..rejection };
+            BroadcastReply::Refused { rejection, can_be_held }
         }
-        reply @ (BroadcastReply::Accepted { .. } | BroadcastReply::Refused(_)) => reply,
+        reply @ (BroadcastReply::Accepted { .. } | BroadcastReply::Refused { .. }) => reply,
     })
 }
 
@@ -267,7 +277,7 @@ mod tests {
             r#"{"result":false,"code":"CONTRACT_EXE_ERROR","message":"524556455254206f70636f6465"}"#,
         )
         .expect("an answer");
-        let BroadcastReply::Refused(rejection) = reverted else {
+        let BroadcastReply::Refused { rejection, .. } = reverted else {
             panic!("a refusal is an answer");
         };
         assert_eq!(rejection.kind, RejectionKind::Reverted);
@@ -276,7 +286,7 @@ mod tests {
     #[test]
     fn an_empty_body_is_a_refusal() {
         let empty = reply("{}").expect("an answer");
-        assert!(matches!(empty, BroadcastReply::Refused(_)), "{empty:?}");
+        assert!(matches!(empty, BroadcastReply::Refused { can_be_held: true, .. }), "{empty:?}");
     }
 
     #[test]
@@ -286,7 +296,7 @@ mod tests {
             ("SIGERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_VALIDATE_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
             ("CONTRACT_EXE_ERROR", RejectionKind::Reverted, RetryPolicy::FinalEverywhere),
-            ("BANDWITH_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+            ("BANDWITH_ERROR", RejectionKind::InsufficientFunds, RetryPolicy::FinalEverywhere),
             ("DUP_TRANSACTION_ERROR", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
             ("TAPOS_ERROR", RejectionKind::StaleReference, RetryPolicy::DidNotLand),
             (

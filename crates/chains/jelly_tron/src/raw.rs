@@ -4,15 +4,12 @@
 //! Protobuf encoding isn't canonical across implementations, so the signed bytes are the
 //! transaction and nothing re-encodes them.
 
-use std::time::Duration;
-
 use jelly_core::wire_enum;
 use prost::Message;
 use sha2::{Digest as _, Sha256};
 
 use crate::address;
 use crate::error::TronError;
-use crate::proto::protocol;
 use crate::rpc::BlockRef;
 
 /// `r || s || recovery_id`, with a raw `0..=3` recovery id.
@@ -60,25 +57,16 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Uses the head block's time, not the local clock, since the network judges expiry by it.
-    pub(crate) fn from_block(tip: &BlockRef, window: Duration) -> Result<Self, TronError> {
-        let window_millis = i64::try_from(window.as_millis()).expect("a ten-minute window");
-        let expiration_millis = tip
-            .timestamp_millis
-            .checked_add(window_millis)
-            .ok_or(TronError::Overflow { what: "an expiration time" })?;
-        let [.., high, low] = tip.number.to_be_bytes();
-        Ok(Self {
+    /// Dated like the block it names, since the end of the window is counted from that block.
+    pub(crate) fn naming(block: &BlockRef, expiration_millis: i64) -> Self {
+        let [.., high, low] = block.number.to_be_bytes();
+        Self {
             ref_block_bytes: [high, low],
-            ref_block_hash: tip.block_id[8..16].try_into().expect("eight bytes"),
-            timestamp_millis: tip.timestamp_millis,
+            ref_block_hash: block.block_id[8..16].try_into().expect("eight bytes"),
+            timestamp_millis: block.timestamp_millis,
             expiration_millis,
             fee_limit_sun: 0,
-        })
-    }
-
-    pub(crate) const fn window_secs(&self) -> i64 {
-        (self.expiration_millis - self.timestamp_millis) / 1_000
+        }
     }
 }
 
@@ -88,7 +76,7 @@ pub(crate) fn transfer(
     to: &address::Body,
     amount_sun: u64,
 ) -> Result<Vec<u8>, TronError> {
-    let body = protocol::TransferContract {
+    let body = TransferWire {
         owner_address: from.as_bytes().to_vec(),
         to_address: to.as_bytes().to_vec(),
         amount: i64::try_from(amount_sun).map_err(|_| TronError::AmountTooLarge)?,
@@ -102,32 +90,23 @@ pub(crate) fn trigger(
     contract: &address::Body,
     calldata: Vec<u8>,
 ) -> Vec<u8> {
-    let body = protocol::TriggerSmartContract {
+    let body = TriggerWire {
         owner_address: from.as_bytes().to_vec(),
         contract_address: contract.as_bytes().to_vec(),
         data: calldata,
-        ..Default::default()
     };
     encode(header, Contract::TriggerSmartContract, &body)
 }
 
 fn encode(header: &Header, kind: Contract, body: &impl Message) -> Vec<u8> {
-    let contract = protocol::transaction::Contract {
-        r#type: kind.discriminant(),
-        parameter: Some(prost_types::Any {
-            type_url: kind.type_url(),
-            value: body.encode_to_vec(),
-        }),
-        ..Default::default()
-    };
-    protocol::transaction::Raw {
+    let parameter = AnyWire { type_url: kind.type_url(), value: body.encode_to_vec() };
+    RawWire {
         ref_block_bytes: header.ref_block_bytes.to_vec(),
         ref_block_hash: header.ref_block_hash.to_vec(),
         expiration: header.expiration_millis,
-        contract: vec![contract],
+        contract: vec![ContractWire { kind: kind.discriminant(), parameter: Some(parameter) }],
         timestamp: header.timestamp_millis,
         fee_limit: header.fee_limit_sun,
-        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -148,6 +127,66 @@ pub(crate) fn bandwidth_points(raw_data: &[u8]) -> u64 {
 
 pub(crate) fn signed_bytes(raw_data: &[u8], signature: &[u8; SIGNATURE_BYTES]) -> Vec<u8> {
     SignedWire { raw_data: raw_data.to_vec(), signature: vec![signature.to_vec()] }.encode_to_vec()
+}
+
+// The messages of java-tron's `Tron.proto`, `balance_contract.proto`, and `smart_contract.proto`,
+// with only the fields this build writes.
+
+/// `protocol.Transaction.raw`.
+#[derive(Clone, PartialEq, Message)]
+struct RawWire {
+    #[prost(bytes = "vec", tag = "1")]
+    ref_block_bytes: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    ref_block_hash: Vec<u8>,
+    #[prost(int64, tag = "8")]
+    expiration: i64,
+    #[prost(message, repeated, tag = "11")]
+    contract: Vec<ContractWire>,
+    #[prost(int64, tag = "14")]
+    timestamp: i64,
+    #[prost(int64, tag = "18")]
+    fee_limit: i64,
+}
+
+/// `protocol.Transaction.Contract`.
+#[derive(Clone, PartialEq, Message)]
+struct ContractWire {
+    #[prost(int32, tag = "1")]
+    kind: i32,
+    #[prost(message, optional, tag = "2")]
+    parameter: Option<AnyWire>,
+}
+
+/// `google.protobuf.Any`.
+#[derive(Clone, PartialEq, Message)]
+struct AnyWire {
+    #[prost(string, tag = "1")]
+    type_url: String,
+    #[prost(bytes = "vec", tag = "2")]
+    value: Vec<u8>,
+}
+
+/// `protocol.TransferContract`.
+#[derive(Clone, PartialEq, Message)]
+struct TransferWire {
+    #[prost(bytes = "vec", tag = "1")]
+    owner_address: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    to_address: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    amount: i64,
+}
+
+/// `protocol.TriggerSmartContract`.
+#[derive(Clone, PartialEq, Message)]
+struct TriggerWire {
+    #[prost(bytes = "vec", tag = "1")]
+    owner_address: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    contract_address: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    data: Vec<u8>,
 }
 
 /// `protocol.Transaction` with `raw_data` as opaque bytes, so the hashed bytes never re-encode.
@@ -182,11 +221,11 @@ impl DecodedBody {
 }
 
 pub(crate) fn decode(raw_data: &[u8]) -> Result<Decoded, TronError> {
-    let raw = protocol::transaction::Raw::decode(raw_data)?;
+    let raw = RawWire::decode(raw_data)?;
     let entry = raw.contract.first().ok_or(TronError::Foreign { detail: "no contract at all" })?;
     let parameter =
         entry.parameter.as_ref().ok_or(TronError::Foreign { detail: "a contract with no body" })?;
-    let contract = Contract::of_discriminant(entry.r#type)
+    let contract = Contract::of_discriminant(entry.kind)
         .ok_or(TronError::Foreign { detail: "a contract this build does not write" })?;
     if parameter.type_url != contract.type_url() {
         return Err(TronError::Foreign { detail: "a contract body that is not its own type" });
@@ -212,7 +251,7 @@ pub(crate) fn decode(raw_data: &[u8]) -> Result<Decoded, TronError> {
     };
     match contract {
         Contract::Transfer => {
-            let body = protocol::TransferContract::decode(parameter.value.as_slice())?;
+            let body = TransferWire::decode(parameter.value.as_slice())?;
             Ok(Decoded {
                 owner: address::Body::from_bytes("owner", &body.owner_address)?,
                 body: DecodedBody::Transfer {
@@ -224,7 +263,7 @@ pub(crate) fn decode(raw_data: &[u8]) -> Result<Decoded, TronError> {
             })
         }
         Contract::TriggerSmartContract => {
-            let body = protocol::TriggerSmartContract::decode(parameter.value.as_slice())?;
+            let body = TriggerWire::decode(parameter.value.as_slice())?;
             Ok(Decoded {
                 owner: address::Body::from_bytes("owner", &body.owner_address)?,
                 body: DecodedBody::Trigger {
@@ -260,8 +299,9 @@ mod tests {
     use super::*;
     use crate::abi;
     use crate::fixtures::body;
-    use crate::proto::protocol::transaction::contract::ContractType;
     use crate::test_util::{TRX_OWNER_HEX, TRX_RECIPIENT_HEX};
+
+    const FREEZE_BALANCE_V2: i32 = 54;
 
     const RECORDED_TX: &str = include_str!("../tests/fixtures/tx_trx.json");
     const RECORDED_RECEIPT: &str = include_str!("../tests/fixtures/tx_trx_info.json");
@@ -287,28 +327,21 @@ mod tests {
         }
     }
 
-    fn recorded_raw() -> protocol::transaction::Raw {
+    fn recorded_raw() -> RawWire {
         let raw = hex::decode(recorded().raw_data_hex).expect("hex");
-        protocol::transaction::Raw::decode(raw.as_slice()).expect("it decodes")
+        RawWire::decode(raw.as_slice()).expect("it decodes")
     }
 
+    /// java-tron's `Transaction.Contract.ContractType`.
     #[test]
-    fn the_contract_table_still_agrees_with_the_vendored_protos() {
-        assert_eq!(Contract::COUNT, 2);
-        assert_eq!(Contract::Transfer.discriminant(), i32::from(ContractType::TransferContract));
-        assert_eq!(
-            Contract::TriggerSmartContract.discriminant(),
-            i32::from(ContractType::TriggerSmartContract)
-        );
-        assert_eq!(Contract::Transfer.as_str(), ContractType::TransferContract.as_str_name());
-        assert_eq!(
-            Contract::TriggerSmartContract.as_str(),
-            ContractType::TriggerSmartContract.as_str_name()
-        );
-        for contract in Contract::ALL {
-            assert_eq!(Contract::of_discriminant(contract.discriminant()), Some(contract));
+    fn each_contract_has_the_number_and_the_name_the_protocol_gives_it() {
+        let table = [(1, "TransferContract"), (31, "TriggerSmartContract")];
+        assert_eq!(Contract::COUNT, table.len());
+        for (number, name) in table {
+            let contract = Contract::of_discriminant(number).expect("a contract");
+            assert_eq!((contract.discriminant(), contract.as_str()), (number, name));
         }
-        assert_eq!(Contract::of_discriminant(11), None, "staking is not built here");
+        assert_eq!(Contract::of_discriminant(FREEZE_BALANCE_V2), None, "staking is not built here");
     }
 
     #[test]
@@ -347,11 +380,11 @@ mod tests {
                 .try_into()
                 .expect("thirty-two bytes");
         let tip = BlockRef { number: 85_304_913, block_id, timestamp_millis: 1_786_585_806_000 };
-        let header = Header::from_block(&tip, Duration::from_secs(600)).expect("a header");
+        let header = Header::naming(&tip, 1_786_586_406_000);
         assert_eq!(hex::encode(header.ref_block_bytes), "a651");
         assert_eq!(hex::encode(header.ref_block_hash), "af7c721ebc0c55d8");
+        assert_eq!(header.timestamp_millis, 1_786_585_806_000);
         assert_eq!(header.expiration_millis, 1_786_586_406_000);
-        assert_eq!(header.window_secs(), 600);
     }
 
     #[test]
@@ -390,7 +423,7 @@ mod tests {
 
         let mut parsed = recorded_raw();
         let entry = &mut parsed.contract[0];
-        entry.r#type = i32::from(ContractType::FreezeBalanceV2Contract);
+        entry.kind = FREEZE_BALANCE_V2;
         entry.parameter.as_mut().unwrap().type_url =
             String::from("type.googleapis.com/protocol.FreezeBalanceV2Contract");
         let error = decode(&parsed.encode_to_vec()).expect_err("staking is not built here");
@@ -399,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_negative_amount_is_a_transaction_this_build_did_not_produce() {
-        let transfer = protocol::TransferContract {
+        let transfer = TransferWire {
             owner_address: body(TRX_OWNER_HEX).as_bytes().to_vec(),
             to_address: body(TRX_RECIPIENT_HEX).as_bytes().to_vec(),
             amount: -1,
@@ -429,27 +462,19 @@ mod tests {
 
     #[test]
     fn a_wire_form_this_build_did_not_sign_is_refused() {
-        let two = protocol::Transaction {
-            raw_data: Some(recorded_raw()),
+        let raw_data = recorded_raw().encode_to_vec();
+        let two = SignedWire {
+            raw_data: raw_data.clone(),
             signature: vec![vec![1u8; SIGNATURE_BYTES], vec![2u8; SIGNATURE_BYTES]],
-            ret: Vec::new(),
         };
         let error = signed_parts(&two.encode_to_vec()).expect_err("this build signs once");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
 
-        let short = protocol::Transaction {
-            raw_data: Some(recorded_raw()),
-            signature: vec![vec![1u8; 64]],
-            ret: Vec::new(),
-        };
+        let short = SignedWire { raw_data, signature: vec![vec![1u8; 64]] };
         let error = signed_parts(&short.encode_to_vec()).expect_err("sixty-five bytes or nothing");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
 
-        let bare = protocol::Transaction {
-            raw_data: None,
-            signature: vec![vec![1u8; SIGNATURE_BYTES]],
-            ret: Vec::new(),
-        };
+        let bare = SignedWire { raw_data: Vec::new(), signature: vec![vec![1u8; SIGNATURE_BYTES]] };
         let error = signed_parts(&bare.encode_to_vec()).expect_err("no transaction at all");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
     }

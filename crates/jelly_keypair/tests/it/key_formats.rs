@@ -1,3 +1,7 @@
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use jelly_core::{ChainId, KeyError, KeyKind, test_util::key_material};
 use jelly_keypair::{
     decode_secret_hex, encode_secret_hex, export_web3_key, import_web3_key, is_secret_hex,
@@ -29,6 +33,15 @@ fn other_text_is_not_a_wif() {
         assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)), "{text}");
         assert_eq!(wif_version(text), None, "{text}");
     }
+}
+
+/// From Electrum-LTC's `electrum_ltc/tests/test_bitcoin.py`. Its checksum is valid and it ends in
+/// 0xcb.
+#[test]
+fn a_key_whose_compression_byte_is_not_one_is_not_a_wif() {
+    let text = "T35S1qU6BBimysGNP3HG2FbQg9Mox1UbMDgGw5vfsgJakYaq8SfU";
+    assert!(matches!(wif_decode(text), Err(KeyError::UnknownFormat)));
+    assert_eq!(wif_version(text), None);
 }
 
 #[test]
@@ -88,4 +101,18 @@ fn other_text_and_other_curves_are_refused() {
         export_web3_key(&ed25519, ChainId::Tron),
         Err(KeyError::WrongKeyKind { chain: ChainId::Tron })
     ));
+}
+
+#[test]
+fn bug_text_far_longer_than_a_wif_is_refused_without_decoding_it() {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let text = "1".repeat(4_000_000);
+        sender.send((wif_decode(&text).is_err(), wif_version(&text)))
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(5)),
+        Ok((true, None)),
+        "the time to decode base58 grows with the square of its length"
+    );
 }

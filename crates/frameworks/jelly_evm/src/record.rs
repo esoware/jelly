@@ -19,25 +19,28 @@ pub(crate) fn of_receipt(
     receipt: &Receipt,
     tip: u64,
 ) -> TxRecord {
-    let is_payment = matches!(tracked.asset, AssetId::Token(_)) && tracked.calldata.is_none();
+    let is_payment =
+        matches!(tracked.intent().asset, AssetId::Token(_)) && tracked.payload.calldata().is_none();
     let outcome = match receipt.execution() {
         // Some tokens, such as BAT, answer a transfer they refuse with `false` instead of a revert.
-        Execution::Succeeded if is_payment && !receipt.can_have_paid_tokens(tracked.from) => {
+        Execution::Succeeded
+            if is_payment && !receipt.can_have_paid_tokens(tracked.intent().from) =>
+        {
             TxOutcome::Failed
         }
         Execution::Succeeded => TxOutcome::Success,
         Execution::Reverted => TxOutcome::Failed,
         Execution::Unknown => TxOutcome::Unknown,
     };
-    let moved = if outcome == TxOutcome::Failed { Amount::ZERO } else { tracked.amount };
+    let moved = if outcome == TxOutcome::Failed { Amount::ZERO } else { tracked.intent().amount };
     let mut record = TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxId::new(tracked.intent().asset.chain(), receipt.transaction_hash.to_string()),
         sent_direction(tracked),
         moved,
     )
-    .counterparty(tracked.to.to_string())
+    .counterparty(tracked.intent().to.to_string())
     .outcome(outcome);
     if let Some(fee) = receipt.fee_wei() {
         record = record.fee(Amount::from_base_units(fee));
@@ -45,7 +48,7 @@ pub(crate) fn of_receipt(
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, None, tip);
     }
-    if matches!(tracked.asset, AssetId::Token(_)) {
+    if matches!(tracked.intent().asset, AssetId::Token(_)) {
         record = record.read_from_call();
     }
     record.build()
@@ -61,13 +64,13 @@ pub(crate) fn of_own_income(
     tip: u64,
 ) -> TxRecord {
     let mut record = TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxId::new(tracked.intent().asset.chain(), receipt.transaction_hash.to_string()),
         TxDirection::Incoming,
-        tracked.amount,
+        tracked.intent().amount,
     )
-    .counterparty(tracked.from.to_string());
+    .counterparty(tracked.intent().from.to_string());
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, unix_secs, tip);
     }
@@ -78,20 +81,24 @@ pub(crate) fn of_own_income(
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
     TxRecord::builder(
-        tracked.asset,
+        tracked.intent().asset,
         address_id,
-        TxId::new(tracked.asset.chain(), txid.to_string()),
+        TxId::new(tracked.intent().asset.chain(), txid.to_string()),
         sent_direction(tracked),
         Amount::ZERO,
     )
-    .counterparty(tracked.to.to_string())
+    .counterparty(tracked.intent().to.to_string())
     .outcome(TxOutcome::Replaced)
     .fee(Amount::ZERO)
     .build()
 }
 
 fn sent_direction(tracked: &Tracked) -> TxDirection {
-    if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
+    if tracked.intent().to == tracked.intent().from {
+        TxDirection::SelfTransfer
+    } else {
+        TxDirection::Outgoing
+    }
 }
 
 /// The unknown outcome marks it as a placeholder, which the store drops once a transaction
@@ -190,6 +197,13 @@ impl Moved {
         };
         match total.checked_add(value) {
             Some(sum) => *total = sum,
+            None => self.is_too_wide = true,
+        }
+    }
+
+    const fn mint(&mut self, value: u128) {
+        match self.received.checked_add(value) {
+            Some(sum) => self.received = sum,
             None => self.is_too_wide = true,
         }
     }
@@ -329,17 +343,25 @@ pub(crate) fn of_logs(
     of_moves(moves, tip)
 }
 
+/// What a history service leaves out of its rows on the OP Stack.
+#[derive(Debug, Default)]
+pub(crate) struct NodeFacts {
+    /// With the L1 data fee, which the gas of a row doesn't cover.
+    pub(crate) fee_wei: HashMap<B256, u128>,
+    /// A deposit made directly at the bridge's portal names its own sender on both layers.
+    pub(crate) mint_wei: HashMap<B256, u128>,
+}
+
 /// Drops what a stranger sent that moved nothing, for the reason [`of_logs`] does.
 ///
 /// A transaction's own row and its internal calls share its hash, so they sum into one
-/// record. A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves
-/// out the OP Stack's L1 data fee.
+/// record.
 pub(crate) fn of_native(
     asset: AssetId,
     entry: &Watched,
     rows: &[NativeRow],
     internal: &[InternalRow],
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     tip: u64,
 ) -> Vec<TxRecord> {
     let mut moves = Moves::new();
@@ -363,7 +385,8 @@ pub(crate) fn of_native(
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         moved.is_failed |= row.is_failed;
         if is_from_me && moved.fee.is_none() {
-            moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
+            moved.fee = sender_fee(facts, row.hash, row.gas_price, row.gas_used);
+            moved.mint(facts.mint_wei.get(&row.hash).copied().unwrap_or(0));
         }
     }
     for row in internal {
@@ -431,7 +454,7 @@ pub(crate) fn of_tokens(
     entry: &Watched,
     rows: &[TokenRow],
     native: &[NativeRow],
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     tip: u64,
 ) -> Vec<TxRecord> {
     let sent_by_owner: HashSet<B256> =
@@ -448,30 +471,31 @@ pub(crate) fn of_tokens(
         moved.add(row.from, Some(row.to), row.value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         if sent_by_owner.contains(&row.hash) && moved.fee.is_none() {
-            moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
+            moved.fee = sender_fee(facts, row.hash, row.gas_price, row.gas_used);
         }
     }
     of_moves(moves, tip)
 }
 
 fn sender_fee(
-    receipt_fee_wei: &HashMap<B256, u128>,
+    facts: &NodeFacts,
     txid: B256,
     gas_price: Option<u128>,
     gas_used: Option<u64>,
 ) -> Option<u128> {
-    receipt_fee_wei.get(&txid).copied().or_else(|| gas_price?.checked_mul(u128::from(gas_used?)))
+    facts.fee_wei.get(&txid).copied().or_else(|| gas_price?.checked_mul(u128::from(gas_used?)))
 }
 
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
 
-    use alloy::primitives::{Bytes, U256};
+    use alloy::primitives::{Bytes, U256, address};
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
-    use crate::fixtures::{POLYGON, address, held, token_table, watched};
+    use crate::fixtures::{POLYGON, address, held, pair, payload, token_table, watched};
+    use crate::payload::Intent;
     use crate::rpc::Landing;
 
     fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
@@ -520,6 +544,7 @@ mod tests {
             gas_used: Some(21_000),
             gas_price: Some(10),
             is_failed: false,
+            nonce: None,
         }
     }
 
@@ -538,7 +563,7 @@ mod tests {
 
     fn native_records(rows: &[NativeRow], internal: &[InternalRow]) -> Vec<TxRecord> {
         let asset = AssetId::Native(ChainId::Ethereum);
-        of_native(asset, &watched(1, 1), rows, internal, &HashMap::new(), 100)
+        of_native(asset, &watched(1, 1), rows, internal, &NodeFacts::default(), 100)
     }
 
     fn token_row(hash: u8, from: Address, to: Address) -> TokenRow {
@@ -564,7 +589,9 @@ mod tests {
             ..Receipt::unstated(B256::ZERO, Landing { height: 100, block_hash: None })
         };
         let native = held(address(1), 0, 1_000);
-        let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };
+        let asset = AssetId::Token(TokenId::LinkErc20.into());
+        let intent = Intent { asset, ..native.intent() };
+        let token = Tracked::held(payload(intent, 0, pair(1_000)), 0);
         assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
         assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
     }
@@ -674,7 +701,7 @@ mod tests {
             &watched(1, 1),
             &[poisoned, inbound],
             from_ref(&own),
-            &HashMap::new(),
+            &NodeFacts::default(),
             100,
         );
         assert!(records.is_empty(), "{records:?}");
@@ -702,7 +729,7 @@ mod tests {
         ];
         let rows = weth9_rows(&token_table(), &watched(1, 1), &native, &internal);
         let records =
-            of_tokens(&token_table(), &watched(1, 1), &rows, &native, &HashMap::new(), 100);
+            of_tokens(&token_table(), &watched(1, 1), &rows, &native, &NodeFacts::default(), 100);
         let moved: Vec<(TxDirection, u128)> =
             records.iter().map(|record| (record.direction, record.amount.base_units())).collect();
         assert_eq!(moved, [(TxDirection::Incoming, 700), (TxDirection::Outgoing, 300)]);
@@ -740,6 +767,61 @@ mod tests {
             of_logs(&polygon_tokens(), None, &members, &logs, 100).is_empty(),
             "a network whose node writes no such log never reads one as its coin"
         );
+    }
+
+    /// The three `LogTransfer` logs of Polygon transaction `0x514f7908...`, a `transfer` of 1 POL
+    /// through `0x1010`. The contract names its token on Ethereum in the last one.
+    fn sent_through_the_contract(payer: Address, payee: Address) -> Vec<LogEntry> {
+        const ON_ETHEREUM: Address = address!("0x7D1AfA7B718fb893dB30A3aBc0Cfc608AaCfeBB0");
+        let contract = abi::BOR_NATIVE_TOKEN;
+        let mut logs = vec![
+            native_log(payer, contract, 1_000_000_000_000_000_000, 1),
+            native_log(contract, payee, 1_000_000_000_000_000_000, 2),
+            native_log(payer, payee, 1_000_000_000_000_000_000, 3),
+        ];
+        logs[2].topics[1] = ON_ETHEREUM.into_word();
+        for log in &mut logs {
+            log.transaction_hash = Some(B256::repeat_byte(9));
+        }
+        logs
+    }
+
+    #[test]
+    fn bug_coin_sent_through_the_native_token_contract_is_counted_once() {
+        let payer = address!("0xaA8f1bD14a1BA4128d1533201F3a7708b5Bff6D2");
+        let payee = address!("0xBb46f27BbAacf97Dc08542EB4b2452fA5156dD96");
+        for (owner, to, direction) in [
+            (payee, payee, TxDirection::Incoming),
+            (payer, payee, TxDirection::Outgoing),
+            (payer, payer, TxDirection::SelfTransfer),
+        ] {
+            let members = [Watched { address_id: 1, owner }];
+            let logs = sent_through_the_contract(payer, to);
+            let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!(record.direction, direction);
+            assert_eq!(
+                record.amount.base_units(),
+                1_000_000_000_000_000_000,
+                "{direction:?}: one POL moved"
+            );
+        }
+    }
+
+    /// How coin comes in from and goes out to the bridge.
+    #[test]
+    fn a_movement_between_the_owner_and_the_native_token_contract_alone_still_counts() {
+        let members = vec![watched(1, 1)];
+        let contract = abi::BOR_NATIVE_TOKEN;
+        for (from, to, direction) in [
+            (contract, address(1), TxDirection::Incoming),
+            (address(1), contract, TxDirection::Outgoing),
+        ] {
+            let logs = [native_log(from, to, 7_000, 3)];
+            let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
+            let [record] = records.as_slice() else { panic!("one record: {records:?}") };
+            assert_eq!((record.direction, record.amount.base_units()), (direction, 7_000));
+        }
     }
 
     #[test]
@@ -845,7 +927,7 @@ mod tests {
             &watched(1, 1),
             &[sent, pulled],
             &[own],
-            &HashMap::new(),
+            &NodeFacts::default(),
             100,
         );
         assert_eq!(records.len(), 2);
@@ -896,7 +978,7 @@ mod tests {
                     &watched(1, 1),
                     &[token],
                     &[native],
-                    &HashMap::new(),
+                    &NodeFacts::default(),
                     100,
                 );
                 assert_eq!(native_records.len(), 1);

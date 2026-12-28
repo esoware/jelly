@@ -33,7 +33,7 @@
         "kwu": 2500
     },
     "histogram": {
-        "note": "Buckets are [litoshi per virtual byte, total virtual size], highest rate first. One block holds a million virtual bytes here as on Bitcoin, so the rate is the one at which six blocks of backlog are cleared.",
+        "note": "Buckets are [litoshi per virtual byte, total virtual size], highest rate first. One block holds a million virtual bytes here as on Bitcoin, so six blocks are full inside the bucket at 1, and the wallet floor is above the rate that beats it.",
         "buckets": [
             [20, 2500000],
             [15, 1000000],

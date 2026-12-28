@@ -92,8 +92,15 @@ pub(crate) fn decode_decimals(word_hex: &str) -> Option<u8> {
     u8::try_from(decimals).ok()
 }
 
+/// A contract copied from one older than ERC-20, such as MKR, answers a zero-padded `bytes32`.
 pub(crate) fn decode_label(returned_hex: &str) -> Option<String> {
-    ITRC20::nameCall::abi_decode_returns(&returned(returned_hex)?).ok()
+    let returned = returned(returned_hex)?;
+    if let Ok(text) = ITRC20::nameCall::abi_decode_returns(&returned) {
+        return Some(text);
+    }
+    let word: [u8; WORD_BYTES] = returned.try_into().ok()?;
+    let end = word.iter().position(|byte| *byte == 0).unwrap_or(word.len());
+    str::from_utf8(&word[..end]).ok().map(str::to_owned)
 }
 
 fn returned(text: &str) -> Option<Vec<u8>> {
@@ -121,6 +128,25 @@ mod tests {
             (SYMBOL_SIGNATURE, ITRC20::symbolCall::SELECTOR, "95d89b41"),
         ] {
             assert_eq!(hex::encode(selector), pinned, "{signature}");
+        }
+    }
+
+    #[test]
+    fn bug_a_label_is_read_as_text_or_as_a_padded_word_and_nonsense_as_nothing() {
+        let word = |label: &str| format!("{:0<64}", hex::encode(label));
+        let number = |value: u32| format!("{value:064x}");
+        let text = [number(32), number(10), word("Tether USD")].concat();
+        for (returned, label) in [
+            (text, "Tether USD"),
+            (word("MKR"), "MKR"),
+            (word("Legacy Token"), "Legacy Token"),
+            (word("LEG"), "LEG"),
+            ("00".repeat(32), ""),
+            ("00".repeat(40), ""),
+            (number(4_096), ""),
+            ([number(32), number(4_096)].concat(), ""),
+        ] {
+            assert_eq!(decode_label(&returned).unwrap_or_default(), label, "{returned}");
         }
     }
 

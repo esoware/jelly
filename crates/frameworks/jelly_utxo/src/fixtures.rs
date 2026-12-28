@@ -6,13 +6,14 @@ use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
 
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
+use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{
-    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
-use crate::select::{LeftOut, Selection, SelectionRequest, select_coins};
+use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
 use crate::utxo::{Origin, Utxo};
@@ -34,8 +35,20 @@ pub(crate) const TEN_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     fast: ONE_PER_VB,
     slow_market: ONE_PER_VB,
+    is_market_read: true,
     evicted: 0,
-    left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
+    waiting: Waiting::Nothing,
+    left_out: LeftOut {
+        held: HeldCoins {
+            unconfirmed: Amount::ZERO,
+            maturing: Amount::ZERO,
+            blocks_left: 0,
+            with_tokens: Amount::ZERO,
+            below_fee: Amount::ZERO,
+        },
+        overflow_count: 0,
+        overflow: Amount::ZERO,
+    },
 };
 
 /// The chain crates link this crate's library build, whose `UtxoParams` is a different
@@ -53,6 +66,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         dust,
         min_relay_fee,
         incremental_relay_fee,
+        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market,
@@ -66,7 +80,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         coinbase_maturity,
         pegout_maturity,
         address_notes,
-        address_refusals,
         fee_ceiling,
         long_term_fee_rate,
     } = *params;
@@ -86,6 +99,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         min_relay_fee,
         incremental_relay_fee,
+        max_stated_floor,
         max_money,
         min_tx_fee,
         fee_market: match fee_market {
@@ -98,7 +112,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         },
         should_signal_replacement,
         bump_method: bump_method.map(|method| match method {
-            jelly_utxo::BumpMethod::Replace => BumpMethod::Replace,
+            jelly_utxo::BumpMethod::Replace { level_step } => BumpMethod::Replace { level_step },
             jelly_utxo::BumpMethod::ChildPaysForParent => BumpMethod::ChildPaysForParent,
         }),
         has_height_locktime,
@@ -111,14 +125,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         address_notes: address_notes
             .iter()
             .map(|&jelly_utxo::AddressNote { prefix, message }| AddressNote { prefix, message })
-            .collect::<Vec<_>>()
-            .leak(),
-        address_refusals: address_refusals
-            .iter()
-            .map(|&jelly_utxo::AddressRefusal { prefix, message }| AddressRefusal {
-                prefix,
-                message,
-            })
             .collect::<Vec<_>>()
             .leak(),
         fee_ceiling,
@@ -258,7 +264,7 @@ impl Scene {
             fee_rate: rate,
             long_term_fee_rate: ONE_PER_VB,
             recipient_script_pubkey: self.theirs.script().script_pubkey(),
-            change_script: self.ours.script(),
+            tip_height: TIP,
         }
     }
 

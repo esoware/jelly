@@ -139,7 +139,7 @@ fn paid_transfer_row() -> String {
             "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
               "data":"{data}","owner_address":"{OWNER}","contract_address":"{USDD}"}}}}}}]}},
             "internal_transactions":[{{"from_address":"{USDD}","to_address":"{OWNER}",
-              "data":{{"note":"63616c6c","rejected":false,"call_value":{{"_":5}}}}}}]}}"#
+              "data":{{"note":"call","rejected":false,"call_value":{{"_":5}}}}}}]}}"#
     )
 }
 

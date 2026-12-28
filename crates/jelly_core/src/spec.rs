@@ -61,8 +61,8 @@ impl ChainSpec {
         !self.needs_account_key
     }
 
-    /// An unsupported flavor is an error, never a silent downgrade, so `m/86'` on Litecoin
-    /// fails instead of yielding a P2WPKH address other wallets wouldn't show.
+    /// An unsupported flavor is an error, never a silent downgrade, so `m/84'` on Dogecoin
+    /// fails instead of yielding a P2PKH address other wallets wouldn't show.
     pub fn resolve_script(
         &self,
         purpose: Option<u32>,

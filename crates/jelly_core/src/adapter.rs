@@ -132,6 +132,12 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
         self.used(addresses).await?.into_iter().for_each(found);
         Ok(())
     }
+
+    /// Whether to look after deriving an address too, and not only after importing a key. Looking
+    /// takes time and shows a server which addresses belong together.
+    fn should_check_derived_keys(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]

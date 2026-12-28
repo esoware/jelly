@@ -63,6 +63,9 @@ pub enum AddressError {
     WrongLength { chain: ChainId },
     #[error("This address is not on the {} network.", chain.display_name())]
     WrongNetwork { chain: ChainId },
+    /// Reads as a form of address that Jelly doesn't pay. The copy says which and what to ask for.
+    #[error("{message}")]
+    Refused { message: &'static str },
     #[error("Jelly cannot add tokens on {}.", chain.display_name())]
     NoTokens { chain: ChainId },
     /// A payment URI needs a field Jelly can't send, such as a Solana Pay reference or a

@@ -540,6 +540,19 @@ async fn a_ranked_broadcast_tries_only_the_preferred_endpoint() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_first_endpoint_goes_ahead_of_a_pin() {
+    let harness = harness(&[]);
+    let pin = endpoint(ENDPOINT_A).expect("a canonical url").with_origin(EndpointOrigin::Pinned);
+    let first = endpoint(ENDPOINT_B).expect("a canonical url");
+    let pool = harness.pool_over(vec![pin, first]);
+    let standing = |endpoint: &Endpoint| {
+        if endpoint.url() == ENDPOINT_B { Standing::First } else { Standing::Preferred }
+    };
+    let answered = pool.call_ranked("head", rotate, standing, echo).await.expect("b answers");
+    assert_eq!(answered, ENDPOINT_B);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_untried_preferred_endpoint_goes_before_a_fallback_that_has_answered() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_C]);
     let proven = endpoint(ENDPOINT_A).expect("a canonical url");

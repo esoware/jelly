@@ -160,7 +160,7 @@ const TOO_SHORT: SolanaError =
 mod tests {
     use jelly_core::{ChainId, TokenId};
     use solana_hash::Hash;
-    use solana_message::v0;
+    use solana_message::Message;
     use solana_system_interface::instruction as system_instruction;
 
     use super::*;
@@ -168,9 +168,12 @@ mod tests {
 
     fn message() -> VersionedMessage {
         let instruction = system_instruction::transfer(&OWNER, &PEER, 1_000);
-        let compiled = v0::Message::try_compile(&OWNER, &[instruction], &[], Hash::default())
-            .expect("it compiles");
-        VersionedMessage::V0(compiled)
+        let blockhash = Hash::default();
+        VersionedMessage::Legacy(Message::new_with_blockhash(
+            &[instruction],
+            Some(&OWNER),
+            &blockhash,
+        ))
     }
 
     fn payload() -> SolanaPayload {
@@ -197,9 +200,7 @@ mod tests {
         assert_eq!(decoded.payer(), OWNER);
         assert_eq!(decoded.signatures_required(), 1);
         assert_eq!(decoded.message_bytes(), original.message_bytes());
-        assert!(matches!(*decoded.message(), VersionedMessage::V0(_)));
-        // A v0 message carries the version prefix in its first byte.
-        assert_eq!(decoded.message_bytes()[0], 0x80);
+        assert!(matches!(*decoded.message(), VersionedMessage::Legacy(_)));
     }
 
     #[test]
@@ -268,7 +269,7 @@ mod tests {
             "an empty message is not a message"
         );
 
-        let keyless = VersionedMessage::V0(v0::Message::default());
+        let keyless = VersionedMessage::Legacy(Message::default());
         bytes.extend_from_slice(&keyless.serialize());
         let error = SolanaPayload::decode(&bytes).expect_err("a message with no payer");
         assert!(

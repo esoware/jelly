@@ -503,6 +503,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_request_from_the_server_is_ignored_unless_it_takes_the_id_of_a_call() {
+        let request =
+            |id: u64| format!(r#"{{"id":{id},"method":"blockchain.block.header","params":[999]}}"#);
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let mut call = inner.register(Method::GetHistory, 1, vec![1]).unwrap();
+        inner.deliver(request(9).as_bytes()).expect("nobody waits for it");
+        call.try_recv().expect_err("the call is still waiting");
+        inner.deliver(request(1).as_bytes()).expect_err("it has neither a result nor an error");
+    }
+
     /// Fulcrum's whole answer to a batch past its per-IP limits.
     #[test]
     fn an_error_with_a_null_id_is_never_blamed_on_a_request_it_may_not_mean() {

@@ -8,7 +8,7 @@ use jelly_electrum::HistoryEntry;
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
 use crate::cursor::CursorPending;
-use crate::pass::PendingTx;
+use crate::pass::{Decoded, PendingTx};
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
@@ -41,7 +41,7 @@ impl ChainState {
         history: &[HistoryEntry],
         pending: Arc<[PendingTx]>,
     ) {
-        let heights = history.iter().map(|item| (item.txid, item.confirmation.height())).collect();
+        let heights = history.iter().map(|item| (item.txid, item.height)).collect();
         self.addresses.insert(address_id, AddressState { coins, heights, pending });
     }
 
@@ -62,6 +62,12 @@ impl ChainState {
             .iter()
             .map(|(address_id, state)| (*address_id, Arc::clone(&state.pending)))
             .collect()
+    }
+
+    /// Pending transactions a pass of this session read.
+    pub(super) fn decoded(&self) -> BTreeMap<Txid, Arc<Decoded>> {
+        let pending = self.addresses.values().flat_map(|state| state.pending.iter());
+        pending.map(|tx| (tx.txid, Arc::clone(&tx.decoded))).collect()
     }
 
     pub(super) fn spendable(&self, address_id: i64, claims: &OutpointClaims) -> Option<Vec<Utxo>> {
@@ -97,8 +103,6 @@ impl ChainState {
 
 #[cfg(test)]
 mod tests {
-    use jelly_electrum::Confirmation;
-
     use super::*;
     use crate::test_util::fixture_txid;
 
@@ -106,21 +110,8 @@ mod tests {
     fn a_confirmed_sighting_is_not_hidden_by_an_earlier_unconfirmed_address() {
         let txid = fixture_txid(1);
         let mut state = ChainState::at_tip(102);
-        state.record(
-            1,
-            Vec::new(),
-            &[HistoryEntry {
-                txid,
-                confirmation: Confirmation::Mempool { has_unconfirmed_parents: false },
-            }],
-            Arc::default(),
-        );
-        state.record(
-            2,
-            Vec::new(),
-            &[HistoryEntry { txid, confirmation: Confirmation::Confirmed { height: 100 } }],
-            Arc::default(),
-        );
+        state.record(1, Vec::new(), &[HistoryEntry { txid, height: None }], Arc::default());
+        state.record(2, Vec::new(), &[HistoryEntry { txid, height: Some(100) }], Arc::default());
 
         assert_eq!(state.confirmations(&txid), 3);
     }

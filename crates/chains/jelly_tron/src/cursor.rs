@@ -31,15 +31,15 @@ impl Stream {
 
 /// Stored as `fingerprint/reached/rows` without the empty end.
 ///
-/// `TronGrid` refuses a fingerprint under any query but the one that gave it out, so rows too large
-/// to read in one page can only be asked for again by time.
+/// `TronGrid` refuses a fingerprint under any query but the one that gave it out, and doesn't say how
+/// long it takes one, so a walk goes on by time wherever it can.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub(crate) struct Position {
     pub(crate) fingerprint: Option<String>,
     /// The block time of the last row above. More rows of that block can follow.
     pub(crate) reached_millis: Option<i64>,
-    /// `None` for the stream's usual query.
+    /// `None` for the query a walk starts with, and for a fingerprint 0.5.0 stored.
     pub(crate) timed_rows: Option<u32>,
 }
 
@@ -68,14 +68,18 @@ impl Position {
     ) -> Option<Self> {
         let fingerprint = Some(fingerprint?.to_owned());
         let reached_millis = oldest_millis.or(self.reached_millis);
-        if self.timed_rows.is_none() {
-            return Some(Self { fingerprint, reached_millis, timed_rows: None });
-        }
         // One block can fill a page, and only the fingerprint gets past its rows.
         if reached_millis == self.reached_millis {
             return Some(Self { fingerprint, ..self.clone() });
         }
         Some(Self { fingerprint: None, reached_millis, timed_rows: Some(HISTORY_PAGE_ROWS) })
+    }
+
+    /// For a fingerprint the indexer refuses.
+    pub(crate) fn by_time(&self) -> Option<Self> {
+        self.fingerprint.as_ref()?;
+        let timed_rows = Some(self.timed_rows.unwrap_or(HISTORY_PAGE_ROWS));
+        Some(Self { fingerprint: None, reached_millis: self.reached_millis, timed_rows })
     }
 
     pub(crate) fn narrowed(&self) -> Option<Self> {

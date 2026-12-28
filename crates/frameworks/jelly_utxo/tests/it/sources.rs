@@ -112,7 +112,7 @@ fn spent(unsigned: &UnsignedTx) -> Vec<OutPoint> {
 }
 
 #[tokio::test]
-async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first() {
+async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_largest() {
     let wallet = wallet().await;
     let unsigned = wallet
         .harness
@@ -123,7 +123,7 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
 
     assert_eq!(
         unsigned.preview.from,
-        [wallet.native.address().to_owned(), wallet.taproot.address().to_owned()]
+        [wallet.taproot.address().to_owned(), wallet.native.address().to_owned()]
     );
     let mut expected = vec![wallet.coin(0), wallet.coin(1)];
     expected.sort();
@@ -131,7 +131,7 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
     assert_eq!(claimed(&wallet.harness.adapter), expected, "every input is claimed");
     let payload = payload(&unsigned);
     let change = &payload.tx.output[CHANGE_VOUT as usize];
-    assert_eq!(change.script_pubkey, wallet.native.script_pubkey());
+    assert_eq!(change.script_pubkey, wallet.taproot.script_pubkey());
     assert_eq!(unsigned.preview.amount, units(PAYMENT_SAT));
 
     let keys = wallet.keys_for(&unsigned);
@@ -177,22 +177,25 @@ async fn a_send_max_spends_the_total_of_every_source() {
 }
 
 #[tokio::test]
-async fn the_preview_names_only_the_sources_the_transaction_moves() {
+async fn bug_change_never_goes_to_an_address_that_pays_nothing() {
     let wallet = wallet().await;
-    let change_only = wallet
+    let unsigned = wallet
         .harness
         .adapter
         .build_tx(&wallet.send(&[NATIVE, LEGACY], PAYMENT_SAT))
         .await
         .unwrap();
-    assert_eq!(spent(&change_only), [wallet.coin(3)]);
-    assert_eq!(
-        change_only.preview.from,
-        [wallet.native.address().to_owned(), wallet.legacy.address().to_owned()]
-    );
-    let keys = wallet.keys_for(&change_only);
-    wallet.harness.adapter.sign_tx(&change_only, &keys).unwrap();
+    assert_eq!(spent(&unsigned), [wallet.coin(3)]);
+    assert_eq!(unsigned.preview.from, [wallet.legacy.address().to_owned()]);
+    let outputs = payload(&unsigned).tx.output;
+    assert_eq!(outputs[CHANGE_VOUT as usize].script_pubkey, wallet.legacy.script_pubkey());
+    let keys = wallet.keys_for(&unsigned);
+    wallet.harness.adapter.sign_tx(&unsigned, &keys).unwrap();
+}
 
+#[tokio::test]
+async fn the_preview_names_only_the_sources_the_transaction_spends() {
+    let wallet = wallet().await;
     let request = TxRequestBuilder::new(
         EMPTY,
         wallet.theirs.address(),
@@ -243,7 +246,7 @@ async fn a_replacement_keeps_every_input_and_adds_coins_only_from_its_sources() 
     assert_eq!(spent(&replacement), expected);
     assert_eq!(
         replacement.preview.from,
-        [wallet.native.address().to_owned(), wallet.taproot.address().to_owned()]
+        [wallet.taproot.address().to_owned(), wallet.native.address().to_owned()]
     );
     assert_eq!(replacement.preview.amount, units(PAYMENT_SAT), "the payment is untouched");
     let keys = wallet.keys_for(&replacement);

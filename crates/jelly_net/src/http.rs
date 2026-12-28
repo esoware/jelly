@@ -15,7 +15,9 @@ use url::Url;
 use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
-use crate::jsonrpc::{JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch};
+use crate::jsonrpc::{
+    JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
+};
 use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
@@ -262,6 +264,17 @@ impl HttpResponse {
             .map_err(|_| NetError::protocol(&self.label, "the response is not utf-8"))
     }
 
+    /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
+    /// 500 for what a node refused. The three statuses left out say more than such a body would.
+    fn into_rpc_body(self) -> Result<String, NetError> {
+        if !matches!(self.status, 200..300 | 413 | 429 | 503)
+            && let Some(error) = json_rpc_refusal(&self.label, &self.body)
+        {
+            return Err(error);
+        }
+        self.into_body()
+    }
+
     fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
@@ -312,8 +325,10 @@ impl HttpEndpoint {
         request: &JsonRpcRequest,
         timeout: Duration,
     ) -> Result<T, NetError> {
-        let body =
-            self.send("", HttpRequest::post_json(request.as_str(), timeout)).await?.into_body()?;
+        let body = self
+            .send("", HttpRequest::post_json(request.as_str(), timeout))
+            .await?
+            .into_rpc_body()?;
         json_rpc_decode(self.label(), &body)
     }
 
@@ -324,8 +339,10 @@ impl HttpEndpoint {
         batch: &JsonRpcBatch,
         timeout: Duration,
     ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
-        let body =
-            self.send("", HttpRequest::post_json(batch.as_str(), timeout)).await?.into_body()?;
+        let body = self
+            .send("", HttpRequest::post_json(batch.as_str(), timeout))
+            .await?
+            .into_rpc_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
         Ok(borrowed.into_iter().map(|answer| answer.map(RawValue::to_owned)).collect())
     }

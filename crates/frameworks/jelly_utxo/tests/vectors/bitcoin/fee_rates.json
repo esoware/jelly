@@ -33,13 +33,13 @@
         "kwu": 250
     },
     "histogram": {
-        "note": "Buckets are [satoshi per virtual byte, total virtual size], highest rate first. One block holds a million virtual bytes, so the rate is the one at which three blocks of backlog are cleared.",
+        "note": "Buckets are [satoshi per virtual byte, total virtual size], highest rate first. One block holds a million virtual bytes, so three blocks are full inside the bucket at 5, and the rate is one above it.",
         "buckets": [
             [20, 500000],
             [10, 1500000],
             [5, 2000000],
             [1, 3000000]
         ],
-        "kwu": 1250
+        "kwu": 1500
     }
 }

@@ -1,7 +1,7 @@
 use bitcoin::{Amount, OutPoint, Txid};
 use serde::{Deserialize, Deserializer};
 
-use crate::history::Confirmation;
+use crate::history::mined_height;
 
 /// `value` is only the server's claim. A spend takes the value and script from the
 /// funding transaction.
@@ -26,7 +26,7 @@ impl<'de> Deserialize<'de> for Unspent {
         Ok(Self {
             outpoint: OutPoint::new(wire.tx_hash, wire.tx_pos),
             value: Amount::from_sat(wire.value),
-            height: Confirmation::from_wire(wire.height).height(),
+            height: mined_height(wire.height),
         })
     }
 }

@@ -21,7 +21,7 @@ use crate::node::TronNode;
 use crate::params::ParamCache;
 use crate::payload::TronPayload;
 use crate::pending::Tracked;
-use crate::send::{self, Inputs};
+use crate::send::{self, Inputs, Purpose};
 use crate::state::States;
 use crate::sync::{self, PassInputs};
 use crate::token::TokenTable;
@@ -89,7 +89,7 @@ impl TronAdapter {
     async fn resolve(
         &self,
         request: &TxRequest,
-        stamp: impl FnOnce(i64) -> i64 + Send,
+        purpose: Purpose,
     ) -> Result<send::Plan, TronError> {
         let address_id = request.sole_source().ok_or(TronError::NotOneSource)?;
         self.states.ensure_readable()?;
@@ -104,8 +104,9 @@ impl TronAdapter {
             params: self.params.get(&self.client, self.clock.as_ref()).await,
             tokens: &self.tokens,
             clock: self.clock.as_ref(),
+            states: &self.states,
         };
-        send::resolve(&inputs, request, sender, stamp).await
+        send::resolve(&inputs, request, sender, purpose).await
     }
 }
 
@@ -151,13 +152,12 @@ impl ChainAdapter for TronAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let plan = self.resolve(request, |head_millis| head_millis).await?;
+        let plan = self.resolve(request, Purpose::Quote).await?;
         Ok(plan.quote(request.amount, &self.tokens)?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let stamp = |head_millis| self.states.claim_timestamp(head_millis);
-        let plan = self.resolve(request, stamp).await?;
+        let plan = self.resolve(request, Purpose::Build).await?;
         Ok(plan.unsigned(&self.tokens)?)
     }
 
@@ -214,7 +214,7 @@ impl ChainAdapter for TronAdapter {
                 }
                 Ok(tx.txid.clone())
             }
-            BroadcastReply::Refused(rejection) => {
+            BroadcastReply::Refused { rejection, .. } => {
                 // A sync pass can have resent the bytes meanwhile and had them taken.
                 let is_absent = rejection.retry.proves_absent()
                     && self.states.forget_refused(txid).await.map_err(ChainError::unresolved)?;
