@@ -1113,6 +1113,32 @@ async fn a_replacement_pays_for_what_the_recipient_really_spent() {
     }
 }
 
+/// With a server that lists a coin nobody has, a recipient can sign a child that claims any fee.
+/// Only the fee ceiling limits it, so the review has to say what is wrong.
+#[tokio::test]
+async fn a_bump_that_the_recipient_made_dear_says_so() {
+    let recipient = test_key(&BITCOIN, ScriptKind::P2wpkh, 9);
+    let sent = sent_to(&BITCOIN, ScriptKind::P2wpkh, recipient.address()).await;
+    let made_up = tx_paying(&[(recipient.script_pubkey(), 200_000)]);
+    let spent = [&sent.original, &made_up].map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 });
+    let outputs = [(sent.wallet.ours.script_pubkey(), PAYMENT_SAT)];
+    let child = signed_by(
+        &BITCOIN,
+        &[&recipient],
+        &[&sent.original, &made_up],
+        tx_spending_each(&spent, &outputs),
+    );
+    sent.listing(&sent.original).known(&made_up).mempool(&child).serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+
+    let (_, unsigned) = sent.sped_up_on(&sent.harness).await.unwrap();
+    assert!(unsigned.preview.fee > units(200_000), "{}", unsigned.preview.fee);
+    let warnings = &unsigned.preview.warnings;
+    for part in ["far above the fast rate", "also cancels a later"] {
+        assert!(warnings.iter().any(|warning| warning.message.contains(part)), "{warnings:?}");
+    }
+}
+
 /// Jelly has no way to judge what a script like this accepts.
 #[tokio::test]
 async fn bug_a_recipient_with_another_kind_of_script_never_blocks_a_replacement() {
