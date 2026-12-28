@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    AdapterBuilder, AdapterSet, Address, Amount, AssetId, BalanceUpdate, BuildRequest,
-    ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
-    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial, PendingTracker,
-    PhraseLength, RawTx, Rejection, RejectionKind, ReservationSlot, RetryPolicy, ScanStream,
-    ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TokenFacts,
-    TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest,
-    UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    AdapterBuilder, AdapterSet, Address, AddressSearch, Amount, AssetId, BalanceUpdate,
+    BuildRequest, ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes,
+    CursorScope, CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial,
+    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, ReservationSlot, RetryPolicy,
+    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses,
+    TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord,
+    TxRequest, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -179,6 +179,13 @@ pub(crate) struct FakeState {
     /// How a probe ends once it has handed out what it found.
     pub(crate) probe_ending: Mutex<ProbeEnding>,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
+    /// Every address a search asked about, by lookup.
+    pub(crate) searched: Mutex<Vec<Vec<String>>>,
+    /// The next lookups of a search that no server answers.
+    pub(crate) unanswered_searches: AtomicU64,
+    /// Once it has handed out what it found.
+    pub(crate) should_hang_search: AtomicBool,
+    pub(crate) are_all_used: AtomicBool,
 }
 
 impl FakeState {
@@ -529,6 +536,10 @@ impl ChainAdapter for FakeAdapter {
         Some(self)
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        (self.chain != ChainId::Monero).then_some::<&dyn AddressSearch>(self)
+    }
+
     fn token_reader(&self) -> Option<&dyn TokenReader> {
         Some(self)
     }
@@ -554,6 +565,35 @@ pub(crate) enum ProbeEnding {
     Finished,
     Failed,
     Hung,
+}
+
+#[async_trait]
+impl AddressSearch for FakeAdapter {
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let asked = addresses.iter().map(|address| address.value().to_owned()).collect();
+        self.state.searched.lock().push(asked);
+        let is_unanswered = |left: u64| left.checked_sub(1);
+        let unanswered = &self.state.unanswered_searches;
+        if unanswered.try_update(Ordering::SeqCst, Ordering::SeqCst, is_unanswered).is_ok() {
+            return Err(ChainError::endpoints_down(self.chain, "address search", Vec::new()));
+        }
+        let used = self.state.used_addresses.lock().clone();
+        let are_all_used = self.state.are_all_used.load(Ordering::SeqCst);
+        for address in addresses {
+            if are_all_used || used.iter().any(|known| known == address.value()) {
+                found(address.clone());
+            }
+        }
+        if self.state.should_hang_search.load(Ordering::SeqCst) {
+            self.state.read_started.notify_one();
+            return pending().await;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]

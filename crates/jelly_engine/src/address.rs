@@ -597,27 +597,7 @@ impl WalletEngine {
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
         let new = session
-            .derive(move |session| {
-                let entry = session.entry(chain);
-                let spec = entry.spec();
-                let script_kind = spec.resolve_script(purpose_of(&path), script)?;
-                let key = session.seed().key_material_at(spec.key_kind, &path)?;
-                let address = entry.address(&key, script_kind)?;
-                // Solana's family varies a middle component. A path outside the family falls
-                // back to its last component.
-                let derivation_index = family_for(spec, script_kind)
-                    .index_of(&path)
-                    .or_else(|| path.as_ref().last().copied().map(child_index));
-                Ok::<_, CoreError>(NewAddress {
-                    wallet_id: session.wallet_id(),
-                    chain,
-                    address,
-                    source: KeySource::Derived { path: stored_path(&path) },
-                    script_kind,
-                    derivation_index,
-                    label,
-                })
-            })
+            .derive(move |session| derived_address(session, chain, &path, script, label))
             .await?;
         self.insert_address(new).await
     }
@@ -660,7 +640,7 @@ impl WalletEngine {
         }
     }
 
-    async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
+    pub(crate) async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
         let row = self.inner.store.insert_address(new).await?;
         self.wake_chain(row.chain);
         Ok(AddressRecord::from(row))
@@ -682,6 +662,35 @@ impl WalletEngine {
             );
         }
     }
+}
+
+/// Works out a key, so call it where [`Session::derive`] runs it.
+pub(crate) fn derived_address(
+    session: &Session,
+    chain: ChainId,
+    path: &Bip32Path,
+    script: Option<ScriptKind>,
+    label: Option<String>,
+) -> Result<NewAddress, CoreError> {
+    let entry = session.entry(chain);
+    let spec = entry.spec();
+    let script_kind = spec.resolve_script(purpose_of(path), script)?;
+    let key = session.seed().key_material_at(spec.key_kind, path)?;
+    let address = entry.address(&key, script_kind)?;
+    // Solana's family varies a middle component. A path outside the family falls back to its last
+    // component.
+    let derivation_index = family_for(spec, script_kind)
+        .index_of(path)
+        .or_else(|| path.as_ref().last().copied().map(child_index));
+    Ok(NewAddress {
+        wallet_id: session.wallet_id(),
+        chain,
+        address,
+        source: KeySource::Derived { path: stored_path(path) },
+        script_kind,
+        derivation_index,
+        label,
+    })
 }
 
 /// Adds a row for each subaddress another copy of the wallet was paid on, and for those below it.

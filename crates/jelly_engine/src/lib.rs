@@ -20,6 +20,7 @@ mod history;
 mod pending;
 mod pin;
 mod pump;
+mod search;
 mod secret_cursor;
 mod seed;
 mod session;
@@ -41,6 +42,7 @@ pub use crate::engine::{DatabaseRebuilt, EngineDeps, StartFailure, Started, Wall
 pub use crate::error::StartupError;
 pub use crate::history::{TxEntry, TxPage, TxQuery};
 pub use crate::pending::PreparedTx;
+pub use crate::search::{SearchEnding, SearchOutcome, SearchProgress};
 pub use crate::session::{LockReason, LockState};
 pub use crate::settings::{AmountEntry, AppSettings, BackdropSetting};
 pub use crate::status::{LoadingChains, StaleChain};

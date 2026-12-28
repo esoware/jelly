@@ -362,10 +362,7 @@ impl Connection {
                 }
             };
             let own_status = listing.status();
-            let entries = listing.into_history().ok_or_else(|| {
-                let detail = "it lists a transaction twice in one history";
-                NetError::passed_over(self.label(), detail)
-            })?;
+            let entries = self.entries(listing)?;
             if status.is_ok_and(|status| status == own_status) {
                 let read = ReadHistory { status: own_status, entries: entries.clone() };
                 self.read_histories.lock().insert(script.clone(), read);
@@ -373,6 +370,29 @@ impl Connection {
             histories.push(Ok(entries));
         }
         Ok(histories)
+    }
+
+    /// Registers none of `scripts`, for a caller that asks only once.
+    pub(crate) async fn histories_once(
+        &self,
+        scripts: &[ScriptBuf],
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
+        let listings: Vec<Result<Listing, ElectrumError>> =
+            self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await?;
+        listings
+            .into_iter()
+            .map(|listing| match listing {
+                Ok(listing) => Ok(Ok(self.entries(listing)?)),
+                Err(error) => Ok(Err(error)),
+            })
+            .collect()
+    }
+
+    fn entries(&self, listing: Listing) -> Result<Vec<HistoryEntry>, ElectrumError> {
+        listing.into_history().ok_or_else(|| {
+            let detail = "it lists a transaction twice in one history";
+            NetError::passed_over(self.label(), detail).into()
+        })
     }
 
     pub(crate) async fn unspents(

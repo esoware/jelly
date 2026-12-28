@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Script, Txid};
-use jelly_core::{Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, UnsignedTx};
+use jelly_core::{
+    Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxCancel, TxId, UnsignedTx,
+};
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::{FeeContext, MAX_MARKET_RATE};
-use crate::adapter::replacing::Replacing;
+use crate::adapter::replacing::{Purpose, Replacing};
 use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
@@ -147,9 +149,12 @@ impl UtxoAdapter {
         self.client.original(parsed).await
     }
 
-    async fn resolve_bump(&self, txid: &TxId) -> Result<ResolvedBump, UtxoError> {
-        let method =
-            self.params.bump_method.ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
+    async fn resolve_bump(&self, txid: &TxId, purpose: Purpose) -> Result<ResolvedBump, UtxoError> {
+        let method = self
+            .params
+            .bump_method
+            .filter(|_| purpose == Purpose::SpeedUp || self.params.can_replace())
+            .ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let original = self.pending_original(txid).await?;
         let txid = original.txid();
         let (bumping, ancestors, evicted, stepped) = match method {
@@ -165,8 +170,9 @@ impl UtxoAdapter {
                 let stepped =
                     original.rate().sat_per_kwu().saturating_add(level_step.sat_per_kwu());
                 let ancestors = self.ancestors(&unsettled, &original.spends());
+                let watched = self.watch_set();
                 let replacing =
-                    Replacing::resolve(&self.params, &self.watch_set(), original, eviction)?;
+                    Replacing::resolve(&self.params, &watched, original, eviction, purpose)?;
                 let stepped = FeeRate::from_sat_per_kwu(stepped);
                 (Bumping::Replace(replacing), ancestors, evicted, stepped)
             }
@@ -209,8 +215,13 @@ impl UtxoAdapter {
         })
     }
 
-    async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
-        let resolved = self.resolve_bump(txid).await?;
+    async fn quote_bump_at(
+        &self,
+        txid: &TxId,
+        purpose: Purpose,
+        fee: &FeeSelection,
+    ) -> Result<FeeQuote, UtxoError> {
+        let resolved = self.resolve_bump(txid, purpose).await?;
         let rate = resolved.rate_of(&self.params, fee)?;
         let (built, _) = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
@@ -226,8 +237,13 @@ impl UtxoAdapter {
         })
     }
 
-    async fn prepare_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, UtxoError> {
-        let mut resolved = self.resolve_bump(txid).await?;
+    async fn prepare_bump(
+        &self,
+        txid: &TxId,
+        purpose: Purpose,
+        fee: &FeeSelection,
+    ) -> Result<UnsignedTx, UtxoError> {
+        let mut resolved = self.resolve_bump(txid, purpose).await?;
         resolved.tip_height =
             send::lock_height(&self.params, &self.client, resolved.tip_height).await;
         let rate = resolved.rate_of(&self.params, fee)?;
@@ -327,13 +343,32 @@ impl UtxoAdapter {
 #[async_trait]
 impl FeeBump for UtxoAdapter {
     async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        self.quote_bump_at(txid, fee)
+        self.quote_bump_at(txid, Purpose::SpeedUp, fee)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        self.prepare_bump(txid, fee)
+        self.prepare_bump(txid, Purpose::SpeedUp, fee)
+            .await
+            .map_err(|error| error.into_chain_error(self.params.chain))
+    }
+}
+
+#[async_trait]
+impl TxCancel for UtxoAdapter {
+    async fn quote_cancel(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
+        self.quote_bump_at(txid, Purpose::Cancel, fee)
+            .await
+            .map_err(|error| error.into_chain_error(self.params.chain))
+    }
+
+    async fn build_cancel(
+        &self,
+        txid: &TxId,
+        fee: &FeeSelection,
+    ) -> Result<UnsignedTx, ChainError> {
+        self.prepare_bump(txid, Purpose::Cancel, fee)
             .await
             .map_err(|error| error.into_chain_error(self.params.chain))
     }

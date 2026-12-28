@@ -140,7 +140,7 @@ pub enum UtxoError {
     SharedFunding { txid: Txid },
     /// Can also be a real one whose witness a server damaged.
     #[error(
-        "The server's copy of transaction {txid} has no valid signature from this wallet, so Jelly cannot speed it up."
+        "The server's copy of transaction {txid} has no valid signature from this wallet, so Jelly cannot use it."
     )]
     UnsignedOriginal { txid: Txid },
     #[error(
@@ -149,6 +149,10 @@ pub enum UtxoError {
     UnknownOutput { txid: Txid },
     #[error("Transaction {txid} is already confirmed.")]
     AlreadyConfirmed { txid: Txid },
+    #[error(
+        "Transaction {txid} only moves coins within this wallet, so there is nothing to cancel."
+    )]
+    NothingToCancel { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
     UnnameableRecipient { txid: Txid },
 }
@@ -233,6 +237,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
+            | Self::NothingToCancel { .. }
             | Self::UnnameableRecipient { .. } => None,
         }
     }
@@ -281,6 +286,7 @@ impl UtxoError {
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
             | Self::AlreadyConfirmed { .. }
+            | Self::NothingToCancel { .. }
             | Self::UnnameableRecipient { .. } => Outcome::Fail,
         }
     }
@@ -337,7 +343,8 @@ impl UtxoError {
             | Self::SharedFunding { .. }
             | Self::UnsignedOriginal { .. }
             | Self::UnknownOutput { .. }
-            | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
+            | Self::AlreadyConfirmed { .. }
+            | Self::NothingToCancel { .. }) => ChainError::invalid_input(error),
         }
     }
 }

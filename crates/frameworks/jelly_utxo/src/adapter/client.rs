@@ -7,8 +7,8 @@ use std::time::Duration;
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, RejectionKind, is_too_young_to_lag};
 use jelly_electrum::{
-    ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo,
-    OldBlocks, Tip, classify_broadcast,
+    ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, HistoryEntry, MAX_BATCH,
+    MempoolInfo, OldBlocks, Tip, classify_broadcast,
 };
 use jelly_net::{Endpoint, EndpointOrigin, NetError, Pool, Standing};
 use parking_lot::Mutex;
@@ -56,6 +56,13 @@ impl Horizon {
     fn is_stale(self, tip: Tip) -> bool {
         self.age_seconds(tip).is_some_and(|age_seconds| age_seconds > STALE_AFTER_SECONDS)
     }
+}
+
+#[derive(Debug)]
+pub(super) struct Listed {
+    pub(super) server: EndpointLabel,
+    tip: Tip,
+    pub(super) histories: Vec<Option<Vec<HistoryEntry>>>,
 }
 
 #[derive(Debug)]
@@ -238,7 +245,7 @@ impl UtxoClient {
             Err(error) => Some(error),
         };
         Snapshot::agree(&mut snapshots, watched, self.pool.endpoints().len() == 1);
-        let used = best(&mut snapshots, horizon)
+        let used = best(&mut snapshots, horizon, |other| (other.tip, other.refused.len()))
             .ok_or_else(|| failure.expect("a walk without a snapshot failed"))?;
         for other in snapshots {
             let newer_seconds = used.tip.unix_seconds.saturating_sub(other.tip.unix_seconds);
@@ -248,6 +255,85 @@ impl UtxoClient {
             }
         }
         Ok(used)
+    }
+
+    /// Which server [`Self::snapshot`] would believe, and what it lists for each script. `None` is a
+    /// history too long for every server that was asked.
+    pub(super) async fn histories(
+        &self,
+        scripts: &[ScriptBuf],
+        horizon: Horizon,
+    ) -> Result<Listed, UtxoError> {
+        let set_aside: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
+        let whole = self
+            .call("used addresses", async |client| {
+                let tip = client.tip().await?;
+                if horizon.is_past(tip) {
+                    let detail = "it is behind a block the wallet has seen";
+                    return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
+                }
+                let histories = client.histories_once(scripts).await?;
+                let histories: Vec<_> = histories.into_iter().map(Result::ok).collect();
+                let server = client.label().clone();
+                let detail = if horizon.is_stale(tip) {
+                    "its newest block is hours old"
+                } else if histories.contains(&None) {
+                    "it won't serve the history of every address"
+                } else {
+                    return Ok(Some(Listed { server, tip, histories }));
+                };
+                let mut set_aside = set_aside.lock();
+                set_aside.push(Listed { server, tip, histories });
+                if set_aside.len() < MAX_REFUSALS {
+                    return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
+                }
+                Ok(None)
+            })
+            .await;
+        let mut answers = set_aside.into_inner();
+        match whole {
+            Ok(whole) => answers.extend(whole),
+            Err(error) if answers.is_empty() => return Err(error),
+            Err(_) => {}
+        }
+        let refused = |listed: &Listed| listed.histories.iter().filter(|it| it.is_none()).count();
+        let best = best(&mut answers, horizon, |listed| (listed.tip, refused(listed)));
+        Ok(best.expect("the walk ends well only after an answer"))
+    }
+
+    /// Which of `txids` a server besides `first` has too. Nothing proves what waits in the mempool,
+    /// so there the word of one server counts only when there is no other to ask.
+    pub(super) async fn known_elsewhere(
+        &self,
+        txids: &BTreeSet<Txid>,
+        first: &EndpointLabel,
+    ) -> BTreeSet<Txid> {
+        if txids.is_empty() || self.pool.endpoints().len() == 1 {
+            return txids.clone();
+        }
+        let asked: Vec<Txid> = txids.iter().copied().collect();
+        let known: Mutex<BTreeSet<Txid>> = Mutex::default();
+        let refusals = AtomicUsize::new(0);
+        // What was heard before a failure still counts.
+        let _ = self
+            .call("transactions", async |client| {
+                if client.label() == first {
+                    let detail = "it is the one that listed them";
+                    return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
+                }
+                let served = client.txs(&asked).await?.into_iter().flatten();
+                let mut known = known.lock();
+                known.extend(served.map(|tx| tx.compute_txid()));
+                if known.len() == txids.len()
+                    || refusals.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS
+                {
+                    return Ok(());
+                }
+                let detail = "it lacks a transaction this request needs";
+                Err(UtxoError::Net(NetError::set_aside(client.label(), detail)))
+            })
+            .await;
+        known.into_inner()
     }
 
     /// `fetched` fills a batch at a time, two of them at once, so a server too slow for all of it still brings the next
@@ -349,10 +435,15 @@ impl UtxoClient {
 }
 
 /// A current tip first, then the newest, then the fewest addresses refused.
-fn best(set_aside: &mut Vec<Snapshot>, horizon: Horizon) -> Option<Snapshot> {
-    let rank = |snapshot: &Snapshot| {
-        let stale_since = horizon.is_stale(snapshot.tip).then_some(snapshot.tip.unix_seconds);
-        (stale_since.is_none(), stale_since, Reverse(snapshot.refused.len()))
+fn best<T>(
+    set_aside: &mut Vec<T>,
+    horizon: Horizon,
+    tip_and_refused: impl Fn(&T) -> (Tip, usize),
+) -> Option<T> {
+    let rank = |answer: &T| {
+        let (tip, refused) = tip_and_refused(answer);
+        let stale_since = horizon.is_stale(tip).then_some(tip.unix_seconds);
+        (stale_since.is_none(), stale_since, Reverse(refused))
     };
     let index = (0..set_aside.len()).rev().max_by_key(|&index| rank(&set_aside[index]))?;
     Some(set_aside.swap_remove(index))

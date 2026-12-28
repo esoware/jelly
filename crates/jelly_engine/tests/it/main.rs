@@ -13,6 +13,7 @@ mod export;
 mod flavors;
 mod imports;
 mod passphrase;
+mod search;
 mod shutdown;
 mod sources;
 mod sync;

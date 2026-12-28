@@ -12,7 +12,7 @@ use jelly_electrum::{ElectrumClient, HistoryEntry, Tip, Unspent};
 
 use crate::cursor::{CursorPending, CursorUtxo, MAX_READS, SyncCursor, Unlisted};
 use crate::error::UtxoError;
-use crate::params::{BumpMethod, UtxoParams};
+use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
 use crate::record::{Confirmed, Viewpoint, tx_record};
 use crate::script::SpendableScript;
@@ -639,14 +639,24 @@ impl Fetched {
 
     /// What no server could show the block of.
     pub(crate) fn unproven(&self, params: &UtxoParams, round: &Round) -> BTreeSet<(Txid, u32)> {
-        let has_short_txs = params.block_proof.is_some_and(|proof| proof.has_short_txs);
-        let is_unproven = |mined: &&(Txid, u32)| {
-            let tx = self.tx(&mined.0);
-            let is_ambiguous =
-                has_short_txs && tx.is_some_and(|tx| tx.base_size() == INNER_NODE_BYTES);
-            is_ambiguous || !self.included.contains_key(*mined)
-        };
+        let is_unproven = |mined: &&(Txid, u32)| !self.is_proven(params, mined);
         round.mined_at.iter().filter(is_unproven).copied().collect()
+    }
+
+    /// Whether a server showed the block that holds it.
+    pub(crate) fn is_proven(&self, params: &UtxoParams, mined: &(Txid, u32)) -> bool {
+        let has_short_txs = params.block_proof.is_some_and(|proof| proof.has_short_txs);
+        let is_ambiguous =
+            has_short_txs && self.tx(&mined.0).is_some_and(|tx| tx.base_size() == INNER_NODE_BYTES);
+        !is_ambiguous && self.included.contains_key(mined)
+    }
+
+    pub(crate) fn pays(&self, params: &UtxoParams, txid: &Txid, script: &Script) -> bool {
+        self.tx(txid).is_some_and(|tx| {
+            tx.output
+                .iter()
+                .any(|txout| params.locking(txout.script_pubkey.as_script()).script == script)
+        })
     }
 
     /// Call once the round itself has been asked for, and again for each answer, since a sender
@@ -1051,9 +1061,8 @@ impl Rival {
     /// Where nodes keep the one they saw first, a dearer one says nothing until it is mined.
     fn beats(&self, params: &UtxoParams, tx: &CursorPending) -> bool {
         let is_dearer = || self.fee.zip(tx.fee).is_some_and(|(paid, evicted)| paid > evicted);
-        let can_replace = matches!(params.bump_method, Some(BumpMethod::Replace { .. }));
         self.spends.iter().any(|outpoint| tx.spends.contains(outpoint))
-            && (self.is_mined || (can_replace && is_dearer()))
+            && (self.is_mined || (params.can_replace() && is_dearer()))
     }
 }
 
@@ -1125,7 +1134,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
-    use crate::params::BlockProof;
+    use crate::params::{BlockProof, BumpMethod};
     use crate::test_util::{
         BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, signed_by, test_key, tx_paying,
         tx_spending, tx_spending_each, units,
@@ -1196,21 +1205,31 @@ mod tests {
         fetched: &mut Fetched,
         events: &dyn EventSink,
     ) -> Result<PassOutcome, UtxoError> {
+        run_on(&BITCOIN, client, watched, fetched, events).await
+    }
+
+    async fn run_on(
+        params: &UtxoParams,
+        client: &ElectrumClient,
+        watched: &[WatchedScript<'_>],
+        fetched: &mut Fetched,
+        events: &dyn EventSink,
+    ) -> Result<PassOutcome, UtxoError> {
         let tip = client.tip().await?;
         let mut snapshot = Snapshot::fetch(client, watched, tip, fetched).await?;
         let mut watched = watched.to_vec();
         snapshot.forget_reshared(&mut watched);
         let watched = watched.as_slice();
-        let round = snapshot.next_round(&BITCOIN, watched, fetched, usize::MAX);
+        let round = snapshot.next_round(params, watched, fetched, usize::MAX);
         fetched
             .add(client.label(), client.txs(&fetched.missing(&round)).await?.into_iter().flatten());
-        let parents: Vec<Txid> = fetched.missing_parents(&BITCOIN, &round).into_iter().collect();
+        let parents: Vec<Txid> = fetched.missing_parents(params, &round).into_iter().collect();
         fetched.add(client.label(), client.txs(&parents).await?.into_iter().flatten());
         assert!(fetched.unread(&round).is_empty());
         let mined = fetched.missing_blocks(&round);
         let headers = client.inclusions(&mined, OldBlocks::Proven).await?;
         fetched.included.extend(mined.into_iter().zip(headers.into_iter().flatten()));
-        let outcome = reconcile(&BITCOIN, watched, &mut snapshot, &round, fetched, events);
+        let outcome = reconcile(params, watched, &mut snapshot, &round, fetched, events);
         fetched.keep_later(&round, outcome.decoded.clone());
         Ok(outcome)
     }
@@ -1450,7 +1469,9 @@ mod tests {
 
         let client = chain.client().await;
         let (watched, events) = (chain.watched(None), FakeEventSink::new());
-        let outcome = run(&client, &watched, &mut Fetched::default(), &events).await.unwrap();
+        let params = UtxoParams { bump_method: Some(BumpMethod::ChildPaysForParent), ..*BITCOIN };
+        let mut fetched = Fetched::default();
+        let outcome = run_on(&params, &client, &watched, &mut fetched, &events).await.unwrap();
         let address = &outcome.addresses[0];
         let wanted = child.compute_txid().to_string();
         let record = address.records.iter().find(|record| record.txid.value() == wanted).unwrap();

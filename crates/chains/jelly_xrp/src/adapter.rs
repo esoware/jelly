@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, Deadline, EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee,
+    PendingTracker, SendAmount, SignedTx, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -143,8 +143,30 @@ impl ChainAdapter for XrpAdapter {
         }
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+}
+
+#[async_trait]
+impl AddressSearch for XrpAdapter {
+    /// The ledger keeps an account until its owner deletes it.
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let ledger = self.client.ledger().await?;
+        for address in addresses {
+            if self.client.account(address.value(), &ledger).await?.is_some() {
+                found(address.clone());
+            }
+        }
+        Ok(())
     }
 }
 

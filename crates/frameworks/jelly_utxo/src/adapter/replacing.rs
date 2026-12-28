@@ -1,4 +1,4 @@
-use bitcoin::Script;
+use bitcoin::{Script, Weight};
 use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
@@ -6,6 +6,7 @@ use crate::adapter::watched::{
     Watched, check_signed, first_unwatched, sources_led_by, sources_of, spenders,
 };
 use crate::build::BuiltTx;
+use crate::cancel::{CancelRequest, build_cancel, cancel_weight};
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::fee::check_relay_floor;
@@ -16,15 +17,29 @@ use crate::unsettled::Eviction;
 use crate::utxo::Utxo;
 use crate::verify::Commitment;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    SpeedUp,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+enum Plan {
+    /// Misidentifying the change only shifts which output pays the higher fee.
+    SpeedUp {
+        layout: Layout,
+        recipient_address: String,
+    },
+    Cancel,
+}
+
 /// Never redirects funds, because `resolve` refuses an original the wallet didn't sign.
-///
-/// Misidentifying the change only shifts which output pays the higher fee.
 #[derive(Debug, Clone)]
 pub(super) struct Replacing {
     original: Original,
+    /// Change goes to the first, and so does everything on a cancel.
     sources: Vec<Watched>,
-    layout: Layout,
-    recipient_address: String,
+    plan: Plan,
     eviction: Eviction,
 }
 
@@ -34,6 +49,7 @@ impl Replacing {
         watched: &[Watched],
         original: Original,
         eviction: Eviction,
+        purpose: Purpose,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
         let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
@@ -47,7 +63,11 @@ impl Replacing {
         }
         check_signed(watched, &original, Commitment::Whole)?;
         let outputs = &original.tx().output;
-        let recipient_index = first_unwatched(watched, &original)
+        let paid = first_unwatched(watched, &original);
+        if purpose == Purpose::Cancel && paid.is_none() {
+            return Err(UtxoError::NothingToCancel { txid });
+        }
+        let recipient_index = paid
             .or_else(|| {
                 outputs.iter().position(|txout| {
                     !spenders.iter().any(|entry| pays(entry, &txout.script_pubkey))
@@ -65,20 +85,36 @@ impl Replacing {
                 let owner = watched.iter().find(|entry| pays(entry, &txout.script_pubkey))?;
                 Some((index, owner))
             });
-        if outputs.len() > 1 + usize::from(change.is_some()) {
-            return Err(UtxoError::UnknownOutput { txid });
-        }
-        let layout = Layout { recipient: recipient_index, change: change.map(|(index, _)| index) };
+        let plan = match purpose {
+            Purpose::SpeedUp => {
+                if outputs.len() > 1 + usize::from(change.is_some()) {
+                    return Err(UtxoError::UnknownOutput { txid });
+                }
+                let change = change.map(|(index, _)| index);
+                let layout = Layout { recipient: recipient_index, change };
+                let recipient_address =
+                    params.address_of(recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
+                Plan::SpeedUp { layout, recipient_address }
+            }
+            Purpose::Cancel => Plan::Cancel,
+        };
         let sources = sources_led_by(change.map(|(_, owner)| owner), spenders);
-        let recipient_address =
-            params.address_of(recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
-        Ok(Self { original, sources, layout, recipient_address, eviction })
+        Ok(Self { original, sources, plan, eviction })
+    }
+
+    /// Assumes a sped-up payment weighs the same as the original.
+    fn weight(&self) -> Weight {
+        match self.plan {
+            Plan::SpeedUp { .. } => self.original.weight(),
+            Plan::Cancel => cancel_weight(self.original.inputs(), &self.sources[0].script),
+        }
     }
 
     pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
         min_replacement_rate(
             fee_context.incremental_relay_fee,
             &self.original,
+            self.weight(),
             self.eviction.descendant_fee,
         )
     }
@@ -89,12 +125,13 @@ impl Replacing {
 
     /// The direction has to match what a pass records for the same send.
     pub(super) fn pending(&self) -> CursorPending {
-        let direction =
-            if self.sources.iter().any(|source| source.address == self.recipient_address) {
-                TxDirection::SelfTransfer
-            } else {
-                TxDirection::Outgoing
-            };
+        let is_transfer = match self.plan {
+            Plan::SpeedUp { ref recipient_address, .. } => {
+                self.sources.iter().any(|source| source.address == *recipient_address)
+            }
+            Plan::Cancel => false,
+        };
+        let direction = if is_transfer { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
         CursorPending {
             txid: self.original.txid(),
             direction,
@@ -123,20 +160,40 @@ impl Replacing {
     ) -> Result<BuiltTx, UtxoError> {
         if rate > self.original.rate() {
             let incremental = fee_context.incremental_relay_fee;
-            let minimum = min_replacement_rate(incremental, &self.original, Amount::ZERO)?;
+            let minimum =
+                min_replacement_rate(incremental, &self.original, self.weight(), Amount::ZERO)?;
             check_relay_floor(params, rate, minimum.max(fee_context.relay_floor))?;
         }
-        let request = ReplacementRequest {
-            fee_rate: rate,
-            sources: sources_of(&self.sources),
-            to: &self.recipient_address,
-            layout: self.layout,
-            extras,
-            tip_height,
-            descendant_fee: self.eviction.descendant_fee,
-            incremental_relay_fee: fee_context.incremental_relay_fee,
-            lift,
-        };
-        build_replacement(params, &self.original, &request)
+        let sources = sources_of(&self.sources);
+        let descendant_fee = self.eviction.descendant_fee;
+        let incremental_relay_fee = fee_context.incremental_relay_fee;
+        match self.plan {
+            Plan::SpeedUp { layout, ref recipient_address } => {
+                let request = ReplacementRequest {
+                    fee_rate: rate,
+                    sources,
+                    to: recipient_address,
+                    layout,
+                    extras,
+                    tip_height,
+                    descendant_fee,
+                    incremental_relay_fee,
+                    lift,
+                };
+                build_replacement(params, &self.original, &request)
+            }
+            Plan::Cancel => {
+                let request = CancelRequest {
+                    fee_rate: rate,
+                    sources,
+                    extras,
+                    tip_height,
+                    descendant_fee,
+                    incremental_relay_fee,
+                    lift,
+                };
+                build_cancel(params, &self.original, &request)
+            }
+        }
     }
 }

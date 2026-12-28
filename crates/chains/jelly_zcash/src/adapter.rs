@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee, PendingTracker, SendAmount, SignedTx,
-    TxRequest, UnsignedTx, WatchedAddress,
+    Address, AddressSearch, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock,
+    CursorStore, Deadline, EventSink, FeeLevel, FeeQuote, FeeSelection, KeyMaterial, LevelFee,
+    PendingTracker, SendAmount, SignedTx, TxRequest, UnsignedTx, WatchedAddress,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -185,8 +185,28 @@ impl ChainAdapter for ZcashAdapter {
         }
     }
 
+    fn address_search(&self) -> Option<&dyn AddressSearch> {
+        Some(self)
+    }
+
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+}
+
+#[async_trait]
+impl AddressSearch for ZcashAdapter {
+    async fn search(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        for address in addresses {
+            if !self.client.is_unused(address.value()).await? {
+                found(address.clone());
+            }
+        }
+        Ok(())
     }
 }
 

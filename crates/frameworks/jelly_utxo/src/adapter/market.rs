@@ -9,7 +9,7 @@ use crate::adapter::client::UtxoClient;
 use crate::error::UtxoError;
 use crate::fee::rate_from_histogram;
 use crate::fee_api::FeeApi;
-use crate::params::{Auction, BumpMethod, FeeMarket, UtxoParams};
+use crate::params::{Auction, FeeMarket, UtxoParams};
 
 const TARGET: &str = "jelly::utxo::fee";
 
@@ -147,7 +147,7 @@ async fn bid(
 
     // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
     // wallet picks the mode the same way.
-    let mode = if matches!(params.bump_method, Some(BumpMethod::Replace { .. })) {
+    let mode = if params.can_replace() {
         EstimationMode::Economical
     } else {
         EstimationMode::Conservative

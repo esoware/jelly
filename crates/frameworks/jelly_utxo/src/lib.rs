@@ -3,6 +3,7 @@
 mod adapter;
 mod address;
 mod build;
+mod cancel;
 mod claim;
 mod cpfp;
 mod cursor;

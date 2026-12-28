@@ -1,4 +1,4 @@
-use jelly_core::{Address, ChainAdapter as _, ChainId, ScriptKind, TokenId};
+use jelly_core::{Address, ChainAdapter as _, ChainId, ScriptKind, TokenId, test_util::search_for};
 use jelly_ton::{ENTRY, Method};
 use parking_lot::Mutex;
 use tonlib_core::types::TonAddress;
@@ -103,4 +103,18 @@ async fn bug_a_version_found_before_the_probe_fails_is_still_found() {
 
     node.state.lock().used.clear();
     probe.used(&candidates).await.expect_err("an address it could not check may be in use");
+}
+
+#[tokio::test]
+async fn a_search_finds_what_a_probe_does() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let candidates = other_versions();
+    let candidates: Vec<&str> = candidates.iter().map(Address::value).collect();
+    let owner = TonAddress::from_base64_url(candidates[1]).unwrap();
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::UsdtJetton, &owner)];
+    let (found, outcome) = search_for(&adapter, ChainId::Ton, &candidates).await;
+    outcome.unwrap();
+    assert_eq!(found, candidates[1..]);
+    assert_eq!(adapter.address_search().unwrap().gap_limit(), 5);
 }

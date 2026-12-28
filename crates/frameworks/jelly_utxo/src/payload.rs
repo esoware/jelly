@@ -22,6 +22,7 @@ const FIELD_DONATED: u8 = 3;
 const FIELD_REPLACES: u8 = 4;
 const FIELD_REDUCED_PAYMENT: u8 = 5;
 const FIELD_PAYS_FOR: u8 = 6;
+const FIELD_IS_CANCELED: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaymentReduction {
@@ -33,6 +34,8 @@ pub(crate) struct PaymentReduction {
 pub(crate) struct Replaced {
     pub(crate) txid: Txid,
     pub(crate) reduced_payment: Option<PaymentReduction>,
+    /// Nobody gets paid in its place.
+    pub(crate) is_canceled: bool,
 }
 
 /// The fee, weight, script kinds, and inputs are read back off the PSBT rather than
@@ -206,6 +209,9 @@ fn stamp(intent: &Intent) -> Result<BTreeMap<ProprietaryKey, Vec<u8>>, UtxoError
             bytes.extend_from_slice(&to_u64(reduction.to)?.to_le_bytes());
             fields.insert(key(FIELD_REDUCED_PAYMENT), bytes);
         }
+        if replaced.is_canceled {
+            fields.insert(key(FIELD_IS_CANCELED), Vec::new());
+        }
     }
     if let Some(parent) = intent.pays_for {
         fields.insert(key(FIELD_PAYS_FOR), parent.to_byte_array().to_vec());
@@ -242,7 +248,8 @@ fn read_intent(psbt: &Psbt) -> Result<Intent, UtxoError> {
                     Some(PaymentReduction { from: amount(before)?, to: amount(after)? })
                 }
             };
-            Some(Replaced { txid: Txid::from_byte_array(raw), reduced_payment })
+            let is_canceled = psbt.proprietary.contains_key(&key(FIELD_IS_CANCELED));
+            Some(Replaced { txid: Txid::from_byte_array(raw), reduced_payment, is_canceled })
         }
     };
     let pays_for = psbt
