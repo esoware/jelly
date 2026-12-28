@@ -21,8 +21,10 @@ use crate::decoys::{Candidate, Distribution, OutputPlace};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
-use crate::params::{CHAIN, check_chain};
+use crate::params::{ASSET, CHAIN, check_chain};
 use crate::pending::InFlight;
+use crate::select::{Coin, Selection, Shortfall, select};
+use crate::send::Request;
 use crate::sign::{Signed, parse_signed, sign};
 use crate::state::{OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
@@ -209,7 +211,7 @@ impl MoneroAdapter {
     /// than every decoy in its ring.
     fn plan(
         &self,
-        parsed: &send::Request,
+        parsed: &Request,
         ladder: &FeeLadder,
         ring_height: u64,
     ) -> Result<send::Plan, MoneroError> {
@@ -218,18 +220,26 @@ impl MoneroAdapter {
         let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
-        let mut spendable_outputs = guard.spendable_outputs(major, ring_height, now);
-        if parsed.target_piconero.is_none() {
-            spendable_outputs.retain(|owned| fee::is_worth_spending(owned.amount(), rate));
-        }
-        let is_truncated = spendable_outputs.len() > self.config.max_inputs;
-        let candidates = spendable_outputs
+        let spendable_outputs = guard.spendable_outputs(major, ring_height, now);
+        let coins: Vec<Coin> = spendable_outputs.iter().copied().map(Coin::from).collect();
+        let Selection { coins: chosen, input_count, left_out } =
+            select(&coins, parsed.subaddress, parsed.target_piconero, rate, self.config.max_inputs)
+                .map_err(|shortfall| match shortfall {
+                    Shortfall::Funds { needed, available } => {
+                        MoneroError::InsufficientFunds { asset: ASSET, needed, available }
+                    }
+                    Shortfall::Inputs => {
+                        MoneroError::TooManyInputs { maximum: self.config.max_inputs }
+                    }
+                })?;
+        let candidates = chosen
             .into_iter()
-            .take(self.config.max_inputs)
-            .map(|owned| {
+            .map(|at| {
+                let owned = spendable_outputs[at];
                 let key_image = owned.key_image();
                 Candidate {
                     place: owned.place(),
+                    subaddress: owned.subaddress(),
                     output: owned.output().clone(),
                     key_image,
                     ring: guard.sends().rings().get(&key_image).cloned(),
@@ -244,7 +254,8 @@ impl MoneroAdapter {
             priority,
             rate,
             candidates,
-            is_truncated,
+            input_count,
+            left_out,
             balance: guard.account_balance(major, ring_height, now),
             scan_gap: ring_height.max(guard.tip_height()).saturating_sub(guard.synced_height()),
         })
@@ -356,11 +367,11 @@ impl ChainAdapter for MoneroAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let parsed = send::Request::parse(request, &self.watched.read())?;
+        let parsed = Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
         // Same outputs and order as a build, but judged at the scan tip so a quote never
         // waits for a distribution.
-        let amounts_piconero: Vec<u64> = {
+        let coins: Vec<Coin> = {
             let guard = self.state.lock();
             guard
                 .spendable_outputs(
@@ -368,16 +379,17 @@ impl ChainAdapter for MoneroAdapter {
                     guard.tip_height(),
                     timelock_now_secs(self.clock.as_ref()),
                 )
-                .iter()
-                .map(|owned| owned.amount())
+                .into_iter()
+                .map(Coin::from)
                 .collect()
         };
         let (_, rate) = ladder.resolve(parsed.fee)?;
-        Ok(fee::quote(&self.config, &ladder, rate, &amounts_piconero, parsed.target_piconero))
+        let Request { subaddress, target_piconero, .. } = parsed;
+        Ok(fee::quote(&self.config, &ladder, rate, &coins, subaddress, target_piconero))
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let parsed = send::Request::parse(request, &self.watched.read())?;
+        let parsed = Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
         let distribution = self.distribution(parsed.subaddress.major).await?;
         let plan = self.plan(&parsed, &ladder, distribution.height())?;

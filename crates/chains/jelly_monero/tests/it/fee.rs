@@ -119,20 +119,15 @@ async fn a_custom_rate_is_quoted_and_built_as_given_and_refused_below_the_slow_r
 #[tokio::test]
 async fn a_level_too_dear_for_one_coin_is_quoted_with_two() {
     let harness = Harness::new().await;
-    // A one-input transaction weighs over a thousand bytes, so its fast fee exceeds one
-    // fixture output.
-    let one_output = Amount::from(harness.recorded.output_amount);
-    let quote_at = async |level| {
-        harness.adapter.quote_fee(&at(harness.request(Some(1_000)), level)).await.unwrap().fee
+    // A coin of 10,000 covers 5,000 and the 1,536 of the slow level, but not the 6,144 of the
+    // normal one.
+    let quote = harness.adapter.quote_fee(&harness.request(Some(5_000))).await.unwrap();
+    let fee_at = |level: FeeLevel| {
+        quote.levels.iter().find(|row| row.level == level).map(|row| row.fee).unwrap()
     };
-    let cheap = quote_at(FeeLevel::Slow).await;
-    let dear = quote_at(FeeLevel::Fast).await;
-    assert!(cheap < one_output, "one output covers the slow level");
-    assert!(dear > one_output, "and does not cover the fast one");
-    assert!(
-        dear > estimated_fee(rate(FeeLevel::Fast), 1),
-        "so the fast level was quoted for two inputs"
-    );
+    assert_eq!(fee_at(FeeLevel::Slow), estimated_fee(rate(FeeLevel::Slow), 1));
+    assert_eq!(fee_at(FeeLevel::Normal), estimated_fee(rate(FeeLevel::Normal), 2));
+    assert_eq!(quote.fee, fee_at(FeeLevel::Normal));
 }
 
 #[derive(Deserialize)]

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::error::MoneroError;
 use crate::node::{MoneroNode, height_index};
 use crate::params::{LOCK_WINDOW, RING_LEN};
+use crate::subaddress::Subaddress;
 
 const TARGET: &str = "jelly::monero::decoys";
 
@@ -111,6 +112,7 @@ impl Distribution {
 /// No `Debug`, because the output carries its key offset.
 pub(crate) struct Candidate {
     pub place: OutputPlace,
+    pub subaddress: Subaddress,
     pub output: WalletOutput,
     pub key_image: [u8; 32],
     pub ring: Option<Vec<u64>>,
@@ -374,6 +376,7 @@ mod tests {
         for _ in 0..count {
             let candidate = Candidate {
                 place: OutputPlace { height: 0, index: place },
+                subaddress: Subaddress::PRIMARY,
                 output: output.clone(),
                 key_image: owned.key_image(),
                 ring: None,
@@ -447,6 +450,7 @@ mod tests {
         for _ in 0..RINGS {
             let candidate = Candidate {
                 place: OutputPlace { height: 0, index: place },
+                subaddress: Subaddress::PRIMARY,
                 output: output.clone(),
                 key_image: owned.key_image(),
                 ring: None,

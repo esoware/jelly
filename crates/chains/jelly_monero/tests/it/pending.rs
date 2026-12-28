@@ -579,7 +579,18 @@ async fn bug_a_ring_node_that_answers_only_with_errors_hands_the_follow_up_to_an
 
 #[tokio::test]
 async fn bug_a_sweep_does_not_pay_to_spend_the_empty_change_of_the_last_one() {
-    let (harness, _) = cross_funded().await;
+    let harness = Harness::new().await;
+    let (_, swept) = harness.send(None).await;
+    let landed = harness.tip + 1;
+    let chain = base_chain(harness.height).landed(landed, 1, &swept).run(landed + 1, 10, 1);
+    let blocks = chain.finish();
+    let mined = blocks.iter().find(|block| block.block.number() as u64 == landed).unwrap();
+    for output in owned_in(&harness.recorded, mined.clone(), &[]) {
+        harness.node.register_real(&output);
+    }
+    harness.node.serve(blocks);
+    harness.node.set_tip(landed + 10);
+    harness.sync().await;
     let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
     // wallet2's `create_transactions_all` skips an output worth less than its input costs.
     assert_eq!(

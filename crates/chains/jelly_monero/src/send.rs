@@ -14,11 +14,12 @@ use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::decoys::{Candidate, Distribution, select_rings};
 use crate::error::MoneroError;
-use crate::fee::{self, Chosen, MoneroPriority};
+use crate::fee::{Chosen, MoneroPriority};
 use crate::node::MoneroNode;
 use crate::params::ASSET;
 use crate::payload::UnsignedPayload;
 use crate::preview;
+use crate::select::LeftOut;
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
 
@@ -62,9 +63,11 @@ pub(crate) struct Plan {
     /// `None` for a custom rate.
     pub priority: Option<MoneroPriority>,
     pub rate: FeeRate,
-    /// Largest first.
+    /// In the order they're spent.
     pub candidates: Vec<Candidate>,
-    pub is_truncated: bool,
+    /// How many of them the estimated fee calls for.
+    pub input_count: usize,
+    pub left_out: LeftOut,
     pub balance: MoneroBalance,
     pub scan_gap: u64,
 }
@@ -89,31 +92,8 @@ pub(crate) async fn build(
     distribution: &Distribution,
     chosen: &mut BTreeMap<[u8; 32], Vec<u64>>,
 ) -> Result<UnsignedTx, MoneroError> {
-    if plan.candidates.is_empty() {
-        return Err(MoneroError::InsufficientFunds {
-            asset: ASSET,
-            needed: plan
-                .target_piconero
-                .map_or_else(|| fee::estimate_fee(plan.rate, 1), Amount::from),
-            available: plan.balance.spendable(),
-        });
-    }
-    let available = total_of(&plan.candidates, plan.candidates.len());
-    if let Some(target) = plan.target_piconero
-        && available < u128::from(target)
-    {
-        if plan.is_truncated && plan.balance.spendable() >= Amount::from(target) {
-            return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
-        }
-        return Err(MoneroError::InsufficientFunds {
-            asset: ASSET,
-            needed: Amount::from(target),
-            available: Amount::from_base_units(available),
-        });
-    }
-
     let built = assemble(node, config, account, plan, distribution, chosen).await?;
-    let preview = preview::of(config, plan, &built, distribution.height());
+    let preview = preview::of(plan, &built, distribution.height());
     let payload = UnsignedPayload {
         signable: built.signable,
         public_spend: account.public_spend(),
@@ -141,11 +121,7 @@ async fn assemble(
     let outgoing_view_key =
         random_bytes::<32>().map_err(|source| MoneroError::Entropy { source })?;
     let max_inputs = plan.candidates.len();
-    let mut wanted = fee::inputs_for(
-        plan.candidates.iter().map(|candidate| candidate.output.commitment().amount),
-        plan.target_piconero,
-        plan.rate,
-    );
+    let mut wanted = plan.input_count;
     let mut rings: Vec<OutputWithDecoys> = Vec::with_capacity(wanted);
 
     loop {
@@ -172,7 +148,8 @@ async fn assemble(
                 wanted += 1;
             }
             Err(SendError::NotEnoughFunds { inputs, necessary_fee, .. }) => {
-                if plan.is_truncated {
+                // The estimate counted on one input fewer.
+                if plan.target_piconero.is_some() && max_inputs == config.max_inputs {
                     return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
                 }
                 return Err(MoneroError::InsufficientFunds {

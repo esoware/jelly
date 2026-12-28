@@ -26,6 +26,7 @@ mod pending;
 mod preview;
 mod record;
 mod rpc;
+mod select;
 mod send;
 mod sign;
 mod state;

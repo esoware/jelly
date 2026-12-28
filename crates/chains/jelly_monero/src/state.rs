@@ -895,7 +895,7 @@ impl ScanState {
         }
     }
 
-    /// Largest first minimizes inputs and so the fee, at some privacy cost against
+    /// Largest first, which minimizes inputs and so the fee, at some privacy cost against
     /// wallet2's randomized selection. The index tie-break makes it deterministic, so a
     /// rebuild picks the same inputs and conflicts with the transaction it replaces
     /// instead of adding to it.
