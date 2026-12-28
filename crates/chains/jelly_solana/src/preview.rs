@@ -52,6 +52,11 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
         TxDetail::new("Fee payer", plan.route.payer.to_string()),
         TxDetail::new("Recipient", plan.route.recipient.to_string()),
         TxDetail::new("Amount", amount_text(plan.route.leg.asset(), plan.amount)),
+    ];
+    if let Some(memo) = &plan.route.memo {
+        details.push(TxDetail::new("Comment", memo));
+    }
+    details.extend([
         TxDetail::new("Recent blockhash", plan.blockhash.to_string()),
         TxDetail::new("Valid until block height", plan.expiry_height.to_string()),
         TxDetail::new("Base fee", lamports_text(LAMPORTS_PER_SIGNATURE)),
@@ -63,7 +68,7 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
         ),
         TxDetail::new("Priority fee", lamports_text(plan.priority_fee()?)),
         TxDetail::new("Fee", lamports_text(plan.fee()?)),
-    ];
+    ]);
     if let Some(rent) = plan.token_account_rent {
         details.push(TxDetail::new("Token account rent", lamports_text(rent.lamports())));
     }

@@ -2,8 +2,10 @@ use jelly_core::{
     Amount, FeeLevel, FeeQuote, FeeSelection, LevelFee, SendAmount, TxRequest, UnsignedTx,
 };
 use solana_hash::Hash;
+use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 
+use crate::address::Payment;
 use crate::client::{Balances, Simulated, SolanaClient};
 use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
@@ -14,7 +16,7 @@ use crate::route::{Leg, Route};
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::watched::Watched;
-use crate::{address, preview, sign};
+use crate::{preview, sign};
 
 const TARGET: &str = "jelly::solana::send";
 
@@ -58,12 +60,18 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     let chosen_fee = chosen_priority_fee(&request.fee)?;
     let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
     let payer = sender(inputs, address_id)?;
-    let recipient = address::parse("recipient", &request.to)?;
+    let Payment { recipient, memo: requested_memo } = Payment::parse(&request.to)
+        .map_err(|reason| SolanaError::InvalidAddress { field: "recipient", reason })?;
+    let comment = request.comment.clone().filter(|comment| !comment.is_empty());
+    if requested_memo.is_some() && comment.is_some() {
+        return Err(SolanaError::TwoMemos);
+    }
 
     let mut route = match token {
         None => Route::native(payer, recipient),
         Some(token) => Route::token(payer, recipient, token),
     };
+    route.memo = requested_memo.or(comment);
     let sampled_accounts = route.writable_accounts();
     // Before the balance, so one that a pass settles in between isn't missed.
     let sends = inputs.states.in_flight(address_id);
@@ -95,7 +103,11 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         .map(|token| rent.minimum(token.account_bytes()));
 
     let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
-    let measured = measure(inputs.client, &route, probe).await;
+    // The simulation replaces the blockhash, so the probe carries none.
+    let probe = route.compile(probe, Budget::PROBE, Hash::default());
+    sign::check_size(sign::signed_size(probe.serialize().len()))?;
+    let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
+    let measured = measure(inputs.client, &probe, compiled).await;
     let units = measured.units;
     // The node that simulated may not have seen what the recipient's account holds by now.
     let loaded_data_limit = measured
@@ -177,11 +189,12 @@ struct Measured {
 }
 
 /// A failure is told and not acted on, since the node may not have seen money that just arrived.
-async fn measure(client: &SolanaClient, route: &Route, probe: u64) -> Measured {
-    let compiled = ComputeUnits::compiled(route.shape());
-    // The simulation replaces the blockhash, so the probe carries none.
-    let message = route.compile(probe, Budget::PROBE, Hash::default());
-    let (units, loaded_data_bytes, has_failed) = match client.simulate(&message).await {
+async fn measure(
+    client: &SolanaClient,
+    probe: &VersionedMessage,
+    compiled: ComputeUnits,
+) -> Measured {
+    let (units, loaded_data_bytes, has_failed) = match client.simulate(probe).await {
         Ok(Simulated::Ran { units, loaded_data_bytes }) => (units, loaded_data_bytes, false),
         Ok(Simulated::Failed) => (None, None, true),
         Err(error) => {
@@ -357,7 +370,6 @@ pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, Solan
         plan.vary()?;
         payload = plan.payload();
     }
-    sign::check_size(sign::signed_size(payload.message_bytes().len()))?;
     Ok(UnsignedTx { preview: preview::of(&plan, &payload, remainder)?, payload: payload.encode() })
 }
 

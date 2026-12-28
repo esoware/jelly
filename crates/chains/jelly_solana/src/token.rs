@@ -312,6 +312,7 @@ impl SolanaToken {
         recipient_account: Option<&RawAccount>,
         associated: Pubkey,
         associated_account: Option<&RawAccount>,
+        has_memo: bool,
     ) -> Result<Destination, SolanaError> {
         if let Some(account) =
             recipient_account.filter(|account| TokenProgram::of(account.owner).is_some())
@@ -320,7 +321,7 @@ impl SolanaToken {
             if !held.is_of(self) {
                 return Err(SolanaError::ForeignMint);
             }
-            held.check_receivable(self)?;
+            held.check_receivable(self, has_memo)?;
             return Ok(Destination { account: recipient, is_open: true });
         }
         match recipient_account {
@@ -343,7 +344,7 @@ impl SolanaToken {
         if held.owner != recipient {
             return Err(SolanaError::ForeignTokenAccount { token: self.token });
         }
-        held.check_receivable(self)?;
+        held.check_receivable(self, has_memo)?;
         Ok(Destination { account: associated, is_open: true })
     }
 
@@ -472,11 +473,15 @@ impl TokenAccount {
         self.program == token.layout.program && self.mint == token.mint
     }
 
-    const fn check_receivable(&self, token: SolanaToken) -> Result<(), SolanaError> {
+    const fn check_receivable(
+        &self,
+        token: SolanaToken,
+        has_memo: bool,
+    ) -> Result<(), SolanaError> {
         if self.is_frozen {
             return Err(SolanaError::FrozenDestination { token: token.token });
         }
-        if self.is_memo_required {
+        if self.is_memo_required && !has_memo {
             return Err(SolanaError::MemoRequired { token: token.token });
         }
         Ok(())
@@ -799,6 +804,7 @@ mod tests {
             recipient_account,
             usdc().account_of(&recipient),
             associated_account,
+            false,
         )
     }
 

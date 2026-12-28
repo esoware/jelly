@@ -28,7 +28,11 @@ impl Leg {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// The memo program, version 3. Its instruction is the text itself.
+pub(crate) const MEMO_PROGRAM: Pubkey =
+    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+#[derive(Debug, Clone)]
 pub(crate) struct Route {
     pub(crate) payer: Pubkey,
     pub(crate) recipient: Pubkey,
@@ -36,11 +40,12 @@ pub(crate) struct Route {
     /// False until the build reads say otherwise, so a token transfer carries an unneeded
     /// creation rather than lacking a needed one.
     pub(crate) has_destination_account: bool,
+    pub(crate) memo: Option<String>,
 }
 
 impl Route {
     pub(crate) const fn native(payer: Pubkey, recipient: Pubkey) -> Self {
-        Self { payer, recipient, leg: Leg::Native, has_destination_account: false }
+        Self { payer, recipient, leg: Leg::Native, has_destination_account: false, memo: None }
     }
 
     pub(crate) fn token(payer: Pubkey, recipient: Pubkey, token: SolanaToken) -> Self {
@@ -53,6 +58,7 @@ impl Route {
                 destination: token.account_of(&recipient),
             },
             has_destination_account: false,
+            memo: None,
         }
     }
 
@@ -84,31 +90,33 @@ impl Route {
     /// that gets sent.
     fn instructions(&self, amount: u64, budget: Budget) -> Vec<Instruction> {
         let Budget { units, micro_lamports_per_unit, loaded_data_bytes } = budget;
-        let mut instructions = Vec::with_capacity(5);
+        let mut instructions = Vec::with_capacity(6);
         instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units.limit()));
         instructions
             .push(ComputeBudgetInstruction::set_compute_unit_price(micro_lamports_per_unit));
         instructions.extend(
             loaded_data_bytes.map(ComputeBudgetInstruction::set_loaded_accounts_data_size_limit),
         );
-        match self.leg {
-            Leg::Native => {
-                instructions.push(system_instruction::transfer(
-                    &self.payer,
-                    &self.recipient,
-                    amount,
-                ));
-            }
+        if let Leg::Token { token, .. } = self.leg
+            && self.is_account_creation()
+        {
+            instructions.push(create_associated_token_account_idempotent(
+                &self.payer,
+                &self.recipient,
+                &token.mint(),
+                &token.program(),
+            ));
+        }
+        // Right before the transfer, where an account that requires a memo looks for it.
+        instructions.extend(self.memo.as_ref().map(|memo| Instruction {
+            program_id: MEMO_PROGRAM,
+            accounts: Vec::new(),
+            data: memo.as_bytes().to_vec(),
+        }));
+        instructions.push(match self.leg {
+            Leg::Native => system_instruction::transfer(&self.payer, &self.recipient, amount),
             Leg::Token { token, source, destination } => {
-                if self.is_account_creation() {
-                    instructions.push(create_associated_token_account_idempotent(
-                        &self.payer,
-                        &self.recipient,
-                        &token.mint(),
-                        &token.program(),
-                    ));
-                }
-                let transfer = if token.is_token_2022() {
+                if token.is_token_2022() {
                     // The signed zero fee prevents an issuer fee change from reducing the payment.
                     transfer_checked_with_fee(
                         &token.program(),
@@ -133,10 +141,9 @@ impl Route {
                         token.decimals(),
                     )
                 }
-                .expect("a carried token names its own token program");
-                instructions.push(transfer);
+                .expect("a carried token names its own token program")
             }
-        }
+        });
         instructions
     }
 

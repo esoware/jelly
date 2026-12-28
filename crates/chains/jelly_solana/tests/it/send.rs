@@ -1,7 +1,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, SendAmount, TokenId, TxWarningKind,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, SendAmount, TokenId, TxRequest,
+    TxWarningKind,
 };
 use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
 use serde_json::json;
@@ -800,7 +801,7 @@ mod token_transfers {
     }
 
     #[tokio::test]
-    async fn a_recipient_account_that_requires_a_memo_is_refused_because_jelly_cannot_attach_one() {
+    async fn a_recipient_account_that_requires_a_memo_is_paid_only_with_a_comment() {
         let harness = Harness::priced().await;
         let token = TokenId::UsdgSpl;
         common::stock_token(&harness.node, token, 10_000_000, false);
@@ -810,11 +811,15 @@ mod token_transfers {
             &token_account_address(PEER, token),
             Answer::ok(&common::token_account_in(PEER, token.contract(), 0, memo)),
         );
+        let asset = AssetId::Token(token.into());
         assert_eq!(
-            refusal(&harness, PEER, AssetId::Token(token.into())).await,
-            "The recipient's USDG token account only accepts transfers that carry a memo, and \
-             Jelly can't attach a memo."
+            refusal(&harness, PEER, asset).await,
+            "The recipient's USDG token account only accepts transfers with a comment. Add a \
+             comment and try again."
         );
+        let mut commented = request(PEER, asset, 1_000);
+        commented.comment = Some(String::from("rent"));
+        harness.adapter.build_tx(&commented).await.unwrap();
     }
 
     #[tokio::test]
@@ -1018,5 +1023,84 @@ mod construction {
             "the tip, one document per address, then a signature page for each owner with the \
              first block the node keeps"
         );
+    }
+}
+
+mod comments {
+    use super::*;
+
+    const MEMO_PROGRAM: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+    fn commented(to: &str, asset: AssetId, comment: &str) -> TxRequest {
+        TxRequest { comment: Some(comment.to_owned()), ..request(to, asset, 1_000_000) }
+    }
+
+    /// Token-2022 looks for the memo in the instruction before the transfer.
+    #[tokio::test]
+    async fn a_comment_is_a_memo_right_before_the_transfer() {
+        const COMMENT: &str = "Order 7, \u{e9}t\u{e9}";
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        for (asset, is_opening) in [(native(), false), (usdc(), true)] {
+            let link = format!("solana:{PEER}?memo=Order+7%2C%20%C3%A9t%C3%A9");
+            for wanted in [commented(PEER, asset, COMMENT), request(&link, asset, 1_000_000)] {
+                let unsigned = harness.adapter.build_tx(&wanted).await.unwrap();
+                assert_eq!(unsigned.preview.to, PEER);
+                assert_eq!(detail(&unsigned.preview.details, "Comment").as_deref(), Some(COMMENT));
+                let signed = harness.adapter.sign_tx(&unsigned, &[common::owner_key()]).unwrap();
+                let sent = common::wire(&signed);
+                let rows = common::instructions(&sent);
+                assert_eq!(rows.len(), if is_opening { 5 } else { 4 });
+                let index = rows.len() - 2;
+                assert_eq!(rows[index], (MEMO_PROGRAM.to_owned(), hex::encode(COMMENT)));
+                assert!(common::accounts_of(&sent, index).is_empty(), "nobody signs the memo");
+                assert_eq!(
+                    detail(&unsigned.preview.details, &format!("Instruction {index}")),
+                    Some(format!("Memo: {COMMENT:?}"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_comment_is_none() {
+        let harness = Harness::priced().await;
+        let transaction = signed(&harness, &commented(PEER, native(), "")).await;
+        assert_eq!(common::instructions(&transaction).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_refused_beside_the_one_of_the_payment_request() {
+        let harness = Harness::priced().await;
+        let link = format!("solana:{PEER}?memo=order-7");
+        let refused = harness.adapter.quote_fee(&commented(&link, native(), "mine")).await;
+        let Err(ChainError::InvalidInput { detail, .. }) = refused else { panic!("{refused:?}") };
+        assert_eq!(
+            detail,
+            "The payment request already includes a comment. Clear this field to use it."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comment_that_does_not_fit_is_refused_before_a_node_runs_it() {
+        let harness = Harness::priced().await;
+        harness.adapter.quote_fee(&commented(PEER, native(), &"a".repeat(900))).await.unwrap();
+        harness.node.forget_calls();
+        let too_long = commented(PEER, native(), &"a".repeat(1_100));
+        let refused = harness.adapter.quote_fee(&too_long).await;
+        let Err(ChainError::InvalidInput { detail, .. }) = refused else { panic!("{refused:?}") };
+        assert!(detail.ends_with("The maximum is 1232 bytes. Shorten the comment."), "{detail}");
+        assert_eq!(harness.node.count(Method::SimulateTransaction), 0);
+    }
+
+    /// The memo and its units are from Agave's `scheduler_cost_adjustment` tests.
+    #[tokio::test]
+    async fn a_limit_that_could_not_be_measured_has_room_for_the_comment() {
+        let harness = Harness::priced().await;
+        harness.node.always(Method::SimulateTransaction, Answer::Unreachable);
+        let memo = "The quick brown fox jumped over the lazy dog. ".repeat(20) + "!";
+        let unsigned = harness.adapter.build_tx(&commented(PEER, native(), &memo)).await.unwrap();
+        let limit = detail(&unsigned.preview.details, "Compute unit limit").unwrap();
+        assert!(limit.parse::<u32>().unwrap() >= 324_683 + 600, "{limit}");
     }
 }

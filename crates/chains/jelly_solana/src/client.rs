@@ -331,6 +331,7 @@ impl SolanaClient {
                     recipient.as_ref(),
                     associated,
                     associated_account.as_ref(),
+                    route.memo.is_some(),
                 )?;
                 (spendable, Some(destination))
             }

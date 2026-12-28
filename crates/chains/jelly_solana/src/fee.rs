@@ -156,15 +156,20 @@ impl ComputeUnits {
         Ok(Self::new(limit, UnitSource::Simulated))
     }
 
-    /// Each is a ceiling over what the shape consumes on mainnet.
-    pub(crate) const fn compiled(shape: Shape) -> Self {
-        let limit = match (shape.kind, shape.is_account_creation) {
+    /// Each is a ceiling over what the shape consumes on mainnet. A memo of 921 bytes takes 324,683
+    /// units, by Agave's `scheduler_cost_adjustment` tests.
+    pub(crate) fn compiled(shape: Shape, memo: Option<&str>) -> Self {
+        let transfer = match (shape.kind, shape.is_account_creation) {
             (TransferKind::Native, _) => 1_000,
             (TransferKind::Token, false) => 20_000,
             (TransferKind::Token, true) => 45_000,
             (TransferKind::Token2022, false) => 30_000,
             (TransferKind::Token2022, true) => 80_000,
         };
+        let memo = memo.map_or(0, |memo| {
+            u32::try_from(memo.len()).unwrap_or(u32::MAX).saturating_mul(400).saturating_add(10_000)
+        });
+        let limit = memo.saturating_add(transfer).min(MAX_COMPUTE_UNIT_LIMIT);
         Self { limit, source: UnitSource::Compiled }
     }
 

@@ -94,10 +94,12 @@ pub enum SolanaError {
     )]
     FrozenDestination { token: Token },
     #[error(
-        "The recipient's {}token account only accepts transfers that carry a memo, and Jelly can't attach a memo.",
+        "The recipient's {}token account only accepts transfers with a comment. Add a comment and try again.",
         ticker(*token)
     )]
     MemoRequired { token: Token },
+    #[error("The payment request already includes a comment. Clear this field to use it.")]
+    TwoMemos,
     #[error("This address is a token account for a different token.")]
     ForeignMint,
     #[error(
@@ -128,7 +130,10 @@ pub enum SolanaError {
     Overflow { what: &'static str },
     #[error("The priority fee can be at most {}.", sol_text(MAX_CHOSEN_PRIORITY_FEE_LAMPORTS))]
     PriorityFeeAboveMaximum,
-    #[error("The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
+    /// Only a comment can take a transfer this far.
+    #[error(
+        "The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes. Shorten the comment."
+    )]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
 
     #[error("the unsigned transaction payload is not a solana transaction: {detail}")]
@@ -240,6 +245,7 @@ impl SolanaError {
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
+            | Self::TwoMemos
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
             | Self::MissingVault
@@ -288,6 +294,7 @@ impl SolanaError {
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
+            | Self::TwoMemos
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
             | Self::MissingVault
@@ -374,6 +381,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
+            | SolanaError::TwoMemos
             | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
             | SolanaError::MissingVault

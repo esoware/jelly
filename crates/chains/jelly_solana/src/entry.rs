@@ -1,6 +1,6 @@
 use jelly_core::{
     Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedKey,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
@@ -9,7 +9,7 @@ use spl_token_2022_interface::native_mint::ID as NATIVE_MINT_2022;
 use spl_token_interface::native_mint::ID as NATIVE_MINT;
 use zeroize::Zeroizing;
 
-use crate::address;
+use crate::address::{self, Payment};
 use crate::config::CHAIN;
 use crate::keypair;
 
@@ -39,7 +39,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     can_track_sends: true,
     can_delete_account: false,
     has_destination_tags: false,
-    has_comments: false,
+    has_comments: true,
     has_subaddresses: false,
     has_tokens: true,
     needs_account_key: false,
@@ -60,19 +60,21 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let target = match payment_uri(SPEC.uri_scheme, value) {
-            Some(uri) => {
-                if uri
-                    .params()
-                    .any(|(name, _)| matches!(name.as_ref(), "reference" | "memo" | "spl-token"))
-                {
-                    return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-                }
-                uri.target
-            }
-            None => value.trim(),
-        };
-        address::validate(target)
+        let Payment { recipient, .. } = Payment::parse(value)?;
+        Ok(Address::assume_canonical(CHAIN, recipient.to_string()))
+    }
+
+    fn payment_target(&self, value: &str) -> Result<String, AddressError> {
+        let Payment { recipient, memo } = Payment::parse(value)?;
+        Ok(memo.map_or_else(|| recipient.to_string(), |_| value.trim().to_owned()))
+    }
+
+    /// An exchange can credit a deposit by its memo.
+    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
+        if Payment::parse(value)?.memo.is_some() {
+            return Err(AddressError::HasComment);
+        }
+        self.validate_address(value)
     }
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
