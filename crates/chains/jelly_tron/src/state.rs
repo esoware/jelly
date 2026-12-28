@@ -14,6 +14,7 @@ use crate::cursor::{Stream, StreamCursor};
 use crate::error::TronError;
 use crate::pending::Tracked;
 use crate::token::TokenTable;
+use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::state";
 
@@ -148,6 +149,24 @@ impl StreamCursors {
     }
 }
 
+/// The address the next pass goes on with, by ID.
+#[derive(Debug, Default)]
+pub(crate) struct Turn(AtomicI64);
+
+impl Turn {
+    pub(crate) fn pass_to(&self, next: &Watched) {
+        self.0.store(next.address_id, Ordering::Relaxed);
+    }
+
+    /// Every index of `watched` once, from the address whose turn it is.
+    pub(crate) fn order(&self, watched: &[Watched]) -> impl Iterator<Item = usize> + use<> {
+        let next_id = self.0.load(Ordering::Relaxed);
+        let first = watched.iter().position(|entry| entry.address_id == next_id);
+        let first = first.unwrap_or_default();
+        (first..watched.len()).chain(0..first)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -156,7 +175,8 @@ pub(crate) struct States {
     claimed_millis: Mutex<BTreeSet<i64>>,
     /// Outlasts the entries, which go once they settle or leave the watch set.
     sent_txids: Mutex<BTreeSet<String>>,
-    next_address_id: AtomicI64,
+    pub(crate) balance_turn: Turn,
+    pub(crate) history_turn: Turn,
     /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
@@ -170,18 +190,11 @@ impl States {
             custom_tokens: tokens.custom_keys(),
             claimed_millis: Mutex::new(BTreeSet::new()),
             sent_txids: Mutex::new(BTreeSet::new()),
-            next_address_id: AtomicI64::new(0),
+            balance_turn: Turn::default(),
+            history_turn: Turn::default(),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
-    }
-
-    pub(crate) fn begin_next_at(&self, address_id: i64) {
-        self.next_address_id.store(address_id, Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_next(&self, address_id: i64) -> bool {
-        self.next_address_id.load(Ordering::Relaxed) == address_id
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), TronError> {

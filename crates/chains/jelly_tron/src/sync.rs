@@ -51,16 +51,16 @@ pub(crate) async fn run(
         follow_up(inputs, &head, events).await?
     };
 
-    let first = watched.iter().position(|entry| inputs.states.is_next(entry.address_id));
-    let first = first.unwrap_or_default();
     let mut failure = None;
     let mut can_read_tokens = true;
-    let mut sheets = Vec::with_capacity(watched.len());
-    // Every balance first, since a history can take many passes.
-    for index in (first..watched.len()).chain(0..first) {
+    let mut sheets = HashMap::with_capacity(watched.len());
+    // Balances first, since a history can take many passes. They get half of the pass, since those of
+    // a few hundred addresses would take all of every one.
+    let balances_until = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
+    for index in inputs.states.balance_turn.order(watched) {
         let entry = &watched[index];
-        if deadline.is_expired(inputs.clock) {
-            inputs.states.begin_next_at(entry.address_id);
+        if balances_until.is_expired(inputs.clock) {
+            inputs.states.balance_turn.pass_to(entry);
             break;
         }
         let mut balances = Vec::new();
@@ -82,7 +82,7 @@ pub(crate) async fn run(
             Err(error) => return Err(error),
         }
         for &token in inputs.tokens.all() {
-            if !can_read_tokens || deadline.is_expired(inputs.clock) {
+            if !can_read_tokens || balances_until.is_expired(inputs.clock) {
                 break;
             }
             match inputs.client.token_balance(&entry.body, token, &head).await {
@@ -105,19 +105,21 @@ pub(crate) async fn run(
                 }
             }
         }
-        sheets.push((index, balances));
+        sheets.insert(index, balances);
     }
 
-    for (index, balances) in sheets {
+    for index in inputs.states.history_turn.order(watched) {
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let entry = &watched[index];
         // Moved on before the read, so an address that uses up a pass can't starve the others.
-        inputs.states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
+        inputs.states.history_turn.pass_to(&watched[(index + 1) % watched.len()]);
         let gate = gates.entry(entry.address_id).or_default();
         // Not before its history can be read, since news is read again only for a minute.
-        gate.observe(&balances, inputs.clock);
+        if let Some(balances) = sheets.get(&index) {
+            gate.observe(balances, inputs.clock);
+        }
         let has_own_send = reported_sends.contains(&entry.address_id);
         walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
