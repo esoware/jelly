@@ -3,9 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, ErrorCode, FeeSelection,
-    PendingTxId, RejectionKind, RetryPolicy, SendAmount, Token, TokenId, TxDirection, TxId,
-    TxOutcome, TxRecord, TxRequest, TxWarningKind, WalletColor, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainError, ChainId, Clock as _, CoreError, ErrorCode,
+    FeeSelection, PendingTxId, RejectionKind, RetryPolicy, SendAmount, Token, TokenId, TxDirection,
+    TxId, TxOutcome, TxRecord, TxRequest, TxWarningKind, WalletColor, WalletEvent,
     test_util::TxRequestBuilder,
 };
 use jelly_engine::{PassphraseInput, PendingChange, TxQuery, test_util};
@@ -1019,4 +1019,38 @@ async fn bug_a_pass_that_names_an_own_address_in_another_spelling_reports_a_self
     test_util::settled(&harness.engine).await;
     let own = (TxDirection::SelfTransfer, Some(ZCASH_FIRST.to_owned()));
     assert_eq!(zcash_row(&harness, txid.value()).await, own);
+}
+
+#[tokio::test]
+async fn bug_sending_all_of_a_gas_coin_says_which_coin_the_tokens_left_behind_need() {
+    const ETHEREUM: ChainId = ChainId::Ethereum;
+    let usdt = Token::Listed(TokenId::UsdtErc20);
+    let (harness, from) = ready_on(ETHEREUM).await;
+    let hold = async |address_id: i64, units: u128| {
+        let asset = AssetId::Token(usdt);
+        let update = BalanceUpdate::new(address_id, asset, Amount::from_base_units(units));
+        let sink = test_util::event_sink(&harness.engine);
+        sink.emit(WalletEvent::BalanceChanged(update)).await;
+        test_util::settled(&harness.engine).await;
+    };
+    let notes = async |amount: SendAmount| {
+        let request = TxRequest { amount, ..request_on(ETHEREUM, from, EVM_RECIPIENT) };
+        let prepared = harness.engine.prepare_tx(request).await.unwrap();
+        let warnings = prepared.preview.warnings.into_iter();
+        let notes = warnings.filter(|warning| warning.kind == TxWarningKind::Note);
+        notes.map(|warning| warning.message).collect::<Vec<_>>()
+    };
+    let other = add_synced_address(&harness, ETHEREUM).await;
+    hold(other.id, 5).await;
+    hold(from, 0).await;
+    assert_eq!(notes(SendAmount::Max).await, [""; 0], "this address holds no token");
+
+    hold(from, 5).await;
+    let expected = "This leaves tokens at the address. Sending them later takes more ETH.";
+    assert_eq!(notes(SendAmount::Max).await, [expected]);
+    let some = SendAmount::Exact { value: Amount::from_base_units(10_000) };
+    assert_eq!(notes(some).await, [""; 0]);
+
+    harness.engine.set_token_hidden(usdt, true).await.unwrap();
+    assert_eq!(notes(SendAmount::Max).await, [""; 0], "the user hid it");
 }
