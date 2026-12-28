@@ -12,6 +12,7 @@ import {
     HeroPanelTop,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
+import { RecoveryNotice } from "@/features/wallet/recovery.tsx"
 import type { AssetId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetName, chainName } from "@/lib/chain.ts"
 import { formatFiat } from "@/lib/fiat.ts"
@@ -177,9 +178,40 @@ function HoldingRow({
     )
 }
 
+interface EmptyHoldings {
+    title: string
+    description: string
+}
+
+function emptyHoldings(coverage: BalanceCoverage): EmptyHoldings {
+    switch (coverage) {
+        case "pending":
+        case "none": {
+            return {
+                title: "Loading balances",
+                description: "Holdings will show up here as they load.",
+            }
+        }
+        case "no_addresses": {
+            return {
+                title: "No addresses yet",
+                description:
+                    "Jelly sees only what your addresses hold. Open each chain you use and add an address.",
+            }
+        }
+        case "some":
+        case "all": {
+            return {
+                title: "No holdings yet",
+                description: "Receive coins and they will show up here.",
+            }
+        }
+    }
+}
+
 interface HoldingsPanelProps {
     allocation: Allocation
-    isUnread: boolean
+    coverage: BalanceCoverage
     activeKey: string | null
     onActiveChange: (key: string | null) => void
     onSelect: (asset: AssetId) => void
@@ -187,7 +219,7 @@ interface HoldingsPanelProps {
 
 function HoldingsPanel({
     allocation,
-    isUnread,
+    coverage,
     activeKey,
     onActiveChange,
     onSelect,
@@ -196,16 +228,9 @@ function HoldingsPanel({
         <Panel className="flex-1">
             <PanelHeader title="Holdings" count={allocation.assets.length} />
             <PanelBody>
+                <RecoveryNotice />
                 {allocation.assets.length === 0 ? (
-                    <EmptyState
-                        isCompact
-                        title={isUnread ? "Loading balances" : "No holdings yet"}
-                        description={
-                            isUnread
-                                ? "Holdings will show up here as they load."
-                                : "Receive coins and they will show up here."
-                        }
-                    />
+                    <EmptyState isCompact {...emptyHoldings(coverage)} />
                 ) : (
                     allocation.assets.map((entry) => (
                         <HoldingRow
@@ -343,7 +368,7 @@ export function PortfolioView() {
                 />
                 <HoldingsPanel
                     allocation={allocation}
-                    isUnread={isUnread}
+                    coverage={coverage}
                     activeKey={activeKey}
                     onActiveChange={setActiveKey}
                     onSelect={handleSelect}

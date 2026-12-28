@@ -16,6 +16,18 @@ export const addressQueries = {
             queryFn: () => ipc.listAddresses(chain),
         }),
 
+    mismatched: () =>
+        queryOptions({
+            queryKey: [...addressKeys.root, "mismatched"] as const,
+            queryFn: () => ipc.listMismatchedAddresses(),
+        }),
+
+    unlistedKeys: () =>
+        queryOptions({
+            queryKey: [...addressKeys.root, "unlisted-keys"] as const,
+            queryFn: () => ipc.listUnlistedKeys(),
+        }),
+
     xpubFor: (addressId: number | null) =>
         queryOptions({
             queryKey: [...addressKeys.root, "xpub", "address", addressId] as const,

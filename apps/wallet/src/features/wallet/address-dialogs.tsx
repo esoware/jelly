@@ -44,7 +44,7 @@ import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
-const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
+export const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 
 const ADD_FAILURE_TITLE = "Could not add the address"
 
@@ -72,7 +72,12 @@ interface ScriptKindSelectProps {
     onValueChange: (value: ScriptKind | null) => void
 }
 
-function ScriptKindSelect({ chain, typeSource, value, onValueChange }: ScriptKindSelectProps) {
+export function ScriptKindSelect({
+    chain,
+    typeSource,
+    value,
+    onValueChange,
+}: ScriptKindSelectProps) {
     if (!hasScriptChoice(chain)) {
         return null
     }
@@ -497,7 +502,7 @@ export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps
     )
 }
 
-const DELETE_PHRASE = "DELETE"
+export const DELETE_PHRASE = "DELETE"
 
 interface DeleteKey {
     addressId: number
