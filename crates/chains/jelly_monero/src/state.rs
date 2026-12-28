@@ -7,7 +7,7 @@ use jelly_core::{Amount, Clock};
 use monero_wallet::WalletOutput;
 use monero_wallet::transaction::Timelock;
 
-use crate::balance::MoneroBalance;
+use crate::balance::{MoneroBalance, sum};
 use crate::decoys::OutputPlace;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS, UNMINED_GRACE_BLOCKS};
 use crate::pending::{InFlight, Sender, TerminalSend};
@@ -146,15 +146,16 @@ impl OwnedOutput {
 
     /// A coinbase output's sixty-block lock is an additional timelock, so this covers
     /// it.
-    fn is_unlocked(&self, tip: u64, now_secs: u64) -> bool {
-        if !is_unlocked_at(self.height, tip) {
-            return false;
-        }
+    fn is_time_locked(&self, tip: u64, now_secs: u64) -> bool {
         match self.output.additional_timelock() {
-            Timelock::None => true,
-            Timelock::Block(block) => block as u64 <= tip.saturating_add(1),
-            Timelock::Time(time) => time <= now_secs,
+            Timelock::None => false,
+            Timelock::Block(block) => block as u64 > tip.saturating_add(1),
+            Timelock::Time(time) => time > now_secs,
         }
+    }
+
+    fn is_unlocked(&self, tip: u64, now_secs: u64) -> bool {
+        is_unlocked_at(self.height, tip) && !self.is_time_locked(tip, now_secs)
     }
 }
 
@@ -193,6 +194,9 @@ pub(crate) struct Sends {
     resent_at: BTreeMap<[u8; 32], u64>,
     /// Never persisted. Offers no node has answered, which are made again.
     open_offers: BTreeSet<[u8; 32]>,
+    /// Never persisted. What each send in flight pays the wallet itself, in piconero. That is its
+    /// change, and the payment too where it goes to an address of the wallet.
+    returns: BTreeMap<[u8; 32], BTreeMap<Subaddress, u64>>,
 }
 
 impl Sends {
@@ -234,7 +238,18 @@ impl Sends {
     }
 
     pub(crate) fn forget(&mut self, txid: &[u8; 32]) -> Option<InFlight> {
+        self.returns.remove(txid);
         self.in_flight.remove(txid)
+    }
+
+    pub(crate) fn without_returns(&self) -> impl Iterator<Item = &InFlight> {
+        self.in_flight.values().filter(|send| !self.returns.contains_key(&send.txid))
+    }
+
+    pub(crate) fn note_returns(&mut self, txid: [u8; 32], returns: BTreeMap<Subaddress, u64>) {
+        if self.in_flight.contains_key(&txid) {
+            self.returns.insert(txid, returns);
+        }
     }
 
     pub(crate) fn begin_first_attempt(&mut self, send: InFlight) {
@@ -597,7 +612,7 @@ impl ScanState {
     }
 
     /// Inputs of the wallet's sends and of what another copy of it sent.
-    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
+    pub(crate) fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
         let elsewhere = self.unmined.values().flat_map(|unmined| &unmined.spends);
         self.sends.reserved_key_images().chain(elsewhere).copied().collect()
     }
@@ -919,7 +934,7 @@ impl ScanState {
             + 1;
         self.sends.resent_at.remove(txid);
         self.sends.close_offer(txid);
-        if let Some(send) = self.sends.in_flight.remove(txid) {
+        if let Some(send) = self.sends.forget(txid) {
             self.sends.terminal.push(TerminalSend {
                 txid: send.txid,
                 subaddress: send.subaddress,
@@ -982,20 +997,45 @@ impl ScanState {
     }
 
     pub(crate) fn balances(&self, tip: u64, now_secs: u64) -> BTreeMap<Subaddress, MoneroBalance> {
-        let mut by_subaddress: BTreeMap<Subaddress, Vec<&OwnedOutput>> = BTreeMap::new();
-        for output in self.counted_outputs() {
-            by_subaddress.entry(output.subaddress()).or_default().push(output);
+        let mut balances: BTreeMap<Subaddress, MoneroBalance> = BTreeMap::new();
+        let mut replaced: HashSet<[u8; 32]> = HashSet::new();
+        for send in self.sends.in_flight() {
+            let Some(returns) = self.sends.returns.get(&send.txid) else { continue };
+            // A block that holds the send, or another spend of its coins, says it all.
+            if self.has_mined(&send.txid) || send.has_settled(self) {
+                continue;
+            }
+            replaced.extend(&send.key_images);
+            for (&subaddress, &amount_piconero) in returns {
+                let balance = balances.entry(subaddress).or_default();
+                balance.confirming = sum(balance.confirming, Amount::from(amount_piconero));
+            }
         }
         let reserved = self.reserved_key_images();
-        by_subaddress
-            .into_iter()
-            .map(|(subaddress, held)| (subaddress, balance_of(held, &reserved, tip, now_secs)))
-            .collect()
+        for output in self.counted_outputs() {
+            if output.mined_spend().is_some() || replaced.contains(&output.key_image) {
+                continue;
+            }
+            let balance = balances.entry(output.subaddress()).or_default();
+            let part = if output.spend.is_some() || reserved.contains(&output.key_image) {
+                &mut balance.reserved
+            } else if output.is_time_locked(tip, now_secs) {
+                &mut balance.maturing
+            } else if is_unlocked_at(output.height, tip) {
+                &mut balance.spendable
+            } else {
+                &mut balance.confirming
+            };
+            *part = sum(*part, Amount::from(output.amount()));
+        }
+        balances
     }
 
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
-        let held = self.counted_outputs().filter(|output| output.subaddress().major == major);
-        balance_of(held, &self.reserved_key_images(), tip, now_secs)
+        self.balances(tip, now_secs)
+            .into_iter()
+            .filter(|(subaddress, _)| subaddress.major == major)
+            .fold(MoneroBalance::default(), |account, (_, balance)| account.plus(balance))
     }
 
     fn counted_outputs(&self) -> impl Iterator<Item = &OwnedOutput> {
@@ -1072,34 +1112,6 @@ impl ScanState {
             return;
         }
         self.by_key_image.insert(output.key_image, position);
-    }
-}
-
-fn balance_of<'a>(
-    outputs: impl IntoIterator<Item = &'a OwnedOutput>,
-    reserved_images: &HashSet<[u8; 32]>,
-    tip: u64,
-    now_secs: u64,
-) -> MoneroBalance {
-    let mut total: u128 = 0;
-    let mut spendable: u128 = 0;
-    let mut reserved: u128 = 0;
-    for output in outputs {
-        let amount = u128::from(output.amount());
-        if output.mined_spend().is_some() {
-            continue;
-        }
-        total += amount;
-        if output.spend.is_some() || reserved_images.contains(&output.key_image) {
-            reserved += amount;
-        } else if output.is_unlocked(tip, now_secs) {
-            spendable += amount;
-        }
-    }
-    MoneroBalance {
-        total: Amount::from_base_units(total),
-        spendable: Amount::from_base_units(spendable),
-        reserved: Amount::from_base_units(reserved),
     }
 }
 
@@ -1334,6 +1346,62 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn a_mining_reward_matures_while_a_young_payment_confirms() {
+        const MINED: u64 = 3_000_000;
+        let reward = Timelock::Block(usize::try_from(MINED + 60).expect("a height"));
+        for (additional, tip, is_confirming, is_maturing) in [
+            (Timelock::None, MINED + 8, true, false),
+            (Timelock::None, MINED + 9, false, false),
+            (reward, MINED + 8, false, true),
+            (reward, MINED + 58, false, true),
+            (reward, MINED + 59, false, false),
+        ] {
+            let mut state = state();
+            state.record_output(time_locked(MINED, additional));
+            let balance = state.account_balance(0, tip, 0);
+            let held = (!balance.confirming.is_zero(), !balance.maturing.is_zero());
+            assert_eq!(held, (is_confirming, is_maturing), "{additional:?} at {tip}");
+        }
+    }
+
+    /// Its other coin is free only once the send is given up, and its change never comes.
+    #[test]
+    fn a_send_whose_coin_went_into_another_transaction_returns_nothing() {
+        let mut state = state();
+        let [taken, left]: [OwnedOutput; 2] =
+            recorded_outputs().try_into().expect("two coins of the account");
+        let (images, amount) = ([taken.key_image(), left.key_image()], left.amount());
+        let returns = BTreeMap::from([(taken.subaddress(), 1)]);
+        state.record_output(taken);
+        state.record_output(left);
+        state.sends_mut().track(in_flight([9; 32], images.to_vec()));
+        state.sends_mut().note_returns([9; 32], returns);
+        assert_eq!(state.account_balance(0, 1_000, 0).total(), Amount::from(1), "on its way");
+        state.mark_spent(&images[0], [7; 32], 200);
+        let balance = state.account_balance(0, 1_000, 0);
+        assert_eq!((balance.total(), balance.reserved), (Amount::from(amount), balance.total()));
+    }
+
+    /// As after a birthday was raised past the coins it spent.
+    #[test]
+    fn the_change_of_a_send_whose_coins_are_unknown_counts_once() {
+        let mut state = state();
+        let change = recorded_outputs().swap_remove(0);
+        let (txid, amount) = (change.output().transaction(), change.amount());
+        state.sends_mut().track(in_flight(txid, vec![[1; 32]]));
+        let returns = BTreeMap::from([(change.subaddress(), amount)]);
+        state.sends_mut().note_returns(txid, returns.clone());
+        let total = |state: &ScanState| state.account_balance(0, 1_000, 0).total();
+        assert_eq!(total(&state), Amount::from(amount), "on its way");
+        state.record_output(change);
+        assert_eq!(total(&state), Amount::from(amount), "in a block");
+        state.retire_landed(&txid);
+        state.sends_mut().note_returns(txid, returns);
+        assert_eq!(total(&state), Amount::from(amount), "final");
+        assert_eq!(state.sends().without_returns().count(), 0);
     }
 
     #[test]

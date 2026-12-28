@@ -63,7 +63,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
     }
     let set_aside = [
         ("Still locked", plan.balance.locked()),
-        ("Set aside for pending sends", plan.balance.reserved()),
+        ("Set aside for pending sends", plan.balance.reserved),
     ];
     for (label, amount) in set_aside.into_iter().filter(|(_, amount)| !amount.is_zero()) {
         details.push(TxDetail::new(label, CHAIN.format_amount(amount)));

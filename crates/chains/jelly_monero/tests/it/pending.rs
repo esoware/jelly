@@ -12,7 +12,7 @@ use jelly_core::{
 };
 use jelly_monero::{
     MoneroAdapter, MoneroConfig,
-    test_util::{account_balance, in_flight, key_images, refusal},
+    test_util::{account_balance, coins_in_use, in_flight, key_images, refusal},
 };
 use monero_address::SubaddressIndex;
 use tokio::time::timeout;
@@ -41,7 +41,7 @@ async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanw
     };
     let (_, durable) = tokio::join!(harness.sync(), broadcasting);
     assert_eq!(in_flight(&harness.adapter), 1);
-    assert!(!account_balance(&harness.adapter, 0).reserved().is_zero());
+    assert!(!coins_in_use(&harness.adapter).is_zero());
     assert_eq!(stored_sends(harness.cursors.as_ref()).await.unwrap(), Some(durable));
 }
 
@@ -187,7 +187,7 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
     assert_eq!(initial.direction, TxDirection::Outgoing, "change is not a payment in");
     assert_eq!(initial.amount, Amount::from_base_units(1_000), "the payment is net of change");
     assert_eq!(
-        (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
+        (in_flight(&harness.adapter), coins_in_use(&harness.adapter)),
         (0, Amount::ZERO),
         "terminal metadata must not reserve inputs"
     );
@@ -208,7 +208,7 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
         harness.adapter = build().await.expect("the adapter builds");
         harness.adapter.set_watch_set(&watches).await.expect("the watch set is taken");
         assert_eq!(
-            (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
+            (in_flight(&harness.adapter), coins_in_use(&harness.adapter)),
             (0, Amount::ZERO),
             "terminal metadata must not reserve inputs"
         );
@@ -274,7 +274,7 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     harness.node.set_tip(landed + 3);
 
     let (_, events) = harness.sync().await;
-    assert_eq!(account_balance(&harness.adapter, 0).reserved(), Amount::ZERO, "it landed");
+    assert_eq!(coins_in_use(&harness.adapter), Amount::ZERO, "it landed");
     let reported = records(&events);
     let spends: Vec<&TxRecord> =
         reported.iter().filter(|record| record.txid == signed.txid).collect();
@@ -397,12 +397,12 @@ async fn an_unreachable_ring_node_hands_the_follow_up_to_another_node() {
 async fn an_in_flight_send_survives_a_restart() {
     let harness = Harness::new().await;
     harness.send(Some(1_000)).await;
-    let reserved = account_balance(&harness.adapter, 0).reserved();
+    let reserved = coins_in_use(&harness.adapter);
     assert!(reserved > Amount::ZERO);
 
     let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(in_flight(&reopened), 1, "a payment in the air survives a lock and unlock");
-    assert_eq!(account_balance(&reopened, 0).reserved(), reserved);
+    assert_eq!(coins_in_use(&reopened), reserved);
 }
 
 const MONERO: AssetId = AssetId::Native(ChainId::Monero);
@@ -528,7 +528,7 @@ async fn an_unreadable_scan_blob_is_rescanned_with_every_send_in_flight_still_re
     let harness = Harness::new().await;
     harness.send(Some(1_000)).await;
     let saved = stored_sends(&*harness.cursors).await.unwrap().unwrap();
-    let reserved = account_balance(&harness.adapter, 0).reserved();
+    let reserved = coins_in_use(&harness.adapter);
     replace_scan(&*harness.cursors, CursorBytes::copied(b"unreadable scan")).await.unwrap();
     let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(in_flight(&reopened), 1);
@@ -536,7 +536,7 @@ async fn an_unreadable_scan_blob_is_rescanned_with_every_send_in_flight_still_re
         .sync(harness.clock.deadline_in(Duration::from_secs(30)), &FakeEventSink::new())
         .await
         .unwrap();
-    assert_eq!(account_balance(&reopened, 0).reserved(), reserved);
+    assert_eq!(coins_in_use(&reopened), reserved);
     assert_eq!(stored_sends(&*harness.cursors).await.unwrap(), Some(saved));
 }
 
@@ -793,8 +793,7 @@ async fn bug_a_send_a_reorganization_removed_for_good_ends_as_failed() {
     harness.node.set_tip(landed + 9);
     let (_, events) = harness.sync().await;
     assert_eq!(last_outcome(&events, &signed), None, "a pool could still hold it");
-    let waiting = account_balance(&harness.adapter, 0);
-    assert_eq!(waiting.reserved(), Amount::from(harness.recorded.output_amount));
+    assert_eq!(coins_in_use(&harness.adapter), Amount::from(harness.recorded.output_amount));
 
     // monerod keeps what a reorganization put back in its pool for a week of 5040 blocks.
     let expired = landed + 5_040;
@@ -807,8 +806,8 @@ async fn bug_a_send_a_reorganization_removed_for_good_ends_as_failed() {
         Some(TxOutcome::Failed),
         "expected a send no chain and no pool holds to be reported failed, but nothing resolves it"
     );
-    let released = account_balance(&harness.adapter, 0);
-    assert_eq!((released.spendable(), released.reserved()), (held, Amount::ZERO));
+    let released = account_balance(&harness.adapter, 0).spendable();
+    assert_eq!((released, coins_in_use(&harness.adapter)), (held, Amount::ZERO));
 }
 
 #[tokio::test]
@@ -867,7 +866,7 @@ async fn bug_a_send_only_its_ring_node_claims_is_offered_to_another_and_given_up
         Some(TxOutcome::Failed),
         "expected a send no other node holds to be given up, but one node's word keeps its coins"
     );
-    assert_eq!(account_balance(&reopened, 0).reserved(), Amount::ZERO);
+    assert_eq!(coins_in_use(&reopened), Amount::ZERO);
 }
 
 const FOUR_DAYS: u64 = 2_880;
@@ -899,7 +898,7 @@ async fn is_failed_after_a_restart(harness: &Harness, signed: &SignedTx) -> bool
     let deadline = harness.clock.deadline_in(Duration::from_secs(30));
     reopened.sync(deadline, &events).await.expect("the pass succeeds");
     let is_failed = last_outcome(&events.drain(), signed) == Some(TxOutcome::Failed);
-    let is_free = account_balance(&reopened, 0).reserved() == Amount::ZERO;
+    let is_free = coins_in_use(&reopened) == Amount::ZERO;
     assert_eq!(is_failed, is_free, "a failed send frees its coins, and no other does");
     is_failed
 }
@@ -918,7 +917,7 @@ async fn bug_a_send_another_node_took_a_moment_ago_is_not_called_failed() {
         None,
         "a block could hold the send at any moment, and its coins would be spent twice"
     );
-    assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
+    assert!(coins_in_use(&harness.adapter) > Amount::ZERO);
     assert!(!is_failed_after_a_restart(&harness, &signed).await, "the offer is remembered");
 
     harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS - 1);

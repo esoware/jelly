@@ -1,17 +1,20 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, TxSource, WalletEvent};
-use monero_wallet::transaction::Transaction;
+use monero_wallet::transaction::{Pruned, Transaction};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::node::{Answered, NodeChoice, broadcast_through_ring};
 use crate::params::{ASSET, MEMPOOL_BLOCKS};
+use crate::pool::scan_unmined;
+use crate::record::Scanned;
 use crate::sign::parse_signed;
 use crate::state::ScanState;
 use crate::subaddress::Subaddress;
-use crate::sync::Pass;
+use crate::sync::{Carried, Pass};
 use crate::tx_key::TxKey;
 
 const TARGET: &str = "jelly::monero::pending";
@@ -96,6 +99,11 @@ impl InFlight {
             && is_offer_over
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
             && !state.has_orphaned_spend(&self.txid)
+    }
+
+    /// Whether a block has a spend of one of its coins, by this send or by another transaction.
+    pub(crate) fn has_settled(&self, state: &ScanState) -> bool {
+        self.settled(state).is_some()
     }
 
     pub(crate) fn has_landed(&self, state: &ScanState) -> bool {
@@ -368,6 +376,34 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
             "a monero resend did not reach a node"
         ),
     }
+}
+
+/// Reads what the sends in flight pay the wallet itself from their signed bytes.
+pub(crate) async fn read_returns(
+    pass: &Pass<'_>,
+    carried: &mut Carried,
+    tip: u64,
+) -> Result<(), MoneroError> {
+    let unread: Vec<([u8; 32], Transaction<Pruned>)> = pass
+        .state
+        .lock()
+        .sends()
+        .without_returns()
+        .filter_map(|send| Some((send.txid, parse_signed(&send.raw).ok()?.into())))
+        .collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    let scanned = scan_unmined(pass, carried, unread, tip).await?;
+    let mut state = pass.state.lock();
+    for (txid, Scanned { outputs, .. }) in scanned {
+        let mut returns = BTreeMap::new();
+        for output in outputs {
+            *returns.entry(output.subaddress()).or_default() += output.amount();
+        }
+        state.sends_mut().note_returns(txid, returns);
+    }
+    Ok(())
 }
 
 async fn report_failed(pass: &Pass<'_>, send: &TerminalSend) {

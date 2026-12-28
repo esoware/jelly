@@ -19,8 +19,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, PRIMARY_ID, balance_event_count,
-    balances_announced, base_chain, config, fixture_adapter, payment, recorded, recorded_block,
-    recorded_height, stored_scan, synced_height, unowned_point, watched,
+    balance_updates, base_chain, config, fixture_adapter, free_balances, payment, recorded,
+    recorded_block, recorded_height, stored_scan, synced_height, unowned_point, watched,
 };
 
 #[tokio::test]
@@ -224,20 +224,22 @@ async fn coins_that_unlock_between_passes_announce_their_new_balance() {
     );
     let (_, events) = harness.sync().await;
     assert_eq!(
-        balances_announced(&events, PRIMARY_ID).last(),
+        free_balances(&events, PRIMARY_ID).last(),
         Some(&Amount::ZERO),
         "the payment was announced while still inside its lock"
     );
     let locked = account_balance(&harness.adapter, 0);
     assert_eq!(locked.total(), total);
     assert_eq!(locked.locked(), total);
+    let told = balance_updates(&events).pop().map(|update| update.balance);
+    assert_eq!(told, Some(total), "the payment shows, and all of it is held");
 
     harness.node.set_tip(harness.tip);
     harness.node.serve(base_chain(height).finish());
     let (_, events) = harness.sync().await;
     assert_eq!(account_balance(&harness.adapter, 0).spendable(), total);
     assert_eq!(
-        balances_announced(&events, PRIMARY_ID).last(),
+        free_balances(&events, PRIMARY_ID).last(),
         Some(&total),
         "the coins unlocked during this pass, so the interface must be told"
     );

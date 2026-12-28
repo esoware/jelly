@@ -8,7 +8,7 @@ use jelly_core::{
 };
 use jelly_monero::{
     MoneroConfig,
-    test_util::{account_balance, estimated_fee, refusal},
+    test_util::{account_balance, coins_in_use, estimated_fee, refusal},
 };
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_interface::{FeeRate, ScannableBlock};
@@ -176,7 +176,7 @@ async fn a_build_with_every_coin_in_flight_reports_insufficient_funds() {
         .expect_err("everything is committed to the transaction in flight");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
     assert_eq!(account_balance(&harness.adapter, 0).spendable(), Amount::ZERO);
-    assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
+    assert!(coins_in_use(&harness.adapter) > Amount::ZERO);
 }
 
 #[tokio::test]
