@@ -1,3 +1,4 @@
+use std::fs;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -89,6 +90,33 @@ async fn nothing_of_the_scan_state_reaches_the_database() {
     let engine = &harness.engine;
     assert!(test_util::stored_scans(engine, &[WALLET], &[SECRET]).await.is_empty());
     assert!(test_util::stored_reservations(engine, &[WALLET], &[SECRET_SLOT]).await.is_empty());
+}
+
+#[tokio::test]
+async fn bug_scan_state_never_rewrites_the_file_of_the_seed() {
+    let harness = harness().await;
+    harness.builder.install(&[ChainId::Monero]);
+    let wallet = harness.seed_wallet("scanning").await.wallet;
+    let cursors = harness.builder.cursors();
+    let path = test_util::vault_path(harness.scratch.path(), wallet.id);
+    let state = path.with_added_extension("state");
+    let sealed = fs::read(&path).unwrap();
+    cursors.advance(WALLET, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
+    cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"key images")).await.unwrap();
+    settled(&harness.engine).await;
+    assert!(fs::read(&path).unwrap() == sealed, "a block or a send wrote it again");
+
+    // A state that doesn't open may hold sends still in flight, so nothing goes on without it.
+    harness.engine.lock_wallet().await;
+    fs::write(&state, b"damaged").unwrap();
+    harness.engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
+    let cursors = harness.builder.cursors();
+    cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap_err();
+    cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"x")).await.unwrap_err();
+    assert_eq!(fs::read(&state).unwrap(), b"damaged");
+
+    harness.engine.delete_wallet(wallet.id, "scanning").await.unwrap();
+    assert!(!state.exists());
 }
 
 #[tokio::test]

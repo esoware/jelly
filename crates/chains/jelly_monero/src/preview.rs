@@ -1,14 +1,16 @@
+use std::collections::BTreeSet;
+
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 use monero_address::AddressType;
 
-use crate::config::MoneroConfig;
 use crate::fee::{MoneroPriority, PAYMENT_AND_CHANGE};
 use crate::params::{ASSET, CHAIN, FEE_RATE_UNIT, RING_LEN};
 use crate::send::{Built, Plan};
+use crate::subaddress::Subaddress;
 
 const STALE_SCAN_WARN_BLOCKS: u64 = 720;
 
-pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
+pub(crate) fn of(plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: ASSET,
@@ -19,7 +21,7 @@ pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height:
         fee: Amount::from(built.fee_piconero),
         rent: None,
         details: details(plan, built, ring_height),
-        warnings: warnings(config, plan, built),
+        warnings: warnings(plan, built),
     }
 }
 
@@ -60,7 +62,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
     details
 }
 
-fn warnings(config: &MoneroConfig, plan: &Plan, built: &Built) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
     let mut warnings = vec![TxWarning::new(
         TxWarningKind::RemoteDecoys,
         "A remote node supplies the decoy data. A malicious node can influence decoy selection and weaken your privacy.",
@@ -88,26 +90,42 @@ fn warnings(config: &MoneroConfig, plan: &Plan, built: &Built) -> Vec<TxWarning>
             ),
         ));
     }
-    if plan.recipient.payment_id().is_some() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            "This integrated address includes a payment ID. Integrated addresses are deprecated. Use a subaddress when possible.",
-        ));
-    }
     if built.change_piconero == 0 && plan.target_piconero.is_some() {
         warnings.push(TxWarning::new(
             TxWarningKind::DroppedChange,
             "This payment uses the selected coins exactly and leaves no change.",
         ));
     }
-    if built.input_count >= config.max_inputs {
-        warnings.push(TxWarning::new(
+    let spent = plan.candidates.iter().take(built.input_count);
+    let spent_from: BTreeSet<Subaddress> = spent.map(|coin| coin.subaddress).collect();
+    match spent_from.len() {
+        1 if spent_from.contains(&plan.subaddress) => {}
+        1 => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "The coins of the chosen address do not cover this, so it spends those of another address in this account.",
+        )),
+        count => warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
-                "This uses the maximum of {} inputs. Split larger payments into separate sends.",
-                config.max_inputs
+                "This spends coins of {count} addresses in this account together, which can show others that all of them are yours."
             ),
-        ));
+        )),
+    }
+    let overflow = CHAIN.format_amount(Amount::from_base_units(plan.left_out.amount_piconero));
+    match plan.left_out.count {
+        0 => {}
+        1 => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "One transaction can't spend every coin, so this leaves out 1 coin holding {overflow}. Send the maximum again to move it."
+            ),
+        )),
+        count => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "One transaction can't spend every coin, so this leaves out {count} coins holding {overflow}. Send the maximum again to move them."
+            ),
+        )),
     }
     warnings
 }

@@ -1,12 +1,13 @@
 use std::fmt;
 
 use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
+use monero_wallet::transaction::Transaction;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
-use crate::node::broadcast_through_ring;
-use crate::params::ASSET;
+use crate::node::{Answered, NodeChoice, broadcast_through_ring};
+use crate::params::{ASSET, MEMPOOL_BLOCKS};
 use crate::sign::parse_signed;
 use crate::state::ScanState;
 use crate::subaddress::Subaddress;
@@ -14,8 +15,13 @@ use crate::sync::Pass;
 
 const TARGET: &str = "jelly::monero::pending";
 
+/// An hour in which only the ring node learns that the wallet cares about a send.
+const SECOND_OPINION_BLOCKS: u64 = 30;
+
 /// Its inputs stay reserved until a key image lands on chain or no node can still hold it.
 /// Otherwise a rebuild could spend different outputs and land alongside it, paying twice.
+///
+/// It's kept until its block is too deep for a reorganization to remove.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct InFlight {
     pub txid: [u8; 32],
@@ -27,6 +33,8 @@ pub(crate) struct InFlight {
     pub subaddress: Subaddress,
     /// The ring node's URL, which can carry credentials.
     pub endpoint: String,
+    /// When a node other than the ring node first read it.
+    pub offered_at_height: Option<u64>,
 }
 
 impl fmt::Debug for InFlight {
@@ -72,10 +80,24 @@ impl InFlight {
     ///
     /// A node that is behind denies a send mined past its tip, so the scan must have passed
     /// every block it could be in.
+    ///
+    /// A pool holds what a reorganization returned to it for longer than what was sent to it.
     fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
         self.age_at(tip) >= budget_blocks
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
+            && !state.has_orphaned_spend(&self.txid)
+    }
+
+    /// Whether every pool has dropped it since another node had the chance to relay it. Without
+    /// that chance, a ring node that withheld it could still have it mined.
+    fn was_offered_long_ago(&self, tip_height: u64) -> bool {
+        self.offered_at_height
+            .is_some_and(|offered| tip_height.saturating_sub(offered) >= MEMPOOL_BLOCKS)
+    }
+
+    pub(crate) fn has_landed(&self, state: &ScanState) -> bool {
+        matches!(self.settled(state), Some(Settled::Landed { .. }))
     }
 }
 
@@ -121,6 +143,7 @@ impl TerminalSend {
 
 /// The terminal sends must be durable before `settled_through` moves past them.
 pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
+    let mut has_offered = false;
     let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
     for send in waiting_sends {
         // A guard in the match scrutinee would live through the arms, which lock the
@@ -128,8 +151,11 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
         let verdict = send.settled(&pass.state.lock());
         match verdict {
             Some(Settled::Landed { height }) => {
-                pass.state.lock().retire_landed(&send.txid);
-                tracing::info!(target: TARGET, height, "a monero send landed");
+                let mut state = pass.state.lock();
+                if state.is_buried(height) {
+                    state.retire_landed(&send.txid);
+                    tracing::info!(target: TARGET, height, "a monero send landed");
+                }
                 continue;
             }
             Some(Settled::Displaced) => {
@@ -139,16 +165,16 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
             None => {}
         }
 
-        let ring = Some(send.endpoint.as_str());
-        let asked = match pass.node.is_known(ring, send.txid).await {
-            Ok(is_known) => Ok((is_known, ring)),
+        let asked = match pass.node.is_known(NodeChoice::Only(&send.endpoint), send.txid).await {
+            Ok(Answered { value, .. }) => Ok((value, Some(send.endpoint.as_str()))),
             Err(error) => {
                 tracing::debug!(
                     target: TARGET,
                     %error,
                     "the ring node did not answer for a monero send, so another node is asked"
                 );
-                pass.node.is_known(None, send.txid).await.map(|is_known| (is_known, None))
+                let asked = pass.node.is_known(NodeChoice::Any, send.txid).await;
+                asked.map(|Answered { value, .. }| (value, None))
             }
         };
         let (is_known, via) = match asked {
@@ -163,6 +189,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
             }
         };
         if is_known {
+            has_offered |= doubt_ring_node(pass, &send).await;
             continue;
         }
         let should_resend = {
@@ -181,11 +208,12 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
     }
     let terminal = {
         let mut state = pass.state.lock();
+        state.release_spends_of_failed_sends();
         state.mark_landed_terminal_sends();
         state.sends().terminal().to_vec()
     };
     let has_pruned = pass.state.lock().prune_rings();
-    if has_acknowledged || has_pruned || !terminal.is_empty() {
+    if has_acknowledged || has_pruned || has_offered || !terminal.is_empty() {
         pass.blobs.write_sends(pass.state).await?;
     }
     for send in &terminal {
@@ -200,17 +228,75 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
     Ok(())
 }
 
-/// Resending the identical bytes is safe because the network deduplicates by txid.
+/// Asks another node once a block, and offers it the bytes it lacks.
 ///
-/// A refusal settles nothing, because a node may hold the bytes from an earlier attempt.
-async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
-    let Ok(transaction) = parse_signed(&send.raw) else {
+/// A ring node can keep a send to itself, or be stuck on a fork that mined it, and claim it for as
+/// long as it's asked. Returns whether another node read the bytes for the first time.
+async fn doubt_ring_node(pass: &Pass<'_>, send: &InFlight) -> bool {
+    let tip = {
+        let mut state = pass.state.lock();
+        let tip = state.tip_height();
+        if send.age_at(tip) < SECOND_OPINION_BLOCKS
+            || !state.sends_mut().claim_resend(send.txid, tip)
+        {
+            return false;
+        }
+        tip
+    };
+    let other = NodeChoice::AnyBut(&send.endpoint);
+    let endpoint = match pass.node.is_known(other, send.txid).await {
+        Ok(Answered { value: true, .. }) => return false,
+        Ok(Answered { value: false, endpoint }) => endpoint,
+        Err(error) => {
+            tracing::debug!(
+                target: TARGET,
+                %error,
+                "no other node could say whether it holds a monero send"
+            );
+            return false;
+        }
+    };
+    {
+        let mut state = pass.state.lock();
+        if send.is_dead(&state, pass.config.abandon_after_blocks) && send.was_offered_long_ago(tip)
+        {
+            state.retire_failed(&send.txid);
+            return false;
+        }
+    }
+    if send.age_at(tip) > pass.config.resend_blocks() && send.offered_at_height.is_some() {
+        return false;
+    }
+    let Some(transaction) = stored_transaction(send) else { return false };
+    match pass.node.broadcast(Some(&endpoint), &transaction).await {
+        Ok(_) => pass.state.lock().sends_mut().note_offer(&send.txid, tip),
+        Err(error) => {
+            tracing::debug!(
+                target: TARGET,
+                %error,
+                "another node did not answer when it was offered a monero send"
+            );
+            false
+        }
+    }
+}
+
+fn stored_transaction(send: &InFlight) -> Option<Transaction> {
+    let transaction = parse_signed(&send.raw).ok();
+    if transaction.is_none() {
         tracing::warn!(
             target: TARGET,
             "a stored monero transaction does not decode, so it cannot be resent"
         );
-        return;
-    };
+    }
+    transaction
+}
+
+/// Resending the identical bytes is safe because the network deduplicates by txid.
+///
+/// A refusal settles nothing, because a node may hold the bytes from an earlier attempt.
+async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
+    let Some(transaction) = stored_transaction(send) else { return };
     let reply = match via {
         Some(endpoint) => broadcast_through_ring(pass.node.as_ref(), endpoint, &transaction)
             .await

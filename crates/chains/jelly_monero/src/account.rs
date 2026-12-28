@@ -1,19 +1,19 @@
 use std::fmt;
 
-use monero_address::SubaddressIndex;
-use monero_wallet::ed25519::{Commitment, CompressedPoint, Point, Scalar};
+use jelly_core::{KeyError, KeyKind, KeyMaterial};
+use monero_address::Network;
+use monero_seed::{Language, Seed};
+use monero_wallet::ed25519::{Commitment, Point, Scalar};
 use monero_wallet::{ViewPair, WalletOutput};
 use zeroize::Zeroizing;
 
 use crate::error::MoneroError;
-use crate::keys::{MoneroKeys, subaddress_secret};
+use crate::params::CHAIN;
 use crate::subaddress::Subaddress;
 
-const SPEND_NOT_REDUCED: &str = "the spend key is not a reduced ed25519 scalar";
-
+/// The one key every subaddress is spent with, and the view key wallet2 hashes from it.
 #[cfg_attr(feature = "test-util", derive(Clone))]
 pub struct MoneroAccount {
-    keys: MoneroKeys,
     view_pair: ViewPair,
     spend: Zeroizing<Scalar>,
 }
@@ -27,25 +27,45 @@ impl fmt::Debug for MoneroAccount {
     }
 }
 
-impl From<MoneroKeys> for MoneroAccount {
-    fn from(keys: MoneroKeys) -> Self {
-        let point = CompressedPoint::from(keys.public_spend())
-            .decompress()
-            .expect("the public spend key is a curve point");
-        let view = Zeroizing::new(
-            keys.with_view_bytes(|bytes| Scalar::read(&mut bytes.as_slice()))
-                .expect("the view key is a reduced scalar"),
-        );
-        let view_pair = ViewPair::new(point, view).expect("the public spend key is torsion free");
-        let spend = Zeroizing::new(
-            keys.with_spend_bytes(|bytes| Scalar::read(&mut bytes.as_slice()))
-                .expect("the spend key is a reduced scalar"),
-        );
-        Self { keys, view_pair, spend }
+impl TryFrom<&KeyMaterial> for MoneroAccount {
+    type Error = KeyError;
+
+    fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
+        if material.kind() != KeyKind::MoneroSpend {
+            return Err(KeyError::WrongKeyKind { chain: CHAIN });
+        }
+        material.with_bytes(|bytes| {
+            let spend = <&[u8; 32]>::try_from(bytes)
+                .map_err(|_| KeyError::InvalidKeyLength { got: bytes.len() })?;
+            Self::from_spend_bytes(spend)
+        })
     }
 }
 
 impl MoneroAccount {
+    pub fn from_spend_bytes(bytes: &[u8; 32]) -> Result<Self, KeyError> {
+        let spend = Zeroizing::new(
+            Scalar::read(&mut bytes.as_slice()).map_err(|_| KeyError::InvalidSecretKey)?,
+        );
+        let view = Zeroizing::new(Scalar::hash(bytes));
+        let view_pair = ViewPair::new(public_key(&spend), view)
+            .expect("a multiple of the basepoint is torsion free");
+        Ok(Self { view_pair, spend })
+    }
+
+    pub(crate) fn to_seed_words(&self) -> Zeroizing<String> {
+        let entropy = Zeroizing::new(<[u8; 32]>::from(*self.spend));
+        Seed::from_entropy(Language::English, entropy)
+            .expect("the spend key is a reduced scalar")
+            .to_string()
+    }
+
+    pub(crate) fn view_key_hex(&self) -> Zeroizing<String> {
+        let spend = Zeroizing::new(<[u8; 32]>::from(*self.spend));
+        let view = Zeroizing::new(<[u8; 32]>::from(Scalar::hash(*spend)));
+        Zeroizing::new(hex::encode(view.as_slice()))
+    }
+
     pub fn public_spend(&self) -> [u8; 32] {
         self.view_pair.spend().compress().to_bytes()
     }
@@ -55,39 +75,24 @@ impl MoneroAccount {
     }
 
     pub fn address(&self, major: u32, minor: u32) -> String {
-        self.keys.address(major, minor)
+        match Subaddress::new(major, minor).index() {
+            None => self.view_pair.legacy_address(Network::Mainnet),
+            Some(index) => self.view_pair.subaddress(Network::Mainnet, index),
+        }
+        .to_string()
     }
 
     pub(crate) fn signing_key(
         &self,
         key: &Zeroizing<[u8; 32]>,
-        subaddress: Subaddress,
     ) -> Result<Zeroizing<Scalar>, MoneroError> {
-        let held = Zeroizing::new(read_scalar(key, SPEND_NOT_REDUCED)?);
-        let scalar = match subaddress.index() {
-            None => held,
-            Some(index) => {
-                let offset = self.subaddress_offset(index);
-                Zeroizing::new(Scalar::from(Scalar::into(*held) - Scalar::into(*offset)))
-            }
-        };
-        // monero-ed25519 has no public basepoint multiplication, and a commitment to zero
-        // with mask k is k G.
-        let public = Commitment::new(*scalar, 0).commit().compress().to_bytes();
-        if public != self.public_spend() {
+        let spend = Zeroizing::new(Scalar::read(&mut key.as_slice()).map_err(|_| {
+            MoneroError::Key { what: "the spend key is not a reduced ed25519 scalar" }
+        })?);
+        if public_key(&spend).compress().to_bytes() != self.public_spend() {
             return Err(MoneroError::KeyNotOwner);
         }
-        Ok(scalar)
-    }
-
-    fn subaddress_offset(&self, index: SubaddressIndex) -> Zeroizing<Scalar> {
-        let offset = self
-            .keys
-            .with_view_bytes(|view| subaddress_secret(view, index.account(), index.address()));
-        Zeroizing::new(
-            Scalar::read(&mut offset.as_bytes().as_slice())
-                .expect("the offset is a reduced scalar"),
-        )
+        Ok(spend)
     }
 
     /// Uses `monero-ed25519`'s hidden conversions because it has no public point
@@ -101,21 +106,44 @@ impl MoneroAccount {
     }
 }
 
-fn read_scalar(bytes: &[u8; 32], what: &'static str) -> Result<Scalar, MoneroError> {
-    Scalar::read(&mut bytes.as_slice()).map_err(|_| MoneroError::Key { what })
+/// `monero-ed25519` has no public basepoint multiplication, and a commitment to zero with mask k
+/// is k G.
+fn public_key(secret: &Scalar) -> Point {
+    Commitment::new(*secret, 0).commit()
 }
 
 #[cfg(test)]
 mod tests {
-    use monero_address::Network;
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
     use serde::Deserialize;
 
     use super::*;
+    use crate::entry::ENTRY;
     use crate::fixtures::{SPEND_KEY, account};
+
+    const PROPERTY_SEED: u64 = 20_261_021;
+
+    fn key_of(hex: &str) -> [u8; 32] {
+        hex::decode(hex).expect("hex").try_into().expect("a 32-byte key")
+    }
+
+    fn account_of(spend_key: &str) -> MoneroAccount {
+        MoneroAccount::from_spend_bytes(&key_of(spend_key)).expect("a reduced key")
+    }
+
+    fn material(key: &[u8]) -> KeyMaterial {
+        KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(key.to_vec()))
+    }
+
+    #[derive(Deserialize)]
+    struct AddressVectors {
+        accounts: Vec<Published>,
+    }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct AddressVectors {
+    struct Published {
         spend_key: String,
         primary: String,
         rows: Vec<Row>,
@@ -129,84 +157,133 @@ mod tests {
     }
 
     #[test]
-    fn the_scanner_watches_the_addresses_the_account_hands_out() {
+    fn an_account_hands_out_the_addresses_wallet2_does() {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
-        let spend: [u8; 32] =
-            hex::decode(&vectors.spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-        let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
-        let primary = account.view_pair().legacy_address(Network::Mainnet).to_string();
-        assert_eq!(primary, vectors.primary);
-        assert_eq!(account.address(0, 0), primary);
-        for row in &vectors.rows {
-            let index = SubaddressIndex::new(row.major, row.minor).expect("a subaddress index");
-            let scanned = account.view_pair().subaddress(Network::Mainnet, index).to_string();
-            assert_eq!(scanned, row.address, "({}, {})", row.major, row.minor);
-            assert_eq!(account.address(row.major, row.minor), scanned);
+        for published in &vectors.accounts {
+            let account = account_of(&published.spend_key);
+            assert_eq!(account.address(0, 0), published.primary);
+            for row in &published.rows {
+                let address = account.address(row.major, row.minor);
+                assert_eq!(address, row.address, "({}, {})", row.major, row.minor);
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct SeedVectors {
+        accounts: Vec<Seeded>,
+    }
+
+    #[derive(Deserialize)]
+    struct Seeded {
+        name: String,
+        phrase: String,
+        spend_secret: String,
+        view_secret: String,
+        public_spend: Option<String>,
+        public_view: Option<String>,
+        address: Option<String>,
+    }
+
+    #[test]
+    fn every_published_account_derives_its_seed_keys_and_primary_address() {
+        let vectors: SeedVectors =
+            serde_json::from_str(include_str!("../tests/vectors/monero_seed.json"))
+                .expect("the vector file parses");
+        for published in &vectors.accounts {
+            let name = &published.name;
+            let account = account_of(&published.spend_secret);
+            let material = material(&key_of(&published.spend_secret));
+            assert_eq!(account.to_seed_words().as_str(), published.phrase, "account {name}");
+            assert_eq!(
+                ENTRY.account_seed_words(&material).expect("seed words").as_str(),
+                published.phrase
+            );
+            assert_eq!(
+                ENTRY.account_view_key(&material).expect("a view key").as_str(),
+                published.view_secret,
+                "account {name}"
+            );
+            let public_view = account.view_pair().view();
+            let view = Scalar::read(&mut key_of(&published.view_secret).as_slice());
+            assert_eq!(public_key(&view.expect("a reduced key")), public_view, "account {name}");
+            if let Some(want) = &published.public_spend {
+                assert_eq!(hex::encode(account.public_spend()), *want);
+            }
+            if let Some(want) = &published.public_view {
+                assert_eq!(hex::encode(public_view.compress().to_bytes()), *want);
+            }
+            if let Some(want) = &published.address {
+                assert_eq!(account.address(0, 0), *want, "(0, 0) is the primary");
+                assert_eq!(ENTRY.validate_address(want).expect("validate").value(), *want);
+                assert_eq!(
+                    ENTRY.address(&material, None).expect("an address"),
+                    *want,
+                    "the entry renders the primary address of the account"
+                );
+            }
         }
     }
 
     #[test]
     fn only_this_accounts_own_spend_key_signs_for_it() {
         let account = account();
-        let scalar = account
-            .signing_key(&Zeroizing::new(SPEND_KEY), Subaddress::PRIMARY)
-            .expect("its own key");
-        assert_eq!(*scalar, read_scalar(&SPEND_KEY, SPEND_NOT_REDUCED).expect("a reduced key"));
+        let scalar = account.signing_key(&Zeroizing::new(SPEND_KEY)).expect("its own key");
+        assert_eq!(<[u8; 32]>::from(*scalar), SPEND_KEY);
         let mut other = SPEND_KEY;
         other[0] ^= 1;
         assert!(matches!(
-            account.signing_key(&Zeroizing::new(other), Subaddress::PRIMARY),
+            account.signing_key(&Zeroizing::new(other)),
             Err(MoneroError::KeyNotOwner)
         ));
         assert!(matches!(
-            account.signing_key(&Zeroizing::new([0xff; 32]), Subaddress::PRIMARY),
+            account.signing_key(&Zeroizing::new([0xff; 32])),
             Err(MoneroError::Key { .. })
         ));
     }
 
     #[test]
-    fn the_key_behind_a_subaddress_signs_for_that_subaddress_and_no_other() {
-        let account = account();
-        let keys = MoneroKeys::from_spend_bytes(&SPEND_KEY);
-        let own = read_scalar(&SPEND_KEY, SPEND_NOT_REDUCED).expect("a reduced key");
-        for (major, minor) in [(0, 1), (1, 0), (2, 7)] {
-            let held = keys.key_material_at(major, minor).with_bytes(|bytes| {
-                Zeroizing::new(<[u8; 32]>::try_from(bytes).expect("a 32-byte key"))
-            });
-            let subaddress = Subaddress::new(major, minor);
-            let scalar = account.signing_key(&held, subaddress).expect("the key behind it");
-            assert_eq!(*scalar, own, "({major}, {minor}) recovers the account's spend key");
-            assert!(
-                matches!(
-                    account.signing_key(&held, Subaddress::PRIMARY),
-                    Err(MoneroError::KeyNotOwner)
-                ),
-                "({major}, {minor})'s key is not the primary address's"
-            );
-            assert!(
-                matches!(
-                    account.signing_key(&held, Subaddress::new(major, minor + 1)),
-                    Err(MoneroError::KeyNotOwner)
-                ),
-                "({major}, {minor})'s key is not its neighbor's"
-            );
-        }
+    fn key_material_that_is_no_reduced_key_of_32_bytes_is_refused() {
         assert!(matches!(
-            account.signing_key(&Zeroizing::new(SPEND_KEY), Subaddress::new(0, 1)),
-            Err(MoneroError::KeyNotOwner)
+            MoneroAccount::try_from(&material(&[7; 31])),
+            Err(KeyError::InvalidKeyLength { got: 31 })
+        ));
+        assert!(matches!(
+            MoneroAccount::try_from(&material(&[0xff; 32])),
+            Err(KeyError::InvalidSecretKey)
         ));
     }
 
     #[test]
     fn a_debug_line_carries_the_identity_and_neither_secret() {
-        let rendered = format!("{:?}", account());
+        let account = account();
+        let rendered = format!("{account:?}");
         assert!(rendered.contains("redacted"), "{rendered}");
-        assert!(rendered.contains(&hex::encode(account().public_spend())), "{rendered}");
-        assert!(!rendered.contains(&hex::encode(SPEND_KEY)), "{rendered}");
-        let view =
-            MoneroKeys::from_spend_bytes(&SPEND_KEY).with_view_bytes(|bytes| hex::encode(bytes));
-        assert!(!rendered.contains(&view), "{rendered}");
+        assert!(rendered.contains(&hex::encode(account.public_spend())), "{rendered}");
+        let view = <[u8; 32]>::from(Scalar::hash(SPEND_KEY));
+        for secret in [SPEND_KEY, view] {
+            assert!(!rendered.contains(&hex::encode(secret)), "{rendered}");
+            assert!(!rendered.contains(&format!("{secret:?}")), "{rendered}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn every_seed_restores_the_spend_key_it_was_written_for(raw in prop::array::uniform32(any::<u8>())) {
+            let spend = <[u8; 32]>::from(Scalar::hash(raw));
+            let words = MoneroAccount::from_spend_bytes(&spend).expect("a reduced key").to_seed_words();
+            prop_assert_eq!(words.split(' ').count(), 25);
+            let seed = Seed::from_string(Language::English, words).expect("a valid seed");
+            prop_assert_eq!(*seed.entropy(), spend);
+        }
     }
 }

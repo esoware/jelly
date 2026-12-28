@@ -1,12 +1,14 @@
+use std::ops::RangeInclusive;
+
 use jelly_core::{
     Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
     KeyError, KeyKind, KeyMaterial, ScriptKind, Transport,
 };
 use zeroize::Zeroizing;
 
+use crate::account::MoneroAccount;
 use crate::address::{CODEC, request_target};
-use crate::keys::MoneroKeys;
-use crate::params::{CHAIN, FEE_RATE_UNIT};
+use crate::params::{self, CHAIN, FEE_RATE_UNIT};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
@@ -16,7 +18,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     script_kinds: &[],
     default_script: None,
     settled_confirmations: 10,
-    poll_secs: 2,
+    poll_secs: 10,
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
@@ -62,11 +64,12 @@ impl ChainEntry for MoneroEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.address(0, 0))
+        Ok(MoneroAccount::try_from(key)?.address(0, 0))
     }
 
-    fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(key)?.spend_secret_hex())
+    /// The account's seed words are its one export.
+    fn export_key(&self, _key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
+        Err(KeyError::Internal { context: "a monero address has no key of its own" })
     }
 
     fn subaddress(
@@ -75,19 +78,18 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.address(major, minor))
-    }
-
-    fn subaddress_key(
-        &self,
-        account: &KeyMaterial,
-        major: u32,
-        minor: u32,
-    ) -> Result<KeyMaterial, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.key_material_at(major, minor))
+        Ok(MoneroAccount::try_from(account)?.address(major, minor))
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::try_from(account)?.to_seed_words())
+        Ok(MoneroAccount::try_from(account)?.to_seed_words())
+    }
+
+    fn account_view_key(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
+        Ok(MoneroAccount::try_from(account)?.view_key_hex())
+    }
+
+    fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
+        Some(params::height_range_at(unix_secs))
     }
 }

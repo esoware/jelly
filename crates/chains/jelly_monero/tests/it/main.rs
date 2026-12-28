@@ -4,6 +4,7 @@ mod broadcast;
 mod entry;
 mod fee;
 mod pending;
+mod pool;
 mod reorg;
 mod rings;
 mod send;

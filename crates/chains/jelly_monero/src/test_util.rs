@@ -59,8 +59,9 @@ pub fn key_images(signed: &SignedTx) -> Vec<[u8; 32]> {
     key_images_of(&parse_signed(signed.raw.as_bytes()).expect("the signed bytes decode"))
 }
 
-pub fn refusal(reason: &str) -> Rejection {
-    BroadcastRefusal::classify(reason).into_rejection(reason)
+/// Named as monerod names the boolean it sets.
+pub fn refusal(name: &str) -> Rejection {
+    BroadcastRefusal::parse(name).expect("a refusal monerod has").into_rejection("")
 }
 
 pub fn estimated_fee(rate: FeeRate, inputs: usize) -> Amount {
