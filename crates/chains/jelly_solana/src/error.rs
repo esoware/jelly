@@ -283,13 +283,13 @@ impl SolanaError {
     }
 }
 
+/// The documents are known to be valid, so a host that calls one invalid is speaking of itself, such
+/// as of a key it misses.
 const fn code_outcome(code: i64) -> Outcome {
     match code {
-        PARSE_ERROR
-        | INVALID_REQUEST
-        | SIGNATURE_VERIFY_FAILED
-        | SIGNATURE_LENGTH_MISMATCH
-        | UNSUPPORTED_TRANSACTION_VERSION => Outcome::Fail,
+        SIGNATURE_VERIFY_FAILED | SIGNATURE_LENGTH_MISMATCH | UNSUPPORTED_TRANSACTION_VERSION => {
+            Outcome::Fail
+        }
         // Agave answers its own storage errors with it.
         INVALID_PARAMS => Outcome::Skip,
         _ => Outcome::Rotate,
@@ -402,12 +402,12 @@ mod tests {
     }
 
     #[test]
-    fn an_availability_code_rotates_and_a_malformed_request_stops_the_walk() {
-        for code in [-32700, -32600, -32003, -32013, -32015] {
+    fn an_availability_code_rotates_and_a_transaction_no_node_takes_stops_the_walk() {
+        for code in [-32003, -32013, -32015] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Fail, "{code}");
         }
         assert_eq!(classify(&rpc(-32602, "BlockCleanedUp")), Outcome::Skip);
-        for code in [-32601, -32005, -32004, -32010, -32011, -32603, 429] {
+        for code in [-32700, -32600, -32601, -32005, -32004, -32010, -32011, -32603, 429] {
             assert_eq!(classify(&rpc(code, "whatever")), Outcome::Rotate, "{code}");
         }
         assert_eq!(classify(&NetError::NoEndpoints { chain: ChainId::Solana }), Outcome::Rotate);
