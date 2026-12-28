@@ -2,7 +2,7 @@
 //! exactly the keys of its own version byte.
 
 use jelly_core::{
-    ChainEntry, ChainId, KeyError, KeyKind,
+    AccountKeyFormat, ChainEntry, ChainId, KeyError, KeyKind, ScriptKind,
     test_util::{
         MARKER, MARKER_PHRASE, assert_rejected_without_leak, key_material, key_material_of,
     },
@@ -200,4 +200,21 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
         );
         assert_rejected_without_leak("import_key", &hex_key, entry.import_key(&hex_key, None));
     }
+}
+
+/// The `zpub` and `ypub` versions are SLIP-132's, and wallet-core writes `dgub` for Dogecoin.
+#[test]
+fn an_account_key_names_the_type_of_its_addresses() {
+    let format = |entry: &dyn ChainEntry, script| match entry.account_key_format(Some(script)) {
+        AccountKeyFormat::Xpub { version } => hex::encode(version),
+        AccountKeyFormat::TaprootDescriptor => String::from("descriptor"),
+    };
+    for entry in [jelly_bitcoin::ENTRY, jelly_litecoin::ENTRY] {
+        assert_eq!(format(entry, ScriptKind::P2wpkh), "04b24746");
+        assert_eq!(format(entry, ScriptKind::P2shP2wpkh), "049d7cb2");
+        assert_eq!(format(entry, ScriptKind::P2tr), "descriptor");
+        assert_eq!(format(entry, ScriptKind::P2pkh), "0488b21e");
+    }
+    assert_eq!(format(jelly_bitcoin_cash::ENTRY, ScriptKind::P2pkh), "0488b21e");
+    assert_eq!(format(jelly_dogecoin::ENTRY, ScriptKind::P2pkh), "02facafd");
 }

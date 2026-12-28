@@ -101,6 +101,8 @@ pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     params: &PARAMS,
     // Without segwit, Electrum never wrote a script type into this byte.
     wif: WifFormat { version: 0x9e, has_script_versions: false, name: "Dogecoin WIF key" },
+    // `dgub`.
+    xpub_version: [0x02, 0xfa, 0xca, 0xfd],
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),
 };
