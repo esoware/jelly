@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, TxPayload, TxRequest, TxWarning,
-    UnsignedTx,
+    FeeLevel, FeeRate, KeyMaterial, SendAmount, TxPayload, TxRequest, TxWarning, UnsignedTx,
 };
 use tokio::time::timeout;
 
@@ -172,20 +171,4 @@ pub(super) fn sign(
         return Err(UtxoError::payload("the sources differ from the preview's"));
     }
     sign_tx(params, payload, keys)
-}
-
-/// Litecoin Core, Bitcoin Cash Node, and Dogecoin Core use Bitcoin Core's reject
-/// strings, so one classifier in `jelly_electrum` covers every chain.
-pub(super) async fn deliver(client: &UtxoClient, tx: &Transaction) -> Result<(), UtxoError> {
-    match client.broadcast(tx).await {
-        Ok(()) => Ok(()),
-        Err(error)
-            if error
-                .rejection()
-                .is_some_and(|rejection| rejection.retry == RetryPolicy::AlreadyLanded) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
 }
