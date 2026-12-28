@@ -8,5 +8,6 @@
 *.woff2 binary
 *.vault binary
 *.vault.state binary
+*.bin binary
 *.gen.ts linguist-generated
 *.gen.tsx linguist-generated
