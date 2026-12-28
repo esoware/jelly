@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::pending;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -75,13 +76,19 @@ pub struct WsCall {
     pub params: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum End {
+    HangUp,
+    Stall,
+}
+
 #[derive(Debug)]
 struct State {
     label: EndpointLabel,
     queued: Mutex<HashMap<String, VecDeque<WsAnswer>>>,
     fallbacks: Mutex<HashMap<String, WsAnswer>>,
     pushes: broadcast::Sender<String>,
-    hangups: broadcast::Sender<()>,
+    ends: broadcast::Sender<End>,
     calls: Mutex<Vec<WsCall>>,
     sockets_opened: AtomicU64,
     /// The tasks hold the state weakly, so dropping the last handle aborts them.
@@ -102,14 +109,14 @@ impl Default for FakeWs {
 impl FakeWs {
     pub fn new() -> Self {
         let (pushes, _) = broadcast::channel(64);
-        let (hangups, _) = broadcast::channel(4);
+        let (ends, _) = broadcast::channel(4);
         Self {
             state: Arc::new(State {
                 label: EndpointLabel::from_url(URL),
                 queued: Mutex::new(HashMap::new()),
                 fallbacks: Mutex::new(HashMap::new()),
                 pushes,
-                hangups,
+                ends,
                 calls: Mutex::new(Vec::new()),
                 sockets_opened: AtomicU64::new(0),
                 servers: Mutex::new(JoinSet::new()),
@@ -131,7 +138,16 @@ impl FakeWs {
     }
 
     pub fn hang_up_sockets(&self) {
-        let _ = self.state.hangups.send(());
+        let _ = self.state.ends.send(End::HangUp);
+    }
+
+    /// Keeps the sockets open without reading them.
+    pub fn stall_sockets(&self) {
+        let _ = self.state.ends.send(End::Stall);
+    }
+
+    pub fn push_text(&self, text: &str) {
+        let _ = self.state.pushes.send(text.to_owned());
     }
 
     pub fn calls(&self) -> Vec<WsCall> {
@@ -223,8 +239,8 @@ enum WsReply {
 }
 
 async fn serve(state: Weak<State>, stream: DuplexStream) {
-    let Some((mut pushes, mut hangups)) =
-        state.upgrade().map(|state| (state.pushes.subscribe(), state.hangups.subscribe()))
+    let Some((mut pushes, mut ends)) =
+        state.upgrade().map(|state| (state.pushes.subscribe(), state.ends.subscribe()))
     else {
         return;
     };
@@ -233,7 +249,10 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
     };
     loop {
         tokio::select! {
-            _ = hangups.recv() => return,
+            end = ends.recv() => match end {
+                Ok(End::Stall) => pending().await,
+                Ok(End::HangUp) | Err(_) => return,
+            },
             next = socket.next() => {
                 let Some(Ok(message)) = next else { return };
                 let text = match message {

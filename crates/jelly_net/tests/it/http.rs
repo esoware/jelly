@@ -129,6 +129,22 @@ async fn a_connection_the_server_gave_up_on_is_replaced() {
     server.abort();
 }
 
+#[tokio::test]
+async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unreadable() {
+    let (address, server) = loopback_server(async |mut stream| {
+        read_head(&mut stream).await?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nten bytes.").await
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+
+    let cut = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    server.abort();
+    assert_eq!(cut.expect_err("half an answer").kind(), FailureKind::Transport);
+}
+
 const ENDLESS_CHUNK_BYTES: usize = 65_536;
 
 async fn endless_body(mut stream: TcpStream) -> io::Result<()> {

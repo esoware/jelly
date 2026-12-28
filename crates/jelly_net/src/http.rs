@@ -371,8 +371,6 @@ fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Er
         if is_tls_failure(&source) { FailureKind::Tls } else { FailureKind::Connect }
     } else if source.is_timeout() {
         return NetError::timed_out(label, timeout);
-    } else if source.is_decode() || source.is_body() {
-        FailureKind::Protocol
     } else {
         FailureKind::Transport
     };
