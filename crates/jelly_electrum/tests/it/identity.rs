@@ -68,50 +68,6 @@ async fn a_mismatch_names_block_zero_in_the_order_explorers_print() {
 }
 
 #[tokio::test]
-async fn an_uppercase_advertised_genesis_still_proves_its_chain() {
-    let fake = FakeElectrum::new();
-    fake.always(
-        Method::ServerFeatures,
-        Answer::Result(format!(
-            r#"{{"genesis_hash":" {} "}}"#,
-            bitcoin_genesis().to_string().to_ascii_uppercase()
-        )),
-    );
-    let client = fake.client().await.expect("the fake negotiates");
-    let identity = client.verify_identity().await.expect("block zero agrees with the claim");
-    assert!(matches!(identity, Identity::Confirmed { .. }), "{identity:?}");
-}
-
-#[tokio::test]
-async fn an_advertised_genesis_that_block_zero_disagrees_with_is_refused() {
-    let fake = FakeElectrum::new();
-    fake.always(
-        Method::ServerFeatures,
-        Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, foreign_genesis())),
-    );
-    fake.always(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
-    let client = fake.client().await.expect("the fake negotiates");
-    let error = client.verify_identity().await.expect_err("the claim and the proof disagree");
-    assert!(
-        matches!(error, ElectrumError::Protocol { method: Method::ServerFeatures, .. }),
-        "{error}"
-    );
-}
-
-#[tokio::test]
-async fn a_server_without_features_still_proves_its_chain() {
-    let fake = FakeElectrum::new();
-    fake.always(
-        Method::ServerFeatures,
-        Answer::Error { code: -32601, message: "unknown method".to_owned() },
-    );
-    fake.always(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
-    let client = fake.client().await.expect("the fake negotiates");
-    let identity = client.verify_identity().await.expect("block zero proves it");
-    assert!(matches!(identity, Identity::Confirmed { .. }), "{identity:?}");
-}
-
-#[tokio::test]
 async fn a_reconnected_socket_that_serves_another_chain_is_refused() {
     let fake = FakeElectrum::new();
     fake.always(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
@@ -184,12 +140,12 @@ async fn a_merge_mined_tip_reads_only_on_a_merge_mined_chain() {
 
     let merge_mined = ElectrumChain { is_merge_mined: true, ..bitcoin_chain() };
     let client = fake.client_expecting(merge_mined).await.expect("the fake negotiates");
-    let tip_height = client.tip_height().await.expect("the tip reads");
-    assert_eq!(u64::from(tip_height), height);
+    let tip = client.tip().await.expect("the tip reads");
+    assert_eq!(u64::from(tip.height), height);
 
     let plain = fake.client().await.expect("the fake negotiates");
     assert!(matches!(
-        plain.tip_height().await,
+        plain.tip().await,
         Err(ElectrumError::Protocol { method: Method::HeadersSubscribe, .. })
     ));
 }

@@ -95,6 +95,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
+    block_proof: None,
     scan_stream: ScanStream::LitecoinElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(7_500)),
     min_relay_fee: FeeRate::from_sat_per_kwu(250),

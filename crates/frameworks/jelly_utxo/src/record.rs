@@ -39,12 +39,14 @@ fn summarize(
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
     let mut has_stranger = false;
+    // It spends the last one's first output and the peg-ins, whose addresses nobody has keys for.
+    let is_hogex = params.is_hogex(tx);
 
     for previous in tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output)) {
         let locking = params.locking(previous.script_pubkey.as_script()).script;
         if locking == script_pubkey {
             ours_in = sum([ours_in, value_of(previous)]);
-        } else if sender.is_none() {
+        } else if sender.is_none() && !is_hogex {
             sender = params.address_of(previous.script_pubkey.as_script());
         }
         if own_scripts.contains(&locking) {
@@ -155,7 +157,8 @@ pub(crate) fn tx_record(
 ) -> (TxRecord, Option<Amount>) {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
     let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
-    let can_be_speed_up = can_be_speed_up(params, tx, own_scripts, prevouts);
+    let can_be_speed_up =
+        params.bump_method.is_some() && can_be_speed_up(params, tx, own_scripts, prevouts);
     let parent = if can_be_speed_up { unconfirmed_parent(tx, confirmed, heights) } else { None };
     let (direction, amount) = match parent {
         Some(_) => (TxDirection::SelfTransfer, Amount::ZERO),
@@ -305,6 +308,7 @@ mod tests {
 
     /// What the first of `own` records.
     fn child_record(
+        params: &UtxoParams,
         child: &Transaction,
         prevouts: &PrevoutMap,
         own: &[&TestKey],
@@ -319,7 +323,7 @@ mod tests {
             heights: &HashMap::from([(child.input[0].previous_output.txid, parent_height)]),
         };
         let at = Confirmed { height: 102, unix_seconds: None };
-        let (record, _) = tx_record(&BITCOIN, &viewpoint, child, prevouts, Some(at), 110);
+        let (record, _) = tx_record(params, &viewpoint, child, prevouts, Some(at), 110);
         record
     }
 
@@ -331,7 +335,7 @@ mod tests {
             pooled(&[(&first, 60_000), (&second, 40_000)], &[(first.script_pubkey(), 99_000)]);
         let parent = child.input[0].previous_output.txid;
         let read = |own: &[&TestKey], parent_height: Option<u32>| {
-            child_record(&child, &prevouts, own, parent_height)
+            child_record(&BITCOIN, &child, &prevouts, own, parent_height)
         };
         let sped_up = read(&[&first, &second], Some(102));
         assert_eq!(sped_up.pays_for, Some(BITCOIN.txid(parent)));
@@ -349,6 +353,21 @@ mod tests {
     }
 
     #[test]
+    fn bug_combining_coins_is_no_speed_up_on_a_chain_that_has_none() {
+        let ours = test_key(&BITCOIN_CASH, ScriptKind::P2pkh, 1);
+        let (combined, prevouts) =
+            pooled(&[(&ours, 60_000), (&ours, 40_000)], &[(ours.script_pubkey(), 99_000)]);
+        for parent_height in [None, Some(102)] {
+            let record = child_record(&BITCOIN_CASH, &combined, &prevouts, &[&ours], parent_height);
+            assert_eq!(
+                (record.direction, record.amount, record.pays_for, record.can_be_speed_up),
+                (TxDirection::SelfTransfer, units(99_000), None, false)
+            );
+            assert_eq!(record.fee, Some(units(1_000)));
+        }
+    }
+
+    #[test]
     fn bug_a_transfer_to_another_own_address_is_never_recorded_as_a_speed_up() {
         let from = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         let to = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
@@ -357,7 +376,7 @@ mod tests {
             [([&from, &to], TxDirection::Outgoing), ([&to, &from], TxDirection::Incoming)]
         {
             for parent_height in [None, Some(102)] {
-                let record = child_record(&transfer, &prevouts, &own, parent_height);
+                let record = child_record(&BITCOIN, &transfer, &prevouts, &own, parent_height);
                 assert_eq!(
                     (record.direction, record.amount, record.pays_for, record.can_be_speed_up),
                     (direction, units(59_000), None, false),

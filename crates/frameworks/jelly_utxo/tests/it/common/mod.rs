@@ -2,14 +2,14 @@
 //! failover, and the chain guard run as they would over a socket.
 
 use std::collections::BTreeMap;
+use std::iter::{once, repeat_with};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bitcoin::absolute::LockTime;
-use bitcoin::block::Header;
-use bitcoin::consensus::deserialize;
+use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use jelly_core::{
@@ -22,9 +22,11 @@ use jelly_core::{
 };
 use jelly_electrum::{
     ElectrumClient, Method,
-    test_util::{Answer, ENDPOINT_URL, bitcoin_genesis_header},
+    test_util::{Answer, FakeConnector, bitcoin_genesis_header},
 };
-use jelly_net::{Connect, Endpoint, NetError, NetRuntime, PacerPolicy, Pool};
+use jelly_net::{
+    Connect, Endpoint, EndpointOrigin, Identity, NetError, NetRuntime, PacerPolicy, Pool,
+};
 use jelly_utxo::{
     FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
@@ -37,12 +39,13 @@ use serde_json::Value;
 pub(crate) const RECIPIENT_VOUT: u32 = 0;
 pub(crate) const CHANGE_VOUT: u32 = 1;
 
-/// Not adjacent to [`MINED_AT`], because the fake answers every height with the same
-/// header and the client refuses two adjacent headers that don't chain.
 pub(crate) const MINED_LATER: u32 = 799_950;
 
 /// The fake writes this in place of a result, so it ends that field and adds the error.
 pub(crate) const REFUSED_HISTORY: &str = r#"null,"error":{"code":1,"message":"history too large"}"#;
+
+/// Written the same way.
+pub(crate) const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
 
 const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
@@ -54,9 +57,11 @@ const FLOOR: &str =
 /// Five base units per vbyte, above Bitcoin's wallet floor and below Litecoin's.
 const ESTIMATE: &str = "0.00005000";
 
-pub(crate) const BITCOIN: UtxoParams = jelly_bitcoin::PARAMS;
+/// The fakes serve blocks nobody mined. `tests/it/blocks.rs` covers the proofs.
+pub(crate) const BITCOIN: UtxoParams = UtxoParams { block_proof: None, ..jelly_bitcoin::PARAMS };
 pub(crate) const LITECOIN: UtxoParams = jelly_litecoin::PARAMS;
-pub(crate) const BITCOIN_CASH: UtxoParams = jelly_bitcoin_cash::PARAMS;
+pub(crate) const BITCOIN_CASH: UtxoParams =
+    UtxoParams { block_proof: None, ..jelly_bitcoin_cash::PARAMS };
 pub(crate) const DOGECOIN: UtxoParams = jelly_dogecoin::PARAMS;
 
 pub(crate) const TABLES: [UtxoParams; 4] = [BITCOIN, LITECOIN, BITCOIN_CASH, DOGECOIN];
@@ -220,6 +225,41 @@ pub(crate) struct Setup {
     pub(crate) genesis_hex: String,
     pub(crate) checkpoint_hex: Option<String>,
     pub(crate) connector: Option<Arc<dyn Connect<ElectrumClient>>>,
+    /// Besides the first one, in the pool's order.
+    pub(crate) other_servers: usize,
+    /// Of every server.
+    pub(crate) origin: EndpointOrigin,
+}
+
+/// Each endpoint's port says which fake serves it.
+#[derive(Debug)]
+struct EachServer(Vec<FakeConnector>);
+
+impl EachServer {
+    fn at(&self, endpoint: &Endpoint) -> &FakeConnector {
+        let mut servers = (0..).zip(&self.0);
+        let found = servers.find(|(index, _)| endpoint.url() == server_url(*index));
+        found.expect("every endpoint has a server").1
+    }
+}
+
+#[async_trait]
+impl Connect<ElectrumClient> for EachServer {
+    async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<ElectrumClient>, NetError> {
+        self.at(endpoint).connect(endpoint).await
+    }
+
+    async fn identify(
+        &self,
+        endpoint: &Endpoint,
+        connection: &ElectrumClient,
+    ) -> Result<Identity, NetError> {
+        self.at(endpoint).identify(endpoint, connection).await
+    }
+}
+
+fn server_url(index: u16) -> String {
+    format!("ssl://electrum.invalid:{}", 50_002 + index)
 }
 
 impl Setup {
@@ -230,6 +270,8 @@ impl Setup {
             genesis_hex: genesis_header(params),
             checkpoint_hex: checkpoint_header(params),
             connector: None,
+            other_servers: 0,
+            origin: EndpointOrigin::Default,
         }
     }
 
@@ -244,6 +286,7 @@ pub(crate) struct Harness {
     pub(crate) params: UtxoParams,
     pub(crate) adapter: UtxoAdapter,
     pub(crate) chain: FakeChain,
+    pub(crate) others: Vec<FakeChain>,
     pub(crate) cursors: Arc<MemoryCursorStore>,
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) events: FakeEventSink,
@@ -264,9 +307,10 @@ impl Harness {
         store: Arc<dyn CursorStore>,
     ) -> Self {
         let params = setup.params;
-        let clock = Arc::new(FakeClock::default());
+        let clock = Arc::new(FakeClock::new((u64::from(BLOCK_UNIX_SECONDS) + 600) * 1_000));
         let as_clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
-        let chain = FakeChain::new();
+        let chains: Vec<FakeChain> =
+            repeat_with(FakeChain::new).take(setup.other_servers + 1).collect();
         // The identity probe asks for height zero and the checkpoint in one batch before
         // anything else, so their headers queue ahead of the standing header a pass reads.
         let proof: Vec<String> = [Some(&setup.genesis_hex), setup.checkpoint_hex.as_ref()]
@@ -274,34 +318,46 @@ impl Harness {
             .flatten()
             .map(|hex| quoted(hex))
             .collect();
-        chain.server.on(Method::BlockHeader, Answer::Each(proof));
-        chain.server.always(
-            Method::ServerFeatures,
-            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, header_hash(&setup.genesis_hex))),
-        );
-        // Standing answers, because a failed call would put the endpoint in a cooldown
-        // the frozen clock never leaves.
-        chain.server.always(Method::MempoolInfo, Answer::Result(FLOOR.to_owned()));
-        chain.server.always(Method::EstimateFee, Answer::Result(ESTIMATE.to_owned()));
+        for chain in &chains {
+            chain.server.on(Method::BlockHeader, Answer::Each(proof.clone()));
+            // Standing answers, because a failed call would put the endpoint in a cooldown
+            // the frozen clock never leaves.
+            chain.server.always(Method::MempoolInfo, Answer::Result(FLOOR.to_owned()));
+            chain.server.always(Method::EstimateFee, Answer::Result(ESTIMATE.to_owned()));
+        }
 
-        let connector = setup
-            .connector
-            .unwrap_or_else(|| Arc::new(chain.server.connector(params.electrum_chain())));
+        let connector = setup.connector.unwrap_or_else(|| {
+            let served = |chain: &FakeChain| chain.server.connector(params.electrum_chain());
+            Arc::new(EachServer(chains.iter().map(served).collect()))
+        });
         let runtime = NetRuntime::with_pacing(Arc::clone(&as_clock), PacerPolicy::UNTHROTTLED);
-        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL)
-            .expect("the fake endpoint parses");
+        let endpoints = (0..)
+            .zip(&chains)
+            .map(|(index, _)| {
+                Endpoint::parse(params.chain, Transport::ElectrumSsl, &server_url(index))
+                    .expect("the fake endpoint parses")
+                    .with_origin(setup.origin)
+            })
+            .collect();
         let pool: Arc<Pool<ElectrumClient>> =
-            Arc::new(runtime.pool(params.chain, Transport::ElectrumSsl, connector, vec![endpoint]));
+            Arc::new(runtime.pool(params.chain, Transport::ElectrumSsl, connector, endpoints));
+        let mut chains = chains.into_iter();
 
         Self {
             params,
             adapter: UtxoAdapter::new(&params, pool, store, as_clock, setup.fees)
                 .expect("the pool serves the table's chain"),
-            chain,
+            chain: chains.next().expect("there is always a first"),
+            others: chains.collect(),
             cursors,
             clock,
             events: FakeEventSink::new(),
         }
+    }
+
+    /// In the pool's order.
+    pub(crate) fn servers(&self) -> impl Iterator<Item = &FakeChain> {
+        once(&self.chain).chain(&self.others)
     }
 
     pub(crate) fn deadline(&self) -> Deadline {
@@ -353,12 +409,6 @@ impl Harness {
     pub(crate) fn forget_calls(&self) {
         self.chain.server.forget_calls();
     }
-}
-
-fn header_hash(hex_text: &str) -> String {
-    let header: Header =
-        deserialize(&hex::decode(hex_text).expect("a header is hex")).expect("a header decodes");
-    header.block_hash().to_string()
 }
 
 #[derive(Debug)]
@@ -462,11 +512,15 @@ impl Ledger {
     }
 
     pub(crate) fn serve(&self, harness: &Harness) {
-        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        harness.chain.header(BLOCK_UNIX_SECONDS);
-        harness.chain.history(&self.history);
-        harness.chain.unspent(&self.unspent);
-        harness.chain.transactions(&self.known);
+        self.serve_on(&harness.chain);
+    }
+
+    pub(crate) fn serve_on(&self, chain: &FakeChain) {
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        chain.header(BLOCK_UNIX_SECONDS);
+        chain.history(&self.history);
+        chain.unspent(&self.unspent);
+        chain.transactions(&self.known);
     }
 }
 
@@ -519,16 +573,27 @@ impl ScriptLedger {
     }
 
     pub(crate) fn serve(&self, harness: &Harness, keys: &[&TestKey]) {
-        harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
-        harness.chain.header(BLOCK_UNIX_SECONDS);
-        let histories: Vec<(ScriptBuf, Vec<(Txid, i32)>)> = keys
-            .iter()
-            .map(|key| {
-                let script = key.script_pubkey();
+        self.serve_on(&harness.chain, keys);
+    }
+
+    /// Without it a client has to ask for every history again. Goes with [`Self::serve`].
+    pub(crate) fn announce(&self, harness: &Harness, keys: &[&TestKey]) {
+        harness.chain.statuses(&self.histories_of(keys));
+    }
+
+    fn histories_of(&self, keys: &[&TestKey]) -> Vec<(ScriptBuf, Vec<(Txid, i32)>)> {
+        let scripts = keys.iter().map(|key| key.script_pubkey());
+        scripts
+            .map(|script| {
                 let entries = self.histories.get(&script).cloned().unwrap_or_default();
                 (script, entries)
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn serve_on(&self, chain: &FakeChain, keys: &[&TestKey]) {
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        chain.header(BLOCK_UNIX_SECONDS);
         let unspents: Vec<(ScriptBuf, Vec<ListedUnspent>)> = keys
             .iter()
             .map(|key| {
@@ -537,10 +602,25 @@ impl ScriptLedger {
                 (script, entries)
             })
             .collect();
-        harness.chain.histories(&histories);
-        harness.chain.unspents(&unspents);
-        harness.chain.transactions(&self.known);
+        chain.histories(&self.histories_of(keys));
+        chain.unspents(&unspents);
+        chain.transactions(&self.known);
     }
+}
+
+/// Answers `Method::GetTransaction` for `known`, but for the transactions in `instead` as given.
+pub(crate) fn serve_transactions(
+    chain: &FakeChain,
+    known: &[&Transaction],
+    instead: &[(&Transaction, &str)],
+) {
+    let mut answers: BTreeMap<String, String> = known
+        .iter()
+        .map(|tx| (tx.compute_txid().to_string(), quoted(&hex::encode(serialize(*tx)))))
+        .collect();
+    let replaced = instead.iter();
+    answers.extend(replaced.map(|(tx, json)| (tx.compute_txid().to_string(), (*json).to_owned())));
+    chain.server.always(Method::GetTransaction, Answer::Keyed(answers));
 }
 
 pub(crate) async fn synced(setup: Setup, kind: ScriptKind, values: &[u64]) -> (Harness, Wallet) {

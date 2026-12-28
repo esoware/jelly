@@ -43,7 +43,7 @@ pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
 pub use crate::legacy::{Base58Versions, Legacy, decode_base58};
 pub use crate::params::{
-    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, Auction, BlockProof, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 pub use crate::select::HeldCoins;
 pub use crate::wif::WifFormat;
