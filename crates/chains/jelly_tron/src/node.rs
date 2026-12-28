@@ -55,6 +55,15 @@ const fn classify_unbounded(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
+/// `TronGrid` answers HTTP 400 for a fingerprint it doesn't take, and nothing is wrong with it.
+const fn classify_indexer(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Status { status: 400, .. }) {
+        Outcome::Fail
+    } else {
+        classify_unbounded(error)
+    }
+}
+
 /// A call answers `{}` to `Wanted::Transaction` only when an endpoint that keeps every block
 /// has no such transaction.
 ///
@@ -244,8 +253,13 @@ impl TronNode for PooledNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
         let route = request.route();
         let standing = if route.is_indexer() { indexer_standing } else { wallet_standing };
-        let is_unbounded = route.is_indexer() || matches!(route, Route::TransactionInfoById);
-        let classify = if is_unbounded { classify_unbounded } else { classify };
+        let classify = if route.is_indexer() {
+            classify_indexer
+        } else if matches!(route, Route::TransactionInfoById) {
+            classify_unbounded
+        } else {
+            classify
+        };
         let left_out = request.left_out().filter(|first| self.has_another(first));
         let standing = |endpoint: &Endpoint| match Some(endpoint.label()) {
             label if label == left_out => Standing::Excluded,

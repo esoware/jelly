@@ -144,7 +144,7 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     let row = transfer_row(&unread, 1_786_500_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
     fake.on_matching(
         Route::NativeHistory,
-        "fingerprint=2NativePageOne",
+        "max_timestamp=1786514976000",
         history_page(&[row.as_str()], None),
     );
     let third = FakeEventSink::new();
@@ -533,7 +533,7 @@ async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
     assert!(pass(&harness, &sink).await.is_history_complete);
 
     let reported = records(&sink.drain());
-    assert_eq!(reported.len(), 2, "one from each page: {reported:?}");
+    assert_eq!(reported.len(), 3, "the first page is read again by its time: {reported:?}");
     for record in reported {
         assert_eq!((record.direction, record.amount.base_units()), (TxDirection::Outgoing, 100));
         assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));

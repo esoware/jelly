@@ -706,6 +706,36 @@ async fn an_old_send_no_full_node_has_is_followed_while_the_archive_is_off() {
     assert_eq!(adapter.in_flight(), 1, "each full node can have dropped the block it landed in");
 }
 
+#[tokio::test]
+async fn bug_a_refused_fingerprint_is_not_held_against_the_indexer() {
+    let owner = hex::encode(body_of(OWNER));
+    let stranger = hex::encode(body_of(RECIPIENT));
+    let row = transfer_row(&"ab".repeat(32), 1_786_500_000_000, &stranger, &owner, 1);
+    let trongrid = LoopbackHttp::start(move |request| match request.path() {
+        IDENTITY_PATH => ("200 OK", MAINNET_BLOCK_ZERO.to_owned()),
+        path if path.ends_with("/transactions") => match request.param("fingerprint") {
+            Some(_) => ("400 Bad Request", String::from(r#"{"success":false}"#)),
+            None => ("200 OK", format!(r#"{{"data":[{row}],"meta":{{"fingerprint":"Fp1"}}}}"#)),
+        },
+        _ => ("200 OK", fixture!("page_empty").to_owned()),
+    })
+    .await
+    .expect("a loopback server");
+    let mut hosts = Hosts::start(&[]).await;
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    hosts.pass_events(&adapter).await;
+
+    let asked = |suffix: &str| {
+        trongrid.requests().iter().filter(|request| request.path().ends_with(suffix)).count()
+    };
+    assert!(asked("/transactions") > 1, "the walk went on to a fingerprint");
+    assert_eq!(asked("/transactions/trc20"), 1, "the next stream is read in the same pass");
+    assert_eq!(asked("/internal-transactions"), 1);
+}
+
 /// java-tron accepts a transaction of 512,000 bytes, and `TronGrid` writes a memo twice in hex.
 #[tokio::test]
 async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {

@@ -23,8 +23,7 @@ const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Page<T> {
-    // A bare `default` would require `T: Default`.
-    #[serde(default = "Vec::new")]
+    /// Not optional, since an answer that holds no rows ends the walk for good.
     pub(crate) data: Vec<T>,
     #[serde(default)]
     meta: PageMeta,
@@ -96,17 +95,38 @@ struct NativeRawData {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(try_from = "NativeContractWire")]
 struct NativeContract {
+    contract_type: String,
+    value: NativeValue,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeContractWire {
     #[serde(rename = "type", default)]
     contract_type: String,
     #[serde(default)]
     parameter: NativeParameter,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct NativeParameter {
     #[serde(default)]
-    value: NativeValue,
+    value: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TryFrom<NativeContractWire> for NativeContract {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: NativeContractWire) -> Result<Self, Self::Error> {
+        let NativeContractWire { contract_type, parameter: NativeParameter { mut value } } = wire;
+        if Contract::parse(&contract_type).is_none() {
+            // Another contract type is free to use these names for something else, and one row that
+            // doesn't decode fails its page on every pass.
+            value.retain(|name, _| !matches!(name.as_str(), "amount" | "data" | "call_value"));
+        }
+        Ok(Self { contract_type, value: NativeValue::deserialize(value)? })
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -145,7 +165,7 @@ impl NativeRow {
     }
 
     pub(crate) fn sender(&self) -> Option<String> {
-        self.raw_data.contract.first()?.parameter.value.owner_address.as_deref().and_then(canonical)
+        self.raw_data.contract.first()?.value.owner_address.as_deref().and_then(canonical)
     }
 
     fn token_transfer(&self, tokens: &TokenTable) -> Option<(Token, String, u128)> {
@@ -153,7 +173,7 @@ impl NativeRow {
         if Contract::parse(&contract.contract_type)? != Contract::TriggerSmartContract {
             return None;
         }
-        let value = &contract.parameter.value;
+        let value = &contract.value;
         let token =
             value.contract_address.as_deref().and_then(canonical).and_then(|at| tokens.at(&at))?;
         let calldata = hex::decode(value.data.as_deref()?).ok()?;
@@ -201,7 +221,7 @@ impl NativeRow {
         tokens: &TokenTable,
     ) -> Option<TxRecordBuilder> {
         let contract = self.raw_data.contract.first()?;
-        let value = &contract.parameter.value;
+        let value = &contract.value;
         let sender = self.sender();
         let is_sender = sender.as_deref() == Some(watched);
         let outcome = self.outcome();
@@ -934,14 +954,34 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_page_still_carries_its_fingerprint_and_a_bare_one_carries_none() {
+    fn a_contract_of_another_type_is_free_to_use_a_transfers_field_names() {
+        let row = |contract_type: &str| {
+            let body = format!(
+                r#"{{"txID":"aa","ret":[{{"contractRet":"SUCCESS","fee":1}}],
+                    "raw_data":{{"contract":[{{"parameter":{{"value":{{
+                      "amount":{{"trx":"7"}},"data":["ff"],"call_value":-1,
+                      "owner_address":"{TRX_OWNER_HEX}"}}}},"type":"{contract_type}"}}]}}}}"#
+            );
+            serde_json::from_str::<NativeRow>(&body)
+        };
+        let other = row("ContractOfTheFuture").expect("a page with one is still read");
+        let burned = placed(&other, 4, TRX_OWNER, 1).expect("a record");
+        assert_eq!(burned.fee, Some(Amount::from_base_units(1)));
+        for transfer in ["TransferContract", "TriggerSmartContract"] {
+            row(transfer).expect_err("a payment that can't be read is never passed over");
+        }
+    }
+
+    #[test]
+    fn an_empty_page_still_carries_its_fingerprint_and_an_answer_without_rows_is_no_page() {
         let page: Page<TokenRow> =
             serde_json::from_str(r#"{"data":[],"meta":{"fingerprint":"Fp1"}}"#).expect("a page");
         assert_eq!(page.fingerprint(), Some("Fp1"));
         assert!(page.data.is_empty());
 
-        let bare: Page<TokenRow> = serde_json::from_str("{}").expect("a page");
-        assert_eq!(bare.fingerprint(), None);
+        let last: Page<TokenRow> = serde_json::from_str(r#"{"data":[]}"#).expect("a page");
+        assert_eq!(last.fingerprint(), None);
+        serde_json::from_str::<Page<TokenRow>>("{}").expect_err("an answer without rows");
     }
 
     fn step(note: &str, is_rejected: bool, call_value: &str) -> InternalRow {

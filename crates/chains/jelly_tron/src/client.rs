@@ -332,6 +332,10 @@ impl TronClient {
                     position = position.narrowed().ok_or(error)?;
                     continue;
                 }
+                Err(error @ TronError::Net(NetError::Status { status: 400, .. })) => {
+                    position = position.by_time().ok_or(error)?;
+                    continue;
+                }
                 other => other?,
             };
             let mut page: Page<T> = answer.decode()?;

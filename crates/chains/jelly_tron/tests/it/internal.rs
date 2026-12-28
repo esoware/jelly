@@ -441,7 +441,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
         )
         .on_matching(
             Route::InternalHistory,
-            "fingerprint=FpBack",
+            "max_timestamp=1786583300000",
             history_page(&[row0.as_str()], None),
         );
     for call in [&p0, &p1, &p2, &p3, &p4, &p5] {
@@ -462,7 +462,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
         )
         .on_matching(
             Route::InternalHistory,
-            "fingerprint=FpOlder",
+            "max_timestamp=1786584200000",
             history_page(&[row3.as_str(), row2.as_str(), row1.as_str()], None),
         );
     let second = FakeEventSink::new();
@@ -475,7 +475,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     pass(&harness, &third).await;
     assert_eq!(txids(&records(&third.drain())), [&p3.txid], "the frontier stops the walk at p2");
     assert!(
-        harness.fake.calls().iter().any(|call| call.query.contains("fingerprint=FpOlder")),
+        harness.fake.calls().iter().any(|call| call.query.contains("max_timestamp=1786584200000")),
         "the walk resumed from where the budget stopped it"
     );
 
