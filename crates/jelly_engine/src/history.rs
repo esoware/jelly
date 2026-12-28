@@ -81,6 +81,7 @@ pub struct TxPage {
 }
 
 impl WalletEngine {
+    /// Newest first, but for pending sends, which all come before the first page.
     pub async fn list_txs(&self, query: TxQuery) -> Result<TxPage, CoreError> {
         let session = self.require_session().await?;
         let cursor = query

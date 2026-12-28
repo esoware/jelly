@@ -1148,7 +1148,7 @@ async fn a_group_pages_by_its_first_row_and_keeps_its_mined_position() {
     let wallet = common::wallet(&harness.store, "paging").await;
     let first = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qone").await;
     let second = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qtwo").await;
-    write(&harness.store, vec![share(first.id, "early", TxDirection::Outgoing, 1, "x", None)])
+    write(&harness.store, vec![share(first.id, "early", TxDirection::Incoming, 1, "x", None)])
         .await
         .unwrap();
     harness.clock.advance(Duration::from_secs(60));
@@ -1177,7 +1177,7 @@ async fn a_group_pages_by_its_first_row_and_keeps_its_mined_position() {
     assert_eq!(rest.groups.iter().map(|group| summary(group).0).collect::<Vec<_>>(), ["early"]);
     assert_eq!(rest.next_cursor, None);
 
-    write(&harness.store, vec![share(first.id, "early", TxDirection::Outgoing, 1, "x", Some(5))])
+    write(&harness.store, vec![share(first.id, "early", TxDirection::Incoming, 1, "x", Some(5))])
         .await
         .unwrap();
     let only_early = TxGroupFilter { txid: Some(String::from("early")), ..filter };
@@ -1482,4 +1482,54 @@ async fn a_replacement_takes_a_copy_of_the_note_and_keeps_its_own() {
     store.set_tx_note(wallet.id, second, Some(String::from("May rent"))).await.unwrap();
     write(store, vec![replacement]).await.unwrap();
     assert_eq!(notes().await, ["rent", "May rent"]);
+}
+
+#[tokio::test]
+async fn pending_sends_come_before_newer_rows_and_leave_no_gap_in_the_pages() {
+    const DAY_SECS: i64 = 86_400;
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "stuck").await;
+    let owner = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await.id;
+    let own = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qown").await.id;
+    let day = |day: i64| 1_700_000_000 + day * DAY_SECS;
+    let pending = |address_id, txid: &str, direction, seen_unix_secs| {
+        let txid = TxId::new(ChainId::Bitcoin, txid);
+        let (asset, amount) = (AssetId::Native(txid.chain()), Amount::from_base_units(5));
+        TxRecord::builder(asset, address_id, txid, direction, amount).seen_at(seen_unix_secs)
+    };
+    let mined = (0..60).map(|n| record(owner, &format!("mined-{n:02}"), Some(day(2) + n)));
+    let mut rows: Vec<TxRecord> = mined.collect();
+    rows.extend([
+        // The receiving row is the earliest, and only the other one is a send.
+        pending(own, "inside", TxDirection::Incoming, day(0)).build(),
+        pending(owner, "inside", TxDirection::Outgoing, day(1)).counterparty("bc1qown").build(),
+        pending(owner, "stuck", TxDirection::Outgoing, day(1) + 1).counterparty("x").build(),
+        pending(owner, "arriving", TxDirection::Incoming, day(1)).build(),
+        pending(owner, "gone", TxDirection::Outgoing, day(9)).outcome(TxOutcome::Failed).build(),
+    ]);
+    write(store, rows).await.unwrap();
+
+    let mut wanted = vec![String::from("stuck"), String::from("inside"), String::from("gone")];
+    wanted.extend((0..60).rev().map(|n| format!("mined-{n:02}")));
+    wanted.push(String::from("arriving"));
+
+    let filter = group_filter(wallet.id);
+    let first = store.list_tx_groups(filter.clone()).await.unwrap();
+    assert_eq!(first.groups.len(), PAGE_SIZE + 2, "pending sends take no slot of the page");
+    let cursor = first.next_cursor;
+    let rest = store.list_tx_groups(TxGroupFilter { cursor, ..filter.clone() }).await.unwrap();
+    let groups = first.groups.iter().chain(&rest.groups);
+    assert_eq!(groups.map(|group| summary(group).0).collect::<Vec<_>>(), wanted);
+
+    let filter = TxFilter { address_id: Some(owner), ..TxFilter::new(wallet.id) };
+    let first = store.list_txs(filter.clone()).await.unwrap();
+    let cursor = first.next_cursor;
+    let rest = store.list_txs(TxFilter { cursor, ..filter.clone() }).await.unwrap();
+    assert_eq!([txids(&first.rows), txids(&rest.rows)].concat(), wanted);
+
+    let received = TxFilter { direction: Some(TxDirection::Incoming), ..filter.clone() };
+    assert_eq!(txids(&store.list_txs(received).await.unwrap().rows)[0], "mined-59");
+    let found = TxFilter { search: Some(String::from("STUCK")), ..filter };
+    assert_eq!(txids(&store.list_txs(found).await.unwrap().rows), ["stuck"]);
 }
