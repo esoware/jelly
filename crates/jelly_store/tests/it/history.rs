@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, Clock as _, TokenId, TxDetection, TxDirection, TxHeight, TxId,
-    TxOutcome, TxRecord, TxSource,
+    Amount, AssetId, ChainId, Clock as _, TokenId, TxCall, TxDetection, TxDirection, TxHeight,
+    TxId, TxOutcome, TxRecord, TxSource,
 };
 use jelly_store::{
     Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxRow, TxWrite,
@@ -39,6 +39,7 @@ async fn a_record_round_trips_without_a_confirmation_count() {
     .fee(Amount::from_base_units(210))
     .rent(Amount::from_base_units(330))
     .counterparty("bc1qother")
+    .call(Some(TxCall::Approval))
     .outcome(TxOutcome::Failed)
     .detection(TxDetection::BalanceDelta)
     .confirmed_at(800_000, Some(1_700_000_000), 800_010)
@@ -58,6 +59,7 @@ async fn a_record_round_trips_without_a_confirmation_count() {
     assert_eq!(row.fee, Some(Amount::from_base_units(210)));
     assert_eq!(row.rent, Some(Amount::from_base_units(330)));
     assert_eq!(row.counterparty.as_deref(), Some("bc1qother"));
+    assert_eq!(row.call, Some(TxCall::Approval));
     assert_eq!(row.height, Some(800_000));
     assert_eq!(row.timestamp_unix_secs, Some(1_700_000_000));
     assert_eq!(page.rows.len(), 1);

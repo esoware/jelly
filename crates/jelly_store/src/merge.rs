@@ -1,4 +1,6 @@
-use jelly_core::{Amount, TxDetection, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxSource};
+use jelly_core::{
+    Amount, TxCall, TxDetection, TxDirection, TxHeight, TxId, TxOutcome, TxRecord, TxSource,
+};
 
 /// What a later record can change in a stored row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +17,7 @@ pub(crate) struct Facts {
     pub(crate) timestamp_unix_secs: Option<i64>,
     pub(crate) replaced_txid: Option<String>,
     pub(crate) reference: Option<String>,
+    pub(crate) call: Option<TxCall>,
 }
 
 fn value(txid: &TxId) -> String {
@@ -36,6 +39,7 @@ impl Facts {
             timestamp_unix_secs: record.timestamp,
             replaced_txid: record.replaced.as_ref().map(value),
             reference: record.reference.clone(),
+            call: record.call,
         }
     }
 
@@ -47,6 +51,7 @@ impl Facts {
                 .clone()
                 .or_else(|| record.replaced.as_ref().map(value)),
             reference: record.reference.clone().or_else(|| self.reference.clone()),
+            call: record.call.or(self.call),
             ..self.clone()
         };
         let is_stored_full = stored.detection == TxDetection::Full;
@@ -92,6 +97,7 @@ impl Facts {
             },
             replaced_txid: stored.replaced_txid,
             reference: stored.reference,
+            call: stored.call,
         }
     }
 }
@@ -173,6 +179,14 @@ mod tests {
             let merged = stored.merged(&sent);
             assert_eq!(merged != stored, is_changed, "{outcome:?} at {height:?}");
         }
+    }
+
+    #[test]
+    fn a_read_that_leaves_the_call_out_keeps_the_stored_one() {
+        let named = Facts::of(&record(ChainId::Ethereum).call(Some(TxCall::Approval)).build());
+        let unread = record(ChainId::Ethereum).build();
+        assert_eq!(named.merged(&unread).call, Some(TxCall::Approval));
+        assert_eq!(Facts::of(&unread).merged(&record(ChainId::Ethereum).build()).call, None);
     }
 
     /// A pass can see a replacement before the send that made it is filed.

@@ -846,6 +846,13 @@ export type Transport = "electrum_ssl" | "http_jsonrpc" | "ws_jsonrpc" | "monero
 /**  Etherscan-style REST API. */
 "history_api";
 
+/**  A contract call that moves nothing itself, which history names by what it allows. */
+export type TxCall = 
+/**  Lets another address move tokens, now or later. */
+"approval" | 
+/**  Takes that permission back. */
+"revocation";
+
 export type TxConfirmed = null;
 
 export type TxDetail = {
@@ -901,6 +908,8 @@ export type TxEntry = {
 	reference: string | null,
 	/**  What the user wrote about it. */
 	note: string | null,
+	/**  Set for a call that lets another address move tokens, or no longer does. */
+	call: TxCall | null,
 	height: number | null,
 	/**  The block's time, or the first sighting's while unmined. */
 	timestampUnixSecs: number | null,

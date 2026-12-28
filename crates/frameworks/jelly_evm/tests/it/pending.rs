@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, CursorBytes,
     CursorScope, CursorStore as _, CustomToken, EventSink, FeeSelection, HeldReason,
-    ReservationSlot, ScanStream, TokenId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord,
-    WalletEvent, WatchedAddress,
+    ReservationSlot, ScanStream, TokenId, TxCall, TxDetection, TxDirection, TxId, TxOutcome,
+    TxRecord, WalletEvent, WatchedAddress,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, detected, records,
     },
@@ -1028,7 +1028,8 @@ async fn an_approval_an_older_version_sent_as_a_token_payment_moves_no_tokens() 
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
     harness.sync().await.unwrap();
     let records = harness.records();
-    assert!(records.iter().any(|record| record.txid == signed.txid), "{records:?}");
+    let landed = records.iter().find(|record| record.txid == signed.txid).expect("a record");
+    assert_eq!(landed.call, Some(TxCall::Approval), "{records:?}");
     let moved: u128 = records
         .iter()
         .filter(|record| record.asset == usdt())

@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxSource};
+use jelly_core::{
+    Amount, AssetId, TxCall, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxSource,
+};
 
 use crate::abi;
 use crate::history::{InternalRow, NativeRow, TokenRow};
@@ -41,6 +43,7 @@ pub(crate) fn of_receipt(
         moved,
     )
     .counterparty(tracked.intent().to.to_string())
+    .call(tracked.payload.calldata().and_then(|calldata| abi::permission_call(&calldata)))
     .outcome(outcome);
     if let Some(fee) = receipt.fee_wei() {
         record = record.fee(Amount::from_base_units(fee));
@@ -175,6 +178,7 @@ struct Moved {
     is_too_wide: bool,
     is_creation: bool,
     is_failed: bool,
+    call: Option<TxCall>,
 }
 
 type Moves = BTreeMap<(i64, AssetId, B256), Moved>;
@@ -193,6 +197,7 @@ impl Moved {
             is_too_wide: false,
             is_creation: false,
             is_failed: false,
+            call: None,
         }
     }
 
@@ -254,7 +259,8 @@ impl Moved {
             TxId::new(asset.chain(), txid.to_string()),
             direction,
             Amount::from_base_units(amount),
-        );
+        )
+        .call(self.call);
         if self.is_failed {
             record = record.outcome(TxOutcome::Failed);
         }
@@ -399,6 +405,9 @@ pub(crate) fn of_native(
         moved.add(row.from, row.to, value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
         moved.is_failed |= row.is_failed;
+        if is_from_me {
+            moved.call = row.call;
+        }
         if is_from_me && moved.fee.is_none() {
             moved.fee = sender_fee(facts, row.hash, row.gas_price, row.gas_used);
             moved.mint(facts.mint_wei.get(&row.hash).copied().unwrap_or(0));
@@ -560,6 +569,7 @@ mod tests {
             gas_price: Some(10),
             is_failed: false,
             nonce: None,
+            call: None,
         }
     }
 
