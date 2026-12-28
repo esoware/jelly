@@ -138,6 +138,8 @@ export const commands = {
 	/**  Shows every payment to the account and spends nothing. */
 	exportAccountViewKey: (chain: ChainId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_account_view_key", { chain, password })),
 	exportPrivateKey: (addressId: number, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_private_key", { addressId, password })),
+	/**  Proves what the payment sent to the address it paid, and spends nothing. */
+	exportTxKey: (txid: TxId, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("export_tx_key", { txid, password })),
 	/**  The component that shows the secret turns protection off on cleanup. */
 	setSecretScreen: (isProtected: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_secret_screen", { isProtected })),
 	/**  Builds nothing and reserves no funds. */

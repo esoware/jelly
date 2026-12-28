@@ -35,7 +35,9 @@ import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { ExplorerActions } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatValue } from "@/widgets/amounts.tsx"
-import { CopyButton } from "@/widgets/copyable.tsx"
+import { CopyButton, DetailList } from "@/widgets/copyable.tsx"
+import type { DetailRow } from "@/widgets/copyable.tsx"
+import { SecretRevealDialog } from "@/widgets/secret-reveal.tsx"
 
 interface TxFactProps {
     label: string
@@ -230,6 +232,38 @@ function ResendDialog({ txid, ...dialog }: ResendDialogProps) {
     )
 }
 
+interface TxKeyDialogProps extends DialogStateProps {
+    txid: TxId
+    counterparty: string | null
+}
+
+function TxKeyDialog({ txid, counterparty, ...dialog }: TxKeyDialogProps) {
+    const items: DetailRow[] = [{ label: "Transaction ID", value: txid.value, copy: txid.value }]
+    if (counterparty !== null) {
+        items.push({ label: "Address you paid", value: counterparty, copy: counterparty })
+    }
+    return (
+        <SecretRevealDialog
+            {...dialog}
+            title="Export transaction key"
+            description="Give this only to the person you paid, or to someone who settles a dispute about this payment."
+            warningHeading="This proves one payment"
+            warning="With the transaction ID and the address you paid, this key proves how much you sent there. It says nothing about your other payments and cannot spend. Someone who also knows your main address may see the change."
+            details={
+                <>
+                    <DetailList items={items} />
+                    <p className="text-caption text-fg-muted">
+                        The recipient needs all three to check the payment. A website that checks it
+                        learns the amount and the address. Your seed phrase does not restore this
+                        key.
+                    </p>
+                </>
+            }
+            fetchSecret={(password) => ipc.exportTxKey(txid, password)}
+        />
+    )
+}
+
 function statusText(row: TxEntry, chain: ChainId): string {
     if (row.isUnseen) {
         return UNSEEN_LABEL
@@ -264,11 +298,14 @@ export function TxFacts({
     onShowOther,
 }: TxFactsProps) {
     const resendDialog = useDialogPayload<TxId>()
+    const keyDialog = useDialogPayload<TxId>()
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
     const { hasDestinationTags, hasComments } = chainMeta(chain)
     const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
     const canResend = row.canResend && !isSuperseded
+    const canExportKey =
+        chain === "monero" && row.direction === "outgoing" && row.outcome !== "failed"
     const fiat = useTxFiat(row)
     function addressesOf(ids: readonly number[]): string[] {
         return ids.flatMap((id) =>
@@ -410,6 +447,18 @@ export function TxFacts({
                         {isSuperseded ? "Show the replacement" : "Show the original"}
                     </Button>
                 ) : null}
+                {canExportKey ? (
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                            keyDialog.show(txid)
+                        }}
+                    >
+                        <Icon name="key" />
+                        Transaction key...
+                    </Button>
+                ) : null}
             </div>
 
             {resendDialog.payload === null ? null : (
@@ -417,6 +466,14 @@ export function TxFacts({
                     key={resendDialog.key}
                     {...resendDialog.props}
                     txid={resendDialog.payload}
+                />
+            )}
+            {keyDialog.payload === null ? null : (
+                <TxKeyDialog
+                    key={keyDialog.key}
+                    {...keyDialog.props}
+                    txid={keyDialog.payload}
+                    counterparty={row.counterparty}
                 />
             )}
         </div>

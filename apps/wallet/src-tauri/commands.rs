@@ -64,6 +64,7 @@ jelly_commands! {
         export_account_seed,
         export_account_view_key,
         export_private_key,
+        export_tx_key,
         set_secret_screen,
     ],
     tx: [
