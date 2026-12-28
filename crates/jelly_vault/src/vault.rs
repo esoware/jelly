@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,6 +107,9 @@ impl Vault {
         if let Err(error) = vault.load_state(&master) {
             tracing::warn!(target: TARGET, %error, "the state beside the vault can't be read");
             vault.is_state_unreadable = true;
+        }
+        if let Err(error) = vault.remove_covered_leftovers() {
+            tracing::warn!(target: TARGET, %error, "couldn't look through what a crash left behind");
         }
         Ok(vault)
     }
@@ -352,6 +355,33 @@ impl UnlockedVault {
         let previous = mem::replace(&mut self.keys, keys);
         self.persist_vault().inspect_err(|_| self.keys = previous)?;
         tracing::info!(target: TARGET, "vault password changed");
+        Ok(())
+    }
+
+    /// Every write but a password change keeps the keys, so a leftover from before one or after one
+    /// can't be read here and stays. Its state doesn't count, since it is always older than the
+    /// scan by now.
+    fn remove_covered_leftovers(&self) -> io::Result<()> {
+        let vault = &self.handle.path;
+        for (_, leftover) in disk::leftovers(disk::parent_of(vault))? {
+            let Ok(file) = VaultFile::parse(&fs::read(&leftover)?) else { continue };
+            let is_ours = file.wallet_id == self.handle.wallet_id
+                && file.commitment == self.keys.commitment
+                && disk::is_newer(vault, &leftover);
+            let entries = if is_ours {
+                file.open(&self.keys.cipher).and_then(|plaintext| payload::decode(&plaintext))
+            } else {
+                continue;
+            };
+            let is_covered = entries.is_ok_and(|entries| {
+                entries.iter().all(|(id, blob)| {
+                    blob.kind().is_state() || self.entries.get(id).is_some_and(|held| held == blob)
+                })
+            });
+            if is_covered {
+                fs::remove_file(&leftover)?;
+            }
+        }
         Ok(())
     }
 

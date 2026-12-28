@@ -45,23 +45,12 @@ pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Removes what a crash left between writing a file and renaming it. Call before anything writes.
 ///
 /// A power cut can also take back a rename that was already reported done, and then the leftover
-/// is the newest copy of a vault. So one that is a whole vault goes only once the file at
-/// `vault_path` was written after it. The state beside a vault holds sends that nothing else
-/// remembers, so the same goes for it while its vault is there.
-pub fn remove_leftovers(directory: &Path, vault_path: impl Fn(&str) -> PathBuf) -> io::Result<()> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let staged = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(STAGED_PREFIX)?.strip_suffix(STAGED_SUFFIX));
-        let Some(staged) = staged else { continue };
-        let leftover = entry.path();
+/// is the newest copy of a vault, perhaps with the only copy of a key. So one that is a whole vault
+/// stays, and goes when [`crate::Vault::unlock`] finds all of it in the vault. The state beside a
+/// vault holds sends that nothing else remembers, so one stays until the state was written after it,
+/// while its vault is there.
+pub fn remove_leftovers(directory: &Path) -> io::Result<()> {
+    for (staged, leftover) in leftovers(directory)? {
         // Sealed under a key from the vault, so only the name says whose it is.
         if let Some((file, _)) = staged.rsplit_once('-')
             && let state = directory.join(file)
@@ -77,9 +66,7 @@ pub fn remove_leftovers(directory: &Path, vault_path: impl Fn(&str) -> PathBuf) 
             );
             continue;
         }
-        if let Ok(vault) = VaultFile::parse(&fs::read(&leftover)?)
-            && !is_newer(&vault_path(&vault.wallet_id), &leftover)
-        {
+        if let Ok(vault) = VaultFile::parse(&fs::read(&leftover)?) {
             tracing::warn!(
                 target: TARGET,
                 wallet_id = vault.wallet_id,
@@ -92,7 +79,28 @@ pub fn remove_leftovers(directory: &Path, vault_path: impl Fn(&str) -> PathBuf) 
     Ok(())
 }
 
-fn is_newer(file: &Path, than: &Path) -> bool {
+/// Each with its name between the affixes.
+pub(crate) fn leftovers(directory: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staged = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGED_PREFIX)?.strip_suffix(STAGED_SUFFIX));
+        if let Some(staged) = staged {
+            found.push((staged.to_owned(), entry.path()));
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn is_newer(file: &Path, than: &Path) -> bool {
     let written_at = |path: &Path| fs::metadata(path).and_then(|found| found.modified());
     matches!((written_at(file), written_at(than)), (Ok(file), Ok(than)) if file > than)
 }
@@ -135,7 +143,7 @@ fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     Ok(staged)
 }
 
-fn parent_of(path: &Path) -> &Path {
+pub(crate) fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
@@ -209,7 +217,7 @@ mod tests {
             file.set_modified(at).unwrap();
             path
         };
-        let sweep = || remove_leftovers(directory, |_| vault.clone()).unwrap();
+        let sweep = || remove_leftovers(directory).unwrap();
         for path in [&vault, &state] {
             replace_file(path, b"sealed").unwrap();
         }

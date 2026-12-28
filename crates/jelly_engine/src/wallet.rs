@@ -89,10 +89,6 @@ impl PassphraseInput {
 }
 
 pub(crate) fn vault_path(data_dir: &Path, wallet_id: i64) -> PathBuf {
-    vault_file(data_dir, &wallet_id.to_string())
-}
-
-fn vault_file(data_dir: &Path, wallet_id: &str) -> PathBuf {
     data_dir.join(VAULT_DIR).join(format!("wallet-{wallet_id}.vault"))
 }
 
@@ -129,7 +125,7 @@ impl WalletEngine {
         let swept = blocking(move || {
             // The settings hold API keys, and their leftovers are in the directory itself.
             for directory in [data_dir.join(VAULT_DIR), data_dir.clone()] {
-                remove_leftovers(&directory, |wallet_id| vault_file(&data_dir, wallet_id))
+                remove_leftovers(&directory)
                     .map_err(|error| CoreError::storage("the data directory", error))?;
             }
             Ok::<_, CoreError>(())
