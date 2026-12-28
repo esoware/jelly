@@ -644,7 +644,7 @@ async fn bug_a_refused_resend_keeps_the_inputs_of_a_send_a_node_already_accepted
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     harness.node.forget(&bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("double spend")));
+    harness.node.refuse_with(Some(refusal("double_spend")));
 
     let (_, events) = harness.sync().await;
     assert_eq!(
@@ -756,7 +756,7 @@ async fn bug_a_send_a_reorganization_removed_for_good_ends_as_failed() {
     let held = Amount::from(harness.recorded.output_amount * 2);
     // The new branch lacks the send, and no pool holds it, as when one of its decoys went too.
     harness.node.forget(&bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid input")));
+    harness.node.refuse_with(Some(refusal("invalid_input")));
     harness.node.serve(base_chain(harness.height).run(landed, 10, 9).finish());
     harness.node.set_tip(landed + 9);
     let (_, events) = harness.sync().await;
@@ -806,7 +806,7 @@ async fn bug_a_send_only_its_ring_node_claims_is_offered_to_another_and_given_up
     let (_, signed) = harness.send(Some(1_000)).await;
     // Its decoys are made up, say, so no other node takes it.
     harness.node.withhold(bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid input")));
+    harness.node.refuse_with(Some(refusal("invalid_input")));
     let offered = || {
         let to_other = Some(OTHER_ENDPOINT.to_owned());
         harness.node.broadcast_endpoints().iter().filter(|&endpoint| *endpoint == to_other).count()
@@ -845,7 +845,7 @@ async fn a_send_no_other_node_was_offered_is_offered_before_it_is_given_up() {
     let harness = Harness::with(settings).await;
     let (_, signed) = harness.send(Some(1_000)).await;
     harness.node.withhold(bytes32(signed.txid.value()));
-    harness.node.refuse_with(Some(refusal("invalid input")));
+    harness.node.refuse_with(Some(refusal("invalid_input")));
     // The wallet was closed all along. The ring node could still let the send out.
     let pool_blocks = 2_160;
     harness

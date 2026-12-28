@@ -35,7 +35,7 @@ const TARGET: &str = "jelly::monero::daemon";
 const FEE_GRACE_BLOCKS: u32 = 10;
 
 /// The library scales this for JSON and HTTP overhead.
-const SMALL_ANSWER_BYTES: usize = 4096;
+pub(crate) const SMALL_ANSWER_BYTES: usize = 4096;
 
 const HEADER_ANSWER_BYTES: usize = 1_638;
 
@@ -340,7 +340,7 @@ impl DaemonEndpoint {
         }
     }
 
-    async fn json_rpc<T: DeserializeOwned>(
+    pub(crate) async fn json_rpc<T: DeserializeOwned>(
         &self,
         method: &str,
         params: &Value,
@@ -409,10 +409,10 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
 
     async fn identify(
         &self,
-        endpoint: &Endpoint,
-        _connection: &DaemonEndpoint,
+        _endpoint: &Endpoint,
+        connection: &DaemonEndpoint,
     ) -> Result<Identity, NetError> {
-        identity::identify(&self.client, endpoint).await
+        identity::identify(connection).await
     }
 }
 

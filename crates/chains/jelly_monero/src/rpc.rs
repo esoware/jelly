@@ -61,6 +61,7 @@ pub(crate) struct InfoAnswer {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TipAnswer {
     pub(crate) status: String,
+    pub(crate) nettype: Option<String>,
     pub(crate) height: u64,
     pub(crate) synchronized: bool,
 }
@@ -137,8 +138,6 @@ pub(crate) struct SendRawAnswer {
     #[serde(default)]
     too_big: bool,
     #[serde(default)]
-    not_relayed: bool,
-    #[serde(default)]
     reason: String,
 }
 
@@ -153,7 +152,6 @@ impl SendRawAnswer {
             BroadcastRefusal::InvalidOutput => self.invalid_output,
             BroadcastRefusal::TooFewOutputs => self.too_few_outputs,
             BroadcastRefusal::TooBig => self.too_big,
-            BroadcastRefusal::NotRelayed => self.not_relayed,
             BroadcastRefusal::Unclassified => false,
         }
     }
@@ -168,19 +166,19 @@ impl SendRawAnswer {
     }
 
     /// monerod also answers `OK` for a transaction already in its pool, so resending
-    /// is safe.
+    /// is safe. It sets a boolean for every refusal and sends their words only to its log.
     pub(crate) fn read(&self) -> BroadcastReply {
         if self.status == "OK" {
             return BroadcastReply::Accepted;
         }
-        let refusal = self.refusal().unwrap_or_else(|| BroadcastRefusal::classify(&self.reason));
+        let refusal = self.refusal().unwrap_or(BroadcastRefusal::Unclassified);
         BroadcastReply::Refused(refusal.into_rejection(&self.reason))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{RejectionKind, test_util::endpoint};
+    use jelly_core::test_util::endpoint;
     use monero_interface::FeeRate;
     use serde_json::json;
 
@@ -301,15 +299,14 @@ mod tests {
     }
 
     #[test]
-    fn a_broadcast_answer_is_read_from_its_booleans_before_its_words() {
+    fn a_broadcast_answer_is_read_from_its_booleans_and_not_its_words() {
         let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
         assert_eq!(ok.read(), BroadcastReply::Accepted);
 
-        // The words alone would give `DidNotLand`, which frees the inputs of a first attempt.
         let reason = "transaction fee is too low";
         for (boolean, refusal) in [
-            ("not_relayed", BroadcastRefusal::NotRelayed),
             ("double_spend", BroadcastRefusal::DoubleSpend),
+            ("sanity_check_failed", BroadcastRefusal::Unclassified),
         ] {
             let answer: SendRawAnswer = serde_json::from_value(
                 json!({"status": "Failed", boolean: true, "reason": reason}),
@@ -317,22 +314,12 @@ mod tests {
             .expect("parses");
             assert_eq!(answer.read(), BroadcastReply::Refused(refusal.into_rejection(reason)));
         }
-
-        let textual: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)
-                .expect("parses");
-        let refused = textual.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::BelowRelayFee),
-            "{refused:?}"
-        );
     }
 
     #[test]
     fn the_most_specific_boolean_set_classifies_the_refusal() {
         let several: SendRawAnswer = serde_json::from_str(
-            r#"{"status":"Failed","fee_too_low":true,"not_relayed":true,"too_big":true}"#,
+            r#"{"status":"Failed","fee_too_low":true,"overspend":false,"too_big":true}"#,
         )
         .expect("parses");
         assert_eq!(several.refusal(), Some(BroadcastRefusal::FeeTooLow));

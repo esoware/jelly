@@ -308,8 +308,6 @@ pub(crate) struct ScanState {
     outputs: Vec<OwnedOutput>,
     /// Only the output that counts, where several share one key.
     by_key_image: HashMap<[u8; 32], usize>,
-    /// Only outputs that count.
-    by_subaddress: BTreeMap<Subaddress, Vec<usize>>,
     by_id: HashMap<([u8; 32], u64), usize>,
     /// Oldest first, at most [`REORG_WINDOW`].
     recent_blocks: VecDeque<BlockRef>,
@@ -352,7 +350,6 @@ impl ScanState {
             listed: BTreeMap::new(),
             outputs: Vec::new(),
             by_key_image: HashMap::new(),
-            by_subaddress: BTreeMap::new(),
             by_id: HashMap::new(),
             recent_blocks: VecDeque::new(),
             sends: Sends::default(),
@@ -847,52 +844,28 @@ impl ScanState {
     }
 
     pub(crate) fn balances(&self, tip: u64, now_secs: u64) -> BTreeMap<Subaddress, MoneroBalance> {
+        let mut by_subaddress: BTreeMap<Subaddress, Vec<&OwnedOutput>> = BTreeMap::new();
+        for output in self.counted_outputs() {
+            by_subaddress.entry(output.subaddress()).or_default().push(output);
+        }
         let reserved = self.sends.reserved_key_images();
-        self.by_subaddress
-            .iter()
-            .map(|(index, positions)| {
-                (*index, self.balance_of(positions.iter().copied(), &reserved, tip, now_secs))
-            })
+        by_subaddress
+            .into_iter()
+            .map(|(subaddress, held)| (subaddress, balance_of(held, &reserved, tip, now_secs)))
             .collect()
     }
 
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
-        let positions = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied());
-        self.balance_of(positions, &self.sends.reserved_key_images(), tip, now_secs)
+        let held = self.counted_outputs().filter(|output| output.subaddress().major == major);
+        balance_of(held, &self.sends.reserved_key_images(), tip, now_secs)
     }
 
-    fn balance_of(
-        &self,
-        positions: impl Iterator<Item = usize>,
-        reserved_images: &HashSet<[u8; 32]>,
-        tip: u64,
-        now_secs: u64,
-    ) -> MoneroBalance {
-        let mut total: u128 = 0;
-        let mut spendable: u128 = 0;
-        let mut reserved: u128 = 0;
-        for position in positions {
-            let output = &self.outputs[position];
-            let amount = u128::from(output.amount());
-            if output.mined_spend().is_some() {
-                continue;
-            }
-            total += amount;
-            if output.spend.is_some() || reserved_images.contains(&output.key_image) {
-                reserved += amount;
-            } else if output.is_unlocked(tip, now_secs) {
-                spendable += amount;
-            }
-        }
-        MoneroBalance {
-            total: Amount::from_base_units(total),
-            spendable: Amount::from_base_units(spendable),
-            reserved: Amount::from_base_units(reserved),
-        }
+    fn counted_outputs(&self) -> impl Iterator<Item = &OwnedOutput> {
+        self.outputs
+            .iter()
+            .enumerate()
+            .filter(|(position, output)| self.by_key_image.get(&output.key_image) == Some(position))
+            .map(|(_, output)| output)
     }
 
     /// Largest first, which minimizes inputs and so the fee, at some privacy cost against
@@ -907,11 +880,8 @@ impl ScanState {
     ) -> Vec<&OwnedOutput> {
         let reserved = self.sends.reserved_key_images();
         let mut chosen: Vec<&OwnedOutput> = self
-            .by_subaddress
-            .iter()
-            .filter(|(index, _)| index.major == major)
-            .flat_map(|(_, positions)| positions.iter().copied())
-            .map(|position| &self.outputs[position])
+            .counted_outputs()
+            .filter(|output| output.subaddress().major == major)
             .filter(|output| output.spend.is_none())
             .filter(|output| output.is_unlocked(tip, now_secs))
             .filter(|output| !reserved.contains(&output.key_image))
@@ -949,7 +919,6 @@ impl ScanState {
 
     fn reindex(&mut self) {
         self.by_key_image.clear();
-        self.by_subaddress.clear();
         self.by_id.clear();
         for position in 0..self.outputs.len() {
             self.index_at(position);
@@ -959,17 +928,40 @@ impl ScanState {
     fn index_at(&mut self, position: usize) {
         let output = &self.outputs[position];
         self.by_id.insert(output.id(), position);
-        if let Some(&counted) = self.by_key_image.get(&output.key_image) {
-            let burnt = &self.outputs[counted];
-            if !output.outweighs(burnt) {
-                return;
-            }
-            if let Some(positions) = self.by_subaddress.get_mut(&burnt.subaddress()) {
-                positions.retain(|&known| known != counted);
-            }
+        if let Some(&counted) = self.by_key_image.get(&output.key_image)
+            && !output.outweighs(&self.outputs[counted])
+        {
+            return;
         }
         self.by_key_image.insert(output.key_image, position);
-        self.by_subaddress.entry(output.subaddress()).or_default().push(position);
+    }
+}
+
+fn balance_of<'a>(
+    outputs: impl IntoIterator<Item = &'a OwnedOutput>,
+    reserved_images: &HashSet<[u8; 32]>,
+    tip: u64,
+    now_secs: u64,
+) -> MoneroBalance {
+    let mut total: u128 = 0;
+    let mut spendable: u128 = 0;
+    let mut reserved: u128 = 0;
+    for output in outputs {
+        let amount = u128::from(output.amount());
+        if output.mined_spend().is_some() {
+            continue;
+        }
+        total += amount;
+        if output.spend.is_some() || reserved_images.contains(&output.key_image) {
+            reserved += amount;
+        } else if output.is_unlocked(tip, now_secs) {
+            spendable += amount;
+        }
+    }
+    MoneroBalance {
+        total: Amount::from_base_units(total),
+        spendable: Amount::from_base_units(spendable),
+        reserved: Amount::from_base_units(reserved),
     }
 }
 
@@ -1221,7 +1213,7 @@ mod tests {
             state.mark_spent(&image, [7; 32], 200);
             assert_eq!(state.record_output(after), Recorded::Burnt);
 
-            let blob = encode_scan(&state).expect("it serializes");
+            let blob = encode_scan(&state);
             let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
             for state in [&state, &restored] {
                 let balance = state.account_balance(0, 1_000, 0);

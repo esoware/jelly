@@ -79,7 +79,7 @@ const SENDER_BYTES: usize = 40;
 const RING_FIXED_BYTES: usize = 33;
 
 /// Carries every output's key offset, so it's sized up front.
-pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
+pub(crate) fn encode_scan(state: &ScanState) -> Vec<u8> {
     let mut size = SCAN_HEADER_BYTES
         + 4
         + state.listed().len() * LISTED_BYTES
@@ -108,27 +108,27 @@ pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     encoded.push(u8::from(state.rescan_height().is_some()));
     encoded.extend_from_slice(&state.rescan_height().unwrap_or_default().to_le_bytes());
 
-    let listed_count = persisted_count(state.listed().len(), "too many accounts")?;
+    let listed_count = persisted_count(state.listed().len());
     encoded.extend_from_slice(&listed_count.to_le_bytes());
     for (major, minor) in state.listed() {
         encoded.extend_from_slice(&major.to_le_bytes());
         encoded.extend_from_slice(&minor.to_le_bytes());
     }
 
-    let recent_count = persisted_count(state.recent_blocks().count(), "too many block ids")?;
+    let recent_count = persisted_count(state.recent_blocks().count());
     encoded.extend_from_slice(&recent_count.to_le_bytes());
     for block in state.recent_blocks() {
         encoded.extend_from_slice(&block.height.to_le_bytes());
         encoded.extend_from_slice(&block.hash);
     }
 
-    let output_count = persisted_count(state.outputs().len(), "too many outputs")?;
+    let output_count = persisted_count(state.outputs().len());
     encoded.extend_from_slice(&output_count.to_le_bytes());
     for owned in state.outputs() {
         let length_at = encoded.len();
         encoded.extend_from_slice(&[0; 4]);
         owned.output().write(&mut encoded).expect("writing to a Vec cannot fail");
-        let length = persisted_count(encoded.len() - length_at - 4, "an output is too large")?;
+        let length = persisted_count(encoded.len() - length_at - 4);
         encoded[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
         encoded.extend_from_slice(&owned.height().to_le_bytes());
         encoded.extend_from_slice(&owned.timestamp_secs().to_le_bytes());
@@ -150,10 +150,10 @@ pub(crate) fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
         }
     }
 
-    Ok(encoded)
+    encoded
 }
 
-fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, MoneroError> {
+fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Vec<u8> {
     let in_flight_bytes: usize = sends
         .in_flight()
         .map(|send| {
@@ -181,7 +181,7 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
     encoded.extend_from_slice(SENDS_MAGIC);
     encoded.extend_from_slice(&SENDS_VERSION.to_le_bytes());
     encoded.extend_from_slice(&public_spend);
-    let send_count = persisted_count(sends.in_flight_count(), "too many transactions in flight")?;
+    let send_count = persisted_count(sends.in_flight_count());
     encoded.extend_from_slice(&send_count.to_le_bytes());
     for send in sends.in_flight() {
         encoded.extend_from_slice(&send.txid);
@@ -190,28 +190,18 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
         encoded.extend_from_slice(&send.amount_piconero.to_le_bytes());
         encoded.extend_from_slice(&send.subaddress.major.to_le_bytes());
         encoded.extend_from_slice(&send.subaddress.minor.to_le_bytes());
-        let image_count = persisted_count(send.key_images.len(), "too many key images")?;
+        let image_count = persisted_count(send.key_images.len());
         encoded.extend_from_slice(&image_count.to_le_bytes());
         for image in &send.key_images {
             encoded.extend_from_slice(image);
         }
-        write_text(
-            &mut encoded,
-            &send.recipient,
-            MoneroError::TooLargeToPersist { what: "a recipient is too long" },
-        )?;
-        write_text(
-            &mut encoded,
-            &send.endpoint,
-            MoneroError::TooLargeToPersist { what: "a ring endpoint is too long" },
-        )?;
-        let raw_length = persisted_count(send.raw.len(), "a signed transaction is too large")?;
+        persist_text(&mut encoded, &send.recipient);
+        persist_text(&mut encoded, &send.endpoint);
+        let raw_length = persisted_count(send.raw.len());
         encoded.extend_from_slice(&raw_length.to_le_bytes());
         encoded.extend_from_slice(&send.raw);
     }
-    encoded.extend_from_slice(
-        &persisted_count(sends.terminal().len(), "too many terminal sends")?.to_le_bytes(),
-    );
+    encoded.extend_from_slice(&persisted_count(sends.terminal().len()).to_le_bytes());
     for send in sends.terminal() {
         encoded.extend_from_slice(&send.txid);
         encoded.extend_from_slice(&send.checkpoint.to_le_bytes());
@@ -219,32 +209,24 @@ fn encode_sends(public_spend: [u8; 32], sends: &Sends) -> Result<Vec<u8>, Monero
         encoded.extend_from_slice(&send.subaddress.minor.to_le_bytes());
         encoded.extend_from_slice(&send.amount_piconero.to_le_bytes());
         encoded.push(u8::from(send.is_failed));
-        write_text(
-            &mut encoded,
-            &send.recipient,
-            MoneroError::TooLargeToPersist { what: "a recipient is too long" },
-        )?;
+        persist_text(&mut encoded, &send.recipient);
     }
-    encoded.extend_from_slice(
-        &persisted_count(sends.senders().len(), "too many settled sends")?.to_le_bytes(),
-    );
+    encoded.extend_from_slice(&persisted_count(sends.senders().len()).to_le_bytes());
     for (txid, sender) in sends.senders() {
         encoded.extend_from_slice(txid);
         encoded.extend_from_slice(&sender.major.to_le_bytes());
         encoded.extend_from_slice(&sender.minor.to_le_bytes());
     }
-    encoded
-        .extend_from_slice(&persisted_count(sends.rings().len(), "too many rings")?.to_le_bytes());
+    encoded.extend_from_slice(&persisted_count(sends.rings().len()).to_le_bytes());
     for (key_image, positions) in sends.rings() {
         encoded.extend_from_slice(key_image);
-        let count = u8::try_from(positions.len())
-            .map_err(|_| MoneroError::TooLargeToPersist { what: "a ring is too large" })?;
+        let count = u8::try_from(positions.len()).expect("a ring has at most 16 members");
         encoded.push(count);
         for position in positions {
             encoded.extend_from_slice(&position.to_le_bytes());
         }
     }
-    Ok(encoded)
+    encoded
 }
 
 pub(crate) fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
@@ -339,13 +321,9 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     if reader.array32()? != public_spend {
         return Err(MoneroError::Blob { what: "it belongs to a different monero account" });
     }
-    let send_count = reader.u32()? as usize;
-    // Can't underflow, since the header was read.
-    if send_count > (blob.len() - SENDS_HEADER_BYTES) / SEND_FIXED_BYTES {
-        return Err(ends_early());
-    }
-    let mut in_flight = Vec::with_capacity(send_count);
-    for _ in 0..send_count {
+    // Grown rather than sized, so a damaged count can't allocate more than the blob holds.
+    let mut in_flight = Vec::new();
+    for _ in 0..reader.u32()? {
         let txid = reader.array32()?;
         let sent_at_height = reader.u64()?;
         let offered_at_height = if version > SENDS_VERSION_WITHOUT_OFFERS {
@@ -355,12 +333,8 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         };
         let amount_piconero = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
-        let image_count = reader.u32()? as usize;
-        if image_count > blob.len() / 32 {
-            return Err(ends_early());
-        }
-        let mut key_images = Vec::with_capacity(image_count);
-        for _ in 0..image_count {
+        let mut key_images = Vec::new();
+        for _ in 0..reader.u32()? {
             key_images.push(reader.array32()?);
         }
         let recipient = reader.text(MoneroError::Blob { what: "a recipient is not text" })?;
@@ -379,12 +353,8 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             offered_at_height,
         });
     }
-    let terminal_count = reader.u32()? as usize;
-    if terminal_count > blob.len() / TERMINAL_FIXED_BYTES {
-        return Err(ends_early());
-    }
-    let mut terminal = Vec::with_capacity(terminal_count);
-    for _ in 0..terminal_count {
+    let mut terminal = Vec::new();
+    for _ in 0..reader.u32()? {
         let txid = reader.array32()?;
         let checkpoint = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
@@ -414,12 +384,8 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             senders.insert(txid, Subaddress::new(reader.u32()?, reader.u32()?));
         }
     }
-    let ring_count = reader.u32()? as usize;
-    if ring_count > blob.len() / RING_FIXED_BYTES {
-        return Err(ends_early());
-    }
     let mut rings = BTreeMap::new();
-    for _ in 0..ring_count {
+    for _ in 0..reader.u32()? {
         let key_image = reader.array32()?;
         let member_count = reader.u8()?;
         let mut positions = Vec::with_capacity(usize::from(member_count));
@@ -459,7 +425,7 @@ impl SendsWriter<'_> {
     pub(crate) async fn write(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
         let blob = {
             let state = state.lock();
-            encode_sends(state.public_spend(), state.sends())?
+            encode_sends(state.public_spend(), state.sends())
         };
         self.cursors
             .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
@@ -525,7 +491,7 @@ impl Blobs {
 
     /// `advance` makes it durable only after the rows its pass emitted.
     pub(crate) async fn write_scan(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
-        let blob = encode_scan(&state.lock())?;
+        let blob = encode_scan(&state.lock());
         self.cursors
             .advance(CursorScope::Wallet, SCAN_STREAM, CursorBytes::new(blob))
             .await
@@ -541,8 +507,13 @@ impl Blobs {
     }
 }
 
-fn persisted_count(value: usize, what: &'static str) -> Result<u32, MoneroError> {
-    u32::try_from(value).map_err(|_| MoneroError::TooLargeToPersist { what })
+fn persisted_count(value: usize) -> u32 {
+    u32::try_from(value).expect("no wallet holds four billion of anything")
+}
+
+/// An address, or a ring endpoint, which an unsigned payload has already carried.
+fn persist_text(encoded: &mut Vec<u8>, text: &str) {
+    write_text(encoded, text, ends_early()).expect("the text is short");
 }
 
 const fn ends_early() -> MoneroError {
@@ -751,7 +722,7 @@ mod tests {
     #[test]
     fn the_scan_and_sends_blobs_round_trip_byte_for_byte() {
         let state = state();
-        let blob = encode_scan(&state).expect("it serializes");
+        let blob = encode_scan(&state);
         let mut restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.restore_height(), state.restore_height());
         assert_eq!(restored.next_height(), state.next_height());
@@ -761,18 +732,18 @@ mod tests {
         assert_eq!(restored.rescan_height(), Some(2_400_100));
         assert_eq!(*restored.listed(), BTreeMap::from([(0, 4), (2, 1)]));
         assert_eq!(restored.recent_blocks().count(), 2);
-        assert_eq!(encode_scan(&restored).expect("it serializes"), blob);
+        assert_eq!(encode_scan(&restored), blob);
 
         assert_eq!(restored.sends().in_flight_count(), 0);
-        let sends = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let sends = encode_sends(PUBLIC_SPEND, state.sends());
         restored.restore_sends(decode_sends(&sends, PUBLIC_SPEND).expect("it restores"));
         assert_eq!(restored.sends().terminal(), state.sends().terminal());
         assert_eq!(restored.sends().rings(), state.sends().rings());
         assert_eq!(restored.sends().in_flight_count(), 1);
         assert_eq!(restored.sends().in_flight().next(), state.sends().in_flight().next());
         assert_eq!(
-            encode_sends(PUBLIC_SPEND, restored.sends()).expect("it serializes"),
-            encode_sends(PUBLIC_SPEND, state.sends()).unwrap()
+            encode_sends(PUBLIC_SPEND, restored.sends()),
+            encode_sends(PUBLIC_SPEND, state.sends())
         );
     }
 
@@ -784,13 +755,13 @@ mod tests {
         for owned in outputs {
             state.record_output(owned);
         }
-        let blob = encode_scan(&state).expect("it serializes");
+        let blob = encode_scan(&state);
         assert_eq!(blob.capacity(), blob.len());
         let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), state.outputs().len());
-        assert_eq!(encode_scan(&restored).expect("it serializes"), blob);
+        assert_eq!(encode_scan(&restored), blob);
 
-        let sends = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let sends = encode_sends(PUBLIC_SPEND, state.sends());
         assert_eq!(sends.capacity(), sends.len());
     }
 
@@ -802,7 +773,7 @@ mod tests {
         state.record_output(owned);
         state.mark_spent(&image, [8; 32], 2_400_499);
         state.rewind_to(2_400_499);
-        let blob = encode_scan(&state).expect("it serializes");
+        let blob = encode_scan(&state);
         let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
         assert!(restored.outputs()[0].spend().is_some_and(|spend| spend.is_orphaned));
         assert_eq!(restored.outputs()[0].reported_to(), Some(7));
@@ -810,7 +781,7 @@ mod tests {
         let mut acknowledged = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
         acknowledged.settle_through(u64::MAX);
         assert!(state.replace_scan(acknowledged));
-        let blob = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let blob = encode_sends(PUBLIC_SPEND, state.sends());
         let sends = decode_sends(&blob, PUBLIC_SPEND).expect("it restores");
         assert!(sends.terminal().is_empty());
         assert_eq!(sends.sent_from(&[0xde; 32]), Some(Subaddress::new(0, 3)));
@@ -822,7 +793,7 @@ mod tests {
         for owned in recorded_outputs() {
             state.record_output(owned);
         }
-        let mut scan = encode_scan(&state).expect("it serializes");
+        let mut scan = encode_scan(&state);
         scan[8..10].copy_from_slice(&2u16.to_le_bytes());
         let rows_at = 82;
         scan.drain(rows_at..rows_at + 9 + 4 + state.listed().len() * LISTED_BYTES);
@@ -846,14 +817,14 @@ mod tests {
 
     #[test]
     fn a_sends_blob_is_refused_on_magic_version_account_or_trailing_bytes() {
-        let blob = encode_sends(PUBLIC_SPEND, state().sends()).expect("it serializes");
+        let blob = encode_sends(PUBLIC_SPEND, state().sends());
         assert_eq!(decode_sends(&blob, PUBLIC_SPEND).expect("it restores").in_flight_count(), 1);
         for (case, damaged, public_spend, expected) in
             damaged(&blob, "it is not monero sends in flight")
         {
             assert_refused(decode_sends(&damaged, public_spend), expected, &case);
         }
-        let scan = encode_scan(&state()).expect("it serializes");
+        let scan = encode_scan(&state());
         assert_refused(
             decode_sends(&scan, PUBLIC_SPEND),
             "it is not monero sends in flight",
@@ -868,7 +839,7 @@ mod tests {
 
     #[test]
     fn counts_in_a_sends_blob_cannot_allocate_more_than_the_blob_holds() {
-        let blob = encode_sends(PUBLIC_SPEND, state().sends()).unwrap();
+        let blob = encode_sends(PUBLIC_SPEND, state().sends());
         for count_at in [42, 110] {
             let mut damaged = blob.clone();
             damaged[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -882,7 +853,7 @@ mod tests {
 
     #[test]
     fn a_scan_blob_is_refused_on_magic_version_account_or_trailing_bytes() {
-        let blob = encode_scan(&state()).expect("it serializes");
+        let blob = encode_scan(&state());
         for (case, damaged, public_spend, expected) in damaged(&blob, "it is not monero scan state")
         {
             assert_refused(decode_scan(&damaged, public_spend), expected, &case);
@@ -893,12 +864,12 @@ mod tests {
     #[test]
     fn an_empty_state_round_trips_through_both_blobs() {
         let state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
-        let blob = encode_scan(&state).expect("it serializes");
+        let blob = encode_scan(&state);
         let restored = decode_scan(&blob, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), 0);
         assert_eq!(restored.sends().in_flight_count(), 0);
 
-        let encoded = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let encoded = encode_sends(PUBLIC_SPEND, state.sends());
         let sends = decode_sends(&encoded, PUBLIC_SPEND).expect("it restores");
         assert_eq!(sends.in_flight_count(), 0);
         assert!(sends.terminal().is_empty());
@@ -909,7 +880,7 @@ mod tests {
     fn a_ring_out_of_order_or_named_twice_is_refused() {
         let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
         state.sends_mut().remember_rings(BTreeMap::from([([1; 32], vec![4, 9])]));
-        let blob = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let blob = encode_sends(PUBLIC_SPEND, state.sends());
         let mut swapped = blob;
         let members = swapped.len() - 16;
         swapped[members..].copy_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
@@ -920,7 +891,7 @@ mod tests {
         );
 
         state.sends_mut().remember_rings(BTreeMap::from([([2; 32], vec![4, 9])]));
-        let mut twice = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
+        let mut twice = encode_sends(PUBLIC_SPEND, state.sends());
         let second = twice.len() - (16 + 1 + 32);
         twice[second..second + 32].copy_from_slice(&[1; 32]);
         assert_refused(decode_sends(&twice, PUBLIC_SPEND), "it names one ring twice", "a twin");

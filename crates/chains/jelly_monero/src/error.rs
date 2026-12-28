@@ -36,8 +36,6 @@ pub enum MoneroError {
     Cursor(#[source] CoreError),
     #[error("a persisted monero blob is unusable: {what}")]
     Blob { what: &'static str },
-    #[error("monero wallet state is too large to persist: {what}")]
-    TooLargeToPersist { what: &'static str },
     #[error("the block scan did not finish")]
     ScanTask,
     #[error("monero block {height} a node served does not scan")]
@@ -127,7 +125,6 @@ impl MoneroError {
             | Self::ProtocolTooNew { .. }
             | Self::Cursor(_)
             | Self::Blob { .. }
-            | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
             | Self::ChainSplit
@@ -171,7 +168,6 @@ impl MoneroError {
             | Self::ProtocolTooNew { .. }
             | Self::Cursor(_)
             | Self::Blob { .. }
-            | Self::TooLargeToPersist { .. }
             | Self::ScanTask
             | Self::UnscannableBlock { .. }
             | Self::ChainSplit
@@ -243,9 +239,6 @@ impl From<MoneroError> for ChainError {
             }
 
             blob @ MoneroError::Blob { .. } => Self::internal("monero wallet blob", blob),
-            too_large @ MoneroError::TooLargeToPersist { .. } => {
-                Self::internal("monero wallet state", too_large)
-            }
             MoneroError::ScanTask => {
                 Self::internal_without_source("the monero block scan did not finish")
             }

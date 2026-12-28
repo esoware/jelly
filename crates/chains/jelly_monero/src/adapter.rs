@@ -466,9 +466,7 @@ impl ChainAdapter for MoneroAdapter {
             BroadcastReply::Accepted => Ok(TxId::new(CHAIN, hex::encode(txid))),
             // A refusal proves that no node holds it only if none could have read it before.
             BroadcastReply::Refused(rejection)
-                if rejection.retry.proves_absent()
-                    && first_attempt.is_some()
-                    && !can_be_held_elsewhere =>
+                if first_attempt.is_some() && !can_be_held_elsewhere =>
             {
                 let writer = self.blobs.sends_writer().await;
                 let released = self.state.lock().sends_mut().forget(&txid);
