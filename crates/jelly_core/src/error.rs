@@ -341,6 +341,19 @@ pub enum KeyError {
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
     PhraseChecksum,
+    /// One mistyped phrase in 128 matches too, so the words can still be wrong.
+    #[error(
+        "These words are not a wallet's seed phrase, but they match a {0} one. Check them, or \
+         create a wallet and import them as a key on {0}.",
+        chain.display_name()
+    )]
+    ChainSeedPhrase { chain: ChainId },
+    /// One mistyped phrase in 215 matches too.
+    #[error(
+        "This looks like an Electrum seed, which Jelly cannot restore. Send its coins from \
+         Electrum to an address in Jelly."
+    )]
+    ElectrumSeed,
     #[error("Entropy must be 16, 20, 24, 28 or 32 bytes. This has {got}.")]
     InvalidEntropyLength { got: usize },
 
@@ -435,6 +448,8 @@ impl From<KeyError> for CoreError {
             | KeyError::TonSeedWordCount { .. }
             | KeyError::UnknownWord { .. }
             | KeyError::PhraseChecksum
+            | KeyError::ChainSeedPhrase { .. }
+            | KeyError::ElectrumSeed
             | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation
             | KeyError::InvalidKeyLength { .. }
