@@ -378,6 +378,17 @@ function FeeDialog({
 
 type LevelChoice = FeeLevel | "custom"
 
+function isMarketUnread(chain: ChainId, state: FeeQuoteState): boolean {
+    return chainMeta(chain).customFee === "rate" && quoteOf(state)?.levels.length === 0
+}
+
+function levelLabel(choice: LevelChoice, isUnread: boolean): string {
+    if (choice === "custom") {
+        return "Custom"
+    }
+    return isUnread ? "Lowest" : LEVEL_LABELS[choice]
+}
+
 interface LevelSelectProps {
     chain: ChainId
     fee: FeeSelection
@@ -390,6 +401,8 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
     const { feeLevels, customFee } = chainMeta(chain)
     const choice: LevelChoice = fee.kind === "level" ? fee.level : "custom"
     const native = nativeAsset(chain)
+    const isUnread = isMarketUnread(chain, quote)
+    const lowestLevel = choice === "custom" ? "normal" : choice
     return (
         <span className="flex items-center gap-1">
             {choice === "custom" ? (
@@ -408,10 +421,10 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
                 }}
             >
                 <SelectTrigger size="sm" className="w-28">
-                    {choice === "custom" ? "Custom" : LEVEL_LABELS[choice]}
+                    {levelLabel(choice, isUnread)}
                 </SelectTrigger>
                 <SelectPopup>
-                    {feeLevels.map((level) => {
+                    {(isUnread ? [lowestLevel] : feeLevels).map((level) => {
                         const cost = quoteOf(quote)?.levels.find((row) => row.level === level)?.fee
                         return (
                             <SelectItem
@@ -423,7 +436,7 @@ function LevelSelect({ chain, fee, quote, onFeeChange, onEdit }: LevelSelectProp
                                     )
                                 }
                             >
-                                {LEVEL_LABELS[level]}
+                                {levelLabel(level, isUnread)}
                             </SelectItem>
                         )
                     })}
@@ -470,6 +483,12 @@ export function FeeSection({ chain, target, fee, quote, onFeeChange }: FeeSectio
                     )
                 }
             />
+            {fee.kind === "level" && isMarketUnread(chain, quote) ? (
+                <p className="text-caption text-warn">
+                    Jelly could not read the current network fees. You can still send at the lowest
+                    rate or enter a custom one.
+                </p>
+            ) : null}
             {customFee === null ? null : (
                 <FeeDialog
                     key={openCount}
