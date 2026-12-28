@@ -80,10 +80,17 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
-    let tip = inputs.client.tip(memory.least_slot(inputs.clock)).await?;
+    let least_slot = memory.least_slot(inputs.clock);
+    let tip = inputs.client.tip(least_slot).await?;
     memory.accept(tip, inputs.clock);
     inputs.states.set_block_height(tip.block_height);
-    inputs.states.cap_expiries(tip.block_height);
+    if let Ok(now_secs) = inputs.clock.now_secs() {
+        inputs.states.date_sends(tip.block_height, now_secs);
+        // The pool settles for a lower one when no endpoint is past the last.
+        if tip.slot >= least_slot {
+            inputs.states.cap_expiries(tip.block_height, now_secs);
+        }
+    }
 
     let holdings = emit_balances(inputs, watched, tip, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
