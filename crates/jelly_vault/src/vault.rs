@@ -184,7 +184,7 @@ impl Vault {
     }
 
     fn state_path(&self) -> PathBuf {
-        self.path.with_added_extension("state")
+        self.path.with_added_extension(disk::STATE_EXTENSION)
     }
 
     fn provision(
