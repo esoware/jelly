@@ -21,8 +21,9 @@ wire_enum! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaintextPolicy {
     LoopbackOnly,
-    /// For a Tor route, which encrypts everything on its way to an onion service.
-    LoopbackOrHiddenService,
+    /// For a Tor route, which encrypts everything on its way to an onion service. It hands any
+    /// other name to an exit, `.i2p` included.
+    LoopbackOrOnion,
     Allowed,
 }
 
@@ -247,7 +248,7 @@ fn canonical_parts(
     let host = named_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let can_be_plaintext = match plaintext {
         PlaintextPolicy::LoopbackOnly => is_loopback(&host),
-        PlaintextPolicy::LoopbackOrHiddenService => is_loopback(&host) || is_hidden_service(&host),
+        PlaintextPolicy::LoopbackOrOnion => is_loopback(&host) || is_in_zone(&host, "onion"),
         PlaintextPolicy::Allowed => true,
     };
     if is_plaintext && !can_be_plaintext {
@@ -331,10 +332,13 @@ pub(crate) fn is_loopback(host: &str) -> bool {
 
 /// A name only Tor or I2P resolves.
 pub(crate) fn is_hidden_service(host: &str) -> bool {
+    is_in_zone(host, "onion") || is_in_zone(host, "i2p")
+}
+
+fn is_in_zone(host: &str, zone: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
-    host.rsplit_once('.').is_some_and(|(name, zone)| {
-        !name.is_empty() && ["onion", "i2p"].iter().any(|known| zone.eq_ignore_ascii_case(known))
-    })
+    host.rsplit_once('.')
+        .is_some_and(|(name, last)| !name.is_empty() && last.eq_ignore_ascii_case(zone))
 }
 
 #[cfg(test)]
@@ -475,12 +479,17 @@ mod tests {
         let onion = "http://example.onion:18081";
         let parse = |policy| canonicalize(onion, Transport::MoneroRpc, policy);
         assert_eq!(parse(PlaintextPolicy::LoopbackOnly), Err(UrlRejection::PlaintextNotAllowed));
-        assert_eq!(parse(PlaintextPolicy::LoopbackOrHiddenService), Ok(onion.to_owned()));
+        assert_eq!(parse(PlaintextPolicy::LoopbackOrOnion), Ok(onion.to_owned()));
+        let i2p = "http://example.i2p:18081";
+        assert_eq!(
+            canonicalize(i2p, Transport::MoneroRpc, PlaintextPolicy::LoopbackOrOnion),
+            Err(UrlRejection::PlaintextNotAllowed)
+        );
         let endpoint = Endpoint::parse_with(
             ChainId::Monero,
             Transport::MoneroRpc,
             onion,
-            PlaintextPolicy::LoopbackOrHiddenService,
+            PlaintextPolicy::LoopbackOrOnion,
         );
         assert!(endpoint.expect("an onion host").is_plaintext(), "the dialer must not start tls");
     }

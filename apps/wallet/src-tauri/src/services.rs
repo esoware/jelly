@@ -237,7 +237,7 @@ impl Services {
         let plaintext = if should_allow_insecure {
             PlaintextPolicy::Allowed
         } else if self.network.is_tor() {
-            PlaintextPolicy::LoopbackOrHiddenService
+            PlaintextPolicy::LoopbackOrOnion
         } else {
             PlaintextPolicy::LoopbackOnly
         };
