@@ -9,6 +9,7 @@ use super::{EvmAdapter, txid_of};
 use crate::error::EvmError;
 use crate::fee::Overrides;
 use crate::ledger::Tracked;
+use crate::send::Purpose;
 use crate::token::TokenTable;
 use crate::watched;
 
@@ -55,7 +56,7 @@ impl Replacing {
             amount: if is_send_max { SendAmount::Max } else { SendAmount::Exact { value: paid } },
             at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
-            is_cancel: false,
+            purpose: Purpose::SpeedUp,
         })
     }
 
@@ -70,7 +71,7 @@ impl Replacing {
             amount: SendAmount::Exact { value: Amount::ZERO },
             at_most: None,
             overrides: self.price(fee)?,
-            is_cancel: true,
+            purpose: Purpose::Cancel,
         })
     }
 }

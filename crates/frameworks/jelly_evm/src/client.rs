@@ -7,6 +7,7 @@ use jelly_core::{ChainId, TokenFacts};
 use crate::abi::{self, MULTICALL3};
 use crate::error::EvmError;
 use crate::fee;
+use crate::ledger::Counts;
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
 use crate::rpc::{CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, Receipt};
@@ -91,8 +92,7 @@ pub(crate) enum Place {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preflight {
-    pub(crate) nonce: u64,
-    pub(crate) mined_nonce: Option<u64>,
+    pub(crate) counts: Counts,
     pub(crate) native_balance_wei: u128,
     pub(crate) token: Option<TokenHolding>,
     pub(crate) fees: Option<FeeHistory>,
@@ -400,7 +400,6 @@ impl EvmClient {
         least_nonce: u64,
         token: Option<TokenMeta>,
         fee_history_blocks: Option<u64>,
-        should_count_mined: bool,
     ) -> Result<Preflight, EvmError> {
         let native_read = BalanceRead::Native { owner };
         let token_read = token.map(|token| (token, BalanceRead::Token { owner, token }));
@@ -412,12 +411,10 @@ impl EvmClient {
             calls.push(fee_history_call(blocks));
         }
         let mined_read = BalanceRead::Nonce { owner };
-        if should_count_mined {
-            calls.push(mined_read.call());
-        }
+        calls.push(mined_read.call());
 
         let answered = self.node.batch(&calls).await?;
-        let nonce: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
+        let pending: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
         let native = native_read.decode(&answered, 1)?;
         let mut next = 2;
         let holding = match token_read {
@@ -430,12 +427,12 @@ impl EvmClient {
         };
         let history =
             fee_history_blocks.map(|_| answered.decode_at(next, Method::FeeHistory)).transpose()?;
-        let mined_nonce = should_count_mined
-            .then(|| units::to_u64("nonce", mined_read.decode(&answered, calls.len() - 1)?))
-            .transpose()?;
+        let mined = mined_read.decode(&answered, calls.len() - 1)?;
         Ok(Preflight {
-            nonce: units::to_u64("nonce", nonce)?,
-            mined_nonce,
+            counts: Counts {
+                pending: units::to_u64("nonce", pending)?,
+                mined: units::to_u64("nonce", mined)?,
+            },
             native_balance_wei: units::to_u128("native balance", native)?,
             token: holding,
             fees: history,

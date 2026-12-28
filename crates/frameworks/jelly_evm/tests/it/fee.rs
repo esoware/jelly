@@ -109,11 +109,12 @@ async fn a_quote_costs_one_batch_and_one_estimate() {
     preflight(&harness, 7, 5 * ETH, "result");
     harness.adapter.quote_fee(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
 
-    assert_eq!(harness.node.calls_to(Method::GetTransactionCount).len(), 1);
+    let counts = harness.node.calls_to(Method::GetTransactionCount);
+    assert_eq!(counts.len(), 2, "the pending count and the mined one: {counts:?}");
     assert_eq!(harness.node.calls_to(Method::GetBalance).len(), 1);
     assert_eq!(harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(harness.node.calls_to(Method::EstimateGas).len(), 1);
-    assert_eq!(harness.node.calls().len(), 4);
+    assert_eq!(harness.node.calls().len(), 5);
     assert_eq!(harness.node.batch_count(), 1);
 }
 

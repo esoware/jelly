@@ -8,7 +8,7 @@ use crate::error::EvmError;
 use crate::fee::{FeeMarket, GasSource};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
-use crate::send::Plan;
+use crate::send::{Plan, Purpose};
 use crate::token::{TokenHolding, TokenTable};
 
 const GWEI_DECIMALS: u8 = 9;
@@ -131,10 +131,11 @@ fn warnings(
     left_wei: u128,
 ) -> Vec<TxWarning> {
     let params = plan.params;
+    let is_cancel = plan.purpose == Purpose::Cancel;
     let mut warnings = Vec::new();
 
     if let Some(floor) = plan.replaces {
-        let replacement = if plan.is_cancel {
+        let replacement = if is_cancel {
             format!(
                 "This cancels the transaction at nonce {} by sending nothing to yourself in its place. Only one can confirm. If the original confirms first, this one never runs and costs nothing.",
                 plan.nonce
@@ -185,10 +186,10 @@ fn warnings(
             "Custom calldata overrides the transfer shown above. Check the data before signing.",
         ));
     }
-    if plan.amount.is_zero() && !plan.is_cancel {
+    if plan.amount.is_zero() && !is_cancel {
         warnings.push(TxWarning::new(TxWarningKind::Other, "The transfer amount is zero."));
     }
-    if plan.to == plan.from && !plan.is_cancel {
+    if plan.to == plan.from && !is_cancel {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             "You are sending to the same address. You will still pay gas.",
@@ -200,14 +201,8 @@ fn warnings(
             "This recipient is a token contract. Funds sent here may be unrecoverable.",
         ));
     }
-    if plan.is_nonce_pinned && plan.replaces.is_none() {
-        warnings.push(TxWarning::new(
-            TxWarningKind::Other,
-            format!(
-                "You set nonce {} manually. A used nonce cannot confirm. A higher nonce must wait for earlier transactions.",
-                plan.nonce
-            ),
-        ));
+    if let Some(message) = nonce_warning(plan) {
+        warnings.push(TxWarning::new(TxWarningKind::Other, message));
     }
     if plan.should_send_max && plan.token.is_none() {
         warnings.push(TxWarning::new(
@@ -235,6 +230,32 @@ fn warnings(
         ));
     }
     warnings
+}
+
+fn nonce_warning(plan: &Plan) -> Option<String> {
+    let nonce = plan.nonce;
+    if plan.position.is_used {
+        return Some(format!(
+            "Nonce {nonce} has already been used, so this transaction cannot confirm. The next free one is nonce {}.",
+            plan.next_nonce
+        ));
+    }
+    if let Some(gap) = plan.position.gap {
+        return Some(format!(
+            "This transaction cannot confirm until another one fills nonce {gap}, and none from this wallet does."
+        ));
+    }
+    if let Some((earlier, to)) = plan.position.earlier
+        && plan.purpose != Purpose::Send
+    {
+        return Some(format!(
+            "An earlier transaction to {to}, at nonce {earlier}, has not been seen in a block yet. This one cannot confirm before it, so speed up that one first."
+        ));
+    }
+    let later = plan.position.later.filter(|_| plan.replaces.is_none())?;
+    Some(format!(
+        "This fills nonce {nonce}, which the transaction at nonce {later} is waiting for. If another wallet has already sent one at nonce {nonce}, only one of the two can confirm."
+    ))
 }
 
 fn gwei(wei: u128) -> String {

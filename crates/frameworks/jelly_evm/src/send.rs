@@ -6,12 +6,20 @@ use jelly_core::{
 use crate::client::EvmClient;
 use crate::error::EvmError;
 use crate::fee::{FeeMarket, FeePair, GasLimit};
+use crate::ledger::Position;
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
 use crate::token::{TokenHolding, TokenTable};
 use crate::{preview, units};
 
 const TARGET: &str = "jelly::evm::send";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Send,
+    SpeedUp,
+    Cancel,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
@@ -24,7 +32,9 @@ pub(crate) struct Plan {
     pub(crate) should_send_max: bool,
     pub(crate) reduced_from: Option<Amount>,
     pub(crate) nonce: u64,
-    pub(crate) is_nonce_pinned: bool,
+    /// The one a build without a nonce of its own takes.
+    pub(crate) next_nonce: u64,
+    pub(crate) position: Position,
     pub(crate) market: Option<FeeMarket>,
     pub(crate) fee: FeePair,
     pub(crate) gas: GasLimit,
@@ -33,7 +43,7 @@ pub(crate) struct Plan {
     pub(crate) has_old_tip: bool,
     /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
-    pub(crate) is_cancel: bool,
+    pub(crate) purpose: Purpose,
     pub(crate) data_fee_wei: u128,
 }
 
@@ -239,7 +249,8 @@ mod tests {
             should_send_max: false,
             reduced_from: None,
             nonce: 7,
-            is_nonce_pinned: false,
+            next_nonce: 7,
+            position: Position::default(),
             market,
             fee,
             gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
@@ -247,7 +258,7 @@ mod tests {
             native_balance_wei: 5 * GWEI,
             has_old_tip: false,
             replaces: None,
-            is_cancel: false,
+            purpose: Purpose::Send,
             data_fee_wei: 0,
         }
     }

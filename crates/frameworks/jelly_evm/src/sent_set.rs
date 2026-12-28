@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use alloy::primitives::{Address, B256, Bytes, keccak256};
 use jelly_core::{
     Amount, AssetId, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot,
@@ -6,6 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::ledger::{Ledger, Restored, Settled, State, Tracked};
@@ -25,7 +28,7 @@ struct SentSet {
     settled: Vec<StoredSettlement>,
     entries: Vec<StoredSend>,
     #[serde(default)]
-    gaps: Vec<(Address, u64)>,
+    settled_to: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +62,7 @@ impl SentSet {
                 .outbound(from, reserving)
                 .map(|(entry, envelope)| StoredSend::of(entry, envelope))
                 .collect(),
-            gaps: ledger.gaps_below_outbound(from, reserving),
+            settled_to: ledger.settled_to(from),
         }
     }
 
@@ -72,7 +75,8 @@ impl SentSet {
         (set.version == VERSION).then_some(set)
     }
 
-    fn into_entries(self) -> Result<Restored, EvmError> {
+    fn into_entries(self, owner: Address, judged_nonce: u64) -> Result<Restored, EvmError> {
+        let settled_to = vec![(owner, self.settled_to.min(judged_nonce))];
         let entries = self.entries.into_iter().map(Tracked::try_from).collect::<Result<_, _>>()?;
         let settled = self
             .settled
@@ -94,7 +98,7 @@ impl SentSet {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Restored { entries, settled, gaps: self.gaps })
+        Ok(Restored { entries, settled, settled_to })
     }
 }
 
@@ -222,35 +226,40 @@ async fn write(cursors: &dyn CursorStore, address_id: i64, set: &SentSet) -> Res
         .map_err(EvmError::Cursor)
 }
 
-/// `watched` is the watch set the ledger will have.
+/// `watched` is the watch set the ledger will have, and `scans` holds the cursors of `address_ids`.
 pub(crate) async fn load(
     cursors: &dyn CursorStore,
     chain: ChainId,
     watched: &[Watched],
     address_ids: &[i64],
+    scans: &BTreeMap<i64, ScanCursor>,
 ) -> Result<Restored, EvmError> {
     let scopes: Vec<CursorScope> = address_ids.iter().copied().map(CursorScope::Address).collect();
     let rows = cursors.load_reservations(&scopes, &[SENDS_SLOT]).await.map_err(EvmError::Cursor)?;
     let mut restored = Restored::default();
     for row in rows {
         let address_id = row.scope.address_id().ok_or(EvmError::UnreadableState)?;
-        let is_watched_here = |owner: Address| watched.contains(&Watched { address_id, owner });
+        let owner = watched
+            .iter()
+            .find(|entry| entry.address_id == address_id)
+            .map(|entry| entry.owner)
+            .ok_or(EvmError::UnreadableState)?;
+        let judged = scans.get(&address_id).and_then(|cursor| cursor.native_nonce).unwrap_or(0);
         let found = row
             .payload
             .with_bytes(SentSet::decode)
-            .and_then(|set| set.into_entries().ok())
+            .and_then(|set| set.into_entries(owner, judged).ok())
             .filter(|found| {
                 found
                     .entries
                     .iter()
                     .chain(found.settled.iter().map(|entry| &entry.tracked))
-                    .all(|tracked| tracked.asset.chain() == chain && is_watched_here(tracked.from))
-                    && found.gaps.iter().all(|&(sender, _)| is_watched_here(sender))
+                    .all(|tracked| tracked.asset.chain() == chain && tracked.from == owner)
             })
             .ok_or(EvmError::UnreadableState)?;
         restored.entries.extend(found.entries);
         restored.settled.extend(found.settled);
-        restored.gaps.extend(found.gaps);
+        restored.settled_to.extend(found.settled_to);
     }
     Ok(restored)
 }
@@ -259,6 +268,7 @@ pub(crate) async fn load(
 mod tests {
     use super::*;
     use crate::fixtures::{address, held, sent_ledger, signed, txid_of};
+    use crate::ledger::Counts;
 
     #[test]
     fn only_sent_transactions_are_stored_and_a_restore_does_not_duplicate_them() {
@@ -276,15 +286,15 @@ mod tests {
         assert_eq!(read, stored);
 
         let mut fresh = Ledger::new();
-        fresh.restore(read.clone().into_entries().unwrap());
-        fresh.restore(read.into_entries().unwrap());
+        fresh.restore(read.clone().into_entries(owner, 0).unwrap());
+        fresh.restore(read.into_entries(owner, 0).unwrap());
         assert_eq!(fresh.len(), 1, "restoring twice does not duplicate");
         let entry = fresh.entry(txid).expect("the entry");
         assert!(entry.is_sent());
         assert_eq!(entry.landing.map(|landing| landing.height), Some(31));
         assert_eq!(entry.fee.max_fee_per_gas(), 1_000);
         assert_eq!(entry.calldata, None);
-        assert_eq!(fresh.next_nonce(owner, 0), 7);
+        assert_eq!(fresh.next_nonce(owner, Counts { pending: 6, mined: 6 }), 7);
     }
 
     #[test]
@@ -301,7 +311,7 @@ mod tests {
         assert_eq!(ledger.len(), 1, "the build's slot was filled in");
 
         let mut fresh = Ledger::new();
-        fresh.restore(SentSet::of(&ledger, owner).into_entries().unwrap());
+        fresh.restore(SentSet::of(&ledger, owner).into_entries(owner, 0).unwrap());
         let entry = fresh.entry(txid).expect("the entry");
         assert_eq!(entry.calldata, Some(deposit));
     }
@@ -312,7 +322,30 @@ mod tests {
         let mut stored = serde_json::to_value(SentSet::of(&ledger, address(1))).unwrap();
         stored["entries"][0]["raw"] = serde_json::json!("0x0207");
         let set = SentSet::decode(&serde_json::to_vec(&stored).unwrap()).expect("it decodes");
-        assert!(matches!(set.into_entries(), Err(EvmError::UnreadableState)));
+        assert!(matches!(set.into_entries(address(1), 0), Err(EvmError::UnreadableState)));
+    }
+
+    #[test]
+    fn a_settled_nonce_is_restored_only_as_far_as_the_chain_still_counts() {
+        let owner = address(1);
+        let mut ledger = sent_ledger(6);
+        ledger.retire(txid_of(6), None, 0).expect("nonce 5 settles");
+        ledger.acknowledge(owner, 1, Some(6), |_| true);
+        let stored = SentSet::of(&ledger, owner).encode();
+        for (judged, next) in [(6, 6), (9, 6), (5, 5), (0, 5)] {
+            let set = SentSet::decode(&stored).expect("it decodes");
+            let mut fresh = Ledger::new();
+            fresh.restore(set.into_entries(owner, judged).expect("it loads"));
+            let trailing = Counts { pending: 5, mined: 5 };
+            assert_eq!(fresh.next_nonce(owner, trailing), next, "judged at {judged}");
+        }
+    }
+
+    /// Version 0.5.0 stored the holes below its sends.
+    #[test]
+    fn a_stored_set_with_gaps_still_loads() {
+        let stored = br#"{"version":1,"entries":[],"settled":[],"gaps":[["0x0101010101010101010101010101010101010101",5]]}"#;
+        assert!(SentSet::decode(stored).is_some());
     }
 
     #[test]

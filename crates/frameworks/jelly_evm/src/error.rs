@@ -55,6 +55,10 @@ pub enum EvmError {
     NotOurs { txid: String },
     #[error("Transaction {txid} is already confirmed and cannot be replaced.")]
     AlreadyConfirmed { txid: String },
+    #[error(
+        "Nonce {nonce} has already been used, so this transaction can no longer be replaced. Activity will show what became of it."
+    )]
+    NonceUsed { nonce: u64 },
     #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
@@ -198,6 +202,7 @@ impl EvmError {
             | Self::NotATxid
             | Self::NotOurs { .. }
             | Self::AlreadyConfirmed { .. }
+            | Self::NonceUsed { .. }
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::NotHex { .. }
@@ -253,6 +258,7 @@ impl From<EvmError> for ChainError {
             | EvmError::NotATxid
             | EvmError::NotOurs { .. }
             | EvmError::AlreadyConfirmed { .. }
+            | EvmError::NonceUsed { .. }
             | EvmError::NotAnInteger { .. }
             | EvmError::NotHex { .. }
             | EvmError::IntegerTooWide { .. }

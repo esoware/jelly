@@ -15,7 +15,7 @@ use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides};
 use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
-use crate::send::{self, Plan};
+use crate::send::{self, Plan, Purpose};
 use crate::sync;
 use crate::token::{TokenHolding, TokenMeta, TokenTable};
 
@@ -32,7 +32,7 @@ pub(super) struct Draft {
     /// Keeps a sped-up send-max from adding coin that came in since.
     pub(super) at_most: Option<Amount>,
     pub(super) overrides: Overrides,
-    pub(super) is_cancel: bool,
+    pub(super) purpose: Purpose,
 }
 
 impl Draft {
@@ -49,7 +49,7 @@ impl Draft {
             amount: request.amount,
             at_most: None,
             overrides: Overrides::of(request)?,
-            is_cancel: false,
+            purpose: Purpose::Send,
         })
     }
 }
@@ -72,22 +72,27 @@ impl EvmAdapter {
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = draft.token;
 
-        // Nothing may stand in the way of a cancel, which only lowers what the sends take.
-        let has_outgoing =
-            !draft.is_cancel && self.ledger.lock().has_sends_besides(from, overrides.nonce);
-        let (read, market) = self.preflight(from, draft, has_outgoing).await?;
+        let (read, market) = self.preflight(from, draft).await?;
 
         let ttl_millis = duration_millis(self.config.reservation_ttl);
-        let (nonce, replaces, outgoing) = {
+        let (nonce, next_nonce, position, replaces, outgoing) = {
             let mut ledger = self.ledger.lock();
             ledger.expire_held(self.clock.elapsed_millis(), ttl_millis);
-            let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, read.nonce));
-            let outgoing = match read.mined_nonce {
-                Some(mined_nonce) => ledger.outgoing(from, draft.asset, mined_nonce, nonce)?,
-                None => Outgoing::default(),
+            let next_nonce = ledger.next_nonce(from, read.counts);
+            let nonce = overrides.nonce.unwrap_or(next_nonce);
+            // Nothing may stand in the way of a cancel, which only lowers what the sends take.
+            let outgoing = match draft.purpose {
+                Purpose::Cancel => Outgoing::default(),
+                Purpose::Send | Purpose::SpeedUp => {
+                    ledger.outgoing(from, draft.asset, read.counts, nonce)?
+                }
             };
-            (nonce, ledger.replacement_floor(from, nonce)?, outgoing)
+            let position = ledger.position(from, nonce, read.counts.mined);
+            (nonce, next_nonce, position, ledger.replacement_floor(from, nonce)?, outgoing)
         };
+        if position.is_used && draft.purpose != Purpose::Send {
+            return Err(EvmError::NonceUsed { nonce });
+        }
         let native_wei = read.native_balance_wei.saturating_sub(outgoing.native_wei);
         let holding = read.token.map(|holding| TokenHolding {
             balance: holding.balance.saturating_sub(outgoing.token_units),
@@ -160,7 +165,8 @@ impl EvmAdapter {
             should_send_max: draft.amount == SendAmount::Max && !is_call,
             reduced_from: draft.at_most.filter(|at_most| amount < *at_most),
             nonce,
-            is_nonce_pinned: overrides.nonce.is_some(),
+            next_nonce,
+            position,
             market,
             fee: pair,
             gas,
@@ -168,7 +174,7 @@ impl EvmAdapter {
             native_balance_wei: native_wei,
             has_old_tip: self.has_old_tip.load(Ordering::Acquire),
             replaces,
-            is_cancel: draft.is_cancel,
+            purpose: draft.purpose,
             data_fee_wei,
         })
     }
@@ -180,11 +186,10 @@ impl EvmAdapter {
         &self,
         from: Address,
         draft: &Draft,
-        should_count_mined: bool,
     ) -> Result<(Preflight, Option<FeeMarket>), EvmError> {
         let judged = self.judged_nonce(draft.from_address_id).await;
         let client = &self.client;
-        let read = |blocks| client.preflight(from, judged, draft.token, blocks, should_count_mined);
+        let read = |blocks| client.preflight(from, judged, draft.token, blocks);
         let blocks = self.params.fee_history_blocks;
         if !draft.overrides.pins_the_fee() {
             let read = read(Some(blocks)).await?;

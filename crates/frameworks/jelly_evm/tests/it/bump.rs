@@ -7,8 +7,8 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY,
-    TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
+    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SECOND, SIGNER, Setup,
+    TEST_KEY, TIP, custom_fee, detail, evm_fee, fixture, key_material, payment, pinned, quantity,
     receipt_for, sheet, watched, word,
 };
 
@@ -115,7 +115,8 @@ async fn a_quote_resolves_the_replacement_once() {
     let sent = sent().await;
     sent.harness.node.forget_calls();
     sent.quote(&FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(sent.harness.node.calls_to(Method::GetTransactionCount).len(), 1);
+    let counts = sent.harness.node.calls_to(Method::GetTransactionCount);
+    assert_eq!(counts.len(), 2, "the pending count and the mined one: {counts:?}");
     assert_eq!(sent.harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(sent.harness.node.calls_to(Method::EstimateGas).len(), 1);
 }
@@ -365,6 +366,62 @@ async fn a_cancel_refused_because_the_payment_was_mined_leaves_the_payment_follo
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE))));
     let next = harness.adapter.build_tx(&payment_at_any_nonce()).await.unwrap();
     assert_eq!(detail(&next.preview.details, "Nonce"), "8", "the payment spent nonce 7");
+}
+
+/// The nonce the bump would reuse was read as spent, but not by what.
+#[tokio::test]
+async fn bug_a_replacement_of_a_nonce_already_used_is_refused_at_the_quote() {
+    let sent = sent().await;
+    let used = Answer::ok(&quantity(u128::from(NONCE) + 1));
+    sent.harness.node.always(Method::GetTransactionCount, used);
+    let quotes = [
+        sent.quote(&FeeSelection::NORMAL).await.expect_err("too late to speed it up"),
+        sent.quote_cancel(&FeeSelection::NORMAL).await.expect_err("too late to cancel it"),
+    ];
+    for refused in quotes {
+        let ChainError::InvalidInput { detail: text, .. } = refused else {
+            panic!("a refusal in words: {refused:?}")
+        };
+        assert!(text.contains("Nonce 7 has already been used"), "{text}");
+        assert!(!text.contains("confirmed"), "nothing says what used it: {text}");
+    }
+}
+
+#[tokio::test]
+async fn bug_a_bump_behind_an_earlier_pending_send_names_that_one() {
+    let sent = sent_with(Setup::default().one_window()).await;
+    let harness = &sent.harness;
+    let mut second = payment(SECOND, NONCE + 1);
+    second.amount = SendAmount::Exact { value: Amount::from_base_units(ETH) };
+    let later = harness.send(&second).await;
+    let warns = |unsigned: &UnsignedTx| {
+        let warnings = &unsigned.preview.warnings;
+        warnings.iter().any(|warning| {
+            warning.message.contains("nonce 7") && warning.message.contains("speed up that one")
+        })
+    };
+
+    assert!(!warns(&sent.bump(&FeeSelection::NORMAL).await.unwrap()), "nothing is before it");
+    let bump = harness.adapter.fee_bump().expect("ethereum can replace a transaction");
+    let behind = bump.build_bump(&later.txid, &FeeSelection::NORMAL).await.unwrap();
+    assert!(warns(&behind), "it can't confirm first: {:?}", behind.preview.warnings);
+    assert!(
+        behind.preview.warnings.iter().any(|warning| warning.message.contains(PEER)),
+        "{:?}",
+        behind.preview.warnings
+    );
+
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
+    let behind = bump.build_bump(&later.txid, &FeeSelection::NORMAL).await.unwrap();
+    assert!(!warns(&behind), "the earlier one is mined: {:?}", behind.preview.warnings);
+}
+
+#[tokio::test]
+async fn an_ordinary_send_behind_a_pending_one_has_no_warning() {
+    let sent = sent().await;
+    let next = sent.harness.adapter.build_tx(&payment_at_any_nonce()).await.unwrap();
+    assert_eq!(detail(&next.preview.details, "Nonce"), "8");
+    assert!(next.preview.warnings.is_empty(), "{:?}", next.preview.warnings);
 }
 
 #[tokio::test]
