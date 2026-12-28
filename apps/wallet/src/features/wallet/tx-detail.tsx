@@ -9,6 +9,7 @@ import { FeeSection, useFeeQuote } from "@/features/wallet/fee.tsx"
 import { ReviewStep } from "@/features/wallet/send-review.tsx"
 import { useSend } from "@/features/wallet/send-state.ts"
 import type {
+    AddressRecord,
     Amount,
     ChainId,
     FeeSelection,
@@ -257,15 +258,15 @@ function confirmationsText(row: TxEntry, chain: ChainId): string {
 
 interface TxFactsProps {
     row: TxEntry
+    ownRows: readonly AddressRecord[]
+    isCancellable: boolean
     onBumpFee: () => void
     onCancel: () => void
 }
 
-function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
+function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: TxFactsProps) {
     const chain = assetChain(row.asset)
     const fiat = useTxFiat(row)
-    const ownAddresses = useQuery(addressQueries.list(chain))
-    const ownRows = ownAddresses.data ?? []
     function addressesOf(ids: readonly number[]): string[] {
         return ids.flatMap((id) =>
             ownRows.filter((entry) => entry.id === id).map((entry) => entry.address),
@@ -282,7 +283,6 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
     const canBump = canBumpFee(row)
-    const isCancellable = canCancel(row)
     const time =
         row.timestampUnixSecs === null
             ? "Time unavailable"
@@ -387,23 +387,38 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     )
 }
 
-const REPLACEMENT_COPY = {
-    speed_up: {
-        title: "Bump fee",
-        description:
-            "Pay a higher fee so this transaction confirms sooner. The review shows how the fee is paid before you sign.",
-        amountLabel: "Amount",
-    },
-    cancel: {
-        title: "Cancel transaction",
-        description:
-            "Send nothing to yourself in this transaction's place, so it never confirms. If it confirms first, the cancel never runs and costs nothing.",
-        amountLabel: "Amount not sent",
-    },
-} as const satisfies Record<
-    PendingChange,
-    { title: string; description: string; amountLabel: string }
->
+interface ReplacementCopy {
+    title: string
+    description: string
+    amountLabel: string
+}
+
+const SPEED_UP_COPY: ReplacementCopy = {
+    title: "Bump fee",
+    description:
+        "Pay a higher fee so this transaction confirms sooner. The review shows how the fee is paid before you sign.",
+    amountLabel: "Amount",
+}
+
+const CANCEL_COPY: ReplacementCopy = {
+    title: "Cancel transaction",
+    description:
+        "Send nothing to yourself in this transaction's place, so it never confirms. If it confirms first, the cancel never runs and costs nothing.",
+    amountLabel: "Amount not sent",
+}
+
+const COIN_CANCEL_COPY: ReplacementCopy = {
+    ...CANCEL_COPY,
+    description:
+        "Return this payment's coins to your wallet before it confirms. If the payment confirms first, the cancel never runs and costs nothing.",
+}
+
+function replacementCopy(replacement: PendingChange, chain: ChainId): ReplacementCopy {
+    if (replacement === "speed_up") {
+        return SPEED_UP_COPY
+    }
+    return chainMeta(chain).canPoolSources ? COIN_CANCEL_COPY : CANCEL_COPY
+}
 
 interface ReplacementStepProps {
     replacement: PendingChange
@@ -424,7 +439,7 @@ function ReplacementStep({
     onSubmit,
     children,
 }: ReplacementStepProps) {
-    const copy = REPLACEMENT_COPY[replacement]
+    const copy = replacementCopy(replacement, assetChain(row.asset))
     return (
         <DialogForm
             onSubmit={() => {
@@ -502,6 +517,11 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
         staleTime: 0,
     })
     const row = current.data?.rows.at(0) ?? opened
+    const ownRows = useQuery(addressQueries.list(chain)).data ?? []
+    const isCancellable = canCancel(
+        row,
+        ownRows.map((entry) => entry.address),
+    )
     const [chosenReplacement, setChosenReplacement] = useState<PendingChange | null>(null)
 
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
@@ -516,7 +536,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
         onSubmitted: onClose,
     })
 
-    const isOffered = chosenReplacement === "cancel" ? canCancel(row) : canBumpFee(row)
+    const isOffered = chosenReplacement === "cancel" ? isCancellable : canBumpFee(row)
     const replacement = isOffered || flow.isBusy ? chosenReplacement : null
     const quoteTarget: QuoteTarget = { kind: "change", txid, change: replacement ?? "speed_up" }
     const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
@@ -538,6 +558,8 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
             <DialogBody hasFooter={false}>
                 <TxFacts
                     row={row}
+                    ownRows={ownRows}
+                    isCancellable={isCancellable}
                     onBumpFee={() => {
                         begin("speed_up")
                     }}
@@ -550,7 +572,12 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     )
     if (flow.isReviewing) {
         step = "review"
-        content = <ReviewStep flow={flow} />
+        content = (
+            <ReviewStep
+                flow={flow}
+                isReturningCoins={chosenReplacement === "cancel" && chainMeta(chain).canPoolSources}
+            />
+        )
     } else if (replacement !== null) {
         step = "fee"
         content = (

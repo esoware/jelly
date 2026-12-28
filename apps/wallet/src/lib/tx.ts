@@ -151,8 +151,20 @@ export function canBumpFee(row: TxEntry): boolean {
     return isPendingSend(row) && chainMeta(assetChain(row.asset)).canBumpFee
 }
 
-export function canCancel(row: TxEntry): boolean {
-    return isPendingSend(row) && chainMeta(assetChain(row.asset)).canCancel
+function isWithinWallet(row: TxEntry, ownAddresses: readonly string[]): boolean {
+    return (
+        row.direction === "self" ||
+        (row.counterparty !== null && ownAddresses.includes(row.counterparty))
+    )
+}
+
+export function canCancel(row: TxEntry, ownAddresses: readonly string[]): boolean {
+    const chain = chainMeta(assetChain(row.asset))
+    return (
+        isPendingSend(row) &&
+        chain.canCancel &&
+        !(chain.canPoolSources && isWithinWallet(row, ownAddresses))
+    )
 }
 
 export function describeIncomingTx(row: TxEntry, prices: Prices): string {
