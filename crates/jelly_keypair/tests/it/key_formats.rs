@@ -1,3 +1,7 @@
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 use jelly_core::{ChainId, KeyError, KeyKind, test_util::key_material};
 use jelly_keypair::{
     decode_secret_hex, encode_secret_hex, export_web3_key, import_web3_key, is_secret_hex,
@@ -97,4 +101,18 @@ fn other_text_and_other_curves_are_refused() {
         export_web3_key(&ed25519, ChainId::Tron),
         Err(KeyError::WrongKeyKind { chain: ChainId::Tron })
     ));
+}
+
+#[test]
+fn bug_text_far_longer_than_a_wif_is_refused_without_decoding_it() {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let text = "1".repeat(4_000_000);
+        sender.send((wif_decode(&text).is_err(), wif_version(&text)))
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(5)),
+        Ok((true, None)),
+        "the time to decode base58 grows with the square of its length"
+    );
 }
