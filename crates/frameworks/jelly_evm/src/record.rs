@@ -520,6 +520,7 @@ mod tests {
             gas_used: Some(21_000),
             gas_price: Some(10),
             is_failed: false,
+            nonce: None,
         }
     }
 

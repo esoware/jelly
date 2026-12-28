@@ -56,7 +56,8 @@ impl BalanceRead {
     }
 }
 
-/// One node answers the whole batch, so its nonces and receipts describe the same chain.
+/// A gateway can give each call of the batch to a node of its own, so a nonce may come from one
+/// that is ahead of those that looked for the transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recheck {
     pub(crate) at_block: u64,

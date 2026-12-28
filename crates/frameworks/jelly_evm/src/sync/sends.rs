@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
+use jelly_core::{AssetId, Deadline, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
-use super::balances::{Expected, Explained};
-use super::{PassInputs, TARGET, name_placeholder, store_cursor};
+use super::balances::Explained;
+use super::{Carried, PassInputs, TARGET, name_placeholder, store_cursor};
 use crate::client::{Place, Recheck};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
@@ -16,10 +17,38 @@ use crate::{record, sent_set};
 
 /// Every node still finds a transaction this recent. Past it, silence may only mean that the
 /// node forgot, as 48 Club's does within ten days on BNB Smart Chain.
-const FOUND_FOR_SECS: u64 = 3_600;
+const FOUND_FOR_SECS: u64 = 86_400;
 
-const fn found_for_blocks(params: &EvmParams) -> u64 {
-    FOUND_FOR_SECS * 1_000 / params.block_millis
+const UNMINED_STEP_SECS: u64 = 900;
+
+/// Pocket Network's gateway gives each call of a batch to a node of its own and accepts one about
+/// 45 seconds behind, so a node that counts a payment can sit beside others that don't have it yet.
+const REPLACED_AFTER: Duration = Duration::from_mins(5);
+
+const fn blocks_in(secs: u64, params: &EvmParams) -> u64 {
+    secs * 1_000 / params.block_millis
+}
+
+/// A send whose nonce was read as taken by a transaction no answer shows to be the send itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TakenNonce {
+    replaced_at: Deadline,
+    at_block: u64,
+    /// Judged only at first, because the send can outlive [`FOUND_FOR_SECS`] while it waits.
+    can_be_found: bool,
+}
+
+impl TakenNonce {
+    /// A node that trails the first one still counts the nonce as free, which says nothing.
+    const fn is_disproved(
+        self,
+        found: &Recheck,
+        place: Option<Place>,
+        is_nonce_taken: bool,
+    ) -> bool {
+        matches!(place, None | Some(Place::Block(_)))
+            || (!is_nonce_taken && found.at_block >= self.at_block)
+    }
 }
 
 /// The depth past which reth's full node keeps a transaction but not its receipt.
@@ -105,7 +134,7 @@ pub(super) async fn poll_sends(
     watched: &[Watched],
     tip: u64,
     cursors: &mut BTreeMap<i64, ScanCursor>,
-    expected: &mut HashMap<B256, Expected>,
+    carried: &mut Carried,
 ) -> Result<Polled, EvmError> {
     let mut changed = BTreeSet::new();
     let recovery = {
@@ -162,6 +191,7 @@ pub(super) async fn poll_sends(
         }
     }
     let in_flight = inputs.ledger.lock().watching();
+    carried.taken_nonces.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
     let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
     let mut receipts = inputs.client.receipts(&txids).await?;
     let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
@@ -175,6 +205,8 @@ pub(super) async fn poll_sends(
         }
     }
 
+    let polled: Vec<(InFlight, Option<Receipt>)> = in_flight.into_iter().zip(receipts).collect();
+
     let Verdicts {
         spends,
         credits: new_credits,
@@ -187,7 +219,7 @@ pub(super) async fn poll_sends(
         retired,
         resends,
         unmined,
-    } = judge(inputs, watched, cursors, &in_flight, &receipts, recheck.as_ref(), tip);
+    } = judge(inputs, watched, cursors, &polled, recheck.as_ref(), carried, tip);
     credits.extend(new_credits);
     for mut record in recovered_income.into_iter().chain(records) {
         name_placeholder(cursors, watched, &mut record);
@@ -206,7 +238,7 @@ pub(super) async fn poll_sends(
         inputs.events.emit(WalletEvent::TxRetracted(retraction)).await;
     }
     for txid in dropped {
-        expected.remove(&txid);
+        carried.expected.remove(&txid);
         for (address_id, cursor) in cursors.iter_mut() {
             if cursor.own_income.remove(&txid) {
                 store_cursor(inputs, *address_id, cursor).await?;
@@ -225,7 +257,7 @@ pub(super) async fn poll_sends(
             ledger.land(txid, landing);
         }
         if let Some(found) = &recheck {
-            let step_blocks = found_for_blocks(inputs.params) / 4;
+            let step_blocks = blocks_in(UNMINED_STEP_SECS, inputs.params);
             touched.extend(
                 unmined
                     .into_iter()
@@ -354,25 +386,25 @@ fn would_be_found(
         .and_then(|(now, signed)| u64::try_from(now.checked_sub(signed)?).ok());
     let since_unmined = tracked.unmined_height.and_then(|height| tip.checked_sub(height));
     since_signed.is_some_and(|secs| secs <= FOUND_FOR_SECS)
-        || since_unmined.is_some_and(|blocks| blocks <= found_for_blocks(params))
+        || since_unmined.is_some_and(|blocks| blocks <= blocks_in(FOUND_FOR_SECS, params))
 }
 
 fn judge(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
-    in_flight: &[InFlight],
-    receipts: &[Option<Receipt>],
+    polled: &[(InFlight, Option<Receipt>)],
     recheck: Option<&Recheck>,
+    carried: &mut Carried,
     tip: u64,
 ) -> Verdicts {
+    let Carried { taken_nonces, indexing_by_address, .. } = carried;
     let chain = inputs.params.chain;
     let target = inputs.params.confirmations_target;
     let unix_secs = inputs.clock.now_secs().ok();
     let ledger = inputs.ledger.lock();
-    let landed_deep: BTreeSet<(Address, u64)> = in_flight
+    let landed_deep: BTreeSet<(Address, u64)> = polled
         .iter()
-        .zip(receipts)
         .filter_map(|(entry, receipt)| {
             let height = receipt.as_ref()?.landing()?.height;
             let tracked = ledger.entry(entry.txid)?;
@@ -380,11 +412,12 @@ fn judge(
         })
         .collect();
     let mut verdicts = Verdicts::default();
-    for (entry, receipt) in in_flight.iter().zip(receipts) {
+    for (entry, receipt) in polled {
         let Some(address_id) = address_of(watched, entry.from) else { continue };
         let Some(tracked) = ledger.entry(entry.txid) else { continue };
         let observed = tracked.observe(receipt.as_ref());
         if let Observation::Landed { receipt, landing, should_report } = observed {
+            taken_nonces.remove(&entry.txid);
             let depth = confirmations(Some(landing.height), tip);
             if should_report || depth >= target {
                 verdicts.records.push(record::of_receipt(tracked, address_id, receipt, tip));
@@ -415,9 +448,17 @@ fn judge(
         let is_nonce_taken = recheck
             .and_then(|found| found.nonce_of(tracked.from))
             .is_some_and(|nonce| nonce > tracked.nonce);
-        let is_forgotten = is_nonce_taken
-            && place == Some(Place::Nowhere)
-            && !would_be_found(tracked, inputs.params, unix_secs, tip);
+        if let Some(found) = recheck
+            && let Some(taken) = taken_nonces.get(&entry.txid)
+            && taken.is_disproved(found, place, is_nonce_taken)
+        {
+            taken_nonces.remove(&entry.txid);
+        }
+        let can_be_found = taken_nonces.get(&entry.txid).map_or_else(
+            || would_be_found(tracked, inputs.params, unix_secs, tip),
+            |taken| taken.can_be_found,
+        );
+        let is_forgotten = is_nonce_taken && place == Some(Place::Nowhere) && !can_be_found;
         let is_still_mined = is_forgotten || matches!(place, Some(Place::Block(_)));
         if observed == Observation::Unlanded && !is_still_mined {
             tracing::warn!(
@@ -429,8 +470,26 @@ fn judge(
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }
-        let is_unmined = place.is_some() && !is_still_mined;
-        if landed_deep.contains(&(tracked.from, tracked.nonce)) || (is_nonce_taken && is_unmined) {
+        let mut is_replaced = landed_deep.contains(&(tracked.from, tracked.nonce));
+        if let Some(found) = recheck
+            && is_nonce_taken
+            && place.is_some()
+            && !is_still_mined
+        {
+            let taken = taken_nonces.entry(entry.txid).or_insert_with(|| TakenNonce {
+                replaced_at: inputs.clock.deadline_in(REPLACED_AFTER),
+                at_block: found.at_block,
+                can_be_found,
+            });
+            is_replaced |= taken.replaced_at.is_expired(inputs.clock);
+        }
+        if is_forgotten {
+            let mined = indexing_by_address
+                .get(&address_id)
+                .and_then(|state| state.mined_at(tracked.nonce));
+            is_replaced |= mined.is_some_and(|txid| txid != entry.txid);
+        }
+        if is_replaced {
             verdicts.retired.push((entry.txid, None));
             verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
             verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));

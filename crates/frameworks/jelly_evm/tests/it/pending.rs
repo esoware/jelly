@@ -14,8 +14,8 @@ use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, aggregate, key_material, payment, pinned, quantity, receipt, receipt_for, sheet,
-    sheets_on, usdt, watched, word,
+    TEST_KEY, TIP, TIP_HEX, aggregate, key_material, payment, pinned, quantity, receipt,
+    receipt_for, sheet, sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -162,6 +162,9 @@ async fn outstanding_batch_loss(should_restart: bool, is_replaced: bool) {
         // Another wallet with the same key took both nonces.
         harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(15)));
         harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+        adapter.sync(harness.deadline(), &events).await.expect("the pass syncs");
+        events.drain();
+        harness.clock.advance(Duration::from_mins(5));
     } else {
         for signed in [&second, &third] {
             harness.node.on(
@@ -487,7 +490,7 @@ async fn a_send_whose_nonce_another_transaction_took_is_replaced_once_that_is_de
 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.forget_calls();
-    harness.sync().await.unwrap();
+    settle(&harness).await;
     assert_eq!(harness.adapter.in_flight(), 0, "the nonce is taken for good");
     let records = harness.records();
     let replaced =
@@ -505,8 +508,143 @@ async fn a_send_whose_nonce_another_transaction_took_is_replaced_once_that_is_de
     );
 }
 
-/// The receipt poll and the recheck can reach different nodes, so only the node that
-/// says the nonce was taken can say this send didn't take it.
+/// A gateway such as Pocket Network's gives each call of a batch to a node of its own, and one that
+/// trails has yet to see the payment that took the nonce.
+#[tokio::test]
+async fn bug_a_mined_payment_is_never_called_replaced_by_nodes_that_trail_the_one_counting_it() {
+    for unseen in ["null", r#"{"blockNumber":null}"#] {
+        let harness = Harness::sent().await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok(unseen));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "{unseen}: the payment is still followed");
+
+        let landed = Answer::ok(&receipt_for(&txid, TIP - 100));
+        harness.node.always(Method::GetTransactionReceipt, landed);
+        harness.sync().await.unwrap();
+        let records = harness.records();
+        assert!(records.iter().any(|record| record.outcome == TxOutcome::Success), "{records:?}");
+        assert!(
+            records.iter().all(|record| record.outcome != TxOutcome::Replaced
+                && record.detection == TxDetection::Full),
+            "{unseen}: a user told that it moved nothing pays again: {records:?}"
+        );
+    }
+}
+
+/// Another wallet with the same key replaced it.
+#[tokio::test]
+async fn bug_a_send_replaced_while_the_wallet_was_closed_ends() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.clock.advance(Duration::from_hours(5));
+    let tip = TIP + 5 * 3_600_000 / ETHEREUM.block_millis;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    settle(&harness).await;
+    let records = harness.records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.txid.value() == txid && record.outcome == TxOutcome::Replaced),
+        "no node has it and its nonce is spent, but it stays pending: {records:?}"
+    );
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+async fn sent_and_replaced() -> Harness {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
+    harness
+}
+
+/// A tip from an endpoint that trails puts the nonce read below the block that took it.
+#[tokio::test]
+async fn only_a_nonce_free_at_the_same_height_starts_the_wait_for_a_replaced_send_again() {
+    for (tip, in_flight) in [(TIP - 5, 0), (TIP, 1), (TIP + 5, 1)] {
+        let harness = sent_and_replaced().await;
+        harness.sync().await.unwrap();
+
+        harness.clock.advance(Duration::from_mins(4));
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+        harness.sync().await.unwrap();
+
+        harness.clock.advance(Duration::from_mins(1));
+        harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), in_flight, "the nonce was free at {tip}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_recheck_neither_ends_nor_restarts_the_wait_for_a_replaced_send() {
+    let harness = sent_and_replaced().await;
+    harness.sync().await.unwrap();
+    harness.clock.advance(Duration::from_mins(5));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 1, "nothing was learned in this pass");
+
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_send_seen_in_a_block_waits_in_full_before_it_counts_as_replaced() {
+    for has_receipt in [true, false] {
+        let harness = sent_and_replaced().await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.sync().await.unwrap();
+
+        harness.clock.advance(Duration::from_mins(5));
+        if has_receipt {
+            let landed = Answer::ok(&receipt_for(&txid, TIP));
+            harness.node.always(Method::GetTransactionReceipt, landed);
+        }
+        let mined = format!(r#"{{"blockNumber":"{TIP:#x}"}}"#);
+        harness.node.always(Method::GetTransactionByHash, Answer::ok(&mined));
+        harness.sync().await.unwrap();
+
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "a node had it in a block a moment ago");
+        settle(&harness).await;
+        assert_eq!(harness.adapter.in_flight(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_send_still_ends_when_it_grows_old_during_the_wait() {
+    let harness = sent_and_replaced().await;
+    harness.clock.advance(Duration::from_hours(24) - Duration::from_mins(2));
+    let tip = TIP + 24 * 3_600_000 / ETHEREUM.block_millis;
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+    settle(&harness).await;
+    assert_eq!(harness.adapter.in_flight(), 0, "a node would have found it when the wait began");
+}
+
+/// Two passes far enough apart to settle a send whose nonce another transaction took.
+async fn settle(harness: &Harness) {
+    harness.sync().await.expect("the pass syncs");
+    harness.clock.advance(Duration::from_mins(5));
+    harness.sync().await.expect("the pass syncs");
+}
+
+/// The receipt poll and the recheck can reach different nodes.
 #[tokio::test]
 async fn a_send_the_rechecking_node_has_a_receipt_for_is_never_replaced() {
     let harness = Harness::sent().await;
@@ -558,7 +696,7 @@ async fn a_balance_another_wallet_spent_at_a_held_nonce_is_judged_once_the_send_
         "the send at that nonce may still be the one that spent it: {records:?}"
     );
 
-    harness.sync().await.unwrap();
+    settle(&harness).await;
     let records = harness.records();
     let delta = records.iter().find(|record| record.detection == TxDetection::BalanceDelta);
     assert!(
@@ -739,7 +877,7 @@ async fn a_send_replaced_hours_after_it_went_out_is_settled_when_passes_saw_its_
     }
 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
-    harness.sync().await.unwrap();
+    settle(&harness).await;
     assert_eq!(harness.adapter.in_flight(), 0, "a node would still find it, had it been mined");
 }
 
@@ -845,7 +983,7 @@ async fn bug_a_payment_between_own_addresses_that_lost_its_nonce_is_taken_back_a
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
-    harness.sync().await.unwrap();
+    settle(&harness).await;
     let events = harness.drain();
     let is_taken_back_at = |address_id: i64| {
         events.iter().any(|event| {

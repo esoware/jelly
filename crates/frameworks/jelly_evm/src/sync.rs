@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::log_history;
-use self::sends::{Polled, poll_sends};
+use self::sends::{Polled, TakenNonce, poll_sends};
 use crate::client::EvmClient;
 use crate::config::EvmConfig;
 use crate::cursor::{Placeholder, ScanCursor, WindowSize};
@@ -81,6 +81,7 @@ pub(crate) struct Carried {
     deltas: HashMap<i64, u64>,
     expected: HashMap<B256, Expected>,
     outdated_until: HashMap<i64, Deadline>,
+    taken_nonces: HashMap<B256, TakenNonce>,
 }
 
 impl Carried {
@@ -92,6 +93,7 @@ impl Carried {
             deltas: HashMap::new(),
             expected: HashMap::new(),
             outdated_until: HashMap::new(),
+            taken_nonces: HashMap::new(),
         }
     }
 }
@@ -128,7 +130,7 @@ pub(crate) async fn run(
     // After a pass cut short, nothing else says the token was read.
     store_cursors(inputs, &stored, &cursors).await?;
     let Polled { spends, credits } =
-        poll_sends(inputs, watched, tip, &mut cursors, &mut carried.expected).await?;
+        poll_sends(inputs, watched, tip, &mut cursors, carried).await?;
     expect_credits(&mut carried.expected, credits, inputs.clock);
     let sheets = read_sheets(inputs, watched, tip).await?;
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {

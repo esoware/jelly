@@ -21,8 +21,8 @@ use tokio::time::timeout;
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness,
-    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, SlowCalls, TIP, TIP_HEX, aggregate, fixture,
-    http_pool, quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
+    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate,
+    fixture, http_pool, quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
 };
 
 /// How long the adapter waits for a row before it records an unexplained coin change.
@@ -719,6 +719,65 @@ async fn a_transfer_listed_after_its_change_became_a_placeholder_names_it() {
     );
 }
 
+/// A list with one payment of the owner's, whose nonce the service names.
+fn sent_at_nonce(hash: &str, nonce: u64, block: u64) -> String {
+    serde_json::json!({
+        "status": "1",
+        "message": "OK",
+        "result": [{
+            "blockNumber": block.to_string(),
+            "timeStamp": "1692000000",
+            "hash": hash,
+            "nonce": nonce.to_string(),
+            "from": SIGNER,
+            "to": PEER,
+            "value": "5",
+            "gasUsed": "21000",
+            "gasPrice": "20000000000",
+            "isError": "0",
+        }],
+    })
+    .to_string()
+}
+
+/// Past a day, that no node has it doesn't say that it wasn't mined, but another transaction at its
+/// nonce does.
+#[tokio::test]
+async fn a_send_forgotten_by_every_node_ends_once_the_service_lists_another_at_its_nonce() {
+    const TWO_DAYS: u64 = 2 * 86_400_000 / ETHEREUM.block_millis;
+    let tip = TIP + TWO_DAYS;
+    let deep = tip + 1 - u64::from(ETHEREUM.confirmations_target);
+    let other = format!("0x{}", "0d".repeat(32));
+    for (listed, nonce, block, is_replaced) in [
+        (Some(&other), 12, deep, true),
+        (Some(&other), 12, deep + 1, false),
+        (Some(&other), 11, deep, false),
+        (None, 12, deep, false),
+    ] {
+        let harness = Harness::sent_with(Setup::with_history(FakeHistory::new())).await;
+        let txid = harness.stored_txids().await.remove(0);
+        harness.clock.advance(Duration::from_hours(48));
+        harness.node.quiet(&sheet(5 * ETH));
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+        let history = harness.history.as_ref().expect("a history service");
+        let rows = sent_at_nonce(listed.unwrap_or(&txid), nonce, block);
+        history.serve(&rows, &fixture("etherscan.json", "empty"));
+        for _ in 0..3 {
+            harness.sync().await.unwrap();
+        }
+        let has_ended = harness
+            .records()
+            .iter()
+            .any(|record| record.txid.value() == txid && record.outcome == TxOutcome::Replaced);
+        let case = format!("{listed:?} at nonce {nonce} in block {block}");
+        assert_eq!(has_ended, is_replaced, "{case}");
+        assert_eq!(harness.adapter.in_flight(), usize::from(!is_replaced), "{case}");
+    }
+}
+
 fn usdc_payments(rows: &[(u64, u8, u64)]) -> String {
     let rows: Vec<Value> = rows
         .iter()
@@ -1313,6 +1372,7 @@ impl HistoryApi for SlowTransactions {
 
 fn sent_in(block: u64) -> NativeRow {
     NativeRow {
+        nonce: None,
         block_number: block,
         timestamp: 1_692_000_000,
         hash: B256::from(U256::from(block)),

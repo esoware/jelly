@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
-use alloy::primitives::B256;
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent};
+use alloy::primitives::{Address, B256};
+use jelly_core::{
+    AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent, confirmations,
+};
 
 use super::balances::{Explained, Sheet, Sheets};
 use super::reorg::{drop_reorganized, positions_of};
@@ -44,9 +46,34 @@ pub(super) struct Indexing {
     emitted_to: Option<u64>,
     /// A mined transaction's receipt never changes, so each is read once.
     receipt_fee_wei: HashMap<B256, u128>,
+    /// What the service lists at the nonce of a send still followed, once it is deep.
+    mined_at_nonce: HashMap<u64, B256>,
 }
 
 impl Indexing {
+    pub(super) fn mined_at(&self, nonce: u64) -> Option<B256> {
+        self.mined_at_nonce.get(&nonce).copied()
+    }
+
+    fn note_nonces(
+        &mut self,
+        inputs: &PassInputs<'_>,
+        owner: Address,
+        rows: &[NativeRow],
+        tip: u64,
+    ) {
+        let target = inputs.params.confirmations_target;
+        let ledger = inputs.ledger.lock();
+        for row in rows.iter().filter(|row| row.from == owner) {
+            if let Some(nonce) = row.nonce
+                && confirmations(Some(row.block_number), tip) >= target
+                && ledger.outbound(owner, None).any(|(sent, _)| sent.nonce == nonce)
+            {
+                self.mined_at_nonce.insert(nonce, row.hash);
+            }
+        }
+    }
+
     pub(super) const fn has_read_all(&self) -> bool {
         self.has_read_all
     }
@@ -201,6 +228,7 @@ pub(super) async fn indexed_history(
             }
         };
         state.failed_millis = None;
+        state.note_nonces(inputs, entry.owner, native.rows(), tip);
 
         let is_truncated = native.is_truncated()
             || internal.is_truncated()
@@ -372,6 +400,7 @@ mod tests {
             gas_used: Some(0),
             gas_price: Some(0),
             is_failed: false,
+            nonce: None,
         };
         let reaching = HistoryPage::complete(vec![row.clone()]);
         assert_eq!(covered_to(&reaching, 10, 90), 90, "a later row may still join it below");
