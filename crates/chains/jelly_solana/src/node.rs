@@ -776,7 +776,7 @@ mod tests {
             _ => Ok(json!([])),
         })
         .await;
-        let half_read = json!({ "version": 2, "scan": {
+        let half_read = json!({ "version": 3, "scan": {
             "newest": "read",
             "backfillBefore": "pruned",
             "throughSlot": 9_600_000,
@@ -1026,7 +1026,7 @@ mod tests {
             let holdings = client.holdings(&[OWNER], &[], least_slot).await.unwrap();
             assert_eq!(holdings[0].lamports, lamports, "a read for slot {least_slot}");
         }
-        assert!(client.holdings(&[OWNER], &[], 1_001).await.is_err());
+        client.holdings(&[OWNER], &[], 1_001).await.unwrap_err();
     }
 
     #[tokio::test]

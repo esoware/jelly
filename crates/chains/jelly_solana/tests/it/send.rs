@@ -359,13 +359,13 @@ mod rent_and_warnings {
     async fn bug_the_newest_rent_figure_counts_and_the_last_one_stands_in_for_a_failed_read() {
         let harness = Harness::priced().await;
         harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
-        assert!(verdict(&harness, 700_000).await.is_err());
+        verdict(&harness, 700_000).await.unwrap_err();
         let lowered = Answer::ok(&json!(650_240));
         harness.node.always(Method::GetMinimumBalanceForRentExemption, lowered);
         assert_eq!(verdict(&harness, 700_000).await, Ok(None));
         harness.node.always(Method::GetMinimumBalanceForRentExemption, Answer::Unreachable);
         assert_eq!(verdict(&harness, 700_000).await, Ok(None));
-        assert!(verdict(&harness, 600_000).await.is_err());
+        verdict(&harness, 600_000).await.unwrap_err();
 
         stock_usdc(&harness.node, 50_000_000, true);
         let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
@@ -923,9 +923,9 @@ mod construction {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            [1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 2, ACCOUNTS_PER_OWNER],
-            "the tip, one document per address, then a signature page for each owner and \
-             each of its token accounts, with the first block the node keeps"
+            [1, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, 3],
+            "the tip, one document per address, then a signature page for each owner with the \
+             first block the node keeps"
         );
     }
 }

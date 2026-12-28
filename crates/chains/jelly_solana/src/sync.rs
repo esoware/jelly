@@ -2,8 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
-    TxRetraction, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRetraction,
+    WalletEvent,
 };
 use solana_pubkey::Pubkey;
 use tokio::time::timeout;
@@ -15,7 +15,7 @@ use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
 use crate::rpc::{SignatureRow, TransactionRow};
-use crate::state::{States, TokenAccountSeen};
+use crate::state::{States, TokenAccountSeen, Walked};
 use crate::token::SolanaToken;
 use crate::watched::Watched;
 use crate::{broadcast, record};
@@ -84,7 +84,12 @@ async fn emit_balances(
     let mut holdings_by_owner = Vec::with_capacity(watched.len());
     for entries in watched.chunks(inputs.client.owners_per_batch(inputs.tokens)) {
         let owners: Vec<Pubkey> = entries.iter().map(|entry| entry.owner).collect();
-        let read = inputs.client.holdings(&owners, inputs.tokens, least_slot).await?;
+        let mut read = inputs.client.holdings(&owners, inputs.tokens, least_slot).await?;
+        for (entry, holdings) in entries.iter().zip(&mut read) {
+            let others = inputs.states.other_accounts(entry.address_id, inputs.tokens);
+            holdings.others =
+                inputs.client.other_holdings(&entry.owner, others, least_slot).await?;
+        }
         for (entry, holdings) in entries.iter().zip(&read) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
@@ -95,7 +100,7 @@ async fn emit_balances(
                 events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                     address_id: entry.address_id,
                     asset: holding.token.asset(),
-                    balance: Amount::from(holding.balance.unwrap_or(0)),
+                    balance: Amount::from(holdings.total(holding)),
                 }));
             }
         }
@@ -246,15 +251,25 @@ struct Target<'a> {
     entry: &'a Watched,
     token: Option<SolanaToken>,
     account: String,
+    is_associated: bool,
     is_held: bool,
+}
+
+impl Target<'_> {
+    fn walked(&self) -> Walked<'_> {
+        match self.token {
+            None => Walked::Owner,
+            Some(token) if self.is_associated => Walked::Associated(token),
+            Some(_) => Walked::Other(&self.account),
+        }
+    }
 }
 
 /// A node lists a signature only under the accounts its transaction names, so token
 /// accounts are walked beside the owner.
 ///
-/// One the owner doesn't hold is skipped once read through, since the instruction that
-/// creates it names the owner. One that was open until lately is still walked, because a transfer
-/// into it named only the account.
+/// One the owner doesn't hold is walked only if it was ever open. One that was open until lately is
+/// still walked once read through, because a transfer into it named only the account.
 fn targets<'a>(
     inputs: &PassInputs<'_>,
     watched: &'a [Watched],
@@ -269,12 +284,19 @@ fn targets<'a>(
                     .iter()
                     .any(|holding| holding.token == token && holding.balance.is_some())
             });
-            let has_unread = token.is_some_and(|token| {
-                inputs.states.token_account(entry.address_id, token.asset()).is_some()
-                    || !inputs.states.scan(entry.address_id, Some(token)).is_complete()
-            });
+            let has_unread =
+                token.is_some_and(|token| inputs.states.has_unread(entry.address_id, token));
             if is_held || has_unread {
-                targets.push(Target { entry, token, account: account.to_string(), is_held });
+                let account = account.to_string();
+                targets.push(Target { entry, token, account, is_associated: true, is_held });
+            }
+        }
+        for other in &holdings.others {
+            let is_held = other.balance.is_some();
+            let walked = Walked::Other(&other.account);
+            if is_held || !inputs.states.scan(entry.address_id, walked).is_complete() {
+                let (token, account) = (Some(other.token), other.account.clone());
+                targets.push(Target { entry, token, account, is_associated: false, is_held });
             }
         }
     }
@@ -290,6 +312,9 @@ async fn walk(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<bool, SolanaError> {
+    for entry in watched {
+        inputs.states.set_carried(entry.address_id, inputs.tokens);
+    }
     let mut targets = targets(inputs, watched, holdings);
     let first = inputs.states.first_listed();
     let start = targets.iter().position(|target| Some(&target.account) == first.as_ref());
@@ -297,14 +322,14 @@ async fn walk(
     let mut walks: Vec<Walk> = targets
         .iter()
         .map(|target| {
-            let cursor = inputs.states.scan(target.entry.address_id, target.token);
+            let cursor = inputs.states.scan(target.entry.address_id, target.walked());
             Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
     let listed = list(inputs, &targets, &mut walks, tip, deadline).await;
 
     let found = interleave(&walks);
-    let Emitted { dealt_with, unserved, moved, failure } =
+    let Emitted { dealt_with, unserved, gone, named, failure } =
         emit_records(inputs, watched, &walks, &found, tip, deadline, events).await;
     if dealt_with.is_empty()
         && let Some(error) = failure
@@ -320,6 +345,11 @@ async fn walk(
             rows.iter().take_while(|row| dealt_with.contains(row.signature.as_str())).count();
         let is_next_unserved =
             rows.get(count).is_some_and(|row| unserved.contains(row.signature.as_str()));
+        if target.token.is_none()
+            && rows[..count].iter().any(|row| gone.contains(row.signature.as_str()))
+        {
+            inputs.states.uncover(target.entry.address_id);
+        }
         let has_looked = walk.has_looked();
         let has_dealt_with_all = has_looked && count == rows.len();
         let cursor = walk.finish(count, is_next_unserved);
@@ -328,7 +358,7 @@ async fn walk(
             read_through.insert(target.account.clone());
         }
         let address_id = target.entry.address_id;
-        if let Some(asset) = target.token.map(SolanaToken::asset) {
+        if let Some(asset) = target.token.filter(|_| target.is_associated).map(SolanaToken::asset) {
             let before = inputs.states.token_account(address_id, asset);
             let after = match before {
                 _ if target.is_held => Some(TokenAccountSeen::Open),
@@ -344,23 +374,27 @@ async fn walk(
                 inputs.states.set_token_account(address_id, asset, after);
             }
         }
-        if inputs.states.scan(address_id, target.token) != cursor {
-            inputs.states.set_scan(address_id, target.token, cursor);
-        }
+        inputs.states.set_scan(address_id, target.walked(), cursor);
     }
     let mut is_read_through = read_through.len() == targets.len();
     inputs.states.set_read_through(read_through);
-    // An account opened and closed since the last pass shows only in what the owner signed.
-    for (address_id, asset) in moved {
-        let is_walked = targets.iter().any(|target| {
-            target.entry.address_id == address_id
-                && target.token.is_some_and(|token| token.asset() == asset)
-        });
-        if !is_walked {
-            let seen = Some(TokenAccountSeen::ClosedAt(tip.slot));
-            inputs.states.set_token_account(address_id, asset, seen);
-            is_read_through = false;
-        }
+    // An account the owner no longer holds shows only in what its transactions name.
+    for Named { address_id, token, other } in named {
+        let is_new = if let Some(account) = other {
+            inputs.states.add_other_account(address_id, token, account)
+        } else {
+            let is_walked = targets.iter().any(|target| {
+                target.entry.address_id == address_id
+                    && target.is_associated
+                    && target.token == Some(token)
+            });
+            if !is_walked {
+                let seen = Some(TokenAccountSeen::ClosedAt(tip.slot));
+                inputs.states.set_token_account(address_id, token.asset(), seen);
+            }
+            !is_walked
+        };
+        is_read_through &= !is_new;
     }
     inputs.states.persist_dirty().await?;
     listed?;
@@ -491,8 +525,18 @@ struct Emitted<'a> {
     dealt_with: HashSet<&'a str>,
     /// Listed by an ordinary node, though none has the transaction and no archive read got it.
     unserved: HashSet<&'a str>,
-    moved: Vec<(i64, AssetId)>,
+    /// Dealt with, but only because nobody keeps them.
+    gone: HashSet<&'a str>,
+    named: Vec<Named>,
     failure: Option<SolanaError>,
+}
+
+/// A token account of a watched address, `other` unless it is the associated one.
+#[derive(Debug)]
+struct Named {
+    address_id: i64,
+    token: SolanaToken,
+    other: Option<String>,
 }
 
 enum Served {
@@ -535,14 +579,17 @@ async fn emit_records<'a>(
         let Ok(served) = timeout(deadline.remaining(inputs.clock), read).await else { break };
         match served {
             Ok(Served::Transaction(transaction)) => {
-                let moved = emit(inputs, watched, signature, &transaction, tip, events).await;
-                emitted.moved.extend(moved);
+                emit(inputs, watched, signature, &transaction, tip, events).await;
+                emitted.named.extend(named_accounts(inputs, watched, &transaction));
             }
-            Ok(Served::Nowhere) => tracing::debug!(
-                target: TARGET,
-                %signature,
-                "no endpoint keeps this transaction, so it cannot be recorded"
-            ),
+            Ok(Served::Nowhere) => {
+                emitted.gone.insert(signature);
+                tracing::debug!(
+                    target: TARGET,
+                    %signature,
+                    "no endpoint keeps this transaction, so it cannot be recorded"
+                );
+            }
             Ok(Served::NotYet) => {
                 tracing::debug!(
                     target: TARGET,
@@ -609,6 +656,37 @@ async fn read_transaction(
     })
 }
 
+/// By address and not by balance, since a transaction can close an account it opened, and an old one's
+/// balances leave their owners out.
+fn named_accounts(
+    inputs: &PassInputs<'_>,
+    watched: &[Watched],
+    transaction: &TransactionRow,
+) -> Vec<Named> {
+    let keys = &transaction.transaction.message.account_keys;
+    let mut named = Vec::new();
+    for entry in watched {
+        let address_id = entry.address_id;
+        for (token, account) in entry.accounts(inputs.tokens) {
+            let account = account.to_string();
+            if let Some(token) = token
+                && keys.iter().any(|key| key.pubkey == account)
+            {
+                named.push(Named { address_id, token, other: None });
+            }
+        }
+        for (account, mint) in record::owned_token_accounts(transaction, &entry.address) {
+            let token = inputs.tokens.iter().find(|token| token.mint().to_string() == mint);
+            if let Some(token) = token.copied()
+                && token.account_of(&entry.owner).to_string() != account
+            {
+                named.push(Named { address_id, token, other: Some(account.to_owned()) });
+            }
+        }
+    }
+    named
+}
+
 async fn emit(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -616,8 +694,7 @@ async fn emit(
     transaction: &TransactionRow,
     tip: Tip,
     events: &dyn EventSink,
-) -> Vec<(i64, AssetId)> {
-    let mut moved = Vec::new();
+) {
     for entry in watched {
         let records = record::of_transaction(
             transaction,
@@ -630,9 +707,6 @@ async fn emit(
         let is_token_only =
             !records.is_empty() && records.iter().all(|record| record.asset != NATIVE);
         for record in records {
-            if record.asset != NATIVE {
-                moved.push((entry.address_id, record.asset));
-            }
             events.emit(WalletEvent::TxDetected(record)).await;
         }
         if is_token_only {
@@ -641,5 +715,4 @@ async fn emit(
             events.emit(WalletEvent::TxRetracted(retraction)).await;
         }
     }
-    moved
 }

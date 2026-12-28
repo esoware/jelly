@@ -255,6 +255,16 @@ impl SolanaToken {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
     }
 
+    /// `None` for an account that was closed or changed hands, which one that isn't associated can.
+    pub(crate) fn balance_in_other(
+        self,
+        owner: &Pubkey,
+        account: Option<&RawAccount>,
+    ) -> Option<u64> {
+        let held = TokenAccount::read(account?)?;
+        (held.is_of(self) && held.owner == *owner).then_some(held.amount)
+    }
+
     pub(crate) fn spendable_by(
         self,
         owner: &Pubkey,

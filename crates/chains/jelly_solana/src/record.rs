@@ -9,7 +9,8 @@ use jelly_core::{
 
 use crate::config::NATIVE;
 use crate::rpc::{
-    ParsedAccountKey, ParsedInfo, ParsedInstruction, TokenBalance, TransactionMeta, TransactionRow,
+    ParsedAccountKey, ParsedBody, ParsedInfo, ParsedInstruction, TokenBalance, TransactionMeta,
+    TransactionRow,
 };
 use crate::token::SolanaToken;
 
@@ -73,6 +74,33 @@ pub(crate) fn of_transaction(
         records.push(record);
     }
     records
+}
+
+/// The token accounts of `address` a transaction names, with their mints. Its token balances leave the
+/// owner out of a very old one, where the instruction that opened the account still names it.
+pub(crate) fn owned_token_accounts<'a>(
+    tx: &'a TransactionRow,
+    address: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let keys = &tx.transaction.message.account_keys;
+    let metadata = tx.meta.as_ref().filter(|metadata| metadata.err.is_none());
+    let held = metadata
+        .into_iter()
+        .flat_map(|metadata| {
+            metadata.pre_token_balances.iter().chain(&metadata.post_token_balances)
+        })
+        .filter(move |held| held.owner.as_deref() == Some(address))
+        .filter_map(|held| {
+            Some((keys.get(held.account_index)?.pubkey.as_str(), held.mint.as_str()))
+        });
+    let opened = metadata
+        .into_iter()
+        .flat_map(|_| token_bodies(tx))
+        .filter(|body| body.kind.starts_with("initializeAccount"))
+        .filter_map(|body| body.info.as_ref())
+        .filter(move |info| info.owner.as_deref() == Some(address))
+        .filter_map(|info| Some((info.account.as_deref()?, info.mint.as_deref()?)));
+    held.chain(opened)
 }
 
 impl Seen<'_> {
@@ -338,7 +366,8 @@ fn system_info(instruction: &ParsedInstruction) -> Option<&ParsedInfo> {
     instruction.parsed.as_ref()?.info.as_ref()
 }
 
-fn token_transfers(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInfo> {
+/// What the token programs ran, the instructions inside a batch included.
+fn token_bodies(tx: &TransactionRow) -> impl Iterator<Item = &ParsedBody> {
     all_instructions(tx)
         .filter(|instruction| {
             matches!(instruction.program.as_deref(), Some("spl-token" | "spl-token-2022"))
@@ -348,6 +377,10 @@ fn token_transfers(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInfo> {
             let batched = body.info.iter().flat_map(|info| &info.instructions);
             iter::once(body).chain(batched)
         })
+}
+
+fn token_transfers(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInfo> {
+    token_bodies(tx)
         .filter(|body| TOKEN_TRANSFERS.contains(&body.kind.as_str()))
         .filter_map(|body| body.info.as_ref())
 }
@@ -387,8 +420,7 @@ mod tests {
     use crate::fixtures::{listed_tokens, tracked};
     use crate::pending::Tracked;
     use crate::rpc::{
-        InnerInstructions, ParsedBody, ParsedMessage, ParsedTransaction, TransactionFailure,
-        UiTokenAmount,
+        InnerInstructions, ParsedMessage, ParsedTransaction, TransactionFailure, UiTokenAmount,
     };
 
     fn keys(list: &[&str]) -> Vec<ParsedAccountKey> {

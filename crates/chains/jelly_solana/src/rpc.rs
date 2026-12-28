@@ -281,6 +281,13 @@ pub(crate) struct ParsedInfo {
     pub(crate) amount: Option<String>,
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) token_amount: Option<UiTokenAmount>,
+    /// With `mint` and `owner`, from the instruction that opens a token account.
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) account: Option<String>,
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) mint: Option<String>,
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) owner: Option<String>,
     /// Those inside a token `batch`.
     #[serde(default)]
     pub(crate) instructions: Vec<ParsedBody>,

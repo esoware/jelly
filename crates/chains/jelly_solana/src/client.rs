@@ -84,6 +84,24 @@ pub(crate) struct TokenHolding {
 pub(crate) struct Holdings {
     pub(crate) lamports: u64,
     pub(crate) tokens: Vec<TokenHolding>,
+    /// In accounts that aren't the associated one.
+    pub(crate) others: Vec<OtherHolding>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OtherHolding {
+    pub(crate) token: SolanaToken,
+    pub(crate) account: String,
+    pub(crate) balance: Option<u64>,
+}
+
+impl Holdings {
+    pub(crate) fn total(&self, holding: &TokenHolding) -> u64 {
+        let others = self.others.iter().filter(|other| other.token == holding.token);
+        others.fold(holding.balance.unwrap_or(0), |total, other| {
+            total.saturating_add(other.balance.unwrap_or(0))
+        })
+    }
 }
 
 /// `spendable` is the sent asset's, so a native send's is its `lamports`.
@@ -153,7 +171,6 @@ impl SolanaClient {
     ) -> Result<Vec<Holdings>, SolanaError> {
         let min_context_slot = Some(least_slot);
         let query = CommitmentQuery { commitment: READ_COMMITMENT, min_context_slot };
-        let account_query = AccountQuery { min_context_slot, ..ACCOUNT_QUERY };
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -169,8 +186,7 @@ impl SolanaClient {
                 .map(|(owner, token)| match token {
                     None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
                     Some(token) => {
-                        let account = token.account_of(owner).to_string();
-                        RpcCall::new(Method::GetAccountInfo, &(account, account_query))
+                        account_call_at(&token.account_of(owner).to_string(), least_slot)
                     }
                 })
                 .collect();
@@ -179,13 +195,36 @@ impl SolanaClient {
                 let Some(token) = token else {
                     let lamports: Contextual<u64> = answered.decode_at(at, Method::GetBalance)?;
                     let tokens = Vec::with_capacity(tokens.len());
-                    holdings.push(Holdings { lamports: lamports.value, tokens });
+                    holdings.push(Holdings {
+                        lamports: lamports.value,
+                        tokens,
+                        others: Vec::new(),
+                    });
                     continue;
                 };
                 let account = account_at(&answered, at)?;
                 let balance = token.balance_of(owner, account.as_ref())?;
                 let owned = holdings.last_mut().expect("an owner's coin is read first");
                 owned.tokens.push(TokenHolding { token, balance });
+            }
+        }
+        Ok(holdings)
+    }
+
+    pub(crate) async fn other_holdings(
+        &self,
+        owner: &Pubkey,
+        accounts: Vec<(SolanaToken, String)>,
+        least_slot: u64,
+    ) -> Result<Vec<OtherHolding>, SolanaError> {
+        let mut holdings = Vec::with_capacity(accounts.len());
+        for accounts in accounts.chunks(self.batch_size) {
+            let calls: Vec<RpcCall> =
+                accounts.iter().map(|(_, account)| account_call_at(account, least_slot)).collect();
+            let answered = self.node.batch(&calls).await?;
+            for (index, (token, account)) in accounts.iter().enumerate() {
+                let balance = token.balance_in_other(owner, account_at(&answered, index)?.as_ref());
+                holdings.push(OtherHolding { token: *token, account: account.clone(), balance });
             }
         }
         Ok(holdings)
@@ -489,6 +528,11 @@ impl SolanaClient {
 
 pub(crate) fn account_subscription(account: &Pubkey) -> WsSubscription {
     WsSubscription::new("accountSubscribe", serde_json::json!([account.to_string(), ACCOUNT_QUERY]))
+}
+
+fn account_call_at(account: &str, least_slot: u64) -> RpcCall {
+    let query = AccountQuery { min_context_slot: Some(least_slot), ..ACCOUNT_QUERY };
+    RpcCall::new(Method::GetAccountInfo, &(account, query))
 }
 
 fn account_call(account: &Pubkey) -> RpcCall {
