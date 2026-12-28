@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
+    AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
     PendingTxId, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning,
     TxWarningKind, UnsignedTx, random_bytes,
 };
@@ -20,6 +20,8 @@ use crate::session::Session;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
+
+const HIGH_FEE_PERCENT: u128 = 5;
 
 impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
@@ -239,7 +241,7 @@ impl WalletEngine {
                 "the adapter built a transaction for another chain",
             ));
         }
-        let fee_warning = high_fee_warning(self.inner.table.spec(chain), unsigned.preview.fee);
+        let fee_warning = high_fee_warning(self.inner.table.spec(chain), &unsigned.preview);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
         let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
@@ -389,19 +391,32 @@ fn signers_of(
 }
 
 /// Applies even when the adapter already warns. The adapter judges the fee against its
-/// market, and this judges its size.
-fn high_fee_warning(spec: &ChainSpec, fee: Amount) -> Option<TxWarning> {
-    if fee <= spec.high_fee {
-        return None;
-    }
-    Some(TxWarning::new(
-        TxWarningKind::HighFee,
+/// market, and this judges its size. A token amount and its fee share no unit to compare in.
+fn high_fee_warning(spec: &ChainSpec, preview: &TxPreview) -> Option<TxWarning> {
+    let fee = preview.fee;
+    let message = if fee > spec.high_fee {
         format!(
             "The {} fee is more than {}. Make sure you mean to pay this much.",
             spec.chain.format_amount(fee),
             spec.chain.format_amount(spec.high_fee)
-        ),
-    ))
+        )
+    } else {
+        let percent = fee_percent(preview).filter(|percent| *percent >= HIGH_FEE_PERCENT)?;
+        format!(
+            "The {} fee is {percent} percent of the amount. Make sure you mean to pay this much.",
+            spec.chain.format_amount(fee)
+        )
+    };
+    Some(TxWarning::new(TxWarningKind::HighFee, message))
+}
+
+const fn fee_percent(preview: &TxPreview) -> Option<u128> {
+    match preview.asset {
+        AssetId::Native(_) => {
+            preview.fee.base_units().saturating_mul(100).checked_div(preview.amount.base_units())
+        }
+        AssetId::Token(_) => None,
+    }
 }
 
 /// Built from the approved preview, not the request. Filed under the first source, which
@@ -490,18 +505,55 @@ const fn no_cancel() -> CoreError {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{Amount, TokenId};
+
     use super::*;
+
+    fn preview(asset: AssetId, amount: u128, fee: u128) -> TxPreview {
+        TxPreview {
+            chain: asset.chain(),
+            asset,
+            from: Vec::new(),
+            to: String::new(),
+            destination_tag: None,
+            amount: Amount::from_base_units(amount),
+            fee: Amount::from_base_units(fee),
+            rent: None,
+            details: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
 
     #[test]
     fn a_fee_above_the_chains_limit_is_flagged_with_both_amounts() {
+        const ONE_BITCOIN: u128 = 100_000_000;
         let bitcoin = jelly_chains::chains().spec(ChainId::Bitcoin);
         let spec = ChainSpec { high_fee: Amount::from_base_units(1_000_000), ..bitcoin.clone() };
-        assert_eq!(high_fee_warning(&spec, Amount::from_base_units(1_000_000)), None);
+        let paying = |fee| preview(AssetId::Native(ChainId::Bitcoin), ONE_BITCOIN, fee);
+        assert_eq!(high_fee_warning(&spec, &paying(1_000_000)), None);
         let expected =
             "The 0.01000001 BTC fee is more than 0.01 BTC. Make sure you mean to pay this much.";
         assert_eq!(
-            high_fee_warning(&spec, Amount::from_base_units(1_000_001)),
+            high_fee_warning(&spec, &paying(1_000_001)),
             Some(TxWarning::new(TxWarningKind::HighFee, expected))
         );
+    }
+
+    #[test]
+    fn a_fee_of_five_percent_of_the_same_coin_is_flagged() {
+        let bitcoin = jelly_chains::chains().spec(ChainId::Bitcoin);
+        let coin = AssetId::Native(ChainId::Bitcoin);
+        let expected = "The 0.00002397 BTC fee is 79 percent of the amount. Make sure you mean to pay this much.";
+        assert_eq!(
+            high_fee_warning(bitcoin, &preview(coin, 3_000, 2_397)),
+            Some(TxWarning::new(TxWarningKind::HighFee, expected))
+        );
+        assert!(high_fee_warning(bitcoin, &preview(coin, 40_000, 2_000)).is_some(), "5 percent");
+        assert_eq!(high_fee_warning(bitcoin, &preview(coin, 40_001, 2_000)), None);
+        assert_eq!(high_fee_warning(bitcoin, &preview(coin, 0, 2_397)), None, "no amount");
+
+        let ethereum = jelly_chains::chains().spec(ChainId::Ethereum);
+        let token = AssetId::Token(TokenId::UsdcErc20.into());
+        assert_eq!(high_fee_warning(ethereum, &preview(token, 1, 2_397)), None, "another unit");
     }
 }
