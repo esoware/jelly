@@ -14,8 +14,14 @@ pub enum XrpError {
     Protocol,
     #[error("Wait for the pending XRP payment to finish before sending again.")]
     Busy,
-    #[error("insufficient XRP after the account reserve")]
+    #[error("insufficient XRP for the payment and its fee")]
     Funds { needed_drops: u64, available_drops: u64 },
+    #[error(
+        "XRP accounts must keep a reserve, which is {} for yours. {}",
+        xrp_text(*reserve_drops),
+        sendable_text(*sendable_drops)
+    )]
+    Reserve { reserve_drops: u64, sendable_drops: u64 },
     #[error(
         "The fee of {} is below the network minimum of {}.",
         xrp_text(*fee_drops),
@@ -34,12 +40,21 @@ pub enum XrpError {
     Internal(&'static str),
 }
 
+fn sendable_text(sendable_drops: u64) -> String {
+    if sendable_drops == 0 {
+        String::from("Nothing is left above it to send.")
+    } else {
+        format!("You can send up to {}.", xrp_text(sendable_drops))
+    }
+}
+
 impl From<XrpError> for ChainError {
     fn from(error: XrpError) -> Self {
         match error {
             XrpError::Net(source) => source.into(),
             error @ (XrpError::Invalid(_)
             | XrpError::Busy
+            | XrpError::Reserve { .. }
             | XrpError::FeeBelowMinimum { .. }
             | XrpError::FeeAboveMaximum) => Self::invalid_input(error),
             error @ XrpError::Protocol => Self::rpc(error),

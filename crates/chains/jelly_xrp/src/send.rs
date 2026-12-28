@@ -110,7 +110,8 @@ pub(crate) async fn resolve(
             (ledger.reserve_inc, Some(ledger.reserve_inc), 0)
         }
     };
-    let available_drops = sender.balance_drops()?.saturating_sub(reserve_drops);
+    let balance_drops = sender.balance_drops()?;
+    let available_drops = balance_drops.saturating_sub(reserve_drops);
     let amount_drops = match request.amount {
         SendAmount::Exact { value } => u64::try_from(value.base_units())
             .map_err(|_| XrpError::Invalid("The XRP amount is too large."))?,
@@ -120,9 +121,12 @@ pub(crate) async fn resolve(
         .checked_add(fee_drops)
         .ok_or(XrpError::Invalid("The XRP amount is too large."))?;
     if needed_drops > available_drops || amount_drops == 0 {
-        return Err(XrpError::Funds {
-            needed_drops: needed_drops.max(fee_drops + 1),
-            available_drops,
+        let needed_drops = needed_drops.max(fee_drops + 1);
+        return Err(if needed_drops > balance_drops {
+            XrpError::Funds { needed_drops, available_drops: balance_drops }
+        } else {
+            let sendable_drops = available_drops.saturating_sub(fee_drops);
+            XrpError::Reserve { reserve_drops, sendable_drops }
         });
     }
     if recipient.is_none() && amount_drops < ledger.reserve_base {
