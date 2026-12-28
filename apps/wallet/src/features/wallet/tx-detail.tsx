@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query"
+import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import type { ReactNode } from "react"
 
@@ -164,23 +164,28 @@ interface TxDetailContentProps {
 function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDetailContentProps) {
     const { asset } = opened
     const chain = assetChain(asset)
+    const [originalTxid, setOriginalTxid] = useState<string | null>(null)
+    const isSuperseded = originalTxid !== null
     const current = useQuery({
         ...txQueries.page(
             txPageQuery({
                 chain,
-                asset,
+                asset: isSuperseded ? null : asset,
                 addressId,
-                txid: opened.txid,
+                txid: originalTxid ?? opened.txid,
             }),
         ),
         staleTime: 0,
+        placeholderData: keepPreviousData,
     })
     const row = current.data?.rows.at(0) ?? opened
     const ownRows = useQuery(addressQueries.list(chain)).data ?? []
-    const isCancellable = canCancel(
-        row,
-        ownRows.map((entry) => entry.address),
-    )
+    const isCancellable =
+        !isSuperseded &&
+        canCancel(
+            row,
+            ownRows.map((entry) => entry.address),
+        )
     const [chosenReplacement, setChosenReplacement] = useState<PendingChange | null>(null)
 
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
@@ -218,12 +223,16 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
                 <TxFacts
                     row={row}
                     ownRows={ownRows}
+                    isSuperseded={isSuperseded}
                     isCancellable={isCancellable}
                     onBumpFee={() => {
                         begin("speed_up")
                     }}
                     onCancel={() => {
                         begin("cancel")
+                    }}
+                    onShowOther={() => {
+                        setOriginalTxid(isSuperseded ? null : row.replacedTxid)
                     }}
                 />
             </DialogBody>

@@ -22,6 +22,14 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
     self: "Self transfer",
 }
 
+function isCancellation(row: TxEntry): boolean {
+    return (
+        row.replacedTxid !== null &&
+        row.direction === "self" &&
+        (chainMeta(assetChain(row.asset)).canPoolSources || isZeroAmount(row.amount))
+    )
+}
+
 function isContractCall(row: TxEntry): boolean {
     return (
         canAssetCarryData(row.asset) &&
@@ -34,6 +42,9 @@ function isContractCall(row: TxEntry): boolean {
 }
 
 export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
+    if (isCancellation(row)) {
+        return "Cancellation"
+    }
     if (isContractCall(row)) {
         return "Contract call"
     }
@@ -124,7 +135,8 @@ export function hasNotRun(row: TxEntry): boolean {
 export function isAmountUnknown(row: TxEntry): boolean {
     return (
         (row.detection === "balance_delta" && row.outcome === "unknown") ||
-        (row.paysFor === null &&
+        (row.direction === "incoming" &&
+            row.paysFor === null &&
             row.confirmations <= 0 &&
             !hasNotRun(row) &&
             isZeroAmount(row.amount))

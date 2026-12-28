@@ -166,16 +166,27 @@ function confirmationsText(row: TxEntry, chain: ChainId): string {
 interface TxFactsProps {
     row: TxEntry
     ownRows: readonly AddressRecord[]
+    isSuperseded: boolean
     isCancellable: boolean
     onBumpFee: () => void
     onCancel: () => void
+    onShowOther: () => void
 }
 
-export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: TxFactsProps) {
+export function TxFacts({
+    row,
+    ownRows,
+    isSuperseded,
+    isCancellable,
+    onBumpFee,
+    onCancel,
+    onShowOther,
+}: TxFactsProps) {
     const resendDialog = useDialogPayload<TxId>()
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
     const isPlaceholder = row.detection === "balance_delta" && row.outcome === "unknown"
+    const canResend = row.canResend && !isSuperseded
     const fiat = useTxFiat(row)
     function addressesOf(ids: readonly number[]): string[] {
         return ids.flatMap((id) =>
@@ -192,7 +203,7 @@ export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: Tx
     }
     const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
-    const canBump = canBumpFee(row)
+    const canBump = canBumpFee(row) && !isSuperseded
     const time =
         row.timestampUnixSecs === null
             ? "Time unavailable"
@@ -204,6 +215,9 @@ export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: Tx
             {contract === null ? null : <TxCopyFact label="Token contract" values={[contract]} />}
             <TxCopyFact label="Transaction" values={isPlaceholder ? [] : [row.txid]} />
             {row.paysFor === null ? null : <TxCopyFact label="Speeds up" values={[row.paysFor]} />}
+            {row.replacedTxid === null ? null : (
+                <TxCopyFact label="Replaces" values={[row.replacedTxid]} />
+            )}
             <TxCopyFact label="From" values={fromAddresses} />
             <TxCopyFact label="To" values={toAddresses} />
             <TxFact label="Time">{time}</TxFact>
@@ -276,7 +290,7 @@ export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: Tx
                 {explorer === null ? null : (
                     <ExplorerActions url={explorer} onOpen={() => ipc.openTxExplorer(txid)} />
                 )}
-                {row.canResend ? (
+                {canResend ? (
                     <Button
                         size="sm"
                         variant="secondary"
@@ -298,6 +312,12 @@ export function TxFacts({ row, ownRows, isCancellable, onBumpFee, onCancel }: Tx
                     <Button size="sm" variant="secondary" onClick={onCancel}>
                         <Icon name="close" />
                         Cancel
+                    </Button>
+                ) : null}
+                {row.replacedTxid !== null || isSuperseded ? (
+                    <Button size="sm" variant="secondary" onClick={onShowOther}>
+                        <Icon name={isSuperseded ? "back" : "next"} />
+                        {isSuperseded ? "Show the replacement" : "Show the original"}
                     </Button>
                 ) : null}
             </div>
