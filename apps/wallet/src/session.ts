@@ -113,7 +113,9 @@ async function loadStartupStatus(client: QueryClient): Promise<void> {
 
 async function followLockState(router: RegisteredRouter, state: LockState): Promise<void> {
     const routeIds = new Set(router.state.matches.map((match) => match.routeId))
-    if (state.kind === "locked" && routeIds.has("/_unlocked")) {
+    const isIdleOnSetup =
+        state.kind === "locked" && state.reason === "idle" && routeIds.has("/setup")
+    if ((state.kind === "locked" && routeIds.has("/_unlocked")) || isIdleOnSetup) {
         await router.navigate({ to: "/unlock", replace: true })
     } else if (state.kind === "unlocked" && routeIds.has("/unlock")) {
         await router.navigate({ to: "/wallet", replace: true })

@@ -296,6 +296,7 @@ interface PhraseBackupProps {
 
 function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     const [isAcknowledged, setIsAcknowledged] = useState(false)
+    const [isVisible, setIsVisible] = useState(false)
     const words = phraseWords(phrase)
 
     useSecretScreen()
@@ -305,7 +306,21 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             <SectionHeader
                 title={`Back up ${walletName}`}
                 description={`Write these ${String(words.length)} words on paper in this order.`}
-                actions={<CopyButton value={phrase} size="icon-sm" isSensitive />}
+                actions={
+                    <>
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                                setIsVisible(!isVisible)
+                            }}
+                        >
+                            <Icon name={isVisible ? "hide" : "reveal"} />
+                            {isVisible ? "Hide" : "Show"}
+                        </Button>
+                        <CopyButton value={phrase} size="icon-sm" isSensitive />
+                    </>
+                }
             />
 
             <Callout tone="danger" heading="Keep your seed phrase private">
@@ -314,7 +329,7 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">
-                <WordGrid words={words} />
+                <WordGrid words={words} isBlurred={!isVisible} />
             </div>
 
             <div className="flex shrink-0 items-center justify-between">
