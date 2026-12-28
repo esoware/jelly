@@ -418,11 +418,15 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         prepared: PreparedTx,
         rebuildCount: number,
     ): Promise<TxId | null> {
+        const startedGeneration = generationRef.current
         try {
             return await ipc.submitTx(prepared.id, variables.password)
         } catch (error) {
             if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
                 dispatch({ type: "unresolved", txid: unresolvedTxid(error) })
+                if (startedGeneration !== generationRef.current) {
+                    notify.warning(UNRESOLVED_TITLE, UNRESOLVED_MESSAGE)
+                }
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {
