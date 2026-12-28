@@ -147,6 +147,17 @@ impl SyncCursor {
         self.settle(txids);
     }
 
+    /// Forgets what transactions the wallet never signed left here. One with a height keeps its
+    /// coins.
+    pub(crate) fn disown(&mut self, unsigned: &BTreeMap<Txid, Option<u32>>) {
+        self.pending.retain(|tx| !unsigned.contains_key(&tx.txid));
+        let count = self.coins.len();
+        self.coins.retain(|coin| unsigned.get(&coin.outpoint.txid) != Some(&None));
+        if self.coins.len() < count {
+            self.digest = None;
+        }
+    }
+
     pub(crate) fn settle(&mut self, txids: &BTreeSet<Txid>) {
         self.pending.retain(|tx| !txids.contains(&tx.txid));
     }

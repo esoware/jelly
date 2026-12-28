@@ -63,7 +63,7 @@ impl UtxoAdapter {
             now_unix_seconds: self.clock.now_secs().unwrap_or(i64::MAX),
             block_interval_seconds: params.block_interval_seconds,
         };
-        let snapshot = self.client.snapshot(&scripts, horizon).await?;
+        let mut snapshot = self.client.snapshot(&scripts, horizon).await?;
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
@@ -73,8 +73,16 @@ impl UtxoAdapter {
                 let tip = u64::from(snapshot.tip_height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
-            let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
+            let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
             fetched.keep_later(&round);
+            for txid in &outcome.unsigned {
+                tracing::warn!(
+                    target: TARGET,
+                    chain = params.chain.as_str(),
+                    %txid,
+                    "a transaction the server listed spends the wallet's coins without its signature"
+                );
+            }
 
             let progress = outcome.progress(params);
             let is_caught_up = outcome.is_caught_up;

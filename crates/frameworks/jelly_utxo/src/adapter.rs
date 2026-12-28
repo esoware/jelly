@@ -333,7 +333,9 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
-    use crate::test_util::{BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, tx_spending, units};
+    use crate::test_util::{
+        BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, signed_by, tx_spending, units,
+    };
     use crate::utxo::{Origin, Utxo};
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -342,7 +344,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn bug_a_pass_never_frees_a_spent_coin_while_a_build_still_reads_it_as_unspent() {
         let Received { ours, theirs, funding, payment } = received();
-        let send = tx_spending(&payment, 0, &[(theirs.script_pubkey(), 100_000)]);
+        let send = signed_by(
+            &BITCOIN,
+            &[&ours],
+            &[&payment],
+            tx_spending(&payment, 0, &[(theirs.script_pubkey(), 100_000)]),
+        );
         let (txid, spent) = (send.compute_txid(), send.input[0].previous_output);
         let chain = FakeChain::new();
         chain.server.serves_bitcoin();

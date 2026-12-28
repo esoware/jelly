@@ -16,8 +16,8 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header, decode, drain,
-    every_level_at, payload, synced, watched,
+    BITCOIN, BITCOIN_CASH, CHANGE_VOUT, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header,
+    decode, drain, every_level_at, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -324,4 +324,35 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
         .await
         .expect_err("half the relay floor");
     assert!(error.to_string().contains("sat/B"), "{error}");
+}
+
+/// Electron Cash signs this way by default. A Schnorr signature is always 64 bytes.
+#[tokio::test]
+async fn a_send_another_wallet_signed_with_schnorr_is_recorded_and_its_change_spent() {
+    let (harness, wallet) =
+        synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await;
+    let outputs =
+        [(wallet.theirs.script_pubkey(), PAYMENT_SAT), (wallet.ours.script_pubkey(), 399_000)];
+    let mut send = tx_spending(&wallet.payment, 0, &outputs);
+    let mut signature = [7; 65];
+    signature[64] = 0x41;
+    send.input[0].script_sig =
+        ScriptBuf::builder().push_slice(signature).push_slice(wallet.ours.pubkey()).into_script();
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&send)
+        .unconfirmed(&send, CHANGE_VOUT, 399_000)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+
+    let emitted = harness.drain();
+    let recorded: Vec<(String, Amount)> = records(&emitted)
+        .into_iter()
+        .map(|record| (record.txid.value().to_owned(), record.amount))
+        .collect();
+    assert_eq!(recorded, [(send.compute_txid().to_string(), units(PAYMENT_SAT))]);
+    assert_eq!(amounts(&emitted), [units(399_000)]);
+    let next = harness.request(wallet.theirs.address(), PAYMENT_SAT, "1");
+    harness.adapter.build_tx(&next).await.expect("the change is the wallet's own");
 }

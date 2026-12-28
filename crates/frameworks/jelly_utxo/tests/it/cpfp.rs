@@ -303,7 +303,7 @@ async fn a_child_pays_for_ancestors_a_stranger_funded() {
 async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_instead() {
     let sent = sent(Some(PAYMENT_SAT), RATE).await;
     let change = &sent.tx.output[CHANGE_INDEX];
-    let child = tx_spending(
+    let child = sent.wallet.spending(
         &sent.tx,
         CHANGE_VOUT,
         &[(sent.wallet.ours.script_pubkey(), change.value.to_sat() - 5_000)],

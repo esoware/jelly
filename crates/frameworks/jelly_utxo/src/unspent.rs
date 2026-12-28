@@ -19,6 +19,7 @@ enum UnspentRefusal {
     WrongScript,
     WrongValue,
     Duplicate,
+    Unsigned,
 }
 
 impl UnspentRefusal {
@@ -31,6 +32,9 @@ impl UnspentRefusal {
             Self::WrongScript => "the listed output doesn't pay this address",
             Self::WrongValue => "the listed value isn't what the funding transaction says",
             Self::Duplicate => "the same output was listed more than once",
+            Self::Unsigned => {
+                "the funding transaction spends the wallet's coins without its signature"
+            }
         }
     }
 }
@@ -53,16 +57,20 @@ pub(crate) struct Funding<'a> {
     pub(crate) hogexes: &'a BTreeSet<Txid>,
     pub(crate) prevouts: &'a PrevoutMap,
     pub(crate) own_scripts: Vec<&'a Script>,
+    /// What spends the wallet's coins without its signature, by the height the history gives it.
+    pub(crate) unsigned: &'a BTreeMap<Txid, Option<u32>>,
 }
 
 impl Funding<'_> {
-    fn is_own(&self, tx: &Transaction) -> bool {
-        tx.input.iter().all(|txin| {
-            self.prevouts.get(txin.previous_output).is_some_and(|txout| {
-                let locking = self.params.locking(txout.script_pubkey.as_script());
-                self.own_scripts.contains(&locking.script)
+    fn is_own(&self, txid: Txid, tx: &Transaction) -> bool {
+        !self.unsigned.contains_key(&txid)
+            && !tx.input.is_empty()
+            && tx.input.iter().all(|txin| {
+                self.prevouts.get(txin.previous_output).is_some_and(|txout| {
+                    let locking = self.params.locking(txout.script_pubkey.as_script());
+                    self.own_scripts.contains(&locking.script)
+                })
             })
-        })
     }
 }
 
@@ -76,7 +84,7 @@ pub(crate) fn verified_unspents(
     verified: &[CursorUtxo],
     funding: &Funding<'_>,
 ) -> (Vec<Utxo>, Vec<RefusedUnspent>) {
-    let Funding { params, txs, hogexes, .. } = *funding;
+    let Funding { params, txs, hogexes, unsigned, .. } = *funding;
     let mut coins = Vec::with_capacity(listed.len());
     let mut refused = Vec::new();
     let verified: HashMap<OutPoint, &CursorUtxo> =
@@ -88,6 +96,10 @@ pub(crate) fn verified_unspents(
         let mut refuse = |refusal| refused.push(RefusedUnspent { outpoint, refusal });
         if !seen.insert(outpoint) {
             refuse(UnspentRefusal::Duplicate);
+            continue;
+        }
+        if unsigned.get(&outpoint.txid).is_some_and(|mined| mined.is_none() || height.is_none()) {
+            refuse(UnspentRefusal::Unsigned);
             continue;
         }
         if let Some(known) = verified.get(&outpoint) {
@@ -122,7 +134,7 @@ pub(crate) fn verified_unspents(
             Origin::Coinbase
         } else if outpoint.vout > 0 && hogexes.contains(&outpoint.txid) {
             Origin::Pegout
-        } else if funding.is_own(tx) {
+        } else if funding.is_own(outpoint.txid, tx) {
             Origin::Own
         } else {
             Origin::Ordinary
@@ -149,10 +161,14 @@ mod tests {
     use super::*;
     use crate::cursor::SyncCursor;
     use crate::fixtures::{BITCOIN, BITCOIN_CASH, FUNDED_SAT, RECEIVED_SAT, received};
-    use crate::test_util::{MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, units};
+    use crate::test_util::{
+        MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, tx_spending_each, units,
+    };
 
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
+
+    static SIGNED: BTreeMap<Txid, Option<u32>> = BTreeMap::new();
 
     fn funding<'a>(
         txs: &'a BTreeMap<Txid, Transaction>,
@@ -166,6 +182,7 @@ mod tests {
             hogexes,
             prevouts,
             own_scripts: vec![ours.script().script_pubkey()],
+            unsigned: &SIGNED,
         }
     }
 
@@ -288,6 +305,52 @@ mod tests {
         assert_eq!(origin_of(payment), Some(Origin::Ordinary));
     }
 
+    /// A forged one an older version stored is in the cursor, so knowing a coin doesn't help it.
+    #[test]
+    fn a_coin_the_wallet_never_signed_for_counts_only_while_it_is_called_mined_and_is_not_own() {
+        let received = received();
+        let change = [(received.ours.script_pubkey(), CHANGE_SAT)];
+        let forged = tx_spending(&received.payment, 0, &change);
+        let txid = forged.compute_txid();
+        let txs = BTreeMap::from([(txid, forged)]);
+        let no_hogex = BTreeSet::new();
+        let prevouts = PrevoutMap::index([&received.payment]);
+        let outpoint = OutPoint { txid, vout: 0 };
+        let value = bitcoin::Amount::from_sat(CHANGE_SAT);
+        let known = CursorUtxo {
+            outpoint,
+            value: units(CHANGE_SAT),
+            height: None,
+            origin: Origin::Own,
+            has_tokens: false,
+        };
+        for (in_history, height) in [(None, None), (None, Some(MINED_AT)), (Some(MINED_AT), None)] {
+            let unsigned = BTreeMap::from([(txid, in_history)]);
+            let funding = Funding {
+                unsigned: &unsigned,
+                ..funding(&txs, &no_hogex, &prevouts, &received.ours)
+            };
+            for verified in [&[][..], from_ref(&known)] {
+                let listed = Unspent { outpoint, value, height };
+                let (kept, refused) = verified_unspents(
+                    from_ref(&listed),
+                    received.ours.script(),
+                    verified,
+                    &funding,
+                );
+                assert!(kept.is_empty(), "{in_history:?} {height:?}");
+                assert_eq!(refused[0].refusal, UnspentRefusal::Unsigned);
+            }
+        }
+
+        let unsigned = BTreeMap::from([(txid, Some(MINED_AT))]);
+        let funding =
+            Funding { unsigned: &unsigned, ..funding(&txs, &no_hogex, &prevouts, &received.ours) };
+        let listed = Unspent { outpoint, value, height: Some(MINED_AT) };
+        let (kept, _) = verified_unspents(from_ref(&listed), received.ours.script(), &[], &funding);
+        assert_eq!(kept[0].origin(), Origin::Ordinary, "a reorg would leave it untrusted");
+    }
+
     const TOKEN_TRANSACTION: &str =
         include_str!("../tests/vectors/bitcoin_cash/token_transaction.json");
 
@@ -323,6 +386,7 @@ mod tests {
             hogexes: &hogexes,
             prevouts: &prevouts,
             own_scripts: own_scripts.clone(),
+            unsigned: &SIGNED,
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &script, &[], &on_bitcoin_cash);
         assert!(refused.is_empty(), "{refused:?}");
@@ -393,6 +457,7 @@ mod tests {
             hogexes: &hogexes,
             prevouts: &prevouts,
             own_scripts: vec![script.script_pubkey()],
+            unsigned: &SIGNED,
         };
 
         let (kept, refused) = verified_unspents(&listed, &script, &[], &on_bitcoin_cash);
@@ -452,6 +517,17 @@ mod tests {
         assert_eq!(origin_of(received.payment.compute_txid()), Some(Origin::Ordinary));
         assert_eq!(origin_of(change.compute_txid()), Some(Origin::Own));
         assert_eq!(kept.iter().filter(|coin| coin.is_trusted()).count(), 1);
+
+        let from_nothing = tx_spending_each(&[], &[(received.ours.script_pubkey(), CHANGE_SAT)]);
+        let txid = from_nothing.compute_txid();
+        let forged = BTreeMap::from([(txid, from_nothing)]);
+        let (kept, _) = verified_unspents(
+            &[listed(txid, 0, CHANGE_SAT)],
+            received.ours.script(),
+            &[],
+            &funding(&forged, &no_hogex, &prevouts, &received.ours),
+        );
+        assert_eq!(kept[0].origin(), Origin::Ordinary, "it spends none of the wallet's coins");
 
         let unread = PrevoutMap::index([&change]);
         let (kept, _) = verified_unspents(

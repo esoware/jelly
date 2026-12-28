@@ -41,6 +41,9 @@ pub(crate) const CHANGE_VOUT: u32 = 1;
 /// header and the client refuses two adjacent headers that don't chain.
 pub(crate) const MINED_LATER: u32 = 799_950;
 
+/// The fake writes this in place of a result, so it ends that field and adds the error.
+pub(crate) const REFUSED_HISTORY: &str = r#"null,"error":{"code":1,"message":"history too large"}"#;
+
 const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
 const HEADERS: &str = include_str!("../../vectors/headers.json");
@@ -512,6 +515,12 @@ impl ScriptLedger {
         }
         self.known.push(tx.clone());
         self
+    }
+
+    /// Electrum's height 0, as in [`Ledger::mempool`].
+    #[must_use]
+    pub(crate) fn pending(self, tx: &Transaction, keys: &[&TestKey]) -> Self {
+        self.confirmed(tx, 0, keys)
     }
 
     #[must_use]
