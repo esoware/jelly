@@ -14,6 +14,7 @@ use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::sign;
+use crate::watched::Watched;
 
 const TARGET: &str = "jelly::zcash::state";
 const MISMATCH: ZcashError =
@@ -107,40 +108,41 @@ impl States {
         Ok(())
     }
 
-    /// `admitted` are the addresses new to the watch set.
-    pub(crate) async fn load(
-        &self,
-        address_ids: &[i64],
-        admitted: &[i64],
-    ) -> Result<(), ZcashError> {
-        self.ensure_readable()?;
+    pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), ZcashError> {
         let scopes: Vec<CursorScope> =
             address_ids.iter().copied().map(CursorScope::Address).collect();
         let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::ZcashSends]).await?;
         let restored =
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
-        pending.retain(|address_id, _| address_ids.contains(address_id));
         for (address_id, stored) in restored {
-            if admitted.contains(&address_id) {
-                pending.entry(address_id).or_default().extend(stored);
-            }
+            pending.entry(address_id).or_insert(stored);
         }
         Ok(())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, ZcashError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::ZcashTransactions)
-            .await?;
-        let Some(stored) = stored else { return Ok(Cursor::default()) };
-        let cursor = stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-            tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
-            Cursor::default()
-        });
-        self.rewards.write().insert(address_id, cursor.rewards());
-        Ok(cursor)
+    pub(crate) fn retain(&self, address_ids: &[i64]) {
+        self.pending.write().retain(|address_id, _| address_ids.contains(address_id));
+    }
+
+    pub(crate) async fn cursors(
+        &self,
+        watched: &[Watched],
+    ) -> Result<BTreeMap<i64, Cursor>, ZcashError> {
+        let scopes: Vec<CursorScope> =
+            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
+        let stored = self.cursors.load_scans(&scopes, &[ScanStream::ZcashTransactions]).await?;
+        let mut cursors = BTreeMap::new();
+        for row in stored {
+            let Some(address_id) = row.scope.address_id() else { continue };
+            let cursor = row.cursor.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+                tracing::warn!(target: TARGET, address_id, %error, "this address is read again");
+                Cursor::default()
+            });
+            self.rewards.write().insert(address_id, cursor.rewards());
+            cursors.insert(address_id, cursor);
+        }
+        Ok(cursors)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {

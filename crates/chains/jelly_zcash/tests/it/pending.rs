@@ -59,15 +59,16 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
 }
 
 #[tokio::test]
-async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
+async fn bug_refreshing_an_unchanged_watch_set_reads_nothing() {
     let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     let watched = [watched()];
     adapter.set_watch_set(&watched).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 0);
-    adapter.set_watch_set(&watched).await.unwrap();
-    adapter.set_watch_set(&watched).await.unwrap();
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&watched).await.expect("nothing is read");
+    cursors.reservation_failure().store(false, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 1, "only the pass reads it");
     let (first, second) =
@@ -97,10 +98,8 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
                     .await
                     .expect_err("a pass reads the scan");
             } else {
-                adapter
-                    .set_watch_set(&[watched()])
-                    .await
-                    .expect_err("the watch set reads the failing state");
+                let refreshed = adapter.set_watch_set(&[watched()]).await;
+                assert_eq!(refreshed.is_err(), is_initial, "only a new address is read");
             }
             if is_initial && !is_scan {
                 assert!(
@@ -407,6 +406,7 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass_and_are_le
             .await
             .unwrap();
         let writes = node.cursors.reserve_count();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
         for _ in 0..2 {
             assert!(adapter.set_watch_set(&[watched()]).await.is_err());
             adapter.build_tx(&request()).await.unwrap_err();

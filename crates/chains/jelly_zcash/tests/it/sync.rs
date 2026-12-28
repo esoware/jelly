@@ -5,13 +5,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
-    TxDirection, TxId, TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
+    ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline,
+    EndpointAttempt, FailureKind, ScriptKind, TxDirection, TxId, TxOutcome, WalletEvent,
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
+    },
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_net::NetError;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -392,6 +395,78 @@ async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_pages_it_read() {
         "expected the fifty transactions of the page that was read to be kept when the next read \
          fails, so the next pass goes on from there: {progress:?}"
     );
+}
+
+/// Every server answers, and refuses one address.
+#[derive(Debug)]
+struct RefusingNode {
+    node: Arc<Node>,
+    refused: String,
+    order: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ZcashNode for RefusingNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let label = match route {
+            Route::History { address, .. } if address == self.refused => {
+                let attempts = vec![EndpointAttempt::new(endpoint(), FailureKind::Protocol, "")];
+                let operation = "Zcash read";
+                let refused =
+                    NetError::AllFailed { chain: CHAIN, operation, attempts, has_sent: true };
+                return Err(refused.into());
+            }
+            Route::History { address, .. } => format!("balance of {address}"),
+            Route::HistoryTxs { address, .. } => format!("history of {address}"),
+            Route::Status
+            | Route::BlockHash(_)
+            | Route::Block(_)
+            | Route::Tx(_)
+            | Route::Unspent(_) => return self.node.get(route).await,
+        };
+        self.order.lock().push(label);
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn bug_every_balance_is_read_before_a_history_and_beside_an_address_no_server_reads() {
+    let node = Node::new();
+    let mut addresses = Vec::new();
+    for id in 2..=3u8 {
+        let key = Secp256k1Key::from_secret_bytes(&[id; 32]).unwrap().key_material();
+        let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).unwrap();
+        node.state.lock().address_history.insert(address.clone(), Vec::new());
+        addresses.push(WatchedAddressBuilder::new(id.into(), CHAIN, &address).build());
+    }
+    let [refused, last] = addresses.try_into().unwrap();
+    let through = Arc::new(RefusingNode {
+        node: Arc::clone(&node),
+        refused: refused.address.value().to_owned(),
+        order: Mutex::default(),
+    });
+    let adapter = ZcashAdapter::new(
+        Arc::<RefusingNode>::clone(&through),
+        Arc::<MemoryCursorStore>::clone(&node.cursors),
+        Arc::<FakeClock>::clone(&node.clock),
+    );
+    adapter.set_watch_set(&[watched(), refused, last.clone()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.expect_err("one address is unread");
+    let events = sink.drain();
+    let shown: Vec<i64> = balances(&events).into_iter().map(|(id, ..)| id).collect();
+    assert_eq!(shown, [1, 3]);
+    let owner = watched().address.value().to_owned();
+    let expected = [
+        format!("balance of {owner}"),
+        format!("balance of {}", last.address.value()),
+        format!("history of {owner}"),
+    ];
+    assert_eq!(through.order.lock()[..3], expected, "a balance is not read again for its history");
 }
 
 /// Holds a pass inside its first read of whole transactions.
