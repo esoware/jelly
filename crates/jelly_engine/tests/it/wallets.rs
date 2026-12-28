@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::mem::take;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -15,6 +17,7 @@ use jelly_vault::{
     test_util::{MemoryKeyStore, password},
 };
 use parking_lot::Mutex;
+use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
@@ -649,4 +652,120 @@ async fn bug_a_key_created_as_the_wallet_locks_is_refused_or_kept() {
             exported.err()
         );
     }
+}
+
+/// Copies the data directory and the keychain as they are while a creation asks for its key and
+/// stores it, which is all that is left when the process is killed there.
+#[derive(Debug)]
+struct SnapshottingKeyStore {
+    store: MemoryKeyStore,
+    data_dir: PathBuf,
+    snapshots: Mutex<Vec<(&'static str, TempDir, Option<MasterKey>)>>,
+}
+
+impl SnapshottingKeyStore {
+    fn snapshot(&self, step: &'static str, wallet_id: &str) {
+        let copy = tempfile::tempdir().unwrap();
+        copy_directory(&self.data_dir, copy.path());
+        let key = self.store.get(wallet_id).unwrap();
+        self.snapshots.lock().push((step, copy, key));
+    }
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else if entry.file_name() != "jelly.lock" {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+impl MasterKeyStore for SnapshottingKeyStore {
+    fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        self.snapshot("before the vault file", wallet_id);
+        self.store.get(wallet_id)
+    }
+
+    fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
+        self.snapshot("before the master key", wallet_id);
+        self.store.put(wallet_id, key)?;
+        self.snapshot("after the master key", wallet_id);
+        Ok(())
+    }
+
+    fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {
+        self.store.delete(wallet_id)
+    }
+}
+
+#[tokio::test]
+async fn bug_a_wallet_whose_creation_was_killed_at_any_step_can_be_deleted() {
+    let scratch = tempfile::tempdir().unwrap();
+    let keystore = Arc::new(SnapshottingKeyStore {
+        store: MemoryKeyStore::new(),
+        data_dir: scratch.path().to_path_buf(),
+        snapshots: Mutex::default(),
+    });
+    let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await;
+    let id = harness.seed_wallet("killed").await.wallet.id;
+
+    let mut steps = BTreeSet::new();
+    for (step, copy, key) in take(&mut *keystore.snapshots.lock()) {
+        steps.insert(step);
+        let left = Arc::new(MemoryKeyStore::new());
+        if let Some(key) = key {
+            left.put(&id.to_string(), &key).unwrap();
+        }
+        let killed = harness_in(test_util::config(), copy, Arc::clone(&left)).await;
+        for wallet in killed.engine.list_wallets().await.unwrap() {
+            let deleted = killed.engine.delete_wallet(wallet.id, &wallet.name).await;
+            assert!(deleted.is_ok(), "killed {step}: {deleted:?}");
+        }
+        assert!(killed.engine.list_wallets().await.unwrap().is_empty());
+        assert!(!test_util::vault_path(killed.scratch.path(), id).exists());
+        assert!(left.is_empty(), "killed {step}: a master key was left behind");
+    }
+    assert_eq!(steps.len(), 3, "{steps:?}");
+}
+
+#[tokio::test]
+async fn only_a_wallet_whose_vault_is_missing_or_damaged_is_forgotten_and_nothing_is_deleted() {
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keep").await.wallet;
+    let (engine, id) = (&harness.engine, wallet.id);
+    let path = test_util::vault_path(harness.scratch.path(), id);
+    let whole = fs::read(&path).unwrap();
+
+    fs::write(&path, b"not a vault").unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "the open wallet: {refused:?}");
+    engine.lock_wallet().await;
+    let refused = engine.forget_wallet(id, "other").await;
+    assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+
+    fs::write(&path, &whole).unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "a whole vault: {refused:?}");
+    let newer = String::from_utf8(whole.clone()).unwrap();
+    let newer = newer.replace("\"format_version\": 3", "\"format_version\": 4");
+    fs::write(&path, newer).unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::VaultTooNew(_))), "a newer one: {refused:?}");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let refused = engine.forget_wallet(id, "keep").await;
+    assert!(matches!(refused, Err(CoreError::Storage { .. })), "an I/O error: {refused:?}");
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(engine.list_wallets().await.unwrap(), [wallet]);
+
+    fs::write(&path, b"not a vault").unwrap();
+    engine.forget_wallet(id, "keep").await.unwrap();
+    assert!(engine.list_wallets().await.unwrap().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"not a vault");
+    assert!(harness.keystore.contains(&id.to_string()));
 }

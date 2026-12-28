@@ -9,6 +9,7 @@ jelly_commands! {
         change_password,
         update_wallet,
         delete_wallet,
+        forget_wallet,
         get_lock_state,
         touch_session,
     ],

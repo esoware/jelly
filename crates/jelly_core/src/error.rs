@@ -141,7 +141,11 @@ impl From<CoreError> for ChainError {
             | CoreError::UnknownPendingTx(_)
             | CoreError::RebuildRequired
             | CoreError::AddressMismatch { .. }
-            | CoreError::Keychain { .. }) => Self::internal("an adapter's stored state", error),
+            | CoreError::Keychain { .. }
+            | CoreError::VaultMissing(_)
+            | CoreError::VaultUnreadable(_)
+            | CoreError::VaultTooNew(_)
+            | CoreError::MasterKeyMissing(_)) => Self::internal("an adapter's stored state", error),
         }
     }
 }
@@ -253,6 +257,16 @@ pub enum CoreError {
         #[source]
         source: BoxedSource,
     },
+    #[error("the vault file is missing")]
+    VaultMissing(#[source] BoxedSource),
+    #[error("the vault file is unreadable")]
+    VaultUnreadable(#[source] BoxedSource),
+    #[error("the vault file is from a newer build")]
+    VaultTooNew(#[source] BoxedSource),
+    /// The keychain answered, so this isn't [`CoreError::Keychain`]. No password opens the vault
+    /// without the key.
+    #[error("the keychain holds no master key for the vault")]
+    MasterKeyMissing(#[source] BoxedSource),
     #[error("internal: {context}")]
     Internal {
         context: &'static str,
@@ -304,6 +318,10 @@ impl CoreError {
             Self::Chain(error) => error.code(),
             Self::Storage { .. } => ErrorCode::Storage,
             Self::Keychain { .. } => ErrorCode::Keychain,
+            Self::VaultMissing(_) => ErrorCode::VaultMissing,
+            Self::VaultUnreadable(_) => ErrorCode::VaultUnreadable,
+            Self::VaultTooNew(_) => ErrorCode::VaultTooNew,
+            Self::MasterKeyMissing(_) => ErrorCode::MasterKeyMissing,
             Self::Internal { .. } => ErrorCode::Internal,
         }
     }
@@ -468,6 +486,10 @@ wire_enum! {
         AddressMismatch => "address_mismatch",
         Storage => "storage",
         Keychain => "keychain",
+        VaultMissing => "vault_missing",
+        VaultUnreadable => "vault_unreadable",
+        VaultTooNew => "vault_too_new",
+        MasterKeyMissing => "master_key_missing",
         Internal => "internal",
     }
 }

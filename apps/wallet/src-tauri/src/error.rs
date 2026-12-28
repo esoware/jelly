@@ -143,6 +143,10 @@ impl From<CoreError> for IpcError {
             | CoreError::AddressMismatch { .. }
             | CoreError::Storage { .. }
             | CoreError::Keychain { .. }
+            | CoreError::VaultMissing(_)
+            | CoreError::VaultUnreadable(_)
+            | CoreError::VaultTooNew(_)
+            | CoreError::MasterKeyMissing(_)
             | CoreError::Internal { .. } => None,
         };
         Self { code, message: String::from(GENERIC_MESSAGE), detail: detail.map(Box::new) }

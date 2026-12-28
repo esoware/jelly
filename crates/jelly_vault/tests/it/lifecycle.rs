@@ -228,13 +228,14 @@ struct AppearingFileStore {
 }
 
 impl MasterKeyStore for AppearingFileStore {
+    /// The last thing a creation does before it derives keys and writes its file.
     fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        fs::write(&self.path, b"an independently appearing file")
+            .map_err(|source| VaultError::Io { path: self.path.clone(), source })?;
         self.store.get(wallet_id)
     }
 
     fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
-        fs::write(&self.path, b"an independently appearing file")
-            .map_err(|source| VaultError::Io { path: self.path.clone(), source })?;
         self.store.put(wallet_id, key)
     }
 
@@ -244,7 +245,7 @@ impl MasterKeyStore for AppearingFileStore {
 }
 
 #[test]
-fn a_file_that_appears_mid_create_is_kept_and_the_new_master_key_removed() {
+fn a_file_that_appears_mid_create_is_kept_and_no_master_key_stored() {
     let fixture = TempVault::new(WALLET_ID);
     let store = Arc::new(AppearingFileStore {
         store: MemoryKeyStore::new(),
@@ -262,6 +263,48 @@ fn a_file_that_appears_mid_create_is_kept_and_the_new_master_key_removed() {
     ));
     assert_eq!(fs::read(fixture.path()).unwrap(), b"an independently appearing file");
     assert!(!store.store.contains(WALLET_ID));
+}
+
+#[derive(Debug)]
+struct RefusingKeyStore {
+    store: MemoryKeyStore,
+    should_store_anyway: bool,
+}
+
+impl MasterKeyStore for RefusingKeyStore {
+    fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        self.store.get(wallet_id)
+    }
+
+    fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
+        if self.should_store_anyway {
+            self.store.put(wallet_id, key)?;
+        }
+        Err(VaultError::KeychainUnavailable)
+    }
+
+    fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {
+        self.store.delete(wallet_id)
+    }
+}
+
+#[test]
+fn a_create_whose_master_key_was_not_stored_leaves_nothing_behind() {
+    for should_store_anyway in [false, true] {
+        let fixture = TempVault::new(WALLET_ID);
+        let store =
+            Arc::new(RefusingKeyStore { store: MemoryKeyStore::new(), should_store_anyway });
+        let vault = Vault::new(
+            fixture.path(),
+            WALLET_ID,
+            Arc::<RefusingKeyStore>::clone(&store),
+            Argon2Params::MINIMUM,
+        );
+        let refused = vault.create(&password(TEST_PASSWORD), [seed()]);
+        assert!(matches!(refused, Err(VaultError::KeychainUnavailable)), "{refused:?}");
+        assert!(!fixture.path().exists());
+        assert!(store.store.is_empty());
+    }
 }
 
 #[test]

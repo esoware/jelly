@@ -134,6 +134,19 @@ pub(crate) async fn delete_wallet(
         .await
 }
 
+/// Only for a wallet whose vault file is missing or unreadable. Deletes no file and no key.
+/// `confirmation` is the wallet's own name.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn forget_wallet(
+    state: State<'_, AppState>,
+    wallet_id: i64,
+    confirmation: String,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.forget_wallet(wallet_id, &confirmation).await)
+        .await
+}
+
 /// Advisory only. Anything irreversible checks the real state itself.
 #[tauri::command]
 #[specta::specta]

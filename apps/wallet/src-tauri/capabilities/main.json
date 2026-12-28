@@ -24,6 +24,7 @@
         "allow-change-password",
         "allow-update-wallet",
         "allow-delete-wallet",
+        "allow-forget-wallet",
         "allow-get-lock-state",
         "allow-touch-session",
         "allow-list-addresses",

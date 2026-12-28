@@ -209,6 +209,31 @@ impl WalletEngine {
         Ok(())
     }
 
+    /// Drops a wallet whose vault file is gone or damaged from the list. No key could be deleted
+    /// with it, and whatever is left on disk and in the keychain stays, so a file that comes back
+    /// is found again at the next start.
+    pub async fn forget_wallet(&self, wallet_id: i64, confirmation: &str) -> Result<(), CoreError> {
+        let _transition = self.begin_transition().await?;
+        let row = self.inner.store.get_wallet(wallet_id).await?;
+        if confirmation != row.name {
+            return Err(CoreError::ConfirmationRequired { expected: row.name });
+        }
+        if self.inner.session.current().is_some_and(|session| session.wallet_id() == wallet_id) {
+            return Err(CoreError::Unsupported("an open wallet can still write its vault again"));
+        }
+        let handle = self.vault_handle(wallet_id);
+        match blocking(move || handle.check()).await {
+            Err(CoreError::VaultMissing(_) | CoreError::VaultUnreadable(_)) => {}
+            Err(error) => return Err(error),
+            Ok(()) => {
+                return Err(CoreError::Unsupported("this wallet is deleted along with its vault"));
+            }
+        }
+        self.inner.store.delete_wallet(wallet_id).await?;
+        tracing::warn!(target: TARGET, wallet_id, "wallet forgotten; what is left of its vault stays");
+        Ok(())
+    }
+
     async fn begin_transition(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
         let transition = self.inner.session.transition.lock().await;
         if self.inner.cancel.is_cancelled() {
