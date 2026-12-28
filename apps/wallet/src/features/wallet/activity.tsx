@@ -344,10 +344,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 </span>
             </span>
             <span className="flex shrink-0 flex-col items-end text-body">
-                <TxAmount
-                    row={row}
-                    className={outcomeText === null ? undefined : "text-fg-faint line-through"}
-                />
+                <TxAmount row={row} />
                 <TxFiat row={row} className="text-caption text-fg-faint" />
             </span>
         </Row>

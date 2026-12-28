@@ -3,17 +3,10 @@ import type { DonutSlice } from "@/features/wallet/donut.tsx"
 import type { ChainId, FiatCurrency, TxEntry } from "@/ipc/bindings.gen.ts"
 import { amountToBigInt } from "@/lib/amount.ts"
 import { assetDecimals, chainMeta } from "@/lib/chain.ts"
-import { appendClassName } from "@/lib/class-name.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey } from "@/lib/format.ts"
-import {
-    directionSign,
-    isAmountUnknown,
-    shownAmount,
-    shownDirection,
-    txProgress,
-} from "@/lib/tx.ts"
+import { directionSign, hasNotRun, shownAmount, shownDirection, txProgress } from "@/lib/tx.ts"
 import { useHistoricalPrice, usePrices } from "@/store.ts"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount } from "@/widgets/amounts.tsx"
@@ -37,7 +30,7 @@ export function pastDayOf(row: TxEntry, prices: Prices): number | null {
 export function useTxFiat(row: TxEntry): TxFiatValues {
     const prices = usePrices()
     const historicalPrice = useHistoricalPrice(row.asset, prices.currency, pastDayOf(row, prices))
-    const raw = isAmountUnknown(row) ? null : amountToBigInt(shownAmount(row))
+    const raw = hasNotRun(row) ? null : amountToBigInt(shownAmount(row))
     const signed = raw === null ? null : raw * directionSign(shownDirection(row))
     const decimals = assetDecimals(row.asset)
 
@@ -51,19 +44,15 @@ export function useTxFiat(row: TxEntry): TxFiatValues {
 
 interface TxAmountProps {
     row: TxEntry
-    className?: string | undefined
 }
 
-export function TxAmount({ row, className }: TxAmountProps) {
-    if (isAmountUnknown(row)) {
-        return <span className={appendClassName("text-fg-faint", className)}>Amount pending</span>
-    }
+export function TxAmount({ row }: TxAmountProps) {
     return (
         <CryptoAmount
             amount={shownAmount(row)}
             asset={row.asset}
             direction={shownDirection(row)}
-            className={className}
+            className={hasNotRun(row) ? "text-fg-faint line-through" : undefined}
         />
     )
 }

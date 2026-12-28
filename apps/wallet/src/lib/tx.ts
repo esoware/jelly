@@ -4,7 +4,6 @@ import {
     assetChain,
     assetDecimals,
     assetKey,
-    assetLabel,
     canAssetCarryData,
     chainMeta,
     formatAssetAmount,
@@ -132,17 +131,6 @@ export function hasNotRun(row: TxEntry): boolean {
     return outcomeLabel(row) !== null
 }
 
-export function isAmountUnknown(row: TxEntry): boolean {
-    return (
-        (row.detection === "balance_delta" && row.outcome === "unknown") ||
-        (row.direction === "incoming" &&
-            row.paysFor === null &&
-            row.confirmations <= 0 &&
-            !hasNotRun(row) &&
-            isZeroAmount(row.amount))
-    )
-}
-
 export function shownAmount(row: TxEntry): Amount | null {
     return row.paysFor === null ? row.amount : row.fee
 }
@@ -182,9 +170,6 @@ export function canCancel(row: TxEntry, ownAddresses: readonly string[]): boolea
 }
 
 export function describeIncomingTx(row: TxEntry, prices: Prices): string {
-    if (isAmountUnknown(row)) {
-        return `Amount pending - ${assetLabel(row.asset)}`
-    }
     const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
     const value = fiatValue(row.amount, assetDecimals(row.asset), price)
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
