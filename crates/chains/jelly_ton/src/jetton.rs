@@ -16,6 +16,10 @@ pub(crate) const BURN: u32 = 0x595f_07bc;
 pub(crate) const BURN_NOTIFICATION: u32 = 0x7bdd_97de;
 /// Prefixes a bounced body, followed by the first 256 bits of the original.
 const BOUNCED: u32 = 0xffff_ffff;
+/// Prefixes one in the format contracts can ask for, which has the original in a reference.
+///
+/// <https://github.com/ton-blockchain/ton/blob/master/doc/GlobalVersions.md>, version 12.
+const NEWER_BOUNCED: u32 = 0xffff_fffe;
 
 /// USDT first, since most wallets hold it and the probe stops at the first deployed jetton
 /// wallet.
@@ -130,6 +134,13 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
         BOUNCED => {
             let op = parser.load_u32(32).ok()?;
             let query_id = parser.load_u64(64).ok()?;
+            Some(Body::Bounced { op, query_id })
+        }
+        NEWER_BOUNCED => {
+            let original = parser.next_reference().ok()?;
+            let mut original = original.parser();
+            let op = original.load_u32(32).ok()?;
+            let query_id = original.load_u64(64).ok()?;
             Some(Body::Bounced { op, query_id })
         }
         _ => Some(Body::Other),
