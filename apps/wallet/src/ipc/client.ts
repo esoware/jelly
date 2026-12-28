@@ -52,6 +52,10 @@ export function hasCode(error: unknown, code: IpcErrorCode): boolean {
     return error instanceof IpcError && error.code === code
 }
 
+export function hasLostVault(error: unknown): boolean {
+    return hasCode(error, "vault_missing") || hasCode(error, "vault_unreadable")
+}
+
 type IpcResult<T> = { status: "ok"; data: T } | { status: "error"; error: unknown }
 
 const sessionLostListeners = new Set<() => void>()

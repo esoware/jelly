@@ -2,11 +2,11 @@ import { useState } from "react"
 import type { ReactNode } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
-import { ipc } from "@/ipc/client.ts"
+import { hasCode, hasLostVault, ipc } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { walletKeys, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Callout } from "@/ui/callout.tsx"
 import { FormDialog } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
@@ -17,24 +17,34 @@ import { PasswordInput } from "@/ui/password-input.tsx"
 interface TypedConfirmDialogProps extends DialogStateProps {
     title: string
     description: ReactNode
+    consequence?: ReactNode | undefined
     confirmationText: string
     confirmLabel: string
     isPasswordRequired?: boolean | undefined
     isBusy: boolean
     errorTitle: string
     error: IpcError | null
+    errorAdvice?: string | undefined
     onConfirm: (confirmation: string, password: string) => void
 }
+
+const PERMANENT_DELETION = (
+    <Callout tone="danger" heading="Permanent deletion">
+        This cannot be undone.
+    </Callout>
+)
 
 export function TypedConfirmDialog({
     title,
     description,
+    consequence = PERMANENT_DELETION,
     confirmationText,
     confirmLabel,
     isPasswordRequired = false,
     isBusy,
     errorTitle,
     error,
+    errorAdvice = "",
     onConfirm,
     ...dialog
 }: TypedConfirmDialogProps) {
@@ -52,14 +62,16 @@ export function TypedConfirmDialog({
             isSubmitDisabled={!isReady}
             isDestructive
             isBusy={isBusy}
-            failure={error === null ? null : { title: errorTitle, message: describeFailure(error) }}
+            failure={
+                error === null
+                    ? null
+                    : { title: errorTitle, message: `${describeFailure(error)}${errorAdvice}` }
+            }
             onSubmit={() => {
                 onConfirm(confirmation, password)
             }}
         >
-            <Callout tone="danger" heading="Permanent deletion">
-                This cannot be undone.
-            </Callout>
+            {consequence}
 
             <Field
                 label="Confirmation"
@@ -104,12 +116,67 @@ interface DeleteWallet {
     confirmation: string
 }
 
+interface ForgetWalletDialogProps extends DialogStateProps {
+    wallet: WalletRecord
+    isFileDamaged: boolean
+    onForgotten?: (() => void) | undefined
+}
+
+export function ForgetWalletDialog({
+    wallet,
+    isFileDamaged,
+    onForgotten,
+    ...dialog
+}: ForgetWalletDialogProps) {
+    const forget = useIpcMutation<null, DeleteWallet>({
+        mutationFn: (variables) => ipc.forgetWallet(variables.id, variables.confirmation),
+        invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
+        shouldRefreshOnError: true,
+        successToast: "Wallet removed from the list",
+        errorTitle: null,
+        onDone: () => {
+            dialog.onOpenChange(false)
+            onForgotten?.()
+        },
+    })
+
+    return (
+        <TypedConfirmDialog
+            {...dialog}
+            title={`Remove ${wallet.name} from the list`}
+            description={
+                isFileDamaged
+                    ? "The file with this wallet's keys is damaged. This removes only the wallet's entry in Jelly, with its addresses, labels, contacts, and activity."
+                    : "The file with this wallet's keys is missing. This removes only the wallet's entry in Jelly, with its addresses, labels, contacts, and activity."
+            }
+            consequence={
+                <Callout tone="warn" heading="No key and no file is deleted">
+                    {`${isFileDamaged ? "The damaged file stays where it is. " : ""}If a whole key file is back in Jelly's folder, the wallet is listed again after a restart, as a recovered wallet. Its labels and contacts do not come back.`}
+                </Callout>
+            }
+            confirmationText={wallet.name}
+            confirmLabel="Remove from the list"
+            isBusy={forget.isPending}
+            errorTitle="Could not remove the wallet from the list"
+            error={forget.error}
+            onConfirm={(confirmation) => {
+                forget.mutate({ id: wallet.id, confirmation })
+            }}
+        />
+    )
+}
+
 interface DeleteWalletDialogProps extends DialogStateProps {
     wallet: WalletRecord
     onDeleted?: (() => void) | undefined
 }
 
+const OPEN_WALLET_ADVICE =
+    "The wallet is still open, so its keys are not lost yet. Export its seed phrase and standalone keys now. Changing the password writes the file again."
+
 export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalletDialogProps) {
+    const { walletId } = useActiveWallet()
+    const isOpenWallet = walletId === wallet.id
     const destroy = useIpcMutation<null, DeleteWallet>({
         mutationFn: (variables) => ipc.deleteWallet(variables.id, variables.confirmation),
         invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
@@ -122,6 +189,17 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
         },
     })
 
+    if (hasLostVault(destroy.error) && !isOpenWallet) {
+        return (
+            <ForgetWalletDialog
+                {...dialog}
+                wallet={wallet}
+                isFileDamaged={hasCode(destroy.error, "vault_unreadable")}
+                onForgotten={onDeleted}
+            />
+        )
+    }
+
     return (
         <TypedConfirmDialog
             {...dialog}
@@ -132,6 +210,7 @@ export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalle
             isBusy={destroy.isPending}
             errorTitle="Could not delete the wallet"
             error={destroy.error}
+            errorAdvice={hasLostVault(destroy.error) ? ` ${OPEN_WALLET_ADVICE}` : ""}
             onConfirm={(confirmation) => {
                 destroy.mutate({ id: wallet.id, confirmation })
             }}

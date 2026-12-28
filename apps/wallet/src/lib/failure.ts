@@ -41,11 +41,12 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     address_mismatch: "The key does not match the saved address.",
     storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
-    vault_missing: "This wallet's key file is missing. Restore the wallet from its seed phrase.",
-    vault_unreadable: "This wallet's key file is damaged. Restore the wallet from its seed phrase.",
-    vault_too_new: "A newer version of Jelly saved this wallet. Update Jelly to open it.",
+    vault_missing: "The file with this wallet's keys is missing.",
+    vault_unreadable: "The file with this wallet's keys is damaged.",
+    vault_too_new:
+        "A newer version of Jelly saved this wallet, and this version cannot read it. Its keys are unchanged. Update Jelly to open it.",
     master_key_missing:
-        "The system keychain no longer has this wallet's key, so no password opens it. Restore the wallet from its seed phrase.",
+        "The system keychain has no entry for this wallet, so no password opens it on this computer.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,
