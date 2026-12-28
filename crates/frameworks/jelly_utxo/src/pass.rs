@@ -11,7 +11,7 @@ use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, Tip, Unspent};
 
 use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
 use crate::error::UtxoError;
-use crate::params::UtxoParams;
+use crate::params::{BumpMethod, UtxoParams};
 use crate::prevout::PrevoutMap;
 use crate::record::{Confirmed, Viewpoint, tx_record};
 use crate::script::SpendableScript;
@@ -516,8 +516,15 @@ pub(crate) fn reconcile(
     snapshot.unsigned.extend(unsigned.iter().map(|txid| (*txid, height_of(txid))));
     snapshot.remembered.clear();
     let snapshot = &*snapshot;
-    let replaced =
-        replaced_pending(watched, &heights, round, &fetched.txs, &prevouts, &snapshot.unsigned);
+    let replaced = replaced_pending(
+        params,
+        watched,
+        &heights,
+        round,
+        &fetched.txs,
+        &prevouts,
+        &snapshot.unsigned,
+    );
     let funding = Funding {
         params,
         txs: &fetched.txs,
@@ -758,15 +765,20 @@ struct Rival {
 impl Rival {
     /// BIP-125 lets only a transaction that pays more replace another, so a server that lists the
     /// cheaper one never took the other.
-    fn beats(&self, tx: &CursorPending) -> bool {
+    ///
+    /// Where nodes keep the one they saw first, a dearer one says nothing until it is mined.
+    fn beats(&self, params: &UtxoParams, tx: &CursorPending) -> bool {
+        let is_dearer = || self.fee.zip(tx.fee).is_some_and(|(paid, evicted)| paid > evicted);
+        let can_replace = matches!(params.bump_method, Some(BumpMethod::Replace { .. }));
         self.spends.iter().any(|outpoint| tx.spends.contains(outpoint))
-            && (self.is_mined || self.fee.zip(tx.fee).is_some_and(|(paid, evicted)| paid > evicted))
+            && (self.is_mined || (can_replace && is_dearer()))
     }
 }
 
 /// Only a transaction gone from every history counts. A server that still lists one
 /// hasn't seen it replaced.
 fn replaced_pending(
+    params: &UtxoParams,
     watched: &[WatchedScript<'_>],
     heights: &HashMap<Txid, Option<u32>>,
     round: &Round,
@@ -796,7 +808,7 @@ fn replaced_pending(
     }));
     let replaced = gone
         .iter()
-        .filter(|tx| rivals.iter().any(|rival| rival.beats(tx)))
+        .filter(|tx| rivals.iter().any(|rival| rival.beats(params, tx)))
         .map(|tx| tx.txid)
         .collect();
     gone.with_descendants(replaced)
@@ -1033,12 +1045,13 @@ mod tests {
         let unsigned = BTreeMap::new();
         let prevouts = PrevoutMap::index(txs.values());
         assert_eq!(
-            replaced_pending(&watched, &heights, &round, &txs, &prevouts, &unsigned),
+            replaced_pending(&BITCOIN, &watched, &heights, &round, &txs, &prevouts, &unsigned),
             BTreeSet::from([original.compute_txid(), later.compute_txid()])
         );
         let unread = BTreeMap::new();
         assert!(
-            replaced_pending(&watched, &heights, &round, &unread, &prevouts, &unsigned).is_empty(),
+            replaced_pending(&BITCOIN, &watched, &heights, &round, &unread, &prevouts, &unsigned)
+                .is_empty(),
             "a transaction gone from the history with nothing seen to conflict with it may \
              still confirm"
         );

@@ -32,9 +32,9 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
-    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, REFUSED_HISTORY, ScriptLedger, Setup,
-    UNKNOWN_TX, Wallet, checkpoint_header, decode, drain, genesis_header, kind_of, payload, quoted,
-    serve_transactions, synced, watched,
+    BITCOIN, BITCOIN_CASH, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, REFUSED_HISTORY,
+    ScriptLedger, Setup, UNKNOWN_TX, Wallet, checkpoint_header, decode, drain, genesis_header,
+    kind_of, payload, quoted, serve_transactions, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -1902,4 +1902,30 @@ async fn an_address_only_one_server_takes_back_waits_beside_one_another_refuses(
     let bitcoin = AssetId::Native(BITCOIN.chain);
     assert_eq!(balances(&emitted), [(7, bitcoin, units(9_000)), (8, bitcoin, units(8_000))]);
     assert!(records(&emitted).is_empty());
+}
+
+/// Nodes there keep whichever of two conflicting transactions they saw first.
+#[tokio::test]
+async fn bug_a_dearer_conflict_settles_nothing_on_a_chain_without_replacement() {
+    for params in [BITCOIN_CASH, LITECOIN] {
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
+        let [send, dearer] = [170_000, 160_000].map(|value| {
+            wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)])
+        });
+        let ledger = || Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+        ledger().mempool(&send).serve(&harness);
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        ledger().mempool(&dearer).serve(&harness);
+        harness.sync().await.unwrap();
+        let (seen, _) = sightings(&harness.drain(), &send);
+        assert!(seen.is_empty(), "{}: the send can still be mined: {seen:?}", params.chain);
+
+        ledger().confirmed(&dearer, MINED_LATER).serve(&harness);
+        harness.sync().await.unwrap();
+        let (seen, _) = sightings(&harness.drain(), &send);
+        let outcomes: Vec<TxOutcome> = seen.iter().map(|record| record.outcome).collect();
+        assert_eq!(outcomes, [TxOutcome::Replaced], "{}", params.chain);
+    }
 }
