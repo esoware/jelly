@@ -4,12 +4,12 @@ use bitcoin::{Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{FeeRate, SendAmount};
 
 use crate::error::UtxoError;
+use crate::fee;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, UtxoPayload};
 use crate::script::SpendableScript;
 use crate::select::{LeftOut, SelectionRequest, select_coins};
 use crate::utxo::{Utxo, tx_out};
-use crate::{fee, weight};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Source<'a> {
@@ -86,10 +86,8 @@ pub(crate) fn build_tx(
     }
 
     let tx = assemble(params, &selection.inputs, outputs, request.tip_height)?;
-    weight::check_standard_weight(selection.weight, selection.inputs.len())?;
-    fee::check_fee_ceiling(params, selection.fee)?;
-
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &selection.inputs,
         &Intent {

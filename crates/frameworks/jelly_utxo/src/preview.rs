@@ -62,7 +62,12 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
         .enumerate()
         .map(|(index, txout)| PreviewOutput {
             script_pubkey: txout.script_pubkey.as_script(),
-            address: params.address_of(txout.script_pubkey.as_script()),
+            // One script has several spellings, and the user compares it with the one they gave.
+            address: if Some(index) == recipient_index {
+                Some(intent.to.clone())
+            } else {
+                params.address_of(txout.script_pubkey.as_script())
+            },
             value: value_of(txout),
             is_change: Some(index) != recipient_index
                 && txout.script_pubkey == change_script_pubkey,

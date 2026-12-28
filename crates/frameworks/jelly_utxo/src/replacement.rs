@@ -103,11 +103,9 @@ pub(crate) fn build_replacement(
 ) -> Result<BuiltTx, UtxoError> {
     let PlannedReplacement { inputs, outputs, priced } =
         plan_replacement(params, original, request)?;
-    weight::check_standard_weight(priced.weight, inputs.len())?;
-    fee::check_fee_ceiling(params, priced.fee)?;
-
     let tx = assemble(params, &inputs, outputs, request.tip_height)?;
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &inputs,
         &Intent {

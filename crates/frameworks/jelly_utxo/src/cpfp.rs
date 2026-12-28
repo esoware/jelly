@@ -144,21 +144,19 @@ pub(crate) fn build_child(
         });
 
     let mut inputs = vec![request.change.clone()];
-    let (weight, child, value) = loop {
+    let value = loop {
         let weight =
             weight::predict_weight(inputs.iter().map(Utxo::kind), [to.script.script_pubkey()]);
         let child = child_fee(package, request.fee_rate, request.relay_floor, weight);
         let available = Utxo::total(&inputs);
         if let Some(value) = available.checked_sub(child).filter(|value| *value >= dust) {
-            break (weight, child, value);
+            break value;
         }
         let Some(coin) = extras.next() else {
             return Err(UtxoError::InsufficientFunds { needed: sum([child, dust]), available });
         };
         inputs.push(coin);
     };
-    weight::check_standard_weight(weight, inputs.len())?;
-    fee::check_fee_ceiling(params, child)?;
     let tx = assemble(
         params,
         &inputs,
@@ -166,6 +164,7 @@ pub(crate) fn build_child(
         request.tip_height,
     )?;
     let payload = UtxoPayload::assemble(
+        params,
         tx,
         &inputs,
         &Intent {
@@ -276,6 +275,17 @@ mod tests {
                 relay_floor: self.scene.params.min_relay_fee,
             }
         }
+    }
+
+    #[test]
+    fn a_child_above_the_fee_ceiling_is_refused() {
+        let parent = parent(500_000, 100_000);
+        let capped = UtxoParams { fee_ceiling: units(1), ..parent.scene.params };
+        let request = parent.request(TEN_PER_VB, &[]);
+        assert!(matches!(
+            build_child(&capped, &parent.package, &request),
+            Err(UtxoError::FeeCeiling { .. })
+        ));
     }
 
     #[test]

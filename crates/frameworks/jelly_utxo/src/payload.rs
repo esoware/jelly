@@ -7,9 +7,10 @@ use bitcoin::{OutPoint, Transaction, TxOut, Txid, Weight};
 use jelly_core::Amount;
 
 use crate::error::UtxoError;
+use crate::params::UtxoParams;
 use crate::script::SpendableScript;
 use crate::utxo::{Utxo, sum, to_u64, tx_out, value_of};
-use crate::weight;
+use crate::{fee, weight};
 
 const PREFIX: &[u8] = b"jelly";
 
@@ -76,8 +77,11 @@ pub(crate) struct UtxoPayload {
 }
 
 impl UtxoPayload {
+    /// The only way from a plan to a payload, so no plan can skip the limits on weight and fee.
+    ///
     /// `inputs` must be the coins the transaction spends, in input order.
     pub(crate) fn assemble(
+        params: &UtxoParams,
         tx: Transaction,
         inputs: &[Utxo],
         intent: &Intent,
@@ -89,7 +93,10 @@ impl UtxoPayload {
             .map(|coin| PsbtInput { witness_utxo: Some(coin.tx_out()), ..PsbtInput::default() })
             .collect();
         psbt.proprietary = stamp(intent)?;
-        Self::from_psbt(psbt)
+        let payload = Self::from_psbt(psbt)?;
+        weight::check_standard_weight(payload.weight, inputs.len())?;
+        fee::check_fee_ceiling(params, payload.fee)?;
+        Ok(payload)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, UtxoError> {

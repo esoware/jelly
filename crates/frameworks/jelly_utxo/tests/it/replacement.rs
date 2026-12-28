@@ -1379,6 +1379,42 @@ async fn bug_a_bump_before_the_first_pass_never_hides_the_payment_it_cancels() {
     );
 }
 
+/// Another wallet on the same seed pays its change to a new address and can put it first.
+#[tokio::test]
+async fn bug_a_bump_names_the_stranger_and_not_the_wallets_change_in_front() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, change, theirs] = [1, 3, 2].map(|seed| harness.key(ScriptKind::P2wpkh, seed));
+    let funding = tx_paying(&[(theirs.script_pubkey(), 510_000)]);
+    let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), 500_000)]);
+    let outputs = [(change.script_pubkey(), 489_436), (theirs.script_pubkey(), 10_000)];
+    let unsigned = tx_spending(&payment, 0, &outputs);
+    let original = signed_by(&BITCOIN, &[&ours], &[&payment], unsigned);
+    ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&payment, MINED_AT, &[&ours])
+        .pending(&original, &[&ours, &change])
+        .unspent(&original, 0, 0)
+        .serve(&harness, &[&ours, &change]);
+    harness
+        .watch(&[(7, &ours), (8, &change)].map(|(id, key)| watched(&BITCOIN, id, key.address())))
+        .await
+        .unwrap();
+    harness.sync().await.unwrap();
+
+    harness.queue_transactions(from_ref(&original));
+    harness.queue_transactions(from_ref(&payment));
+    let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+    let txid = TxId::new(BITCOIN.chain, original.compute_txid().to_string());
+    let replacement = bump.build_bump(&txid, &at(HIGHER)).await.unwrap();
+    assert_eq!(replacement.preview.to, theirs.address());
+    assert_eq!(replacement.preview.amount, units(10_000));
+    let outputs = payload(&replacement).tx.output;
+    assert_eq!(outputs[1], original.output[1], "the stranger is paid the same");
+    let kept = units(outputs[0].value.to_sat());
+    assert_eq!(outputs[0].script_pubkey, change.script_pubkey());
+    assert_eq!(kept.checked_add(replacement.preview.fee), Some(units(490_000)));
+}
+
 /// Up to 0.5.0 a send paid its change to the first source, even one that it spent nothing from.
 #[tokio::test]
 async fn bug_an_original_is_settled_at_a_source_its_replacement_no_longer_pays_change_to() {

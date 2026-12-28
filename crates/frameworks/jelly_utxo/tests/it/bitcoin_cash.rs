@@ -248,6 +248,12 @@ async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
             "{recipient}: {:?}",
             unsigned.preview.warnings
         );
+        assert!(
+            unsigned.preview.details.iter().any(|detail| detail.label == "Output 0"
+                && detail.value == format!("0.001 BCH to {recipient}")),
+            "one recipient spelled two ways: {:?}",
+            unsigned.preview.details
+        );
         let expected = BITCOIN_CASH.script_pubkey(recipient).unwrap();
         let payload = payload(&unsigned);
         assert!(payload.tx.output.iter().any(|txout| txout.script_pubkey == expected));

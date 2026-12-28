@@ -261,7 +261,9 @@ pub fn signed_by(
         replaces: None,
         pays_for: None,
     };
-    let payload = UtxoPayload::assemble(tx, &spent, &intent).expect("the inputs cover the outputs");
+    let unlimited = UtxoParams { fee_ceiling: Amount::MAX, ..*params };
+    let payload = UtxoPayload::assemble(&unlimited, tx, &spent, &intent)
+        .expect("the inputs cover the outputs");
     let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
     let signed = sign_tx(params, &payload, &materials).expect("the keys own every input");
     deserialize(&signed.raw).expect("a signed transaction decodes")
