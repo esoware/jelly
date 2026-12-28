@@ -1,5 +1,6 @@
 use jelly_core::{Address, AddressCodec, AddressError, payment_uri};
 use monero_address::{MoneroAddress, Network};
+use monero_wallet::ed25519::Point;
 
 use crate::entry::SPEC;
 use crate::error::MoneroError;
@@ -21,19 +22,39 @@ fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
-        monero_address::AddressError::DifferentNetwork { .. }
-        | monero_address::AddressError::InvalidTypeByte(_) => {
-            AddressError::WrongNetwork { chain: CHAIN }
-        }
-        monero_address::AddressError::InvalidLength => AddressError::WrongLength { chain: CHAIN },
-        monero_address::AddressError::InvalidEncoding => AddressError::Checksum { chain: CHAIN },
-        monero_address::AddressError::InvalidKey
-        | monero_address::AddressError::UnknownFeatures(_)
-        | monero_address::AddressError::PaymentIDsUnsupported => {
-            AddressError::Invalid { chain: CHAIN }
-        }
-    })
+    let address =
+        MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
+            monero_address::AddressError::DifferentNetwork { .. }
+            | monero_address::AddressError::InvalidTypeByte(_) => {
+                AddressError::WrongNetwork { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidLength => {
+                AddressError::WrongLength { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidEncoding => {
+                AddressError::Checksum { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidKey
+            | monero_address::AddressError::UnknownFeatures(_)
+            | monero_address::AddressError::PaymentIDsUnsupported => {
+                AddressError::Invalid { chain: CHAIN }
+            }
+        })?;
+    // No one can spend what goes to a spend key like that, and anyone can read what goes to a view
+    // key like that. The library checks neither.
+    if has_prime_order(address.spend()) && has_prime_order(address.view()) {
+        Ok(address)
+    } else {
+        Err(AddressError::Invalid { chain: CHAIN })
+    }
+}
+
+/// Whether a point is neither the identity nor one with torsion, as wallet2 wants of an address's
+/// keys and of a ring's members.
+///
+/// `key_image` is hidden from the library's docs. Its version is pinned.
+pub(crate) fn has_prime_order(point: Point) -> bool {
+    point.key_image().is_some()
 }
 
 /// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't

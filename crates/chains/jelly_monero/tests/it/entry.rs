@@ -1,5 +1,5 @@
 use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, KeyMaterial,
+    Address, AddressError, ChainId, KeyError, KeyKind, KeyMaterial,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{PathTemplate, Seed, wif_encode};
@@ -139,6 +139,8 @@ fn an_address_of_another_network_and_a_mistyped_one_are_refused_by_name() {
         "BdKg9udkvckC5T58a8Nmtb6BNsgRAxs7uA2D49sWNNX5HPW5Us6Wxu8QMXrnSx3xPBQQ2iu9kwEcRGAoiz6EPmcZKbF62GS",
         "7A1Hr63MfgUa8pkWxueD5xBqhQczkusYiCMYMnJGcGmuQxa7aDBxN1G7iCuLCNB3VPeb2TW7U9FdxB27xKkWKfJ8VhUZthF",
         "5K8mwfjumVseCcQEjNbf59Um6R9NfVUNkHTLhhPCmNvgDLVS88YW5tScnm83rw9mfgYtchtDDTW5jEfMhygi27j1QYphX38hg6m4VMtN29",
+        "54wMVm1Wxxj5ecLLmkNJGi7azgSptEq8ki7TFiat1TfLfdDQ1tQ7ZYa3cRh7X2uRwvLDjddWh97ajeyhR2seKSECQbVpqZb",
+        "9vGruAkpbij5ecLLmkNJGi7azgSptEq8ki7TFiat1TfLfdDQ1tQ7ZYa3cRh7X2uRwvLDjddWh97ajeyhR2seKSECQdjGqs1",
     ] {
         let wrong_network = Err(AddressError::WrongNetwork { chain: CHAIN });
         assert_eq!(ENTRY.validate_address(value), wrong_network, "{value}");
@@ -175,5 +177,38 @@ fn a_rejected_address_never_appears_in_its_error() {
     for input in [MARKER, MARKER_PHRASE, seed.as_str()] {
         let refused = ENTRY.validate_address(input).unwrap_err();
         assert_redacted("validate_address", input, &KeyError::from(refused));
+    }
+}
+
+/// Each has a valid checksum and shares its other key with a real address.
+#[test]
+fn bug_an_address_whose_keys_would_burn_or_reveal_a_payment_is_refused() {
+    for (case, value) in [
+        (
+            "an identity view key",
+            "44jKQv6ZKMd5ecLLmkNJGi7azgSptEq8ki7TFiat1TfLfUKugXpGmgs11111111111111111111111111111111114qe2Ke",
+        ),
+        (
+            "an identity spend key",
+            "41fJjQDhryD111111111111111111111111111111111147DAPMgNYK5ecLLmkNJGi7azgSptEq8ki7TFiat1TfLT2EDYt4",
+        ),
+        (
+            "a spend key with torsion",
+            "47Y1THZpgnNfAusDssuNDhdEXX7pk2qMf2i4wr4kGCq55LTWAQXzuhY3cRh7X2uRwvLDjddWh97ajeyhR2seKSECQcbPD6h",
+        ),
+        (
+            "a spend key plus the point of order two",
+            "49cMrd1AkMDghQ77Yd8ZrcJgFpCeyKTLjCzeeGRgmvqzF5EgEa3t1qKPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJKse5RQ",
+        ),
+        (
+            "another identity view key",
+            "42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVbxDruWAtuM11111111111111111111111111111111117FnMYB",
+        ),
+    ] {
+        assert_eq!(
+            ENTRY.validate_address(value).map(Address::into_value),
+            Err(AddressError::Invalid { chain: CHAIN }),
+            "{case}"
+        );
     }
 }

@@ -2,8 +2,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeBounds;
 
-use curve25519_dalek::edwards::CompressedEdwardsY;
-use curve25519_dalek::traits::IsIdentity as _;
 use monero_interface::{
     EvaluateUnlocked, InterfaceError, ProvidesBlockchainMeta, ProvidesUnvalidatedDecoys,
     TransactionsError,
@@ -15,6 +13,7 @@ use parking_lot::Mutex;
 use rand_core_06::OsRng;
 use zeroize::Zeroizing;
 
+use crate::address::has_prime_order;
 use crate::error::MoneroError;
 use crate::node::{MoneroNode, height_index};
 use crate::params::{LOCK_WINDOW, RING_LEN};
@@ -236,15 +235,8 @@ async fn reuse(
     let mut ring = Vec::with_capacity(members.len());
     for (index, member) in members.into_iter().enumerate() {
         let Some(member) = member else { return Ok(None) };
-        let is_usable = if index == signer {
-            member == real
-        } else {
-            member.iter().all(|point| {
-                CompressedEdwardsY(point.compress().to_bytes())
-                    .decompress()
-                    .is_some_and(|point| point.is_torsion_free() && !point.is_identity())
-            })
-        };
+        let is_usable =
+            if index == signer { member == real } else { member.into_iter().all(has_prime_order) };
         if !is_usable {
             return Ok(None);
         }
