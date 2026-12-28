@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use alloy::consensus::SignableTransaction as _;
 use alloy::primitives::{Address, U256};
 use jelly_core::{
@@ -14,6 +16,7 @@ use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
 use crate::send::{self, Plan};
+use crate::sync;
 use crate::token::{TokenHolding, TokenMeta, TokenTable};
 
 const TARGET: &str = "jelly::evm::adapter";
@@ -72,8 +75,7 @@ impl EvmAdapter {
         // Nothing may stand in the way of a cancel, which only lowers what the sends take.
         let has_outgoing =
             !draft.is_cancel && self.ledger.lock().has_sends_besides(from, overrides.nonce);
-        let (read, market) =
-            self.preflight(from, token, overrides.pins_the_fee(), has_outgoing).await?;
+        let (read, market) = self.preflight(from, draft, has_outgoing).await?;
 
         let ttl_millis = duration_millis(self.config.reservation_ttl);
         let (nonce, replaces, outgoing) = {
@@ -164,6 +166,7 @@ impl EvmAdapter {
             gas,
             calldata,
             native_balance_wei: native_wei,
+            has_old_tip: self.has_old_tip.load(Ordering::Acquire),
             replaces,
             is_cancel: draft.is_cancel,
             data_fee_wei,
@@ -176,13 +179,15 @@ impl EvmAdapter {
     async fn preflight(
         &self,
         from: Address,
-        token: Option<TokenMeta>,
-        is_fee_pinned: bool,
+        draft: &Draft,
         should_count_mined: bool,
     ) -> Result<(Preflight, Option<FeeMarket>), EvmError> {
+        let judged = self.judged_nonce(draft.from_address_id).await;
+        let client = &self.client;
+        let read = |blocks| client.preflight(from, judged, draft.token, blocks, should_count_mined);
         let blocks = self.params.fee_history_blocks;
-        if !is_fee_pinned {
-            let read = self.client.preflight(from, token, Some(blocks), should_count_mined).await?;
+        if !draft.overrides.pins_the_fee() {
+            let read = read(Some(blocks)).await?;
             let market = read
                 .fees
                 .as_ref()
@@ -190,10 +195,7 @@ impl EvmAdapter {
                 .transpose()?;
             return Ok((read, market));
         }
-        let (read, history) = join!(
-            self.client.preflight(from, token, None, should_count_mined),
-            self.client.fee_history(blocks)
-        );
+        let (read, history) = join!(read(None), client.fee_history(blocks));
         let market = history.and_then(|history| FeeMarket::from_history(&history, self.params));
         if let Err(error) = &market {
             tracing::warn!(
@@ -203,6 +205,12 @@ impl EvmAdapter {
             );
         }
         Ok((read?, market.ok()))
+    }
+
+    /// Zero when there is none, or it can't be read.
+    async fn judged_nonce(&self, address_id: i64) -> u64 {
+        let cursors = sync::load_cursors(self.cursors.as_ref(), &[address_id]).await;
+        cursors.ok().and_then(|cursors| cursors.get(&address_id)?.native_nonce).unwrap_or(0)
     }
 
     /// The value is clamped to the balance because some providers won't estimate a

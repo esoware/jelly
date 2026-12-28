@@ -30,6 +30,7 @@ pub(crate) struct Plan {
     pub(crate) gas: GasLimit,
     pub(crate) calldata: Option<Bytes>,
     pub(crate) native_balance_wei: u128,
+    pub(crate) has_old_tip: bool,
     /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
     pub(crate) is_cancel: bool,
@@ -244,6 +245,7 @@ mod tests {
             gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
             calldata: None,
             native_balance_wei: 5 * GWEI,
+            has_old_tip: false,
             replaces: None,
             is_cancel: false,
             data_fee_wei: 0,

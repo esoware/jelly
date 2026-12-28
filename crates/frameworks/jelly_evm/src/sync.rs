@@ -22,13 +22,13 @@ use self::balances::{Expected, Explained, expect_credits, judge_balances, read_s
 use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::log_history;
 use self::sends::{Polled, TakenNonce, poll_sends};
-use crate::client::EvmClient;
+use crate::client::{EvmClient, Tip};
 use crate::config::EvmConfig;
 use crate::cursor::{Placeholder, ScanCursor, WindowSize};
 use crate::error::EvmError;
 use crate::history::HistoryApi;
 use crate::ledger::Ledger;
-use crate::node::REQUEST_TIMEOUT;
+use crate::node::{self, REQUEST_TIMEOUT};
 use crate::params::EvmParams;
 use crate::record;
 use crate::token::TokenTable;
@@ -81,7 +81,10 @@ pub(crate) struct Carried {
     deltas: HashMap<i64, u64>,
     expected: HashMap<B256, Expected>,
     outdated_until: HashMap<i64, Deadline>,
+    /// The height no reported sheet of each address is older than.
+    reported_since: HashMap<i64, u64>,
     taken_nonces: HashMap<B256, TakenNonce>,
+    pub(crate) has_old_tip: bool,
 }
 
 impl Carried {
@@ -93,7 +96,9 @@ impl Carried {
             deltas: HashMap::new(),
             expected: HashMap::new(),
             outdated_until: HashMap::new(),
+            reported_since: HashMap::new(),
             taken_nonces: HashMap::new(),
+            has_old_tip: false,
         }
     }
 }
@@ -118,7 +123,8 @@ pub(crate) async fn run(
         });
     }
 
-    let tip = inputs.client.block_number().await?;
+    let Tip { height: tip, block_secs } = inputs.client.tip().await?;
+    carried.has_old_tip = node::is_old(block_secs, inputs.clock);
     let ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
     let mut cursors = load_cursors(inputs.cursors, &ids).await?;
     let stored = cursors.clone();

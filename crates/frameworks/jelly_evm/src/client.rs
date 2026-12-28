@@ -56,6 +56,12 @@ impl BalanceRead {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tip {
+    pub(crate) height: u64,
+    pub(crate) block_secs: u64,
+}
+
 /// A gateway can give each call of the batch to a node of its own, so a nonce may come from one
 /// that is ahead of those that looked for the transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,9 +109,14 @@ impl EvmClient {
         Self { node, chain }
     }
 
-    pub(crate) async fn block_number(&self) -> Result<u64, EvmError> {
-        let call = RpcCall::height(FIRST_SYNCED_BLOCK);
-        height_at(&self.node.call(&call).await?, 0)
+    pub(crate) async fn tip(&self) -> Result<Tip, EvmError> {
+        let calls = [RpcCall::height(FIRST_SYNCED_BLOCK), RpcCall::block_time()];
+        let answered = self.node.batch(&calls).await?;
+        let returned: Bytes = answered.decode_at(1, Method::Call)?;
+        Ok(Tip {
+            height: height_at(&answered, 0)?,
+            block_secs: abi::decode_block_time(returned.as_ref()),
+        })
     }
 
     pub(crate) async fn estimate_gas(&self, object: &CallObject) -> Result<u64, EvmError> {
@@ -381,21 +392,19 @@ impl EvmClient {
     }
 
     /// Public endpoints are paced, so the reads share one batch.
+    ///
+    /// An endpoint that counts fewer than `least_nonce` is behind, or that nonce was wrong.
     pub(crate) async fn preflight(
         &self,
         owner: Address,
+        least_nonce: u64,
         token: Option<TokenMeta>,
         fee_history_blocks: Option<u64>,
         should_count_mined: bool,
     ) -> Result<Preflight, EvmError> {
         let native_read = BalanceRead::Native { owner };
         let token_read = token.map(|token| (token, BalanceRead::Token { owner, token }));
-        let mut calls = vec![
-            // Counts the sender's executable mempool, so two sends in a row don't read the same
-            // nonce.
-            RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Pending)),
-            native_read.call(),
-        ];
+        let mut calls = vec![RpcCall::next_nonce(owner, least_nonce), native_read.call()];
         if let Some((_, read)) = token_read {
             calls.push(read.call());
         }

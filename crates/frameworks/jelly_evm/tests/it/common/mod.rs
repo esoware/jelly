@@ -69,6 +69,9 @@ pub(crate) const L1_FEE_WEI: u128 = 973_558_459;
 pub(crate) const GWEI: u128 = 1_000_000_000;
 pub(crate) const ETH: u128 = 1_000_000_000_000_000_000;
 
+/// Multicall3's `getCurrentBlockTimestamp`.
+pub(crate) const BLOCK_TIME: &str = "0x0f28c97d";
+
 /// Past the confirmation target of every fixture receipt.
 pub(crate) const TIP: u64 = 18_000_100;
 pub(crate) const TIP_HEX: &str = "\"0x112a8e4\"";
@@ -247,6 +250,7 @@ pub(crate) struct Call {
     pub(crate) params: String,
 }
 
+/// Its block is never old, and it leaves the question out of its calls.
 #[derive(Debug, Default)]
 pub(crate) struct FakeNode {
     queued: Mutex<HashMap<Method, VecDeque<Answer>>>,
@@ -316,6 +320,9 @@ impl FakeNode {
     }
 
     fn answer(&self, call: &RpcCall) -> Result<Box<RawValue>, EvmError> {
+        if call.params().get().contains(BLOCK_TIME) {
+            return Ok(raw(&word(u128::from(u32::MAX))));
+        }
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });

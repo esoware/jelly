@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, SystemClock, TokenId,
+    AssetId, ChainAdapter as _, ChainError, ChainId, Clock, CustomToken, SystemClock, TokenId,
     Transport, TxDirection,
     test_util::{FakeEventSink, MemoryCursorStore, balances},
 };
@@ -15,25 +15,26 @@ use jelly_net::{
 use serde_json::Value;
 
 use crate::common::{
-    BASE, BSC, ETH, ETHEREUM, Harness, OWNER, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool,
-    quantity, watched, word,
+    BASE, BLOCK_TIME, BSC, ETH, ETHEREUM, Harness, OWNER, PEER, SIGNER, Setup, TEST_KEY, TIP,
+    TIP_HEX, aggregate, detail, fixture, http_pool, key_material, quantity, request, watched, word,
 };
 
 #[test]
 fn a_node_over_another_chains_pool_is_refused_at_construction() {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let solana = http_pool(ChainId::Solana, &["https://one.example"]);
     assert!(matches!(
-        PooledNode::new(ETHEREUM, solana),
+        PooledNode::new(ETHEREUM, solana, Arc::clone(&clock)),
         Err(EvmError::ForeignChain { chain: ChainId::Solana })
     ));
 
     let bsc = http_pool(ChainId::Bsc, &["https://one.example"]);
     assert!(matches!(
-        PooledNode::new(ETHEREUM, Arc::clone(&bsc)),
+        PooledNode::new(ETHEREUM, Arc::clone(&bsc), Arc::clone(&clock)),
         Err(EvmError::ForeignChain { chain: ChainId::Bsc })
     ));
 
-    PooledNode::new(BSC, bsc).unwrap();
+    PooledNode::new(BSC, bsc, clock).unwrap();
 }
 
 #[tokio::test]
@@ -55,8 +56,14 @@ async fn rpc_service(
     .expect("the loopback service starts")
 }
 
+fn made_ago(age_secs: u64) -> String {
+    let now_secs = SystemClock.now_secs().expect("a clock past the epoch");
+    word(u128::try_from(now_secs).expect("a time after 1970") - u128::from(age_secs))
+}
+
 fn healthy(method: &str, params: &str) -> Result<String, &'static str> {
     Ok(match method {
+        "eth_call" if params.contains(BLOCK_TIME) => made_ago(5),
         "eth_blockNumber" => TIP_HEX.to_owned(),
         "eth_getLogs" => String::from("[]"),
         "eth_getTransactionCount" => quantity(0),
@@ -89,7 +96,8 @@ async fn balances_read(
     let urls: Vec<&str> = services.iter().map(|service| service.url()).collect();
     let as_clock = Arc::<SystemClock>::clone(&clock);
     let pool = test_util::http_pool(ChainId::Ethereum, Transport::HttpJsonrpc, as_clock, &urls);
-    let node = PooledNode::new(ETHEREUM, pool).expect("a node over the services");
+    let node = PooledNode::new(ETHEREUM, pool, Arc::<SystemClock>::clone(&clock))
+        .expect("a node over the services");
     let cursors = Arc::new(MemoryCursorStore::new());
     let deadline = clock.deadline_in(Duration::from_secs(20));
     let adapter = EvmAdapter::builder(ETHEREUM, Arc::new(node), cursors, clock)
@@ -187,7 +195,8 @@ async fn following(network: &'static EvmParams, services: &[&LoopbackHttp]) -> E
         .expect("the services have valid urls");
     let connector = Arc::new(HttpConnector::new(http, Arc::new(*network)));
     let pool = runtime.pool(network.chain, Transport::HttpJsonrpc, connector, endpoints);
-    let node = PooledNode::new(network, Arc::new(pool)).expect("a node over the services");
+    let node = PooledNode::new(network, Arc::new(pool), Arc::<SystemClock>::clone(&clock))
+        .expect("a node over the services");
     let cursors = Arc::new(MemoryCursorStore::new());
     let adapter = EvmAdapter::builder(network, Arc::new(node), cursors, clock)
         .config(Setup::default().one_window().config)
@@ -233,15 +242,157 @@ async fn bug_an_endpoint_still_on_its_first_sync_is_passed_over_for_the_next() {
     .await;
     let current = rpc_service(|method, params| synced(ETHEREUM, TIP, method, params)).await;
     let adapter = following(ETHEREUM, &[&syncing, &current]).await;
-    let native = balances(&pass(&adapter).await.drain())
-        .into_iter()
-        .rfind(|(_, asset, _)| *asset == ETHEREUM.native())
-        .map(|(_, _, balance)| balance.base_units());
     assert_eq!(
-        native,
+        native_of(&pass(&adapter).await),
         Some(5 * ETH),
         "a node on block zero has none of the chain, and the next endpoint has all of it"
     );
+}
+
+/// Geth goes on answering at the last block it saw when its consensus client dies.
+fn stuck(age_secs: u64, method: &str, params: &str) -> Result<String, &'static str> {
+    match method {
+        "eth_call" if params.contains(BLOCK_TIME) => Ok(made_ago(age_secs)),
+        "eth_getBalance" => Ok(quantity(ETH)),
+        "eth_call" if params.contains("0x82ad56cb") => {
+            let calls = params.matches("70a08231").count() + params.matches("4d2301cc").count();
+            Ok(aggregate(&vec![Some(ETH); calls]))
+        }
+        "eth_feeHistory" => Ok(fixture("fee_history.json", "empty_blocks")),
+        _ => sending(TIP - 1_000, method, params),
+    }
+}
+
+/// Serves what a send needs besides.
+fn sending(head: u64, method: &str, params: &str) -> Result<String, &'static str> {
+    match method {
+        "eth_estimateGas" => Ok(quantity(21_000)),
+        "eth_feeHistory" => Ok(fixture("fee_history.json", "result")),
+        "eth_sendRawTransaction" => Ok(format!("\"0x{}\"", "ab".repeat(32))),
+        "eth_getTransactionReceipt" | "eth_getTransactionByHash" => Ok(String::from("null")),
+        _ => synced(ETHEREUM, head, method, params),
+    }
+}
+
+fn asked(service: &LoopbackHttp) -> Vec<String> {
+    let methods = |body: &str| -> Vec<String> {
+        let body: Value = serde_json::from_str(body).expect("a json-rpc request");
+        let calls = body.as_array().cloned().unwrap_or_else(|| vec![body]);
+        calls
+            .iter()
+            .map(|call| call["method"].as_str().expect("a named method").to_owned())
+            .filter(|method| method != "eth_chainId")
+            .collect()
+    };
+    service.requests().iter().flat_map(|request| methods(&request.body)).collect()
+}
+
+async fn signer(adapter: &EvmAdapter) {
+    let owner = watched(7, ChainId::Ethereum, SIGNER);
+    adapter.set_watch_set(&[owner]).await.expect("the signer is watched");
+}
+
+fn native_of(events: &FakeEventSink) -> Option<u128> {
+    balances(&events.drain())
+        .into_iter()
+        .rfind(|(_, asset, _)| *asset == ETHEREUM.native())
+        .map(|(_, _, balance)| balance.base_units())
+}
+
+const OLD_TIP: &str = "No endpoint has a block from the last two minutes";
+
+#[tokio::test]
+async fn bug_an_endpoint_stuck_on_an_old_block_is_asked_last_for_everything() {
+    let old = rpc_service(|method, params| stuck(3_600, method, params)).await;
+    let current = rpc_service(|method, params| sending(TIP, method, params)).await;
+    let adapter = following(ETHEREUM, &[&old, &current]).await;
+    signer(&adapter).await;
+
+    let events = FakeEventSink::new();
+    let deadline = SystemClock.deadline_in(Duration::from_secs(20));
+    let progress = adapter.sync(deadline, &events).await.expect("the pass completes");
+    assert_eq!(progress.tip_height, Some(TIP));
+    assert_eq!(native_of(&events), Some(5 * ETH), "the balance of the current block");
+
+    let unsigned = adapter.build_tx(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
+    let details = &unsigned.preview.details;
+    assert_eq!(detail(details, "Base fee"), "12 gwei", "the fee of the current block");
+    let warnings = &unsigned.preview.warnings;
+    assert!(warnings.iter().all(|warning| !warning.message.contains(OLD_TIP)), "{warnings:?}");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
+    adapter.broadcast(&signed).await.expect("the payment goes out");
+    pass(&adapter).await;
+    assert_eq!(
+        asked(&old),
+        ["eth_blockNumber", "eth_call"],
+        "it is asked how old its tip is and nothing more"
+    );
+}
+
+#[tokio::test]
+async fn endpoints_that_are_all_old_are_still_used_and_the_preview_says_so() {
+    let older = rpc_service(|method, params| stuck(86_400, method, params)).await;
+    let newer = rpc_service(|method, params| match method {
+        "eth_call" if params.contains(BLOCK_TIME) => Ok(made_ago(600)),
+        _ => sending(TIP, method, params),
+    })
+    .await;
+    let adapter = following(ETHEREUM, &[&older, &newer]).await;
+    signer(&adapter).await;
+    for _ in 0..3 {
+        assert_eq!(native_of(&pass(&adapter).await), Some(5 * ETH), "the newest one is used");
+    }
+    assert_eq!(asked(&older).len(), 2, "one look is enough");
+
+    let unsigned = adapter.build_tx(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
+    let warnings = &unsigned.preview.warnings;
+    assert!(warnings.iter().any(|warning| warning.message.contains(OLD_TIP)), "{warnings:?}");
+}
+
+/// With the clock of this machine wrong, every block looks old.
+#[tokio::test]
+async fn endpoints_that_look_equally_old_are_not_all_asked_each_time() {
+    let answer = |method: &str, params: &str| match method {
+        "eth_call" if params.contains(BLOCK_TIME) => Ok(made_ago(3_600)),
+        _ => synced(ETHEREUM, TIP, method, params),
+    };
+    let first = rpc_service(answer).await;
+    let second = rpc_service(answer).await;
+    let adapter = following(ETHEREUM, &[&first, &second]).await;
+    pass(&adapter).await;
+    let services = [&first, &second];
+    let looked = services.map(|service| asked(service).len());
+    for _ in 0..3 {
+        pass(&adapter).await;
+    }
+    let idle =
+        services.iter().zip(looked).filter(|(service, known)| asked(service).len() == *known);
+    assert_eq!(idle.count(), 1, "either is as good as the other");
+}
+
+/// A stored nonce can be wrong, so it only says when to ask again.
+#[tokio::test]
+async fn a_nonce_below_the_judged_one_is_asked_for_again_and_taken_when_all_agree() {
+    let counted = [Arc::new(AtomicU64::new(13)), Arc::new(AtomicU64::new(13))];
+    let service = |count: &Arc<AtomicU64>| {
+        let count = Arc::clone(count);
+        rpc_service(move |method, params| match method {
+            "eth_getTransactionCount" => Ok(quantity(u128::from(count.load(Ordering::SeqCst)))),
+            _ => sending(TIP, method, params),
+        })
+    };
+    let first = service(&counted[0]).await;
+    let second = service(&counted[1]).await;
+    let adapter = following(ETHEREUM, &[&first, &second]).await;
+    pass(&adapter).await;
+
+    for (first_count, second_count, expected) in [(12, 13, "13"), (12, 12, "12")] {
+        counted[0].store(first_count, Ordering::SeqCst);
+        counted[1].store(second_count, Ordering::SeqCst);
+        let unsigned = adapter.build_tx(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
+        assert_eq!(detail(&unsigned.preview.details, "Nonce"), expected);
+        adapter.pending_tracker().expect("a tracker").discard(&unsigned).await.unwrap();
+    }
 }
 
 fn quoted_height(params: &str, bound: &str) -> u64 {

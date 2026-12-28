@@ -883,6 +883,54 @@ async fn bug_a_balance_from_a_node_behind_the_last_one_is_no_payment() {
 }
 
 #[tokio::test]
+async fn bug_a_token_balance_from_a_node_behind_the_last_one_is_not_reported() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.always(Method::GetLogs, Answer::ok("[]"));
+    let mut reported = Vec::new();
+    for (tip, at_balances, units) in [
+        (TIP, TIP, 0),
+        (TIP + 10, TIP + 10, 1_000),
+        (TIP + 11, TIP + 4, 0),
+        (TIP + 12, TIP + 12, 1_000),
+    ] {
+        heights(&harness, tip, at_balances);
+        let mut balances_then = sheet(5 * ETH);
+        balances_then[sheet_index(ETHEREUM, TokenId::UsdcErc20)] = Some(units);
+        harness.node.on(Method::Call, Answer::ok(&aggregate(&balances_then)));
+        harness.sync().await.unwrap();
+        let usdc = AssetId::Token(TokenId::UsdcErc20.into());
+        reported.extend(
+            balances(&harness.drain())
+                .into_iter()
+                .filter(|(_, asset, _)| *asset == usdc)
+                .map(|(_, _, balance)| balance.base_units()),
+        );
+    }
+    assert_eq!(reported, [0, 1_000, 1_000], "the third read is older than the second");
+}
+
+/// One endpoint may report a height that no chain has.
+#[tokio::test]
+async fn a_token_balance_no_newer_read_replaces_is_given_up_after_ten_minutes() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(536_000_000)));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.sync().await.unwrap();
+    assert!(balances(&harness.drain()).is_empty(), "it looks older than the last one");
+    harness.clock.advance(Duration::from_secs(600));
+    for _ in 0..2 {
+        harness.sync().await.unwrap();
+        assert_eq!(balances(&harness.drain()).len(), SHEET_ENTRIES);
+    }
+}
+
+#[tokio::test]
 async fn bug_two_changes_judged_at_one_height_are_both_recorded() {
     let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();

@@ -49,6 +49,8 @@ pub struct EvmAdapter {
     /// Keeps a slow write of an older sent set from overwriting a newer one.
     writing: AsyncMutex<()>,
     is_blocked: AtomicBool,
+    /// No endpoint had a recent block in the last pass.
+    has_old_tip: AtomicBool,
 }
 
 impl fmt::Debug for EvmAdapter {
@@ -203,6 +205,7 @@ impl EvmAdapterBuilder {
             building: AsyncMutex::new(()),
             writing: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
+            has_old_tip: AtomicBool::new(false),
         }
     }
 }
@@ -252,6 +255,7 @@ impl ChainAdapter for EvmAdapter {
                 Vec::new(),
             ));
         };
+        self.has_old_tip.store(carried.has_old_tip, Ordering::Release);
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
     }
 

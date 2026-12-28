@@ -41,7 +41,7 @@ impl Explained {
 /// for the balance to show it.
 const CREDIT_WINDOW: Duration = Duration::from_secs(120);
 
-/// A node that lags catches up in this time. If none does, the judged height or nonce was wrong.
+/// A node that lags catches up in this time. If none does, the earlier height or nonce was wrong.
 const OUTDATED_WINDOW: Duration = Duration::from_secs(600);
 
 /// Coin on its way from another of the wallet's addresses, which no judged balance counts yet.
@@ -164,8 +164,8 @@ pub(super) struct Unexplained {
     pub(super) since: u64,
 }
 
-fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64) -> bool {
-    cursor.native_since.is_some_and(|since| height < since)
+fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64, reported: Option<u64>) -> bool {
+    cursor.native_since.max(reported).is_some_and(|since| height < since)
         || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged)
 }
 
@@ -184,12 +184,13 @@ pub(super) fn judge_balances(
 ) -> Vec<Unexplained> {
     let table = inputs.tokens.all();
     let native_asset = inputs.params.native();
-    let Carried { expected, outdated_until, .. } = carried;
+    let Carried { expected, outdated_until, reported_since, .. } = carried;
     let mut unexplained = Vec::new();
 
     for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let cursor = cursors.entry(entry.address_id).or_default();
-        if is_outdated(cursor, sheet, sheets.height) {
+        let reported = reported_since.get(&entry.address_id).copied();
+        if is_outdated(cursor, sheet, sheets.height, reported) {
             let until = outdated_until
                 .entry(entry.address_id)
                 .or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
@@ -199,6 +200,7 @@ pub(super) fn judge_balances(
         } else {
             outdated_until.remove(&entry.address_id);
         }
+        reported_since.insert(entry.address_id, sheets.since);
         if let Some(balance) = sheet.native {
             inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,

@@ -173,6 +173,12 @@ fn warnings(
             ),
         ));
     }
+    if plan.has_old_tip {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            "No endpoint has a block from the last two minutes. The balance may be out of date, and this transaction may not reach the network. Check your endpoints and the clock of this device.",
+        ));
+    }
     if plan.calldata.is_some() {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,

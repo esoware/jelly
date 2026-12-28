@@ -61,6 +61,7 @@ sol! {
         }
         function aggregate3(Call3[] calldata calls) external payable returns (Call3Result[] memory returnData);
         function getEthBalance(address addr) external view returns (uint256 balance);
+        function getCurrentBlockTimestamp() external view returns (uint256 timestamp);
     }
 }
 
@@ -138,6 +139,17 @@ pub(crate) fn eth_balance_calldata(owner: Address) -> Vec<u8> {
     IMulticall3::getEthBalanceCall { addr: owner }.abi_encode()
 }
 
+pub(crate) fn block_time_calldata() -> Vec<u8> {
+    IMulticall3::getCurrentBlockTimestampCall {}.abi_encode()
+}
+
+/// A node still at a block from before the contract was deployed answers nothing, which reads as
+/// the oldest time there is.
+pub(crate) fn decode_block_time(returned: &[u8]) -> u64 {
+    IMulticall3::getCurrentBlockTimestampCall::abi_decode_returns(returned)
+        .map_or(0, |unix_secs| unix_secs.saturating_to())
+}
+
 pub(crate) fn aggregate3_calldata(calls: Vec<IMulticall3::Call3>) -> Vec<u8> {
     IMulticall3::aggregate3Call { calls }.abi_encode()
 }
@@ -203,6 +215,7 @@ mod tests {
         assert_eq!(hex::encode(IERC20::transferCall::SELECTOR), "a9059cbb");
         assert_eq!(hex::encode(IMulticall3::aggregate3Call::SELECTOR), "82ad56cb");
         assert_eq!(hex::encode(IMulticall3::getEthBalanceCall::SELECTOR), "4d2301cc");
+        assert_eq!(hex::encode(block_time_calldata()), "0f28c97d");
         assert_eq!(
             hex::encode(TRANSFER_TOPIC),
             "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
