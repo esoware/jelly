@@ -189,6 +189,17 @@ pub(super) async fn poll_sends(
         }
     }
     let in_flight = inputs.ledger.lock().watching();
+    let sent: Vec<TxRecord> = {
+        let ledger = inputs.ledger.lock();
+        let of_sent = |entry: &InFlight| {
+            let address_id = address_of(watched, entry.from)?;
+            Some(record::of_sent(ledger.entry(entry.txid)?, address_id, entry.txid))
+        };
+        in_flight.iter().filter_map(of_sent).collect()
+    };
+    for record in sent {
+        inputs.events.emit(WalletEvent::TxDetected(record)).await;
+    }
     carried.taken_nonces.retain(|txid, _| in_flight.iter().any(|entry| entry.txid == *txid));
     let found = find(inputs, &in_flight, tip).await;
     let Verdicts {

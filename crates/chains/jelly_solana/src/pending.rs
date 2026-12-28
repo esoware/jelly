@@ -66,6 +66,11 @@ impl Tracked {
             .is_some_and(|bytes| bytes.get(sign::SIGNATURE_OVERHEAD_BYTES..) == Some(message))
     }
 
+    /// For one whose submission never got to record it.
+    pub(crate) fn sent_record(&self) -> TxRecord {
+        self.record(self.asset, self.direction(), self.amount(), TxOutcome::Unknown).build()
+    }
+
     /// Carries no fee, so the store keeps its figure until the signature walk writes the
     /// charged one. A failure is recorded as the walk reads it, a native outgoing zero.
     pub(crate) fn landed_record(&self, slot: u64, tip_slot: u64, is_failed: bool) -> TxRecord {

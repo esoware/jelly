@@ -46,7 +46,7 @@ impl Tracked {
         matches!(self.asset, AssetId::Token(_))
     }
 
-    fn record(&self, moved: Amount, outcome: TxOutcome, fee: Amount) -> TxRecordBuilder {
+    fn record(&self, moved: Amount, outcome: TxOutcome) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
         } else {
@@ -61,14 +61,19 @@ impl Tracked {
         )
         .outcome(outcome)
         .counterparty(self.recipient.clone())
-        .fee(fee)
+    }
+
+    /// For one whose submission never got to record it.
+    pub(crate) fn sent_record(&self) -> TxRecord {
+        self.record(self.amount, TxOutcome::Unknown).build()
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
         let has_failed = landed.outcome == TxOutcome::Failed;
         let moved = if has_failed { Amount::ZERO } else { self.amount };
         let mut record = self
-            .record(moved, landed.outcome, Amount::from(landed.fee_sun))
+            .record(moved, landed.outcome)
+            .fee(Amount::from(landed.fee_sun))
             .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height);
         if self.is_call() {
             record = record.read_from_call();
@@ -77,7 +82,10 @@ impl Tracked {
     }
 
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
-        self.record(self.amount, TxOutcome::Failed, Amount::ZERO).seen_at(head_unix_secs).build()
+        self.record(self.amount, TxOutcome::Failed)
+            .fee(Amount::ZERO)
+            .seen_at(head_unix_secs)
+            .build()
     }
 }
 

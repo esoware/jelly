@@ -544,3 +544,24 @@ async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
         assert_eq!(ends(), []);
     }
 }
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let fake = sender()
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body("{}"));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+    let cursors = Arc::clone(&harness.cursors);
+    let restarted = Harness::carrying(&[], &fake, TronConfig::default(), cursors);
+    restarted.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let sink = FakeEventSink::new();
+    restarted.adapter.sync(restarted.deadline(), &sink).await.unwrap();
+    let sent = sink.detected();
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
+    assert_eq!((record.asset, record.amount), (TRX, Amount::from_base_units(1_000_000)));
+    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
+    assert_eq!(record.counterparty.as_deref(), Some(RECIPIENT));
+}

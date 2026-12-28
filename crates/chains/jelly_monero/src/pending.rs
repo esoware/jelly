@@ -141,6 +141,22 @@ impl TerminalSend {
     }
 }
 
+/// Its submission may never have got to record it.
+async fn report_sent(pass: &Pass<'_>, send: &InFlight) {
+    let Some(address_id) = pass.watched.attribute(send.subaddress) else { return };
+    let Subaddress { major, minor } = send.subaddress;
+    let is_self = pass.account.address(major, minor) == send.recipient;
+    let record = TxRecord::builder(
+        ASSET,
+        address_id,
+        TxId::new(ASSET.chain(), hex::encode(send.txid)),
+        if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
+        Amount::from(send.amount_piconero),
+    );
+    let record = record.counterparty(send.recipient.clone()).outcome(TxOutcome::Unknown).build();
+    pass.events.emit(WalletEvent::TxDetected(record)).await;
+}
+
 /// The terminal sends must be durable before `settled_through` moves past them.
 pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
     let mut has_offered = false;
@@ -162,7 +178,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
                 pass.state.lock().retire_failed(&send.txid);
                 continue;
             }
-            None => {}
+            None => report_sent(pass, &send).await,
         }
 
         let asked = match pass.node.is_known(NodeChoice::Only(&send.endpoint), send.txid).await {

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ReservationSlot, SignedTx, TxOutcome, WalletEvent,
+    Deadline, ReservationSlot, SignedTx, TxDirection, TxOutcome, WalletEvent,
     test_util::{
         ControlledCursorStore, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder,
         assert_refused,
@@ -560,4 +560,25 @@ async fn a_payment_whose_end_was_lost_is_reported_again() {
         assert_eq!(failures(&adapter).await, (true, vec![txid]));
         assert_eq!(failures(&adapter).await, (true, Vec::new()));
     }
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let sink = FakeEventSink::new();
+    let restarted = node.adapter().await;
+    restarted.sync(Deadline::NEVER, &sink).await.unwrap();
+    let records = sink.detected().into_iter();
+    let sent: Vec<_> = records.filter(|record| record.txid == signed.txid).collect();
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    let preview = unsigned.preview;
+    assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::Outgoing));
+    assert_eq!((record.asset, record.amount), (preview.asset, preview.amount));
+    assert_eq!((record.fee, record.timestamp), (Some(preview.fee), None));
+    assert_eq!(record.counterparty, Some(preview.to));
 }

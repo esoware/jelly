@@ -1,7 +1,8 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
 };
+use tonlib_core::types::TonAddress;
 
 use crate::client::{Account, AccountState, Position, TonClient};
 use crate::config::CHAIN;
@@ -9,6 +10,7 @@ use crate::cursor::{Cursor, JettonCursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
 use crate::jetton::{LISTED, listed_wallet};
+use crate::payload::Payment;
 use crate::state::States;
 use crate::tx::Inbound;
 use crate::watched::Watched;
@@ -352,21 +354,13 @@ impl Pass<'_> {
             SendStage::Sent(signed) if self.states.first_attempts.is_out(&signed.txid) => {}
             SendStage::Sent(signed) if is_expired || account.has_used_sequence_of(&payment) => {
                 // The message can never execute, so it charged no fee.
-                let record = TxRecord::builder(
-                    payment.asset(),
-                    address_id,
-                    signed.txid,
-                    TxDirection::Outgoing,
-                    payment.amount(),
-                )
-                .counterparty(&payment.to)
-                .outcome(TxOutcome::Failed)
-                .fee(Amount::ZERO)
-                .build();
-                self.events.emit(WalletEvent::TxDetected(record)).await;
+                self.report_sent(&payment, signed.txid, TxOutcome::Failed, Amount::ZERO).await;
                 self.states.settle(address_id).await?;
             }
             SendStage::Sent(signed) => {
+                // Its submission may never have got to record it.
+                let fee = Amount::from(payment.cost_nanogram());
+                self.report_sent(&payment, signed.txid, TxOutcome::Unknown, fee).await;
                 let _ = self.client.broadcast(&signed.raw).await;
             }
             SendStage::Built | SendStage::Signed(_) if is_expired => {
@@ -375,6 +369,19 @@ impl Pass<'_> {
             SendStage::Built | SendStage::Signed(_) => {}
         }
         Ok(())
+    }
+
+    async fn report_sent(&self, payment: &Payment, txid: TxId, outcome: TxOutcome, fee: Amount) {
+        let is_self = payment.to.parse().is_ok_and(|to: TonAddress| to == self.entry.address);
+        let direction = if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
+        let address_id = self.entry.address_id;
+        let record =
+            TxRecord::builder(payment.asset(), address_id, txid, direction, payment.amount())
+                .counterparty(&payment.to)
+                .outcome(outcome)
+                .fee(fee)
+                .build();
+        self.events.emit(WalletEvent::TxDetected(record)).await;
     }
 
     /// A long wallet history takes many passes, and the balances don't wait for it.

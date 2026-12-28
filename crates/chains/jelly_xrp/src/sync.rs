@@ -232,6 +232,19 @@ impl Pass<'_> {
         if states.first_attempts.is_out(&signed.txid) {
             return Ok(());
         }
+        let record = |outcome: TxOutcome, fee: Amount| {
+            let record = TxRecord::builder(
+                XRP,
+                entry.address_id,
+                signed.txid.clone(),
+                TxDirection::Outgoing,
+                Amount::from(payment.amount_drops),
+            );
+            let record = record.counterparty(&payment.to).outcome(outcome).fee(fee).build();
+            WalletEvent::TxDetected(record)
+        };
+        // Its submission may never have got to record it.
+        events.emit(record(TxOutcome::Unknown, Amount::from(payment.fee_drops))).await;
         let hash = signed.txid.value();
         let verdict = if !has_expired {
             match client.tx(hash).await? {
@@ -265,18 +278,7 @@ impl Pass<'_> {
             }
             Verdict::NeverApplied => {}
         }
-        let expired = TxRecord::builder(
-            XRP,
-            entry.address_id,
-            signed.txid,
-            TxDirection::Outgoing,
-            Amount::from(payment.amount_drops),
-        )
-        .counterparty(&payment.to)
-        .outcome(TxOutcome::Failed)
-        .fee(Amount::ZERO)
-        .build();
-        events.emit(WalletEvent::TxDetected(expired)).await;
+        events.emit(record(TxOutcome::Failed, Amount::ZERO)).await;
         states.settle(entry.address_id).await
     }
 }

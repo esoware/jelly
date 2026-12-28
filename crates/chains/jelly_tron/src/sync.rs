@@ -184,6 +184,7 @@ async fn follow_up_send(
         }
         return Ok(FollowedUp::Waiting);
     }
+    events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
     let mined_millis = entry.expiration_millis;
     let has_expired = pending::has_expired(&tip, mined_millis);
     // The head comes from one endpoint, which can make up its time.

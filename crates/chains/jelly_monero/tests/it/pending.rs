@@ -7,7 +7,7 @@ use jelly_core::{
     FeeSelection, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder,
-        records,
+        detected, records,
     },
 };
 use jelly_monero::{
@@ -863,4 +863,22 @@ async fn a_send_no_other_node_was_offered_is_offered_before_it_is_given_up() {
     let to_other = Some(OTHER_ENDPOINT.to_owned());
     let offers = harness.node.broadcast_endpoints();
     assert_eq!(offers.iter().filter(|&endpoint| *endpoint == to_other).count(), 1);
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let mut harness = Harness::new().await;
+    let (unsigned, signed) = harness.send(Some(1_000)).await;
+    let height = harness.height;
+    harness.adapter = reopen(&harness, harness.account.clone(), height, config()).await;
+    let (_, events) = harness.sync().await;
+    let sent: Vec<_> =
+        detected(&events).into_iter().filter(|record| record.txid == signed.txid).collect();
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    let preview = unsigned.preview;
+    assert_eq!(preview.from, [preview.to.as_str()]);
+    assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::SelfTransfer));
+    assert_eq!((record.address_id, record.amount), (PRIMARY_ID, preview.amount));
+    assert_eq!((record.timestamp, &record.counterparty), (None, &Some(preview.to)));
 }

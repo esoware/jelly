@@ -4,7 +4,9 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, Clock as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, SignedTx, TxDetection, TxDirection, TxOutcome,
-    test_util::{ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore},
+    test_util::{
+        ControlledCursorStore, FailingClock, FakeClock, FakeEventSink, MemoryCursorStore, detected,
+    },
 };
 use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
@@ -567,4 +569,23 @@ async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
         harness.sync().await.unwrap();
         assert_eq!(ends(&harness), []);
     }
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let harness = Harness::priced().await;
+    let signed = in_flight(&harness).await;
+    let cursors = Arc::clone(&harness.cursors);
+    let restarted = Harness::over(SolanaConfig::default(), cursors);
+    restarted.node.priced();
+    restarted.node.always(Method::SendTransaction, Answer::Unreachable);
+    restarted.watch_owner().await.unwrap();
+    restarted.sync().await.unwrap();
+    let sent = detected(&restarted.drain());
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
+    assert_eq!((record.asset, record.amount), (native(), Amount::from_base_units(1_000)));
+    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
+    assert_eq!(record.counterparty.as_deref(), Some(PEER));
 }

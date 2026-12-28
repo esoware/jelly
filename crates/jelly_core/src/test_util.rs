@@ -26,7 +26,7 @@ use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
-use crate::record::TxRecord;
+use crate::record::{TxDetection, TxOutcome, TxRecord};
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
 
@@ -64,7 +64,18 @@ pub fn endpoint() -> EndpointLabel {
     EndpointLabel::new("https", "node.invalid", None)
 }
 
+/// Without what every pass says about a send still on its way, which [`detected`] has too.
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
+    let mut records = detected(events);
+    records.retain(|record| {
+        record.outcome != TxOutcome::Unknown
+            || record.detection != TxDetection::Full
+            || record.height.is_some()
+    });
+    records
+}
+
+pub fn detected(events: &[WalletEvent]) -> Vec<TxRecord> {
     events
         .iter()
         .filter_map(|event| {
@@ -156,6 +167,10 @@ impl FakeEventSink {
 
     pub fn records(&self) -> Vec<TxRecord> {
         records(&self.drain())
+    }
+
+    pub fn detected(&self) -> Vec<TxRecord> {
+        detected(&self.drain())
     }
 
     pub fn len(&self) -> usize {

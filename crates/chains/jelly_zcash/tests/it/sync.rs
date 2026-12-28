@@ -707,7 +707,7 @@ async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
     assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     sink.drain();
     assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
-    let last = sink.records().into_iter().rfind(|record| record.txid.value() == txid);
+    let last = sink.detected().into_iter().rfind(|record| record.txid.value() == txid);
     assert_eq!(
         last.map(|record| (record.outcome, record.height)),
         Some((TxOutcome::Unknown, None))

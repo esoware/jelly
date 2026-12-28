@@ -224,7 +224,7 @@ async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
         node.state.lock().height += 1;
         adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         let outcomes: Vec<TxOutcome> = sink
-            .records()
+            .detected()
             .into_iter()
             .filter(|record| record.txid.value() == send["txid"])
             .map(|record| record.outcome)
@@ -291,7 +291,7 @@ async fn bug_a_stored_send_built_under_other_rules_is_followed_to_its_end() {
         node.state.lock().height = target_height + 121;
         adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         let outcomes: Vec<TxOutcome> = sink
-            .records()
+            .detected()
             .into_iter()
             .filter(|record| record.txid.value() != node.funding.txid().to_string())
             .map(|record| record.outcome)
@@ -316,7 +316,7 @@ async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review_and_in_activity()
 
     let sink = FakeEventSink::new();
     let counterparties = |sink: &FakeEventSink| -> Vec<Option<String>> {
-        let records = sink.records().into_iter().filter(|record| record.txid == signed.txid);
+        let records = sink.detected().into_iter().filter(|record| record.txid == signed.txid);
         records.map(|record| record.counterparty).collect()
     };
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
@@ -350,7 +350,7 @@ async fn a_payment_to_the_tex_spelling_of_its_own_address_is_a_transfer_to_onese
     adapter.broadcast(&signed).await.unwrap();
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    let sent = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
+    let sent = sink.detected().into_iter().find(|record| record.txid == signed.txid).unwrap();
     assert_eq!((sent.direction, sent.counterparty), (TxDirection::SelfTransfer, None));
 }
 
@@ -631,4 +631,25 @@ async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
         assert_eq!(failures(&adapter).await, (true, vec![txid]));
         assert_eq!(failures(&adapter).await, (true, Vec::new()));
     }
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let sink = FakeEventSink::new();
+    let restarted = node.adapter().await;
+    restarted.sync(Deadline::NEVER, &sink).await.unwrap();
+    let records = sink.detected().into_iter();
+    let sent: Vec<_> = records.filter(|record| record.txid == signed.txid).collect();
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    let preview = unsigned.preview;
+    assert_eq!((record.outcome, record.direction), (TxOutcome::Unknown, TxDirection::Outgoing));
+    assert_eq!((record.asset, record.amount), (preview.asset, preview.amount));
+    assert_eq!((record.fee, record.timestamp), (Some(preview.fee), None));
+    assert_eq!(record.counterparty, Some(preview.to));
 }

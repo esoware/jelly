@@ -8,7 +8,7 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope,
     CursorStore as _, CustomToken, EventSink, FeeSelection, ReservationSlot, ScanStream,
     TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent, WatchedAddress,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, records},
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, detected, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 
@@ -765,9 +765,8 @@ async fn bug_a_receipt_no_endpoint_gives_does_not_keep_the_balances_from_being_r
             "landed {has_landed}: {events:?}"
         );
         assert!(
-            !events.iter().any(|event| {
-                matches!(event, WalletEvent::TxDropped(_) | WalletEvent::TxDetected(_))
-            }),
+            records(&events).is_empty()
+                && !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
             "landed {has_landed}: nothing was learned of the send: {events:?}"
         );
         assert_eq!(harness.adapter.in_flight(), 1);
@@ -1325,4 +1324,27 @@ async fn a_settled_payment_between_own_addresses_is_forgotten_once_both_have_sto
         let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).expect("json");
         assert!(!text.contains(&txid.value().to_ascii_lowercase()), "{text}");
     }
+}
+
+/// The app can stop between the broadcast and the row the engine writes after it.
+#[tokio::test]
+async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
+    let harness = Harness::signer(Setup::default().one_window(), 7).await;
+    harness.node.quiet(&sheet(5 * ETH));
+    let signed = harness.send(&payment(PEER, 7)).await;
+    let stored = harness.stored_sent_set().await.unwrap();
+    let restarted = Harness::new(Setup::default().one_window());
+    restarted.seed_sent_set(stored).await;
+    restarted.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    restarted.node.quiet(&sheet(5 * ETH));
+    known(&restarted);
+    restarted.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    restarted.sync().await.unwrap();
+    let sent = detected(&restarted.drain());
+    let [record] = sent.as_slice() else { panic!("expected one record, got {sent:?}") };
+    assert_eq!((&record.txid, record.outcome), (&signed.txid, TxOutcome::Unknown));
+    let sum = Amount::from_base_units(ETH);
+    assert_eq!((record.asset, record.amount), (AssetId::Native(ChainId::Ethereum), sum));
+    assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
+    assert_eq!(record.counterparty.as_deref(), Some(PEER));
 }

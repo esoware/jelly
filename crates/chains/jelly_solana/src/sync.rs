@@ -157,6 +157,9 @@ async fn follow_up(
         inputs.states.forget_unsent(|held| held.signature == entry.signature);
     }
 
+    for entry in &sent {
+        events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
+    }
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
     let readings = inputs.client.statuses(&signatures, least_slot).await?;

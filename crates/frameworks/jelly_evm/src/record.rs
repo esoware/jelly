@@ -77,6 +77,20 @@ pub(crate) fn of_own_income(
     record.build()
 }
 
+/// For a send whose submission never got to record it.
+pub(crate) fn of_sent(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
+    TxRecord::builder(
+        tracked.intent().asset,
+        address_id,
+        TxId::new(tracked.intent().asset.chain(), txid.to_string()),
+        sent_direction(tracked),
+        tracked.intent().amount,
+    )
+    .counterparty(tracked.intent().to.to_string())
+    .outcome(TxOutcome::Unknown)
+    .build()
+}
+
 /// The zero fee is written out, because a stored row keeps its old fee when a record
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
