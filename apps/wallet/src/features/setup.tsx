@@ -26,7 +26,7 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
-import { CopyButton } from "@/widgets/copyable.tsx"
+import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
@@ -318,6 +318,7 @@ interface PhraseBackupProps {
 function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     const [isAcknowledged, setIsAcknowledged] = useState(false)
     const [isVisible, setIsVisible] = useState(false)
+    const [isOnClipboard, setIsOnClipboard] = useState(false)
     const words = phraseWords(phrase)
 
     useSecretScreen()
@@ -329,6 +330,14 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
                 description={`Write these ${String(words.length)} words on paper in this order.`}
                 actions={
                     <>
+                        {isOnClipboard ? (
+                            <ClearClipboardButton
+                                size="sm"
+                                onCleared={() => {
+                                    setIsOnClipboard(false)
+                                }}
+                            />
+                        ) : null}
                         <Button
                             variant="ghost"
                             size="sm"
@@ -339,7 +348,14 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
                             <Icon name={isVisible ? "hide" : "reveal"} />
                             {isVisible ? "Hide" : "Show"}
                         </Button>
-                        <CopyButton value={phrase} size="icon-sm" isSensitive />
+                        <CopyButton
+                            value={phrase}
+                            size="icon-sm"
+                            isSensitive
+                            onCopied={() => {
+                                setIsOnClipboard(true)
+                            }}
+                        />
                     </>
                 }
             />

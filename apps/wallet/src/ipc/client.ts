@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { writeText } from "@tauri-apps/plugin-clipboard-manager"
+import { writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager"
 
 import { commands } from "@/ipc/bindings.gen.ts"
 import type {
@@ -199,9 +199,15 @@ export function subscribe<T>(channel: EventChannel<T>, listener: (payload: T) =>
     )
 }
 
+const IS_LINUX = navigator.userAgent.includes("Linux")
+
+function writeSensitive(value: string): Promise<void> {
+    return IS_LINUX ? writeSecret(value) : navigator.clipboard.writeText(value)
+}
+
 export async function copyToClipboard(value: string, isSensitive = false): Promise<boolean> {
     try {
-        await (isSensitive ? navigator.clipboard.writeText(value) : writeText(value))
+        await (isSensitive ? writeSensitive(value) : writeText(value))
         return true
     } catch {
         return false

@@ -31,8 +31,9 @@ const CORE_PERMISSIONS: [&str; 10] = [
 ];
 
 /// Native text writes let a non-secret copy reach clipboard history while the webview stays
-/// incognito.
-const PLUGIN_PERMISSIONS: [&str; 1] = ["clipboard-manager:allow-write-text"];
+/// incognito. Linux has no such marker for a webview copy, so a secret takes the native write.
+const PLUGIN_PERMISSIONS: [&str; 2] =
+    ["clipboard-manager:allow-write-text", "clipboard-manager:allow-write-secret"];
 
 const MAIN_CAPABILITY: &str = "main.json";
 const SECRET_CAPABILITY: &str = "secret-exports.json";
@@ -137,7 +138,7 @@ fn native_clipboard_access_is_write_only() {
     let is_clipboard = |permission: &String| permission.starts_with("clipboard-manager:");
     let clipboard_permissions: Vec<String> =
         permissions(MAIN_CAPABILITY).into_iter().filter(is_clipboard).collect();
-    assert_eq!(clipboard_permissions, ["clipboard-manager:allow-write-text"]);
+    assert_eq!(clipboard_permissions, PLUGIN_PERMISSIONS);
     assert!(!permissions(SECRET_CAPABILITY).iter().any(is_clipboard));
 }
 

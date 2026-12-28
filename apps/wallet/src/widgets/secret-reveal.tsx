@@ -21,7 +21,7 @@ import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-import { CopyButton } from "@/widgets/copyable.tsx"
+import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 
 export function setSecretScreen(isProtected: boolean): Promise<void> {
     return attemptAndWait("Secret screen protection", () => ipc.setSecretScreen(isProtected))
@@ -84,6 +84,7 @@ export function SecretRevealDialog({
     const [password, setPassword] = useState("")
     const [secret, setSecret] = useState<string | null>(null)
     const [isVisible, setIsVisible] = useState(false)
+    const [isOnClipboard, setIsOnClipboard] = useState(false)
     const [isBusy, setIsBusy] = useState(false)
     const [errorMessage, setErrorMessage] = useState<string | null>(null)
     const [remainingSeconds, setRemainingSeconds] = useState(AUTO_CLEAR_SECONDS)
@@ -123,6 +124,14 @@ export function SecretRevealDialog({
     }
 
     const words = secret === null || isWordGrid !== true ? [] : phraseWords(secret)
+    const clearClipboard = isOnClipboard ? (
+        <ClearClipboardButton
+            className="mr-auto"
+            onCleared={() => {
+                setIsOnClipboard(false)
+            }}
+        />
+    ) : null
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
@@ -163,6 +172,7 @@ export function SecretRevealDialog({
                                 )}
                             </DialogBody>
                             <DialogFooter>
+                                {clearClipboard}
                                 <DialogClose render={<Button variant="secondary" />}>
                                     Cancel
                                 </DialogClose>
@@ -208,12 +218,20 @@ export function SecretRevealDialog({
                                             <Icon name={isVisible ? "hide" : "reveal"} />
                                             {isVisible ? "Hide" : "Show"}
                                         </Button>
-                                        <CopyButton value={secret} size="icon-sm" isSensitive />
+                                        <CopyButton
+                                            value={secret}
+                                            size="icon-sm"
+                                            isSensitive
+                                            onCopied={() => {
+                                                setIsOnClipboard(true)
+                                            }}
+                                        />
                                     </div>
                                 </div>
                             </DialogBody>
 
                             <DialogFooter>
+                                {clearClipboard}
                                 <DialogClose render={<Button variant="secondary" />}>
                                     Close
                                 </DialogClose>
