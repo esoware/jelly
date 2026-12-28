@@ -14,7 +14,7 @@ import type {
     TxPreview,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
-import { attempt, hasCode, ipc } from "@/ipc/client.ts"
+import { attemptAndWait, hasCode, ipc } from "@/ipc/client.ts"
 import { formatAmount, isZeroAmount, toBaseUnits } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -346,8 +346,17 @@ interface SubmitVariables<TIntent> {
     password: string
 }
 
-function discardPending(pendingId: PendingTxId): void {
-    attempt("Pending transaction release", () => ipc.deletePendingTx(pendingId))
+function discardPending(pendingId: PendingTxId): Promise<void> {
+    return attemptAndWait("Pending transaction release", () => ipc.deletePendingTx(pendingId))
+}
+
+function queueDiscard(pendingId: PendingTxId): void {
+    const earlier = lastPreparation
+    async function run(): Promise<void> {
+        await earlier
+        await discardPending(pendingId)
+    }
+    lastPreparation = run()
 }
 
 export interface SendController<TIntent> {
@@ -381,16 +390,11 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         () => () => {
             generationRef.current += 1
             if (discardableRef.current !== null) {
-                discardPending(discardableRef.current.id)
+                queueDiscard(discardableRef.current.id)
             }
         },
         [],
     )
-
-    const prepare = useIpcMutation<PreparedTx, TIntent>({
-        mutationFn: options.prepare,
-        errorTitle: options.prepareErrorTitle,
-    })
 
     async function attemptSubmit(
         variables: SubmitVariables<TIntent>,
@@ -442,16 +446,21 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         earlier: Promise<void>,
     ): Promise<void> {
         await earlier
+        if (startedGeneration !== generationRef.current) {
+            return
+        }
         try {
-            const prepared = await prepare.mutateAsync(next)
+            const prepared = await options.prepare(next)
             if (startedGeneration !== generationRef.current) {
-                discardPending(prepared.id)
+                await discardPending(prepared.id)
                 return
             }
             dispatch({ type: "prepared", prepared })
         } catch (error) {
             if (startedGeneration === generationRef.current) {
-                dispatch({ type: "failed", message: describeFailure(error) })
+                const message = describeFailure(error)
+                dispatch({ type: "failed", message })
+                notify.failure(options.prepareErrorTitle, message)
             }
         }
     }
@@ -474,7 +483,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     function discardHeld(): void {
         const held = discardableOf(state)
         if (held !== null) {
-            discardPending(held.id)
+            queueDiscard(held.id)
         }
     }
 

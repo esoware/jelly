@@ -11,7 +11,7 @@ import type {
     ChainId,
     SendAmount,
 } from "@/ipc/bindings.gen.ts"
-import { ZERO_AMOUNT, formatAmount } from "@/lib/amount.ts"
+import { ZERO_AMOUNT, amountToBigInt, formatAmount, isZeroAmount } from "@/lib/amount.ts"
 import {
     assetChain,
     assetDecimals,
@@ -68,6 +68,12 @@ function SourceOptions({ chain, addresses, balanceFor }: SourceOptionsProps) {
     )
 }
 
+function poolHint(sourceCount: number): string {
+    return sourceCount > 1
+        ? "Coins from several addresses spent together show publicly that they are yours."
+        : "Any coin at this address can be spent. To hold one back, keep it at another address."
+}
+
 interface SourceFieldsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
@@ -92,6 +98,7 @@ export function SourceFields({
     totalFor,
 }: SourceFieldsProps) {
     const assets = useVisibleAssets(chain)
+    const { canPoolSources } = chainMeta(chain)
     const first = sources.at(0) ?? null
     const sourceLabel =
         first === null ? (
@@ -106,8 +113,13 @@ export function SourceFields({
 
     return (
         <div className="flex gap-3">
-            <Field label="From" error={fromError} className="min-w-0 flex-1">
-                {chainMeta(chain).canPoolSources ? (
+            <Field
+                label="From"
+                error={fromError}
+                hint={canPoolSources ? poolHint(sources.length) : undefined}
+                className="min-w-0 flex-1"
+            >
+                {canPoolSources ? (
                     <MultiSelect
                         values={sources.map((row) => String(row.id))}
                         onValuesChange={(next) => {
@@ -313,6 +325,7 @@ interface AmountFieldProps {
     onSendMax: () => void
     isLocked: boolean
     balance: bigint | null
+    isFeeUncovered: boolean
     error: string | undefined
 }
 
@@ -328,6 +341,7 @@ export function AmountField({
     onSendMax,
     isLocked,
     balance,
+    isFeeUncovered,
     error,
 }: AmountFieldProps) {
     const currency = useFiatCurrency()
@@ -349,6 +363,14 @@ export function AmountField({
         shown = formatAmount(amount, assetDecimals(asset), { shouldGroup: false })
     }
     const isMaxUnknown = isMax && shown === ""
+
+    const typedUnits = amountToBigInt(typedAmount)
+    let balanceNote: string | null = null
+    if (typedUnits !== null && balance !== null && typedUnits > balance) {
+        balanceNote = "This is more than your balance."
+    } else if (isFeeUncovered && typedAmount !== null && !isZeroAmount(typedAmount)) {
+        balanceNote = "Use Max to send what is left after the fee."
+    }
 
     let converted: ReactNode = NONE
     if (!isMax || amount !== null) {
@@ -385,8 +407,11 @@ export function AmountField({
                             )}
                         </span>
                     </span>
+                    {balanceNote === null ? null : (
+                        <span className="block text-warn">{balanceNote}</span>
+                    )}
                     {entry === "fiat" && isPriceStale ? (
-                        <span className="text-warn">
+                        <span className="block text-warn">
                             {`The price is out of date. Check the amount in ${assetSymbol(asset)}.`}
                         </span>
                     ) : null}

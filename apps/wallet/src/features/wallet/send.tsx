@@ -2,7 +2,13 @@ import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
 
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
-import { FeeSection, QUOTE_DELAY_MS, quoteOf, useFeeQuote } from "@/features/wallet/fee.tsx"
+import {
+    FeeSection,
+    QUOTE_DELAY_MS,
+    isUnderfunded,
+    quoteOf,
+    useFeeQuote,
+} from "@/features/wallet/fee.tsx"
 import {
     AccountDeletionField,
     AdvancedFields,
@@ -306,6 +312,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 }}
                                 isLocked={shouldDeleteAccount}
                                 balance={totalFor(asset)}
+                                isFeeUncovered={asset.kind === "native" && isUnderfunded(feeQuote)}
                                 error={formErrors.amount}
                             />
 
@@ -354,7 +361,7 @@ interface SendDialogProps {
 
 export function SendDialog({ chain, asset, open, onOpenChange }: SendDialogProps) {
     return (
-        <Dialog open={open} onOpenChange={onOpenChange}>
+        <Dialog open={open} onOpenChange={onOpenChange} canCloseOnOutsideClick={false}>
             <DialogPopup>
                 <SendContent
                     chain={chain}

@@ -55,12 +55,22 @@ const DialogOpenContext = createContext(false)
 
 const DialogLockContext = createContext<RefObject<boolean> | null>(null)
 
-type DialogProps = Omit<ComponentProps<typeof BaseDialog.Root>, "open"> & {
+type DialogProps = Omit<
+    ComponentProps<typeof BaseDialog.Root>,
+    "open" | "disablePointerDismissal"
+> & {
     open: boolean
     isLocked?: boolean | undefined
+    canCloseOnOutsideClick?: boolean | undefined
 }
 
-export function Dialog({ open, isLocked, onOpenChange, ...props }: DialogProps) {
+export function Dialog({
+    open,
+    isLocked,
+    canCloseOnOutsideClick = true,
+    onOpenChange,
+    ...props
+}: DialogProps) {
     const [canOpen, setCanOpen] = useState(!open)
     const isTransitionLockedRef = useRef(false)
     useEffect(() => {
@@ -77,6 +87,7 @@ export function Dialog({ open, isLocked, onOpenChange, ...props }: DialogProps) 
             <DialogLockContext value={isTransitionLockedRef}>
                 <BaseDialog.Root
                     open={isOpen}
+                    disablePointerDismissal={!canCloseOnOutsideClick}
                     onOpenChange={(next, details) => {
                         if (!next && (isLocked === true || isTransitionLockedRef.current)) {
                             details.cancel()
@@ -334,6 +345,7 @@ interface FormDialogProps {
     submitLabel: string
     isSubmitDisabled?: boolean | undefined
     isDestructive?: boolean | undefined
+    canCloseOnOutsideClick?: boolean | undefined
     isBusy: boolean
     error?: string | null | undefined
     onSubmit: () => void
@@ -350,6 +362,7 @@ export function FormDialog({
     submitLabel,
     isSubmitDisabled,
     isDestructive = false,
+    canCloseOnOutsideClick = true,
     isBusy,
     error,
     onSubmit,
@@ -358,7 +371,7 @@ export function FormDialog({
     return (
         <Dialog
             open={open}
-            disablePointerDismissal={isDestructive}
+            canCloseOnOutsideClick={canCloseOnOutsideClick && !isDestructive}
             isLocked={isBusy}
             onOpenChange={onOpenChange}
             onOpenChangeComplete={onOpenChangeComplete}

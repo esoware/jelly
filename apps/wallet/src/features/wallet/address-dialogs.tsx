@@ -318,6 +318,7 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
             title="Import a private key"
             description={chain === "ton" ? TON_DESCRIPTION : IMPORT_KEY_DESCRIPTION}
             submitLabel="Import"
+            canCloseOnOutsideClick={false}
             isSubmitDisabled={trimmedMaterial === ""}
             isBusy={importKey.isPending}
             error={importKey.error === null ? null : describeFailure(importKey.error)}
