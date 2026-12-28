@@ -1,7 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
     SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
+use tokio::time::timeout;
 
 use crate::client::{Account, AccountState, Position, TonClient};
 use crate::config::CHAIN;
@@ -36,72 +40,180 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TonError> {
     states.ensure_readable()?;
-    let mut cursors = states.cursors(watched).await?;
-    let first = watched.iter().position(|entry| states.is_next(entry.address_id)).unwrap_or(0);
-    let mut tip = None;
+    let budget = deadline.remaining(clock);
+    let quarter = clock.deadline_in(budget / 4);
+    let half = clock.deadline_in(budget / 2);
+    let three_quarters = clock.deadline_in(budget / 4 * 3);
+    let cursors = states.cursors(watched).await?;
+    let mut reads = Reads { client, states, clock, events, cursors, tip: None };
     let mut failure = None;
-    let mut accounts = Vec::with_capacity(watched.len());
-    // Every balance first, since a history can take many passes.
-    for index in turns(watched.len(), first) {
-        let entry = &watched[index];
-        if deadline.is_expired(clock) {
-            states.begin_next_at(entry.address_id);
+    let mut done = BTreeSet::new();
+    let is_shared = watched.len() > 1;
+    // Payments in flight first, since they hold money. None starts after a quarter of the pass or
+    // goes on after three, so a slow address can't use up every pass. A lone address needs no share.
+    for index in
+        (0..watched.len()).filter(|index| is_shared && states.is_held(watched[*index].address_id))
+    {
+        if quarter.is_expired(clock) {
             break;
         }
-        let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
-        // Every address of a pass is read at one block.
-        let answered = if let Some(height) = tip {
-            client.account(&entry.address, height).await.map(|account| (height, account))
-        } else {
-            let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
-            client.head(&entry.address, is_usable).await
+        done.insert(index);
+        let entry = &watched[index];
+        let reading = async {
+            let read = reads.account(entry).await?;
+            reads.history(entry, read, half).await
         };
-        let (height, account) = match answered {
-            Ok(answered) => answered,
-            Err(error) if is_answer(&error) => {
+        match timeout(three_quarters.remaining(clock), reading).await {
+            Ok(Ok(height)) => states.mark_read(entry.address_id, height),
+            Ok(Err(error)) if is_answer(&error) => {
                 failure.get_or_insert(error);
-                continue;
             }
-            Err(error) => return Err(error),
-        };
-        tip = Some(height);
-        if cursor.is_ahead_of(height, &account) {
-            tracing::debug!(target: TARGET, height, "a node answered from an older block");
-            continue;
+            Ok(Err(error @ TonError::Net(_))) => {
+                failure.get_or_insert(error);
+                break;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => break,
         }
-        events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(account.balance_nanogram()),
-        }));
-        accounts.push((index, cursor, height, account));
     }
-    for (index, cursor, height, account) in accounts {
+    // Then the balances until half of the pass, since a history can take many passes. Both loops
+    // move on before a read, so an address that ends the pass isn't the first of the next one.
+    let mut accounts = BTreeMap::new();
+    for index in from_next(watched, &states.next_balance).filter(|index| !done.contains(index)) {
+        if deadline.is_expired(clock) || (half.is_expired(clock) && !accounts.is_empty()) {
+            break;
+        }
+        move_past(watched, index, &states.next_balance);
+        let read = match reads.account(&watched[index]).await {
+            Ok(read) => read,
+            Err(error) if is_answer(&error) => {
+                failure.get_or_insert(error);
+                None
+            }
+            Err(error @ TonError::Net(_)) if !accounts.is_empty() => {
+                failure.get_or_insert(error);
+                accounts.insert(index, None);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        accounts.insert(index, read);
+    }
+    let mut is_first = true;
+    for index in from_next(watched, &states.next_history).filter(|index| !done.contains(index)) {
         if deadline.is_expired(clock) {
             break;
         }
+        move_past(watched, index, &states.next_history);
         let entry = &watched[index];
-        // Moved on before the read, so an address that uses up a pass can't starve the others.
-        states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
-        let turn = states.next_turn(entry.address_id);
-        let pass = Pass { client, states, entry, clock, deadline, events, turn };
-        match pass.sync_address(cursor, height, &account).await {
-            Ok(is_read) => states.mark_read(entry.address_id, is_read),
+        let known = accounts.remove(&index);
+        let had_its_chance = is_first && known.is_some();
+        let reading = async {
+            let read = match known {
+                Some(read) => read,
+                None => reads.account(entry).await?,
+            };
+            reads.history(entry, read, deadline).await
+        };
+        match reading.await {
+            Ok(None) if deadline.is_expired(clock) && !had_its_chance => {
+                // It started too late to get far, and could in every pass.
+                states.next_history.store(entry.address_id, Ordering::Relaxed);
+                if is_first {
+                    states.next_balance.store(entry.address_id, Ordering::Relaxed);
+                }
+            }
+            Ok(height) => states.mark_read(entry.address_id, height),
             Err(error) if is_answer(&error) => {
                 failure.get_or_insert(error);
             }
             Err(error) => return Err(error),
         }
+        is_first = false;
     }
     if let Some(error) = failure {
         return Err(error);
     }
-    let tip = match tip {
+    let tip = match reads.tip {
         Some(tip) => tip,
         None => client.tip().await?,
     };
-    let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
-    Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
+    // An address this pass left out counts at the block it was last read in.
+    let read_to: Option<Vec<u64>> =
+        watched.iter().map(|entry| states.read_to(entry.address_id)).collect();
+    let synced_height = read_to.map(|heights| heights.into_iter().fold(tip, u64::min));
+    Ok(ChainSyncProgress {
+        synced_height,
+        ..ChainSyncProgress::at_tip(CHAIN, tip, synced_height.is_some())
+    })
+}
+
+struct Reads<'a> {
+    client: &'a TonClient,
+    states: &'a States,
+    clock: &'a dyn Clock,
+    events: &'a dyn EventSink,
+    cursors: BTreeMap<i64, Cursor>,
+    /// Every address of a pass is read at one block.
+    tip: Option<u64>,
+}
+
+struct Read {
+    cursor: Cursor,
+    height: u64,
+    account: Account,
+}
+
+impl Reads<'_> {
+    /// `None` when the node answered from an older block than one before it.
+    async fn account(&mut self, entry: &Watched) -> Result<Option<Read>, TonError> {
+        let cursor = self.cursors.remove(&entry.address_id).unwrap_or_default();
+        let (height, account) = if let Some(height) = self.tip {
+            (height, self.client.account(&entry.address, height).await?)
+        } else {
+            let is_usable =
+                |tip: u64, account: &Account| cursor.can_follow(tip, account, self.clock);
+            self.client.head(&entry.address, is_usable).await?
+        };
+        self.tip = Some(height);
+        if cursor.is_ahead_of(height, &account) {
+            tracing::debug!(target: TARGET, height, "a node answered from an older block");
+            return Ok(None);
+        }
+        self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+            address_id: entry.address_id,
+            asset: AssetId::Native(CHAIN),
+            balance: Amount::from(account.balance_nanogram()),
+        }));
+        Ok(Some(Read { cursor, height, account }))
+    }
+
+    /// The block the address was read in, if that was all of its history.
+    async fn history(
+        &self,
+        entry: &Watched,
+        read: Option<Read>,
+        deadline: Deadline,
+    ) -> Result<Option<u64>, TonError> {
+        let Some(Read { cursor, height, account }) = read else {
+            return Ok(self.states.read_to(entry.address_id));
+        };
+        let Self { client, states, clock, events, .. } = *self;
+        let turn = states.next_turn(entry.address_id);
+        let pass = Pass { client, states, entry, clock, deadline, events, turn };
+        let is_read = pass.sync_address(cursor, height, &account).await?;
+        Ok(is_read.then_some(height))
+    }
+}
+
+fn from_next(watched: &[Watched], next: &AtomicI64) -> impl Iterator<Item = usize> + use<> {
+    let next = next.load(Ordering::Relaxed);
+    let first = watched.iter().position(|entry| entry.address_id == next).unwrap_or(0);
+    (first..watched.len()).chain(0..first)
+}
+
+fn move_past(watched: &[Watched], index: usize, next: &AtomicI64) {
+    next.store(watched[(index + 1) % watched.len()].address_id, Ordering::Relaxed);
 }
 
 /// The node answered, so it can still answer something else.
@@ -392,7 +504,7 @@ impl Pass<'_> {
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
-            return Ok(self.states.is_read(self.entry.address_id));
+            return Ok(self.states.read_to(self.entry.address_id).is_some());
         }
         cursor.drop_false_head(Stream::Jetton(index), tip, &account);
         let jetton = &mut cursor.jettons[index];

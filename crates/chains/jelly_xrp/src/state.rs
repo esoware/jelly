@@ -73,8 +73,9 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
-    /// Where the next pass begins.
-    next_address_id: AtomicI64,
+    /// Where the next pass goes on with the balances, and with the histories.
+    pub(crate) next_balance: AtomicI64,
+    pub(crate) next_history: AtomicI64,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
     recent: Mutex<BTreeMap<i64, Cursor>>,
@@ -88,19 +89,12 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
-            next_address_id: AtomicI64::new(0),
+            next_balance: AtomicI64::new(0),
+            next_history: AtomicI64::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
             landed: Mutex::default(),
         }
-    }
-
-    pub(crate) fn begin_next_at(&self, address_id: i64) {
-        self.next_address_id.store(address_id, Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_next(&self, address_id: i64) -> bool {
-        self.next_address_id.load(Ordering::Relaxed) == address_id
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), XrpError> {

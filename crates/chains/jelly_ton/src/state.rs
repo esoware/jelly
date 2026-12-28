@@ -76,11 +76,12 @@ pub(crate) struct States {
     /// What the last pass stored of each address. The engine takes a read of the stored cursor as
     /// the start of a pass, so a payment reads this instead.
     known: Mutex<BTreeMap<i64, Known>>,
-    /// Where the next pass begins.
-    next_address_id: AtomicI64,
+    /// Where the next pass goes on with the balances, and with the histories.
+    pub(crate) next_balance: AtomicI64,
+    pub(crate) next_history: AtomicI64,
     turns: Mutex<BTreeMap<i64, usize>>,
-    /// Whether the last pass to reach each address read all of it.
-    read: Mutex<BTreeMap<i64, bool>>,
+    /// The block each address was read in, if the last pass to reach it read all of it.
+    read: Mutex<BTreeMap<i64, Option<u64>>>,
     asked: Mutex<BTreeSet<(i64, Token)>>,
     /// Jetton wallets this run found never deployed.
     idle: Mutex<BTreeSet<(i64, String)>>,
@@ -96,21 +97,14 @@ impl States {
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
             known: Mutex::default(),
-            next_address_id: AtomicI64::new(0),
+            next_balance: AtomicI64::new(0),
+            next_history: AtomicI64::new(0),
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
             idle: Mutex::default(),
             landed: Mutex::default(),
         }
-    }
-
-    pub(crate) fn begin_next_at(&self, address_id: i64) {
-        self.next_address_id.store(address_id, Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_next(&self, address_id: i64) -> bool {
-        self.next_address_id.load(Ordering::Relaxed) == address_id
     }
 
     pub(crate) fn next_turn(&self, address_id: i64) -> usize {
@@ -120,12 +114,12 @@ impl States {
         turn.wrapping_sub(1)
     }
 
-    pub(crate) fn mark_read(&self, address_id: i64, is_read: bool) {
-        self.read.lock().insert(address_id, is_read);
+    pub(crate) fn mark_read(&self, address_id: i64, height: Option<u64>) {
+        self.read.lock().insert(address_id, height);
     }
 
-    pub(crate) fn is_read(&self, address_id: i64) -> bool {
-        self.read.lock().get(&address_id).copied().unwrap_or(false)
+    pub(crate) fn read_to(&self, address_id: i64) -> Option<u64> {
+        self.read.lock().get(&address_id).copied().flatten()
     }
 
     pub(crate) fn ask_once(&self, address_id: i64, token: Token) -> bool {
