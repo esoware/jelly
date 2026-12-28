@@ -1227,8 +1227,9 @@ async fn a_send_a_reorg_dropped_keeps_its_coin_from_being_spent_unsaid() {
 #[tokio::test]
 async fn a_speed_up_names_the_other_transaction_that_spends_the_same_coin() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
-    let [dearer, cheaper] = [170_000, 180_000]
-        .map(|value| tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)]));
+    let [dearer, cheaper] = [170_000, 180_000].map(|value| {
+        wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)])
+    });
     for tx in [&dearer, &cheaper] {
         Ledger::new()
             .known(&wallet.funding)

@@ -1,5 +1,5 @@
 use bitcoin::absolute::LockTime;
-use bitcoin::consensus::serialize;
+use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -18,8 +18,11 @@ use crate::adapter::UtxoAdapter;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::{Auction, FeeMarket, UtxoParams};
-use crate::payload::UtxoPayload;
+use crate::payload::{Intent, UtxoPayload};
+use crate::prevout::PrevoutMap;
 use crate::script::SpendableScript;
+use crate::sign::sign_tx;
+use crate::utxo::{Origin, Utxo, value_of};
 
 pub const TIP: u32 = 800_000;
 
@@ -232,6 +235,36 @@ pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Tra
             })
             .collect(),
     }
+}
+
+/// `keys` have to own every output of `funding` that `tx` spends.
+pub fn signed_by(
+    params: &UtxoParams,
+    keys: &[&TestKey],
+    funding: &[&Transaction],
+    tx: Transaction,
+) -> Transaction {
+    let prevouts = PrevoutMap::index(funding.iter().copied());
+    let spent: Vec<Utxo> = tx
+        .input
+        .iter()
+        .map(|txin| {
+            let txout = prevouts.get(txin.previous_output).expect("the funding holds it");
+            let script = SpendableScript::new(txout.script_pubkey.clone()).expect("a key owns it");
+            Utxo::new(txin.previous_output, value_of(txout), script, None, Origin::Ordinary)
+        })
+        .collect();
+    let intent = Intent {
+        sources: keys.iter().map(|key| key.address().to_owned()).collect(),
+        to: keys[0].address().to_owned(),
+        donated: Amount::ZERO,
+        replaces: None,
+        pays_for: None,
+    };
+    let payload = UtxoPayload::assemble(tx, &spent, &intent).expect("the inputs cover the outputs");
+    let materials: Vec<KeyMaterial> = keys.iter().map(|key| key.material()).collect();
+    let signed = sign_tx(params, &payload, &materials).expect("the keys own every input");
+    deserialize(&signed.raw).expect("a signed transaction decodes")
 }
 
 /// `CashTokens` puts a prefix, here a category and an amount, before the locking script.

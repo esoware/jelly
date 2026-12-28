@@ -31,6 +31,7 @@ mod token;
 mod unsettled;
 mod unspent;
 mod utxo;
+mod verify;
 mod weight;
 mod wif;
 mod wiring;

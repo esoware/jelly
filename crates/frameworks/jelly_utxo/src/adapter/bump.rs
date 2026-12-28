@@ -10,6 +10,7 @@ use crate::adapter::child_paying::ChildPaying;
 use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
+use crate::adapter::watched::{Watched, check_signed};
 use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
 use crate::cpfp::Unconfirmed;
@@ -19,6 +20,7 @@ use crate::params::{BumpMethod, UtxoParams};
 use crate::preview::conflict_warning;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
+use crate::verify::Commitment;
 
 /// `DEFAULT_ANCESTOR_LIMIT` in Bitcoin Core and Litecoin Core, less one for the child.
 const MAX_PACKAGE: usize = 24;
@@ -78,8 +80,9 @@ impl UtxoAdapter {
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
-                let ancestors = self.unconfirmed_ancestors(&original).await?;
-                Bumping::Child(ChildPaying::resolve(&self.watch_set(), &original, ancestors)?)
+                let watched = self.watch_set();
+                let ancestors = self.unconfirmed_ancestors(&watched, &original).await?;
+                Bumping::Child(ChildPaying::resolve(&watched, &original, ancestors)?)
             }
         };
         let fee_context = self.fee_context().await;
@@ -165,10 +168,14 @@ impl UtxoAdapter {
 
     /// Every input's funding paid the wallet, so the last pass knows whether each
     /// ancestor is still pending.
+    ///
+    /// A padded witness would raise what the child pays for the package.
     async fn unconfirmed_ancestors(
         &self,
+        watched: &[Watched],
         original: &Original,
     ) -> Result<Vec<Unconfirmed>, UtxoError> {
+        check_signed(watched, original, Commitment::Any)?;
         let mut found = Vec::new();
         let mut seen = BTreeSet::from([original.txid()]);
         let mut waiting: Vec<Txid> = original.spends().iter().map(|spent| spent.txid).collect();
@@ -180,6 +187,7 @@ impl UtxoAdapter {
                 return Err(UtxoError::AncestorLimit { txid: original.txid() });
             }
             let ancestor = self.client.original(txid).await?;
+            check_signed(watched, &ancestor, Commitment::Any)?;
             waiting.extend(ancestor.spends().iter().map(|spent| spent.txid));
             found.push(Unconfirmed::from(&ancestor));
         }

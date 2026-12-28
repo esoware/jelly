@@ -29,7 +29,7 @@ use jelly_utxo::{
     FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
         BLOCK_UNIX_SECONDS, DecodedPayload, FakeChain, ListedUnspent, MINED_AT, TIP, TestKey,
-        decode_payload, test_key, tx_paying, tx_spending, units,
+        decode_payload, signed_by, test_key, tx_paying, tx_spending, units,
     },
 };
 use serde_json::Value;
@@ -399,6 +399,17 @@ impl Wallet {
 
     pub(crate) fn address(&self) -> WatchedAddress {
         watched(&self.params, 7, self.ours.address())
+    }
+
+    /// Signed by the wallet's key, which `funding` has to pay at `vout`.
+    pub(crate) fn spending(
+        &self,
+        funding: &Transaction,
+        vout: u32,
+        outputs: &[(ScriptBuf, u64)],
+    ) -> Transaction {
+        let unsigned = tx_spending(funding, vout, outputs);
+        signed_by(&self.params, &[&self.ours], &[funding], unsigned)
     }
 
     pub(crate) fn total(&self) -> u64 {

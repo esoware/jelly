@@ -24,6 +24,11 @@ impl PrevoutMap {
         Self { known }
     }
 
+    #[cfg(test)]
+    pub(crate) fn of(spent: impl IntoIterator<Item = (OutPoint, TxOut)>) -> Self {
+        Self { known: spent.into_iter().collect() }
+    }
+
     pub(crate) fn get(&self, outpoint: OutPoint) -> Option<&TxOut> {
         self.known.get(&outpoint)
     }

@@ -4,7 +4,7 @@ use bitcoin::{Script, Txid};
 use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
-use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
+use crate::adapter::watched::{Watched, check_signed, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
@@ -14,9 +14,11 @@ use crate::params::UtxoParams;
 use crate::replacement::{Layout, ReplacementRequest, build_replacement, min_replacement_rate};
 use crate::unsettled::Eviction;
 use crate::utxo::Utxo;
+use crate::verify::Commitment;
 
-/// Misidentifying the change only shifts which output pays the higher fee, never
-/// redirects funds.
+/// Never redirects funds, because `resolve` refuses an original the wallet didn't sign.
+///
+/// Misidentifying the change only shifts which output pays the higher fee.
 #[derive(Debug, Clone)]
 pub(super) struct Replacing {
     original: Original,
@@ -43,6 +45,7 @@ impl Replacing {
         if owned.count() < original.tx().input.len() {
             return Err(UtxoError::SharedFunding { txid });
         }
+        check_signed(watched, &original, Commitment::Whole)?;
         let outputs = &original.tx().output;
         let recipient_index = outputs
             .iter()

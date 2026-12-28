@@ -50,7 +50,8 @@ impl WalletEngine {
     }
 
     /// Only the price comes from `fee`. Everything else comes from the transaction being
-    /// sped up, so a bump can't redirect a payment.
+    /// sped up, so an adapter that reads it from a server has to check that this wallet signed it,
+    /// or a bump could redirect a payment.
     pub async fn bump_fee(&self, txid: &TxId, fee: &FeeSelection) -> Result<PreparedTx, CoreError> {
         let (session, _sending) = self.begin_send().await?;
         self.require_sent_tx(session.wallet_id(), txid).await?;

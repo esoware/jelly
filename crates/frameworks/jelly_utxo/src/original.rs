@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use bitcoin::{OutPoint, Transaction, Txid, Weight};
 use jelly_core::{Amount, FeeRate};
 
@@ -11,6 +13,7 @@ use crate::utxo::{Origin, Utxo, sum, value_of};
 pub(crate) struct Original {
     txid: Txid,
     tx: Transaction,
+    prevouts: PrevoutMap,
     /// Leaves out any input whose script Jelly can't spend.
     inputs: Vec<Utxo>,
     fee: Amount,
@@ -19,24 +22,32 @@ pub(crate) struct Original {
 }
 
 impl Original {
-    /// Inputs get no height, since BIP-125 rule 2 only constrains inputs a replacement
-    /// adds, and `Origin::Ordinary`, since the mempool already accepted `tx` spending them.
+    /// Doesn't check that anyone signed `tx`, which a server can make up.
+    ///
+    /// Inputs get no height and `Origin::Ordinary`, since a replacement keeps them all and
+    /// BIP-125 rule 2 only constrains the ones it adds.
     pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
-        let known = PrevoutMap::index(funding);
+        let txid = tx.compute_txid();
+        // No node takes one that names a coin twice, and its value would count twice here.
+        let spent: BTreeSet<OutPoint> = tx.input.iter().map(|txin| txin.previous_output).collect();
+        if spent.len() < tx.input.len() {
+            return Err(UtxoError::OriginalOverspends { txid });
+        }
+        let prevouts = PrevoutMap::index(funding);
         let mut inputs = Vec::with_capacity(tx.input.len());
         for (index, txin) in tx.input.iter().enumerate() {
             let txout =
-                known.get(txin.previous_output).ok_or(UtxoError::MissingPrevout { index })?;
+                prevouts.get(txin.previous_output).ok_or(UtxoError::MissingPrevout { index })?;
             if let Ok(script) = SpendableScript::new(txout.script_pubkey.clone()) {
                 let outpoint = txin.previous_output;
                 inputs.push(Utxo::new(outpoint, value_of(txout), script, None, Origin::Ordinary));
             }
         }
 
-        let txid = tx.compute_txid();
-        let fee = known.fee_of(&tx).ok_or(UtxoError::OriginalOverspends { txid })?;
+        let fee = prevouts.fee_of(&tx).ok_or(UtxoError::OriginalOverspends { txid })?;
         let weight = tx.weight();
-        Ok(Self { txid, tx, inputs, fee, weight, rate: fee::rate_for(fee, weight) })
+        let rate = fee::rate_for(fee, weight);
+        Ok(Self { txid, tx, prevouts, inputs, fee, weight, rate })
     }
 
     pub(crate) const fn txid(&self) -> Txid {
@@ -45,6 +56,10 @@ impl Original {
 
     pub(crate) const fn tx(&self) -> &Transaction {
         &self.tx
+    }
+
+    pub(crate) const fn prevouts(&self) -> &PrevoutMap {
+        &self.prevouts
     }
 
     pub(crate) fn inputs(&self) -> &[Utxo] {
@@ -80,7 +95,7 @@ impl Original {
 mod tests {
     use super::*;
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene, sent_original};
-    use crate::test_util::units;
+    use crate::test_util::{tx_paying, tx_spending_each, units};
 
     const FUNDED_SAT: u64 = 500_000;
     const PAID_SAT: u64 = 100_000;
@@ -104,5 +119,19 @@ mod tests {
             Original::new(original.tx().clone(), &[]),
             Err(UtxoError::MissingPrevout { index: 0 })
         ));
+    }
+
+    #[test]
+    fn bug_an_original_that_names_a_coin_twice_never_counts_it_twice() {
+        let scene = bitcoin_scene();
+        let funding = tx_paying(&[(scene.ours.script_pubkey(), FUNDED_SAT)]);
+        let coin = OutPoint { txid: funding.compute_txid(), vout: 0 };
+        let outputs = [(scene.theirs.script_pubkey(), PAID_SAT)];
+        let original = Original::new(tx_spending_each(&[coin, coin], &outputs), &[funding]);
+        assert!(
+            matches!(original, Err(UtxoError::OriginalOverspends { .. })),
+            "no node takes it, and it claims to pay {:?}",
+            original.map(|original| original.fee())
+        );
     }
 }
