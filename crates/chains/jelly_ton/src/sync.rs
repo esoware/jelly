@@ -141,7 +141,7 @@ impl Pass<'_> {
         // The wallet walk recognizes a jetton transfer only by its jetton wallet, so every one
         // must be known first.
         if is_resolved {
-            match self.sync_wallet(&reader, &mut cursor, head).await {
+            match self.sync_wallet(&reader, &mut cursor, account).await {
                 Ok(is_current) => is_read = is_current,
                 Err(error) if is_answer(&error) => failure = Some(error),
                 Err(error) => return Err(error),
@@ -267,8 +267,9 @@ impl Pass<'_> {
         &self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
-        head: &Position,
+        account: &Account,
     ) -> Result<bool, TonError> {
+        let head = &account.last_transaction_id;
         let address_id = self.entry.address_id;
         let floor = self.states.sent_floor(address_id);
         cursor.returns.hold();
@@ -300,7 +301,7 @@ impl Pass<'_> {
             None => true,
         };
         if is_payment_read {
-            self.follow_up(reader.sync_utime).await?;
+            self.follow_up(account).await?;
         }
         walked
     }
@@ -324,18 +325,20 @@ impl Pass<'_> {
         Ok(position.lt <= before_lt)
     }
 
-    async fn follow_up(&self, sync_utime: u32) -> Result<(), TonError> {
+    /// Call once the history has shown that the payment did not land by `account`'s block.
+    async fn follow_up(&self, account: &Account) -> Result<(), TonError> {
         let address_id = self.entry.address_id;
         let Some(HeldSend { payment, stage }) = self.states.held(address_id) else {
             return Ok(());
         };
-        if sync_utime > payment.valid_until {
-            if let SendStage::Sent(signed) = &stage {
-                // An expired external message never executed, so it charged no fee.
+        let is_expired = account.sync_utime > payment.valid_until;
+        match stage {
+            SendStage::Sent(signed) if is_expired || account.has_used_sequence_of(&payment) => {
+                // The message can never execute, so it charged no fee.
                 let record = TxRecord::builder(
                     payment.asset(),
                     address_id,
-                    signed.txid.clone(),
+                    signed.txid,
                     TxDirection::Outgoing,
                     payment.amount(),
                 )
@@ -344,10 +347,15 @@ impl Pass<'_> {
                 .fee(Amount::ZERO)
                 .build();
                 self.events.emit(WalletEvent::TxDetected(record)).await;
+                self.states.settle(address_id).await?;
             }
-            self.states.settle(address_id).await?;
-        } else if let SendStage::Sent(signed) = &stage {
-            let _ = self.client.broadcast(&signed.raw).await;
+            SendStage::Sent(signed) => {
+                let _ = self.client.broadcast(&signed.raw).await;
+            }
+            SendStage::Built | SendStage::Signed(_) if is_expired => {
+                self.states.settle(address_id).await?;
+            }
+            SendStage::Built | SendStage::Signed(_) => {}
         }
         Ok(())
     }

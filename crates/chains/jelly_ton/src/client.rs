@@ -152,6 +152,15 @@ impl Account {
         self.balance.0
     }
 
+    /// The wallet takes only the next number, so the payment can no longer land. Without a newer
+    /// transaction, nothing can have used the number.
+    pub(crate) fn has_used_sequence_of(&self, payment: &Payment) -> bool {
+        self.last_transaction_id.lt > payment.before_lt
+            && self
+                .sequence(&payment.pubkey, payment.version)
+                .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno)
+    }
+
     /// The next seqno, and whether the payment deploys the wallet.
     pub(crate) fn sequence(
         &self,

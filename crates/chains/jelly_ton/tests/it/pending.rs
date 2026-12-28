@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, Token, TokenId,
-    TxOutcome,
+    CursorStore as _, Deadline, ReservationSlot, ScanStream, ScriptKind, SendAmount, SignedTx,
+    Token, TokenId, TxOutcome,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
@@ -140,11 +140,15 @@ async fn send_before_a_long_walk(node: &Arc<Node>) -> (TonAdapter, SignedTx) {
 }
 
 fn land(node: &Node, signed: &SignedTx) -> Value {
+    land_at(node, signed, 50_000_000_000_001)
+}
+
+fn land_at(node: &Node, signed: &SignedTx, lt: u64) -> Value {
     let mut state = node.state.lock();
     let owner = state.sender.clone();
     let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
     let unix_secs = node.clock.now_secs().expect("the clock reads");
-    let at = (50_000_000_000_001, u32::try_from(unix_secs).expect("the time fits"));
+    let at = (lt, u32::try_from(unix_secs).expect("the time fits"));
     let inbound = Cell::from_boc(signed.raw.as_bytes()).expect("the send is a BOC").to_arc();
     let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at)
         .expect("the message serializes");
@@ -187,6 +191,108 @@ async fn a_send_that_lands_past_the_head_of_a_long_walk_is_resent_until_then_and
     assert_eq!((landed.outcome, landed.amount.base_units()), (TxOutcome::Success, 10));
     assert_eq!(node.state.lock().submissions.len(), 2);
     adapter.build_tx(&request()).await.unwrap();
+}
+
+/// What another app with the same key signs for the next payment of the wallet.
+async fn foreign_send() -> SignedTx {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(77) };
+    let tx = adapter.build_tx(&request).await.expect("the wallet can pay");
+    adapter.sign_tx(&tx, &[key()]).expect("its key signs")
+}
+
+#[tokio::test]
+async fn bug_a_send_whose_sequence_number_another_app_used_fails_on_the_next_pass() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let foreign = foreign_send().await;
+    assert_ne!(foreign.txid, signed.txid);
+    let row = land(&node, &foreign);
+    {
+        let mut state = node.state.lock();
+        state.seqno += 1;
+        state.pages.push_back(json!([row]));
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let records = events.records();
+    let outcome_of = |signed: &SignedTx| {
+        let record = records.iter().find(|record| record.txid == signed.txid).unwrap();
+        (record.outcome, record.fee.map(Amount::base_units))
+    };
+    assert_eq!(outcome_of(&signed), (TxOutcome::Failed, Some(0)));
+    assert_eq!(outcome_of(&foreign).0, TxOutcome::Success);
+    assert_eq!(node.state.lock().submissions.len(), 1, "it is not sent again");
+    adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_higher_sequence_number_proves_nothing_until_the_history_shows_what_used_it() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Doubt {
+        NoNewRow,
+        UnreadRow,
+        LongHistory,
+        OwnRow,
+        OtherWallet,
+    }
+    for doubt in
+        [Doubt::NoNewRow, Doubt::UnreadRow, Doubt::LongHistory, Doubt::OwnRow, Doubt::OtherWallet]
+    {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let tx = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        let foreign = foreign_send().await;
+        node.state.lock().seqno += 1;
+        match doubt {
+            Doubt::NoNewRow => {}
+            Doubt::UnreadRow => {
+                land(&node, &foreign);
+                node.state.lock().pages.extend([json!([]), json!([])]);
+            }
+            Doubt::LongHistory => {
+                // A pass reads three pages for the history and three for the payment.
+                let mut rows: Vec<Value> = (50_000_000_000_001..=50_000_000_000_004)
+                    .map(|lt| json!([land_at(&node, &foreign, lt)]))
+                    .collect();
+                rows.reverse();
+                let mut state = node.state.lock();
+                state.pages.extend(rows[..3].iter().cloned());
+                state.pages.extend(rows[..3].iter().cloned());
+            }
+            Doubt::OwnRow => {
+                let row = land(&node, &signed);
+                node.state.lock().pages.push_back(json!([row]));
+            }
+            Doubt::OtherWallet => {
+                let row = land(&node, &foreign);
+                let mut state = node.state.lock();
+                state.pages.push_back(json!([row]));
+                state.version = ScriptKind::TonV4r2;
+            }
+        }
+        let events = FakeEventSink::new();
+        let _ = adapter.sync(Deadline::NEVER, &events).await;
+        let records = events.records();
+        let outcomes: Vec<TxOutcome> = records
+            .iter()
+            .filter(|record| record.txid == signed.txid)
+            .map(|record| record.outcome)
+            .collect();
+        if doubt == Doubt::OwnRow {
+            assert_eq!(outcomes, [TxOutcome::Success]);
+        } else {
+            assert!(outcomes.is_empty(), "{doubt:?}: {outcomes:?}");
+            assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+        }
+    }
 }
 
 #[tokio::test]

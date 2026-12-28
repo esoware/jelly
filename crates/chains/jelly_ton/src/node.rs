@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jelly_core::EndpointLabel;
 use jelly_net::{
     BestAnswer, HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink,
 };
@@ -16,6 +17,8 @@ use crate::spacing::Spacing;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
+/// Long enough for the exit code in a refusal of a message.
+const MAX_REFUSAL_CHARS: usize = 300;
 
 type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
 
@@ -86,7 +89,7 @@ const fn classify(error: &NetError) -> Outcome {
 
 /// Every endpoint refuses a message that already landed, so a refusal says nothing about one.
 const fn classify_broadcast(error: &NetError) -> Outcome {
-    if matches!(error, NetError::Status { .. } | NetError::Protocol { .. }) {
+    if matches!(error, NetError::Status { .. } | NetError::Protocol { .. } | NetError::Rpc { .. }) {
         Outcome::Skip
     } else {
         classify(error)
@@ -112,20 +115,37 @@ pub(crate) async fn request(
 ) -> Result<Value, NetError> {
     let document =
         json!({"jsonrpc": "2.0", "id": 1, "method": method.as_str(), "params": params}).to_string();
-    let body = endpoint
+    let (status, body) = endpoint
         .send("", HttpRequest::post_json(&document, timeout).with_max_bytes(MAX_RESPONSE_BYTES))
         .await?
-        .into_body()?;
-    let mut response: Value = serde_json::from_str(&body)
-        .map_err(|_| NetError::protocol(endpoint.label(), "invalid TON response"))?;
-    if response["ok"] == false || response.get("error").is_some() {
-        return Err(NetError::protocol(endpoint.label(), "TON request refused"));
+        .into_answer()?;
+    let label = endpoint.label();
+    let response: Option<Value> = serde_json::from_str(&body).ok();
+    if let Some(refused) = response
+        .as_ref()
+        .filter(|response| response["ok"] == false || response.get("error").is_some())
+    {
+        return Err(refusal(label, status, refused));
+    }
+    if !(200..300).contains(&status) {
+        return Err(NetError::Status { endpoint: label.clone(), status });
     }
     response
+        .ok_or_else(|| NetError::protocol(label, "invalid TON response"))?
         .get_mut("result")
         .map(Value::take)
         .filter(|result| !result.is_null())
-        .ok_or_else(|| NetError::protocol(endpoint.label(), "missing TON result"))
+        .ok_or_else(|| NetError::protocol(label, "missing TON result"))
+}
+
+fn refusal(label: &EndpointLabel, status: u16, response: &Value) -> NetError {
+    let error = &response["error"];
+    let text = error.as_str().or_else(|| error["message"].as_str()).unwrap_or_default();
+    NetError::Rpc {
+        endpoint: label.clone(),
+        code: response["code"].as_i64().unwrap_or_else(|| i64::from(status)),
+        message: text.chars().take(MAX_REFUSAL_CHARS).collect(),
+    }
 }
 
 #[async_trait]
@@ -169,14 +189,17 @@ impl TonNode for PooledNode {
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use jelly_core::{
-        Amount, AssetId, ChainAdapter as _, Clock as _, SystemClock, Transport,
+        Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, ScriptKind, SystemClock,
+        Transport,
         test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
     };
+    use jelly_keypair::Ed25519Key;
     use jelly_net::test_util::{LoopbackHttp, http_pool};
 
     use super::*;
     use crate::adapter::TonAdapter;
     use crate::config::CHAIN;
+    use crate::entry::ENTRY;
     use crate::wallet::{Version, wallet_address};
 
     const TIP: u64 = 100;
@@ -214,6 +237,14 @@ mod tests {
     }
 
     async fn serving(tip: u64, now_unix_secs: i64) -> LoopbackHttp {
+        serving_sends(tip, now_unix_secs, ("200 OK", json!({"ok": true, "result": {}}))).await
+    }
+
+    async fn serving_sends(
+        tip: u64,
+        now_unix_secs: i64,
+        (sent_status, sent): (&'static str, Value),
+    ) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
             let result = match call["method"].as_str() {
@@ -232,12 +263,61 @@ mod tests {
                 }
                 Some("estimateFee") => json!({"source_fees": {
                     "in_fwd_fee": 1_000, "storage_fee": 0, "gas_fee": 1_000, "fwd_fee": 1_000}}),
+                Some("sendBoc") => return (sent_status, sent.to_string()),
                 method => panic!("the test serves no {method:?}"),
             };
             ("200 OK", json!({"ok": true, "result": result}).to_string())
         })
         .await
         .expect("a loopback server")
+    }
+
+    fn adapter_over(servers: &[&LoopbackHttp], clock: Arc<FakeClock>) -> TonAdapter {
+        TonAdapter::new(node(servers), Arc::new(MemoryCursorStore::new()), clock, Vec::new())
+    }
+
+    /// From `mytonwallet`'s `broadcastOutcome.test.ts`.
+    fn wallet_rejection(code: &str) -> String {
+        format!(
+            "LITE_SERVER_UNKNOWN: cannot apply external message to current state : External \
+             message was not accepted\nCannot run message on account: inbound external message \
+             rejected by transaction:\n{code}, steps=27, gas_used=0"
+        )
+    }
+
+    #[tokio::test]
+    async fn no_refusal_says_that_a_payment_failed_and_the_log_gets_its_text() {
+        const KEY: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+        let refused = |error: String| json!({"ok": false, "error": error, "code": 500});
+        let codes = ["exitcode=33", "exitcode=133", "exit code 133", "exitcode=36", "exitcode=136"];
+        let mut answers: Vec<(&'static str, Value, &str)> = codes
+            .into_iter()
+            .map(|code| ("500 Internal Server Error", refused(wallet_rejection(code)), code))
+            .collect();
+        answers.push(("200 OK", refused(wallet_rejection(codes[0])), codes[0]));
+        let duplicate = "duplicate message";
+        answers.push((answers[0].0, refused(String::from(duplicate)), duplicate));
+        answers.push(("503 Service Unavailable", json!("Service Unavailable"), "503"));
+        for (status, answer, expected) in answers {
+            let clock = Arc::new(FakeClock::default());
+            let server = serving_sends(TIP, clock.now_secs().unwrap(), (status, answer)).await;
+            let adapter = adapter_over(&[&server], clock);
+            let key = ENTRY.import_key(KEY, None).unwrap().material;
+            let address = ENTRY.address(&key, Some(ScriptKind::TonV5r1)).unwrap();
+            let mut watched = WatchedAddressBuilder::new(1, CHAIN, &address).build();
+            watched.pubkey = Some(Ed25519Key::try_from(&key).unwrap().public_bytes());
+            adapter.set_watch_set(&[watched]).await.unwrap();
+            let recipient = wallet_address(&[8; 32], Version::V5r1);
+            let amount = Amount::from_base_units(1_000);
+            let request =
+                TxRequestBuilder::new(1, &recipient, AssetId::Native(CHAIN), amount).build();
+            let tx = adapter.build_tx(&request).await.unwrap();
+            let signed = adapter.sign_tx(&tx, &[key]).unwrap();
+            let error = adapter.broadcast(&signed).await.unwrap_err();
+            assert!(matches!(error, ChainError::Unresolved { .. }), "{expected}: {error:?}");
+            assert!(format!("{error:?}").contains(expected), "{expected}: {error:?}");
+            adapter.build_tx(&request).await.expect_err("the payment can still land");
+        }
     }
 
     #[tokio::test]
@@ -247,8 +327,7 @@ mod tests {
         let now_unix_secs = clock.now_secs().unwrap();
         let stuck = serving(TIP - 50, now_unix_secs).await;
         let current = serving(TIP, now_unix_secs).await;
-        let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = TonAdapter::new(node(&[&stuck, &current]), cursors, clock, Vec::new());
+        let adapter = adapter_over(&[&stuck, &current], clock);
         let address = wallet_address(&PUBKEY, Version::V5r1);
         let mut watched = WatchedAddressBuilder::new(1, CHAIN, &address).build();
         watched.pubkey = Some(PUBKEY);
