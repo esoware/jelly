@@ -1,5 +1,6 @@
 use std::fmt;
 use std::future::pending;
+use std::ops::RangeInclusive;
 
 use async_trait::async_trait;
 
@@ -128,4 +129,10 @@ pub trait ScriptProbe: Send + Sync + fmt::Debug {
 pub trait Subaddresses: Send + Sync + fmt::Debug {
     /// Restarts the scan from the birthday if the window grows.
     async fn register_window(&self, major: u32, minor: u32) -> Result<(), ChainError>;
+
+    /// The subaddresses paid so far that were never in the watch set, by account, with those
+    /// below them. One that left the watch set again isn't among them.
+    fn unlisted(&self) -> Vec<(u32, RangeInclusive<u32>)> {
+        Vec::new()
+    }
 }
