@@ -213,7 +213,10 @@ async fn a_pass_asks_endpoints_that_are_down_for_the_balances_once() {
             request.body.contains("0x82ad56cb") || request.body.contains("eth_getBalance")
         })
         .count();
-    assert_eq!(asked, 1, "a plain read of each balance would fail the same way");
+    assert_eq!(
+        asked, 2,
+        "the lone endpoint gets a second chance, but no plain read of each balance"
+    );
 }
 
 /// Pocket Network's gateway, which ships for Base, gives each call of a batch to a node of its own.
