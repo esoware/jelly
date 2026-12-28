@@ -24,6 +24,12 @@ impl Seen {
         tip < self.tip && lt < self.lt && utime <= self.utime
     }
 
+    /// Whether `lt` is of a later block and still lower than `head_lt`. The logical time of an
+    /// account only grows, so a node made up the head. A deleted account has none.
+    const fn disproves(self, head_lt: u64, tip: u64, lt: u64, utime: u32) -> bool {
+        (tip > self.tip || utime > self.utime) && lt > 0 && lt < head_lt
+    }
+
     fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
         if utime > self.utime {
             Self { tip, lt, utime }
@@ -329,6 +335,21 @@ impl Cursor {
 
     pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
         self.seen = self.seen.advanced_to(tip, lt, utime);
+    }
+
+    /// Reads every history again once a later block shows that a walk began at a head the account
+    /// never had.
+    pub(crate) fn drop_false_head(&mut self, stream: Stream, tip: u64, account: &Account) {
+        let (seen, head_lt) = match stream {
+            Stream::Wallet => (self.seen, self.wallet.head_lt),
+            Stream::Jetton(index) => {
+                let jetton = &self.jettons[index];
+                (jetton.seen(), jetton.walk.head_lt)
+            }
+        };
+        if seen.disproves(head_lt, tip, account.last_transaction_id.lt, account.sync_utime) {
+            self.start_over();
+        }
     }
 
     pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {

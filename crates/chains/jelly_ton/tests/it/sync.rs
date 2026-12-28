@@ -691,6 +691,70 @@ async fn bug_a_node_behind_the_last_one_never_brings_an_old_balance_back() {
     assert!(read.is_empty(), "this is from before a transaction the last pass read: {read:?}");
 }
 
+/// A well-formed transaction of `owner` that no chain has.
+fn made_up_row(node: &Node, owner: &TonAddress) -> Value {
+    let unix_secs = u32::try_from(node.clock.now_secs().expect("the clock reads"));
+    let at = (1 << 63, unix_secs.expect("the time fits"));
+    let payer = TonAddress::from_base64_url(RECIPIENT).expect("the payer parses");
+    let paid =
+        outbound(&payer, owner, 5, Cell::default().to_arc(), at).expect("the message serializes");
+    let first = json!({"lt": "0", "hash": ZERO_HASH});
+    row(owner, &paid, Vec::new(), &first, at, Ending::Done).expect("the row serializes")
+}
+
+#[tokio::test]
+async fn bug_one_wrong_transaction_does_not_end_the_history() {
+    for is_jetton_wallet in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+        {
+            let mut state = node.state.lock();
+            let owner = if is_jetton_wallet {
+                state.jetton(TokenId::UsdtJetton).wallet.clone()
+            } else {
+                state.sender.clone()
+            };
+            let lie = made_up_row(&node, &owner);
+            let position = lie["transaction_id"].clone();
+            if is_jetton_wallet {
+                let jetton = state.jetton(TokenId::UsdtJetton);
+                jetton.status = String::from("active");
+                jetton.position = position;
+                jetton.pages = [json!([lie])].into();
+            } else {
+                state.position = position;
+                state.pages = [json!([lie])].into();
+            }
+        }
+        let events = FakeEventSink::new();
+        assert!(adapter.sync(Deadline::NEVER, &events).await.unwrap().is_history_complete);
+        events.drain();
+
+        replay_usdt(&node, TokenId::UsdtJetton);
+        {
+            // The pass that finds the jetton wallet's lie has read the other history already.
+            let mut state = node.state.lock();
+            let page = state.pages[0].clone();
+            state.pages.push_back(page);
+        }
+        node.clock.advance(Duration::from_secs(10));
+        node.state.lock().tip += 2;
+        three_passes(&adapter, &events).await.pop().unwrap().unwrap();
+        let records = events.records();
+        let received = |asset: AssetId, units: u128| {
+            records.iter().any(|record| {
+                (record.asset, record.direction) == (asset, TxDirection::Incoming)
+                    && record.amount.base_units() == units
+            })
+        };
+        assert!(received(AssetId::Native(ChainId::Ton), 220_000_000), "{is_jetton_wallet}");
+        assert!(
+            received(AssetId::Token(TokenId::UsdtJetton.into()), 230_000),
+            "{is_jetton_wallet}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn bug_a_wrong_jetton_wallet_from_one_node_does_not_hide_the_balance_for_good() {
     let node = Node::new();

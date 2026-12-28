@@ -156,6 +156,53 @@ async fn bug_an_account_nothing_changed_is_asked_for_no_history() {
 }
 
 #[tokio::test]
+async fn bug_one_wrong_ledger_does_not_end_the_history() {
+    for is_half_read in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        {
+            let mut state = node.state.lock();
+            state.ledger = 4_000_000_000;
+            if is_half_read {
+                for sequence in 1..=3 {
+                    state.pages.push_back(json!({"account":OWNER,"validated":true,
+                        "ledger_index_min":32_570,"ledger_index_max":4_000_000_000_u32,
+                        "transactions":[],"marker":{"ledger":32_571,"seq":sequence}}));
+                }
+            }
+        }
+        let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_eq!(progress.is_history_complete, !is_half_read);
+        node.clock.advance(Duration::from_secs(4));
+        let arrived = transaction(&"CD".repeat(32), "tesSUCCESS", 10_000_000, 12_000_000);
+        {
+            let mut state = node.state.lock();
+            state.ledger = 90_000_001;
+            state.pages = [json!({"account":OWNER,"validated":true,"ledger_index_min":32_570,
+                "ledger_index_max":90_000_001,"transactions":[arrived]})]
+            .into();
+        }
+        assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+        let last = node.calls_to(Method::AccountTx).pop().unwrap();
+        assert_eq!(last["ledger_index_min"], 32_570);
+        assert_eq!(last["ledger_index_max"], 90_000_001);
+        assert_eq!(sink.records().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_server_hours_behind_does_not_start_the_history_over() {
+    let node = Node::new();
+    node.adapter().await.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    node.state.lock().ledger -= 5_000;
+    // A new adapter knows no newer ledger than the server's.
+    node.adapter().await.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert_eq!(node.calls_to(Method::AccountTx).len(), 1);
+    assert_eq!(node.cursors.advance_count(), 1);
+}
+
+#[tokio::test]
 async fn unvalidated_history_never_advances_the_cursor() {
     let node = Node::new();
     let mut tx = transaction(&"AB".repeat(32), "tesSUCCESS", 10_000_000, 7_999_990);

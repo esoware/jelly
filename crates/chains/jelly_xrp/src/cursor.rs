@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::error::XrpError;
 
 const SCAN_VERSION: u8 = 1;
+const LEDGERS_PER_DAY: u32 = 22_000;
 /// About a quarter of an hour.
 const SAVED_LEDGERS: u32 = 256;
 // Earlier mainnet ledgers were lost, so no server has them.
@@ -42,6 +43,14 @@ impl Cursor {
 
     pub(crate) fn from_ledger(next_ledger: u32) -> Self {
         Self { next_ledger: Some(next_ledger), ..Self::default() }
+    }
+
+    /// A server that reported a ledger far above the validated one was wrong, and what this cursor
+    /// calls read was never listed. A server can be hours behind, which proves nothing.
+    pub(crate) fn is_disproved_by(&self, tip: u32) -> bool {
+        self.next_ledger
+            .max(self.last_ledger)
+            .is_some_and(|reached| reached.saturating_sub(tip) > LEDGERS_PER_DAY)
     }
 
     pub(crate) fn range(&self, tip: u32) -> (u32, u32) {

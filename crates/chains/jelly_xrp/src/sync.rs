@@ -112,6 +112,9 @@ impl Pass<'_> {
         account: Option<AccountRoot>,
     ) -> Result<bool, XrpError> {
         let Self { states, ref ledger, .. } = *self;
+        if cursor.is_disproved_by(ledger.seq) {
+            cursor = Cursor::default();
+        }
         let followed_up = self.follow_up(entry, account.as_ref()).await;
         let previous_ledger = account.and_then(|account| account.previous_ledger);
         if cursor.skip_unchanged(previous_ledger, ledger.seq) {
@@ -165,7 +168,10 @@ impl Pass<'_> {
         let address_id = entry.address_id;
         let mut cursor = states
             .take_recent(address_id)
-            .filter(|cursor| cursor.range(ledger.seq).0 >= page.first_ledger)
+            .filter(|cursor| {
+                cursor.range(ledger.seq).0 >= page.first_ledger
+                    && !cursor.is_disproved_by(ledger.seq)
+            })
             .unwrap_or_else(|| Cursor::from_ledger(page.first_ledger));
         if page.marker.is_some() {
             self.walk(entry, &mut cursor, false).await?;

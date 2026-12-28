@@ -140,6 +140,7 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
+        cursor.drop_false_head(Stream::Wallet, tip, account);
         cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
@@ -393,6 +394,8 @@ impl Pass<'_> {
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
+        cursor.drop_false_head(Stream::Jetton(index), tip, &account);
+        let jetton = &mut cursor.jettons[index];
         if account.state == AccountState::Uninitialized && head.lt == 0 {
             self.states.mark_idle(self.entry.address_id, &wallet);
         } else {
