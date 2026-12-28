@@ -118,7 +118,7 @@ mod tests {
         let instruction = transfer(&payer, &to, lamports);
         let message = Message::new_with_blockhash(&[instruction], Some(&payer), &Hash::default());
         let message = VersionedMessage::Legacy(message);
-        let payload = SolanaPayload::new(message, payer, 150, NATIVE, lamports, recipient);
+        let payload = SolanaPayload::new(message, payer, 150, NATIVE, lamports, 5_000, recipient);
 
         let signed = sign(&payload, &key).expect("the payer signs");
         assert_eq!(bs58::encode(signed.raw.as_bytes()).into_string(), encoded);

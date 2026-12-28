@@ -36,7 +36,7 @@ mod token;
 mod watched;
 mod wiring;
 
-pub use crate::adapter::{SolanaAdapter, SolanaAdapterBuilder};
+pub use crate::adapter::SolanaAdapter;
 pub use crate::broadcast::BroadcastReply;
 pub use crate::config::SolanaConfig;
 pub use crate::entry::{ENTRY, SPEC};

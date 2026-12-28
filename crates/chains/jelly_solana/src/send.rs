@@ -286,11 +286,15 @@ impl Plan {
         self.token_account_rent.map_or(0, RentQuote::lamports)
     }
 
-    pub(crate) fn lamports_out(&self) -> Result<u64, SolanaError> {
-        let mut total = self
-            .fee()?
+    /// What the payment costs besides its amount.
+    fn charge(&self) -> Result<u64, SolanaError> {
+        self.fee()?
             .checked_add(self.deposit())
-            .ok_or(SolanaError::Overflow { what: "the total cost" })?;
+            .ok_or(SolanaError::Overflow { what: "the total cost" })
+    }
+
+    pub(crate) fn lamports_out(&self) -> Result<u64, SolanaError> {
+        let mut total = self.charge()?;
         if matches!(self.route.leg, Leg::Native) {
             total = total
                 .checked_add(self.amount)
@@ -320,21 +324,22 @@ impl Plan {
         Ok(())
     }
 
-    fn payload(&self) -> SolanaPayload {
+    fn payload(&self) -> Result<SolanaPayload, SolanaError> {
         let budget = Budget {
             units: self.units,
             micro_lamports_per_unit: self.pricing.micro_lamports_per_unit,
             loaded_data_bytes: self.loaded_data_limit,
         };
         let message = self.route.compile(self.amount, budget, self.blockhash);
-        SolanaPayload::new(
+        Ok(SolanaPayload::new(
             message,
             self.route.payer,
             self.expiry_height,
             self.route.leg.asset(),
             self.amount,
+            self.charge()?,
             self.route.recipient.to_string(),
-        )
+        ))
     }
 }
 
@@ -368,10 +373,10 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
 
 pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {
     let remainder = check_affordable(&plan)?;
-    let mut payload = plan.payload();
+    let mut payload = plan.payload()?;
     while !states.claim_message(payload.message_bytes(), plan.expiry_height) {
         plan.vary()?;
-        payload = plan.payload();
+        payload = plan.payload()?;
     }
     let preview = preview::of(&plan, &payload, remainder)?;
     Ok(UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None })

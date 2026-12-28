@@ -29,12 +29,12 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let node = FakeNode::new();
     node.quiet();
     let cursors = Arc::new(ControlledCursorStore::default());
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         node,
         Arc::<ControlledCursorStore>::clone(&cursors),
         Arc::new(FakeClock::default()),
-    )
-    .build();
+        Vec::new(),
+    );
     let watched = [common::watched(7, common::OWNER)];
     adapter.set_watch_set(&watched).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 1, "admission validates durable coverage");
@@ -319,12 +319,12 @@ async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed()
 async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     let node = FakeNode::new();
     node.priced();
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FakeNode>::clone(&node),
         Arc::new(MemoryCursorStore::new()),
         Arc::new(FailingClock),
-    )
-    .build();
+        Vec::new(),
+    );
     adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
@@ -471,12 +471,12 @@ mod endpoints {
             Answer::ok(&json!({ "context": { "slot": BEHIND_SLOT }, "value": [null] })),
         );
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::new(TwoEndpoints { ahead: Arc::clone(&ahead), behind }),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[common::watched(7, common::OWNER)]).await.unwrap();
 
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();

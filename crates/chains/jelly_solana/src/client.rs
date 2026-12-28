@@ -151,6 +151,11 @@ impl SolanaClient {
         Self { node, batch_size: config.max_batch as usize }
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn sized(self, config: &SolanaConfig) -> Self {
+        Self::new(self.node, config)
+    }
+
     pub(crate) const fn batch_size(&self) -> usize {
         self.batch_size
     }

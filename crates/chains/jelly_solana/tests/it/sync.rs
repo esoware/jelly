@@ -1295,13 +1295,13 @@ mod budget {
         let clock = Arc::new(FakeClock::default());
         let cursors = Arc::new(MemoryCursorStore::new());
         let slow = Arc::new(SlowNode { inner, clock: Arc::clone(&clock), delay, is_slow });
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             slow,
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
+            Vec::new(),
         )
-        .config(config)
-        .build();
+        .config(config);
         (adapter, clock, cursors)
     }
 
@@ -1393,7 +1393,7 @@ mod budget {
         let slow = SlowNode { inner: node, clock: Arc::clone(&clock), delay, is_slow: |_| true };
         let store = Arc::<MemoryCursorStore>::clone(&cursors);
         let adapter =
-            SolanaAdapter::builder(Arc::new(slow), store, Arc::<FakeClock>::clone(&clock)).build();
+            SolanaAdapter::new(Arc::new(slow), store, Arc::<FakeClock>::clone(&clock), Vec::new());
         let mut wallet = crowd(20);
         wallet.push(watched(7, OWNER));
         adapter.set_watch_set(&wallet).await.unwrap();
@@ -1639,12 +1639,12 @@ mod budget {
             release: Notify::new(),
         });
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<HeldBalances>::clone(&held),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let events = FakeEventSink::new();
         let deadline = clock.deadline_in(Duration::from_secs(60));

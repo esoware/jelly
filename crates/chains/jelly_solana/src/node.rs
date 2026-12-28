@@ -910,7 +910,7 @@ mod tests {
             .unwrap();
         let node = node(&[server.url()]);
         let adapter =
-            SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
+            SolanaAdapter::new(Arc::new(node), cursors, Arc::new(SystemClock), Vec::new());
         let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
         adapter.set_watch_set(&[owner]).await.unwrap();
 
@@ -1184,7 +1184,7 @@ mod tests {
         let pool = http_pool(ChainId::Solana, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
         let node = PooledNode::new(pool, Arc::clone(&clock));
         let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = SolanaAdapter::builder(Arc::new(node), cursors, clock).build();
+        let adapter = SolanaAdapter::new(Arc::new(node), cursors, clock, Vec::new());
         let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
         adapter.set_watch_set(&[owner]).await.expect("the owner is watched");
         adapter
@@ -1405,7 +1405,7 @@ mod tests {
             let clock = Arc::<FakeClock>::clone(clock);
             let node = node_over(&servers, is_pinned, pool_clock, Arc::<FakeClock>::clone(&clock));
             let cursors = Arc::<MemoryCursorStore>::clone(cursors);
-            let adapter = SolanaAdapter::builder(Arc::new(node), cursors, clock).build();
+            let adapter = SolanaAdapter::new(Arc::new(node), cursors, clock, Vec::new());
             let owner = WatchedAddressBuilder::new(7, ChainId::Solana, SENDER).build();
             adapter.set_watch_set(&[owner]).await.expect("the sender is watched");
             adapter

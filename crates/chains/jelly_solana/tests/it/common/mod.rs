@@ -621,14 +621,13 @@ impl Harness {
     ) -> Self {
         let clock = Arc::new(FakeClock::default());
         let node = FakeNode::new();
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<FakeNode>::clone(&node),
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
+            tokens.to_vec(),
         )
-        .config(config)
-        .tokens(tokens.to_vec())
-        .build();
+        .config(config);
         Self { adapter, node, cursors, clock, events: FakeEventSink::new() }
     }
 

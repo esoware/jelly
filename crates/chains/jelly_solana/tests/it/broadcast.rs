@@ -215,12 +215,12 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     node.priced();
     let clock = Arc::new(FakeClock::default());
     let store = Arc::new(MemoryCursorStore::default());
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FakeNode>::clone(&node),
         Arc::<MemoryCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
-    )
-    .build();
+        Vec::new(),
+    );
     adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -249,12 +249,12 @@ mod after_an_earlier_attempt {
         let node = FakeNode::new();
         node.priced();
         let store = Arc::new(MemoryCursorStore::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<FakeNode>::clone(&node),
             Arc::<MemoryCursorStore>::clone(&store),
             Arc::new(FakeClock::default()),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -284,12 +284,12 @@ mod after_an_earlier_attempt {
 async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_followed() {
     let node = Arc::new(FullDisk { inner: FakeNode::new(), store: Arc::default() });
     node.inner.priced();
-    let adapter = SolanaAdapter::builder(
+    let adapter = SolanaAdapter::new(
         Arc::<FullDisk>::clone(&node),
         Arc::<MemoryCursorStore>::clone(&node.store),
         Arc::new(FakeClock::default()),
-    )
-    .build();
+        Vec::new(),
+    );
     adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
     let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -406,12 +406,12 @@ mod overlapping_pass {
             release: Notify::new(),
         });
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<HeldHistory>::clone(&held),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let paying = async {
             held.entered.notified().await;
@@ -447,12 +447,12 @@ mod overlapping_pass {
             release: Notify::new(),
         });
         let clock = Arc::new(FakeClock::default());
-        let adapter = SolanaAdapter::builder(
+        let adapter = SolanaAdapter::new(
             Arc::<SlowRefusal>::clone(&held),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&clock),
-        )
-        .build();
+            Vec::new(),
+        );
         adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
         let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
