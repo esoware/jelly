@@ -89,6 +89,8 @@ export const ipc = {
     listWallets: unwrapped(commands.listWallets),
     createSeedWallet: unwrapped(commands.createSeedWallet),
     importSeedWallet: unwrapped(commands.importSeedWallet),
+    previewAccount: unwrapped(commands.previewAccount),
+    listImportedAccounts: unwrapped(commands.listImportedAccounts),
     unlockWallet: unwrapped(commands.unlockWallet),
     lockWallet: unwrapped(commands.lockWallet),
     changePassword: unwrapped(commands.changePassword),

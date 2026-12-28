@@ -6,9 +6,31 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	listWallets: () => typedError<WalletRecord[], IpcError>(__TAURI_INVOKE("list_wallets")),
-	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput) => typedError<CreatedWallet, IpcError>(__TAURI_INVOKE("create_seed_wallet", { name, color, password, words, passphrase })),
+	createSeedWallet: (name: string, color: WalletColor, password: string, words: PhraseLength, passphrase: PassphraseInput, account: {
+	chain: ChainId,
+	words: string,
+	passphrase: string | null,
+	/**
+	 *  The one [`WalletEngine::preview_account`] answered with, so a wallet never gets an account
+	 *  that the user didn't see.
+	 */
+	address: string,
+} | null) => typedError<CreatedWallet, IpcError>(__TAURI_INVOKE("create_seed_wallet", { name, color, password, words, passphrase, account })),
 	/**  Answers with the chain whose own wallets could have made the phrase too. */
-	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput) => typedError<"bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase })),
+	importSeedWallet: (name: string, color: WalletColor, password: string, phrase: string, passphrase: PassphraseInput, account: {
+	chain: ChainId,
+	words: string,
+	passphrase: string | null,
+	/**
+	 *  The one [`WalletEngine::preview_account`] answered with, so a wallet never gets an account
+	 *  that the user didn't see.
+	 */
+	address: string,
+} | null) => typedError<"bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null, IpcError>(__TAURI_INVOKE("import_seed_wallet", { name, color, password, phrase, passphrase, account })),
+	/**  Opens an account from the words of the chain's own wallets, and saves nothing. */
+	previewAccount: (chain: ChainId, words: string, passphrase: string | null) => typedError<AccountPreview, IpcError>(__TAURI_INVOKE("preview_account", { chain, words, passphrase })),
+	/**  The chains whose account the seed phrase doesn't restore. */
+	listImportedAccounts: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_imported_accounts")),
 	/**  Locks any wallet already open first, since the engine holds one session. */
 	unlockWallet: (walletId: number, password: string, passphrase: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("unlock_wallet", { walletId, password, passphrase })),
 	lockWallet: () => typedError<null, IpcError>(__TAURI_INVOKE("lock_wallet")),
@@ -237,6 +259,24 @@ export const events = {
 };
 
 /* Types */
+/**  The account of a chain's own wallet, which replaces the one the seed phrase derives. */
+export type AccountInput = {
+	chain: ChainId,
+	words: string,
+	passphrase: string | null,
+	/**
+	 *  The one [`WalletEngine::preview_account`] answered with, so a wallet never gets an account
+	 *  that the user didn't see.
+	 */
+	address: string,
+};
+
+export type AccountPreview = {
+	address: string,
+	/**  `None` for words that don't say when they were made. */
+	birthdayUnixSecs: number | null,
+};
+
 export type AddressRecord = {
 	id: number,
 	chain: ChainId,

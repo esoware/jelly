@@ -29,11 +29,21 @@ export function setSecretScreen(isProtected: boolean): Promise<void> {
     return attemptAndWait("Secret screen protection", () => ipc.setSecretScreen(isProtected))
 }
 
+let shownSecretCount = 0
+
+function releaseSecretScreen(): void {
+    if (shownSecretCount === 0) {
+        void setSecretScreen(false)
+    }
+}
+
 export function useSecretScreen(): void {
     useEffect(() => {
+        shownSecretCount += 1
         void setSecretScreen(true)
         return () => {
-            void setSecretScreen(false)
+            shownSecretCount -= 1
+            queueMicrotask(releaseSecretScreen)
         }
     }, [])
 }

@@ -9,7 +9,13 @@ import type { Parsed } from "@/lib/format.ts"
 import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
-import { patchWallet, useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
+import {
+    patchWallet,
+    useActiveWallet,
+    useHasOwnMoneroSeed,
+    walletKeys,
+    walletQueries,
+} from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -131,6 +137,7 @@ interface RestoreHeightFormProps {
 
 function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     const [draft, setDraft] = useState<string | null>(null)
+    const hasOwnMoneroSeed = useHasOwnMoneroSeed()
     const storedHeight = wallet.restoreHeights[RESTORE_HEIGHT_CHAIN] ?? null
     const value = draft ?? (storedHeight === null ? "" : String(storedHeight))
     const parsed = parseOptionalWhole(value, Number.MAX_SAFE_INTEGER, "Enter a whole block height.")
@@ -174,9 +181,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
             />
 
             <Callout tone="warn" heading="Choose a block before your first payment">
-                A later block can leave funds out of your balance. Lowering the height restarts the
-                scan. A blank height or 0 scans from June 2018, before which no wallet like this
-                existed. That can take hours.
+                {`A later block can leave funds out of your balance. Lowering the height restarts the scan. A blank height or 0 scans from ${hasOwnMoneroSeed ? "January 2017, the first Jelly can read" : "June 2018, before which no wallet like this existed"}. That can take hours.`}
             </Callout>
 
             <Field label="Height" error={parsed.isOk ? null : parsed.error}>

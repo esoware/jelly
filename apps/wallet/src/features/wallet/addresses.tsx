@@ -31,6 +31,7 @@ import { balancesByAddress } from "@/lib/portfolio.ts"
 import { addressKeys, addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
+import { useHasOwnMoneroSeed } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Card } from "@/ui/card.tsx"
@@ -71,7 +72,7 @@ function AddAddressMenu({ chain, onOpen }: AddAddressMenuProps) {
                 <Icon name="add" />
             </MenuTrigger>
             <MenuPopup align="end">
-                <MenuGroup label="From seed phrase">
+                <MenuGroup label={hasSubaddresses ? "From your account" : "From seed phrase"}>
                     <MenuItem
                         onClick={() => {
                             onOpen({ kind: "new" })
@@ -247,11 +248,14 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
     )
 }
 
-function keySourceText(address: AddressRecord): string {
+function keySourceText(address: AddressRecord, hasOwnMoneroSeed: boolean): string {
     const source = describeKeySource(address.source)
-    return address.source.kind === "subaddress"
-        ? `${examplePath(address.chain)} (SLIP-10 ed25519), ${source}`
-        : source
+    if (address.source.kind !== "subaddress") {
+        return source
+    }
+    return hasOwnMoneroSeed
+        ? `Imported Monero account, ${source}`
+        : `${examplePath(address.chain)} (SLIP-10 ed25519), ${source}`
 }
 
 interface AddressDetailsProps {
@@ -259,11 +263,12 @@ interface AddressDetailsProps {
 }
 
 function AddressDetails({ address }: AddressDetailsProps) {
+    const hasOwnMoneroSeed = useHasOwnMoneroSeed()
     const explorer = explorerAddressUrl(address.chain, address.address)
     const derivedPath = address.source.kind === "derived" ? address.source.path : null
     const items: readonly DetailRow[] = [
         { label: "Chain", value: chainName(address.chain) },
-        { label: "Key source", value: keySourceText(address) },
+        { label: "Key source", value: keySourceText(address, hasOwnMoneroSeed) },
         ...(address.scriptKind === null || !hasScriptChoice(address.chain)
             ? []
             : [{ label: "Address type", value: SCRIPT_LABELS[address.scriptKind] }]),
@@ -279,8 +284,9 @@ function AddressDetails({ address }: AddressDetailsProps) {
             <DetailList items={items} />
             {address.chain === "monero" ? (
                 <p className="text-caption text-fg-muted">
-                    Most other wallets open a different Monero account from your seed phrase. They
-                    need the 25-word Monero seed, which you can export in Security settings.
+                    {hasOwnMoneroSeed
+                        ? "Your seed phrase does not restore this account. Export its 25-word seed in Security settings."
+                        : "Most other wallets open a different Monero account from your seed phrase. They need the 25-word Monero seed, which you can export in Security settings."}
                 </p>
             ) : null}
             {explorer === null ? null : (
@@ -489,7 +495,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
                     emptyDescription={
                         chainMeta(chain).canHoldStandaloneKeys
                             ? "Derive one from your seed phrase, or add a standalone key."
-                            : "Derive one from your seed phrase."
+                            : "Create one to receive on this chain."
                     }
                     emptyAction={
                         <div className="flex flex-col items-center gap-2">

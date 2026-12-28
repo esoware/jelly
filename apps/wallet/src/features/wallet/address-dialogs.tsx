@@ -438,7 +438,7 @@ const STANDALONE_NOTE =
     "Its balance and history leave this wallet, but the standalone key stays with its other addresses."
 
 const SUBADDRESS_NOTE =
-    "Its balance and history leave this wallet, but your seed phrase still holds the key. New subaddress hands out the lowest unused index first, so it brings this one back."
+    "Its balance and history leave the list, but your Monero account still holds the key. New subaddress hands out the lowest unused index first, so it brings this one back."
 
 interface Removal {
     location: DetailRow

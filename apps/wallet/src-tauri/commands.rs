@@ -4,6 +4,8 @@ jelly_commands! {
         list_wallets,
         create_seed_wallet,
         import_seed_wallet,
+        preview_account,
+        list_imported_accounts,
         unlock_wallet,
         lock_wallet,
         change_password,

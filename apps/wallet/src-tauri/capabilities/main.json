@@ -20,6 +20,8 @@
         "allow-list-wallets",
         "allow-create-seed-wallet",
         "allow-import-seed-wallet",
+        "allow-preview-account",
+        "allow-list-imported-accounts",
         "allow-unlock-wallet",
         "allow-lock-wallet",
         "allow-change-password",
