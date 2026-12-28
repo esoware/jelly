@@ -429,7 +429,6 @@ impl TransactionRow {
 mod tests {
     use super::*;
     use crate::fixtures::{answered, body as body_of};
-    use crate::proto::protocol::transaction::result::ContractResult as VendoredResult;
     use crate::route::Route;
     use crate::test_util::{OWNER, RECIPIENT};
 
@@ -626,24 +625,34 @@ mod tests {
         }
     }
 
+    /// java-tron's `Transaction.Result.contractResult`, numbered from zero.
     #[test]
-    fn the_contract_result_table_still_agrees_with_the_vendored_protos() {
-        let vendored: Vec<VendoredResult> = (0..=i32::from(u8::MAX))
-            .filter_map(|value| VendoredResult::try_from(value).ok())
-            .collect();
-        assert_eq!(
-            vendored.len() + 1,
-            ContractResult::COUNT,
-            "every vendored outcome, and one for a word none of them spells"
-        );
-        for outcome in vendored {
-            let name = outcome.as_str_name();
-            assert_eq!(ContractResult::parse(name).map(ContractResult::as_str), Some(name));
-            let number = usize::try_from(i32::from(outcome)).expect("a code");
-            let named = ReportedResult::Number(number).named();
-            assert_eq!(named.as_str(), name, "a number and its name are one result");
+    fn a_contract_result_is_the_same_by_its_name_and_by_the_protocols_number() {
+        let table = [
+            "DEFAULT",
+            "SUCCESS",
+            "REVERT",
+            "BAD_JUMP_DESTINATION",
+            "OUT_OF_MEMORY",
+            "PRECOMPILED_CONTRACT",
+            "STACK_TOO_SMALL",
+            "STACK_TOO_LARGE",
+            "ILLEGAL_OPERATION",
+            "STACK_OVERFLOW",
+            "OUT_OF_ENERGY",
+            "OUT_OF_TIME",
+            "JVM_STACK_OVER_FLOW",
+            "UNKNOWN",
+            "TRANSFER_FAILED",
+            "INVALID_CODE",
+        ];
+        assert_eq!(table.len() + 1, ContractResult::COUNT, "and one for a word none of them is");
+        for (number, name) in table.into_iter().enumerate() {
+            let result = ContractResult::classify(name);
+            assert_eq!(result.as_str(), name);
+            assert_eq!(ReportedResult::Number(number).named(), result);
         }
-        assert_eq!(VendoredResult::from_str_name(ContractResult::Unclassified.as_str()), None);
+        assert_eq!(ReportedResult::Number(table.len()).named(), ContractResult::Unclassified);
     }
 
     #[test]
