@@ -207,6 +207,7 @@ export function SourceFields({
 interface RecipientFieldProps {
     chain: ChainId
     value: string
+    reference: string
     onValueChange: (value: string) => void
     onContactPick: (contact: ContactRecord) => void
     isChecked: boolean
@@ -216,6 +217,7 @@ interface RecipientFieldProps {
 export function RecipientField({
     chain,
     value,
+    reference,
     onValueChange,
     onContactPick,
     isChecked,
@@ -237,6 +239,7 @@ export function RecipientField({
                             <ContactPicker
                                 chain={chain}
                                 value={value}
+                                reference={reference}
                                 anchor={anchorRef}
                                 onPick={onContactPick}
                             />

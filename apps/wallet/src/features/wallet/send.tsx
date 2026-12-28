@@ -377,6 +377,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                             <RecipientField
                                 chain={chain}
                                 value={to}
+                                reference={destinationTag === "" ? comment : destinationTag}
                                 onValueChange={(next) => {
                                     changeRecipient(next, "", "")
                                 }}
