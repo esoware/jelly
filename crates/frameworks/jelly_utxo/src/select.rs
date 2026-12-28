@@ -12,6 +12,8 @@ use crate::{fee, weight};
 
 const MAX_BNB_ROUNDS: usize = 100_000;
 
+const ONE_UNIT: Amount = Amount::from_base_units(1);
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SelectionRequest<'a> {
     pub(crate) amount: SendAmount,
@@ -274,10 +276,7 @@ fn changeless(
     // mixed legacy and segwit inputs, odd P2TR counts, and 253+ inputs, which is fine
     // since `price` re-checks every set the search keeps.
     let overhead_wu = plain_weight(request, from_ref(first)).to_wu() - first.input_weight().to_wu();
-    let charged_overhead_wu =
-        Weight::from_wu(overhead_wu).to_vbytes_ceil() * Weight::WITNESS_SCALE_FACTOR;
-
-    let target_milli = milli(target) + rate_per_kwu * i128::from(charged_overhead_wu);
+    let target_milli = milli(target) + rate_per_kwu * i128::from(overhead_wu);
     // `price` makes change only from what's left after the change output's own fee,
     // so the window extends past the change floor by that fee.
     let change_output_wu = i128::from(weight::output_weight(change.script.script_pubkey()).to_wu());
@@ -296,6 +295,7 @@ fn changeless(
         .collect();
     let bounds = Bounds {
         target_milli,
+        rounding_milli: rate_per_kwu * i128::from(Weight::WITNESS_SCALE_FACTOR) + milli(ONE_UNIT),
         limit_milli,
         max_input_wu: weight::MAX_STANDARD_WEIGHT.to_wu() - overhead_wu,
         cost_to_beat_milli,
@@ -320,7 +320,10 @@ struct Modeled {
 
 #[derive(Debug)]
 struct Bounds {
+    /// Before rounding, so no set that pays falls short of it.
     target_milli: i128,
+    /// A set can fall short of its rounded fee by less than this past the target.
+    rounding_milli: i128,
     limit_milli: i128,
     max_input_wu: u64,
     cost_to_beat_milli: i128,
@@ -350,14 +353,16 @@ fn search(
         {
             true
         } else if excess_milli >= 0 {
-            if fee_milli + excess_milli < least_milli
-                && let Some((cost_milli, settled)) = settle(&selected)
+            let settled =
+                if fee_milli + excess_milli < least_milli { settle(&selected) } else { None };
+            let is_short = settled.is_none() && excess_milli < bounds.rounding_milli;
+            if let Some((cost_milli, settled)) = settled
                 && cost_milli < least_milli
             {
                 least_milli = cost_milli;
                 best = Some(settled);
             }
-            true
+            !is_short
         } else {
             false
         };
@@ -724,6 +729,17 @@ mod tests {
             assert_eq!(selection.inputs.len(), 1, "{rate}: {:?}", selection.inputs);
             assert_eq!(selection.fee, units(fee), "{rate}");
         }
+    }
+
+    #[test]
+    fn bug_a_set_that_pays_to_the_last_unit_is_found() {
+        let scene = bitcoin_scene();
+        let coins = scene.coins(&[13_000, 8_000, 13_000]);
+        let mut request = scene.selection(15_479, FeeRate::from_sat_per_kwu(7_777));
+        request.long_term_fee_rate = ONE_PER_VB;
+        let selection = scene.select(&request, &coins).unwrap();
+        assert_eq!(selection.change, None, "{} in fees", selection.fee);
+        assert_eq!(selection.input_total(), units(21_000));
     }
 
     #[test]
