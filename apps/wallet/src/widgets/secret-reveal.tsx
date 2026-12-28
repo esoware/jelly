@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import type { ReactNode } from "react"
 
 import { attemptAndWait, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
@@ -70,6 +71,7 @@ interface SecretRevealDialogProps extends DialogStateProps {
     title: string
     warning: string
     isWordGrid?: boolean | undefined
+    details?: ReactNode | undefined
     fetchSecret: (password: string) => Promise<string>
 }
 
@@ -80,6 +82,7 @@ export function SecretRevealDialog({
     title,
     warning,
     isWordGrid,
+    details,
     fetchSecret,
 }: SecretRevealDialogProps) {
     const [password, setPassword] = useState("")
@@ -207,6 +210,8 @@ export function SecretRevealDialog({
                                         </p>
                                     )}
                                 </Card>
+
+                                {details}
 
                                 <div className="flex items-center justify-between text-caption text-fg-faint">
                                     <span className="tabular-nums">

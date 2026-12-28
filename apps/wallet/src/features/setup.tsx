@@ -371,7 +371,8 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
 
             <Callout tone="danger" heading="Keep your seed phrase private">
                 These words can restore your wallet. Back up your passphrase too, if you use one.
-                You can view the phrase again in Security settings with your password. Close any
+                You can view the phrase again in Security settings with your password. Most other
+                wallets need the 25-word Monero seed from there to open your Monero. Close any
                 screen sharing before you show the words.
             </Callout>
 

@@ -302,6 +302,11 @@ export type ChainMeta = {
 	tokenIndex: string | null,
 	canHoldStandaloneKeys: boolean,
 	canPoolSources: boolean,
+	/**
+	 *  One address's private key and the account's public key together give every private key
+	 *  of the account.
+	 */
+	hasAccountKey: boolean,
 };
 
 /**
