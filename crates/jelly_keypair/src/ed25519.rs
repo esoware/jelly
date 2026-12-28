@@ -48,7 +48,7 @@ impl TryFrom<&KeyMaterial> for Ed25519Key {
 
     fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::Ed25519Seed {
-            return Err(KeyError::InvalidSecretKey);
+            return Err(KeyError::WrongKeyKind { got: material.kind() });
         }
         material.with_bytes(|bytes| {
             let seed = <&[u8; 32]>::try_from(bytes)

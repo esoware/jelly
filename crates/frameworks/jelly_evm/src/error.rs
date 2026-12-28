@@ -4,7 +4,7 @@ use alloy::primitives::Address;
 use alloy::sol_types;
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
-    KeyKind, Rejection,
+    Rejection,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -140,8 +140,6 @@ pub enum EvmError {
     #[error("the history api answered in a shape this build cannot read")]
     HistoryShape,
 
-    #[error("evm signing needs a secp256k1 key, not {got}")]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not own the sending address")]
     KeyNotOwner,
     #[error("the signature could not be produced")]
@@ -264,7 +262,6 @@ impl EvmError {
             | Self::AbiDecode { .. }
             | Self::Payload
             | Self::HistoryShape
-            | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
             | Self::UnencodableRecovery { .. } => HistoryFailure::OneAddress,
@@ -319,8 +316,7 @@ impl From<EvmError> for ChainError {
             | EvmError::GasPriceUnderpriced { .. }
             | EvmError::WouldFail) => Self::invalid_input(error),
 
-            error @ (EvmError::WrongKeyKind { .. }
-            | EvmError::KeyNotOwner
+            error @ (EvmError::KeyNotOwner
             | EvmError::Signing(_)
             | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
 

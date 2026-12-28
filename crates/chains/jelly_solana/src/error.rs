@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
-    KeyError, KeyKind, Rejection, SendBookError, Token,
+    KeyError, Rejection, SendBookError, Token,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -139,8 +139,6 @@ pub enum SolanaError {
     #[error("the unsigned transaction is not one this build made")]
     Payload,
 
-    #[error("solana signing needs an ed25519 seed, not {}", got.as_str())]
-    WrongKeyKind { got: KeyKind },
     #[error("the signature could not be produced")]
     Signing(#[source] KeyError),
     #[error("the signing key does not own the account this transaction pays from")]
@@ -234,7 +232,6 @@ impl SolanaError {
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
             | Self::Payload
-            | Self::WrongKeyKind { .. }
             | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
@@ -282,7 +279,6 @@ impl SolanaError {
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
             | Self::Payload
-            | Self::WrongKeyKind { .. }
             | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
@@ -391,7 +387,6 @@ impl From<SolanaError> for ChainError {
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),
 
             error @ (SolanaError::Payload
-            | SolanaError::WrongKeyKind { .. }
             | SolanaError::Signing(_)
             | SolanaError::KeyNotOwner
             | SolanaError::SignerCount { .. }) => Self::signing(error),

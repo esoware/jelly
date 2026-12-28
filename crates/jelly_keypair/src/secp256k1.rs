@@ -161,7 +161,7 @@ impl TryFrom<&KeyMaterial> for Secp256k1Key {
 
     fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::InvalidSecretKey);
+            return Err(KeyError::WrongKeyKind { got: material.kind() });
         }
         material.with_bytes(|bytes| {
             let secret = <&[u8; 32]>::try_from(bytes).map_err(|_| KeyError::InvalidSecretKey)?;

@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, KeyKind, Rejection,
+    Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, Rejection,
     SendBookError,
 };
 use jelly_net::NetError;
@@ -88,8 +88,6 @@ pub enum TronError {
     #[error("the preview does not describe the transaction it was built with")]
     PreviewMismatch,
 
-    #[error("tron signs with secp256k1, not {}", got.as_str())]
-    WrongKeyKind { got: KeyKind },
     #[error("the signing key does not hold the address this transaction spends from")]
     KeyNotOwner,
     #[error("the transaction could not be signed")]
@@ -147,7 +145,6 @@ impl TronError {
             | Self::Protobuf(_)
             | Self::Foreign { .. }
             | Self::PreviewMismatch
-            | Self::WrongKeyKind { .. }
             | Self::KeyNotOwner
             | Self::Signing(_) => false,
         }
@@ -191,7 +188,6 @@ impl From<TronError> for ChainError {
             error @ (TronError::Payload
             | TronError::Foreign { .. }
             | TronError::PreviewMismatch
-            | TronError::WrongKeyKind { .. }
             | TronError::KeyNotOwner
             | TronError::Signing(_)) => Self::signing(error),
 

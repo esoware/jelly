@@ -1,7 +1,7 @@
 use std::fmt;
 
 use jelly_core::{
-    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
+    AccountKeyFormat, AddressError, Amount, ChainEntry, ChainSpec, ImportedKey, KeyError,
     KeyMaterial, PaymentRequest, ScriptKind, SecretText, check_requestable, payment_uri,
 };
 use jelly_keypair::Secp256k1Key;
@@ -95,7 +95,7 @@ impl ChainEntry for UtxoEntry {
             .spec
             .resolve_script(None, script)?
             .expect("a utxo chain spec names its script kinds");
-        let pubkey = self.secp256k1_key(key)?.public_compressed();
+        let pubkey = Secp256k1Key::try_from(key)?.public_compressed();
         self.params.key_address(resolved, &pubkey)
     }
 
@@ -121,7 +121,7 @@ impl ChainEntry for UtxoEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(self.wif.export(&self.secp256k1_key(key)?))
+        Ok(self.wif.export(&Secp256k1Key::try_from(key)?))
     }
 
     fn sign_message(
@@ -133,16 +133,7 @@ impl ChainEntry for UtxoEntry {
         let resolved = script
             .and_then(UtxoScript::of)
             .ok_or(KeyError::NoMessages { chain: self.spec.chain })?;
-        message::sign(self.params.message_magic, &self.secp256k1_key(key)?, resolved, text)
-    }
-}
-
-impl UtxoEntry {
-    fn secp256k1_key(&self, key: &KeyMaterial) -> Result<Secp256k1Key, KeyError> {
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain: self.spec.chain });
-        }
-        Secp256k1Key::try_from(key)
+        message::sign(self.params.message_magic, &Secp256k1Key::try_from(key)?, resolved, text)
     }
 }
 

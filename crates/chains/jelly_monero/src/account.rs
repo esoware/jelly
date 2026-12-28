@@ -8,7 +8,6 @@ use monero_wallet::{ViewPair, WalletOutput};
 use zeroize::Zeroizing;
 
 use crate::error::MoneroError;
-use crate::params::CHAIN;
 use crate::subaddress::Subaddress;
 
 /// The one key every subaddress is spent with, and the view key wallet2 hashes from it.
@@ -32,7 +31,7 @@ impl TryFrom<&KeyMaterial> for MoneroAccount {
 
     fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::MoneroSpend {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
+            return Err(KeyError::WrongKeyKind { got: material.kind() });
         }
         material.with_bytes(|bytes| {
             let spend = <&[u8; 32]>::try_from(bytes)

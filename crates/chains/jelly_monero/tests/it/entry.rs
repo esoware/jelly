@@ -169,7 +169,7 @@ fn an_address_of_another_network_and_a_mistyped_one_are_refused_by_name() {
 fn key_material_of_another_kind_is_refused() {
     let other = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7; 32]));
     let wrong_kind = |result: Result<_, KeyError>| {
-        matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Monero }))
+        matches!(result, Err(KeyError::WrongKeyKind { got: KeyKind::Secp256k1 }))
     };
     assert!(wrong_kind(ENTRY.address(&other, None).map(drop)));
     assert!(wrong_kind(ENTRY.subaddress(&other, 0, 1).map(drop)));

@@ -224,7 +224,7 @@ fn a_solana_address_is_its_public_key() {
     assert!(matches!(ENTRY.address(&short, None), Err(KeyError::InvalidKeyLength { got: 31 })));
     let secp = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7; 32]));
     let wrong_kind =
-        |result| matches!(result, Err(KeyError::WrongKeyKind { chain: ChainId::Solana }));
+        |result| matches!(result, Err(KeyError::WrongKeyKind { got: KeyKind::Secp256k1 }));
     assert!(wrong_kind(ENTRY.address(&secp, None).map(|_| ())));
     assert!(wrong_kind(ENTRY.export_key(&secp).map(|_| ())));
 }

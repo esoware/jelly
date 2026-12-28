@@ -1,7 +1,7 @@
 use alloy::consensus::{SignableTransaction as _, Signed, TxEip1559, TxEnvelope};
 use alloy::eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
 use alloy::primitives::{Address, B256, Bytes, Signature};
-use jelly_core::{KeyKind, KeyMaterial};
+use jelly_core::KeyMaterial;
 use jelly_keypair::Secp256k1Key;
 
 use crate::error::EvmError;
@@ -27,9 +27,6 @@ impl Envelope {
 
 /// The caller has already checked `payload`'s chain id against the network's.
 pub(crate) fn sign(payload: &EvmPayload, key: &KeyMaterial) -> Result<Envelope, EvmError> {
-    if key.kind() != KeyKind::Secp256k1 {
-        return Err(EvmError::WrongKeyKind { got: key.kind() });
-    }
     let digest = payload.tx().signature_hash();
 
     let signing = Secp256k1Key::try_from(key).map_err(EvmError::Signing)?;
@@ -62,7 +59,7 @@ mod tests {
     use alloy::eips::eip2930::AccessList;
     use alloy::hex;
     use alloy::primitives::{TxKind, U256};
-    use jelly_core::{Amount, AssetId};
+    use jelly_core::{Amount, AssetId, KeyKind};
     use zeroize::Zeroizing;
 
     use super::*;

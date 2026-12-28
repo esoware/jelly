@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, ImportedKey, KeyError, KeyKind, KeyMaterial, SecretText};
+use jelly_core::{ImportedKey, KeyError, KeyMaterial, SecretText};
 use zeroize::Zeroizing;
 
 use crate::keystore::{decrypt_keystore_v3, is_keystore_v3};
@@ -29,9 +29,6 @@ pub fn import_web3_key(
 }
 
 /// Lowercase hex without `0x`, which every Ethereum-family wallet imports.
-pub fn export_web3_key(key: &KeyMaterial, chain: ChainId) -> Result<Zeroizing<String>, KeyError> {
-    if key.kind() != KeyKind::Secp256k1 {
-        return Err(KeyError::WrongKeyKind { chain });
-    }
+pub fn export_web3_key(key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
     Ok(Secp256k1Key::try_from(key)?.with_secret_bytes(encode_secret_hex))
 }

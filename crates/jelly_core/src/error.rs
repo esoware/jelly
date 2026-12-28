@@ -9,6 +9,7 @@ use crate::chain::ChainId;
 use crate::endpoint::EndpointAttempt;
 use crate::random::EntropyError;
 use crate::script::ScriptKind;
+use crate::secret::KeyKind;
 use crate::txid::{PendingTxId, TxId};
 use crate::wire_enum;
 
@@ -400,8 +401,8 @@ pub enum KeyError {
     InvalidSecretKey,
     #[error("The public key is invalid for this curve.")]
     InvalidPublicKey,
-    #[error("This key is not a {} key.", chain.display_name())]
-    WrongKeyKind { chain: ChainId },
+    #[error("This key is for another chain.")]
+    WrongKeyKind { got: KeyKind },
 
     #[error(transparent)]
     Address(#[from] AddressError),

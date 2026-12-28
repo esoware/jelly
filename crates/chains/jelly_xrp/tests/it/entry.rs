@@ -193,8 +193,8 @@ fn a_hex_key_outside_the_curve_order_is_refused_as_invalid() {
 #[test]
 fn a_key_of_another_curve_has_no_address_or_export() {
     let material = generate_key(KeyKind::Ed25519Seed).unwrap();
-    assert!(matches!(ENTRY.address(&material, None), Err(KeyError::InvalidSecretKey)));
-    assert!(matches!(ENTRY.export_key(&material), Err(KeyError::InvalidSecretKey)));
+    assert!(matches!(ENTRY.address(&material, None), Err(KeyError::WrongKeyKind { .. })));
+    assert!(matches!(ENTRY.export_key(&material), Err(KeyError::WrongKeyKind { .. })));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
+use jelly_core::{KeyMaterial, RawTx, SignedTx, TxId};
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -18,9 +18,6 @@ pub(crate) const SIGNATURE_OVERHEAD_BYTES: usize = 65;
 /// Ed25519 is deterministic, so re-signing a payload yields the same transaction, not a
 /// second one.
 pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedTx, SolanaError> {
-    if key.kind() != KeyKind::Ed25519Seed {
-        return Err(SolanaError::WrongKeyKind { got: key.kind() });
-    }
     let required = payload.signatures_required();
     if required != 1 {
         return Err(SolanaError::SignerCount { required });
@@ -54,7 +51,7 @@ pub(crate) const fn signed_size(message_bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::KeyError;
+    use jelly_core::{KeyError, KeyKind};
     use serde::Deserialize;
     use solana_hash::Hash;
     use solana_message::{Message, VersionedMessage};
@@ -158,8 +155,15 @@ mod tests {
             Message::new_with_blockhash(&[instruction], Some(&payer), &Hash::default());
         message.header.num_required_signatures = 2;
         let message = VersionedMessage::Legacy(message);
-        let payload =
-            SolanaPayload::new(message, payer, 150, NATIVE, 1_000, String::from("a recipient"));
+        let payload = SolanaPayload::new(
+            message,
+            payer,
+            150,
+            NATIVE,
+            1_000,
+            5_000,
+            String::from("a recipient"),
+        );
         let error = sign(&payload, &key).expect_err("two signers");
         assert!(matches!(error, SolanaError::SignerCount { required: 2 }), "{error:?}");
     }

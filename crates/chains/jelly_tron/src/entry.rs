@@ -82,9 +82,6 @@ impl ChainEntry for TronEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if key.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::WrongKeyKind { chain: CHAIN });
-        }
         Ok(Body::from_key(&Secp256k1Key::try_from(key)?).to_string())
     }
 
@@ -101,6 +98,6 @@ impl ChainEntry for TronEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        export_web3_key(key, CHAIN)
+        export_web3_key(key)
     }
 }
