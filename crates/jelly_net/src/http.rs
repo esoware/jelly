@@ -125,17 +125,14 @@ impl HttpClient {
         if let Ok(target) = Url::parse(url) {
             self.route.refuse_lookup(label, &target)?;
         }
-        send_with(&self.inner, label, url, self.allowed(request)).await
+        // A request's timeout covers connecting, so a proxy adds the time it may take longer.
+        let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
+        let request = HttpRequest { timeout: request.timeout + extra, ..request };
+        send_with(&self.inner, label, url, request).await
     }
 
     pub(crate) fn connect_timeout(&self) -> Duration {
         self.route.connect_timeout()
-    }
-
-    /// A request's timeout covers connecting, so a proxy adds the time it may take longer.
-    fn allowed<'a>(&self, request: HttpRequest<'a>) -> HttpRequest<'a> {
-        let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
-        HttpRequest { timeout: request.timeout + extra, ..request }
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and

@@ -37,15 +37,16 @@ pub(crate) fn failure_kind(error: &(dyn StdError + 'static)) -> Option<FailureKi
     if changed_key(error).is_some() {
         return Some(FailureKind::KeyChanged);
     }
-    Some(match cause_of(error)? {
+    let is_out_of_date = matches!(
+        cause_of(error)?,
         rustls::Error::InvalidCertificate(
             CertificateError::Expired
-            | CertificateError::ExpiredContext { .. }
-            | CertificateError::NotValidYet
-            | CertificateError::NotValidYetContext { .. },
-        ) => FailureKind::CertificateDates,
-        _ => FailureKind::Tls,
-    })
+                | CertificateError::ExpiredContext { .. }
+                | CertificateError::NotValidYet
+                | CertificateError::NotValidYetContext { .. },
+        )
+    );
+    Some(if is_out_of_date { FailureKind::CertificateDates } else { FailureKind::Tls })
 }
 
 fn tls_failure<E: StdError + Send + Sync + 'static>(label: &EndpointLabel, source: E) -> NetError {

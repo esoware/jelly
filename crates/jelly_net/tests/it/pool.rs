@@ -2,9 +2,10 @@ use std::future::pending;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use jelly_core::{
     ChainId, Clock, EndpointAttempt, EndpointLabel, FailureKind, SystemClock, Transport,
     test_util::FakeClock,
@@ -956,13 +957,13 @@ async fn ask_twice_over(
     let ask = async |node: Arc<HttpEndpoint>| {
         node.send("", HttpRequest::get(Duration::from_secs(5))).await?.into_body()
     };
-    let started = Instant::now();
+    let started_millis = SystemClock.elapsed_millis();
     let answered = if is_broadcast {
         pool.broadcast_once("broadcast", rotate, ask).await
     } else {
         pool.call("head", rotate, ask).await
     };
-    (answered, started.elapsed())
+    (answered, Duration::from_millis(SystemClock.elapsed_millis() - started_millis))
 }
 
 #[tokio::test]
@@ -1078,8 +1079,7 @@ async fn bug_requests_that_fail_together_count_as_one_failure() {
             Err::<(), _>(refused())
         })
     };
-    let (first, second, third) = tokio::join!(fail_together(), fail_together(), fail_together());
-    for failed in [first, second, third] {
+    for failed in join_all([fail_together(), fail_together(), fail_together()]).await {
         failed.expect_err("the endpoint is down");
     }
     let entry = harness.health().entry(harness.pool.chain(), ENDPOINT_A);

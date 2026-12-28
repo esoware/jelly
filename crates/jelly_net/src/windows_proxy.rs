@@ -65,9 +65,11 @@ fn first_named<const COUNT: usize>(values: [&str; COUNT]) -> &str {
     values.into_iter().find(|value| !value.is_empty()).unwrap_or_default()
 }
 
-/// The proxy for `http` and the one for `https`, from one address for every protocol or a list
-/// such as `http=a:80;https=b:81;socks=c:1080`. Windows connects directly for a protocol the list
-/// leaves out, and reads `https=` as a plain proxy that tunnels.
+/// The proxy for `http` and the one for `https`.
+///
+/// The setting is one address for every protocol or a list such as
+/// `http=a:80;https=b:81;socks=c:1080`. Windows connects directly for a protocol the list leaves
+/// out, and reads `https=` as a plain proxy that tunnels.
 fn addresses(server: &str) -> [String; 2] {
     let entries = || server.split([';', ' ', '\t', '\r', '\n']).filter(|entry| !entry.is_empty());
     let named = |protocol: &str| {

@@ -746,7 +746,7 @@ mod tests {
     fn a_system_proxy_whose_address_is_no_url_is_never_bypassed_by_the_http_client() {
         let route = Route::System(Arc::new(Matcher::builder().all("http://proxy.1").build()));
         let destination = Url::parse("https://issuer.example/a.json").expect("a url");
-        assert!(route.proxy_for(&destination).is_err());
+        route.proxy_for(&destination).expect_err("the address is no url");
         assert!(!route.is_direct(&destination));
         let unreadable =
             SystemRoute { tls: RouteKind::Unreadable, plaintext: RouteKind::Unreadable };

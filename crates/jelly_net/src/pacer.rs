@@ -424,11 +424,11 @@ mod tests {
         let pacer = pacer(&clock);
         clock.advance(Duration::from_millis(10));
         assert!(pacer.record_failure(URL, 0, None));
-        clock.advance(Duration::from_millis(5));
+        clock.advance(Duration::from_millis(100));
         for _ in 0..9u8 {
             assert!(!pacer.record_failure(URL, 0, None), "it began before the first one failed");
         }
-        assert_eq!(pacer.ready_in(URL), policy().backoff_floor - Duration::from_millis(5));
+        assert_eq!(pacer.ready_in(URL), Duration::from_millis(400));
         assert!(!pacer.record_failure(URL, 0, RetryAfter::parse("60")));
         assert_eq!(pacer.ready_in(URL), Duration::from_mins(1), "a named wait still holds");
 

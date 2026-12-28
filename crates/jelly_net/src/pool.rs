@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as _;
 use std::fmt;
+use std::mem::take;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -381,7 +382,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 let is_unreached = matches!(&result, Err(failed) if failed.is_unreached());
                 if !is_unreached {
                     has_reached_one = true;
-                    for failure in unreached.drain(..) {
+                    for failure in take(&mut unreached) {
                         self.charge(&failure);
                     }
                 }
