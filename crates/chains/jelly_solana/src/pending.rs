@@ -2,6 +2,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, AssetId, EndpointLabel, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
+    TxSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +94,9 @@ impl Tracked {
 
     /// For one whose submission never got to record it.
     pub(crate) fn sent_record(&self) -> TxRecord {
-        self.record(self.asset, self.direction(), self.amount(), TxOutcome::Unknown).build()
+        self.record(self.asset, self.direction(), self.amount(), TxOutcome::Unknown)
+            .source(TxSource::Broadcast)
+            .build()
     }
 
     /// Carries no fee, so the store keeps its figure until the signature walk writes the
@@ -319,7 +322,7 @@ mod tests {
         assert_eq!(landed.direction, TxDirection::Outgoing);
         assert_eq!(landed.detection, TxDetection::Full);
         assert_eq!(landed.amount, Amount::from_base_units(1_000));
-        assert_eq!(landed.height, Some(100));
+        assert_eq!(landed.height.value(), Some(100));
         assert_eq!(landed.confirmations, 6);
         assert_eq!(landed.fee, None, "a fee that was charged is not overwritten with an estimate");
         assert_eq!(landed.rent, None, "nor a rent the review estimated");
@@ -332,7 +335,7 @@ mod tests {
         assert_eq!(dead.outcome, TxOutcome::Failed);
         assert_eq!(dead.fee, Some(Amount::ZERO), "nothing was charged");
         assert_eq!(dead.rent, Some(Amount::ZERO), "and no account was opened");
-        assert_eq!(dead.height, None);
+        assert_eq!(dead.height.value(), None);
         assert_eq!(dead.timestamp, Some(1_700_000_000));
     }
 

@@ -394,7 +394,7 @@ mod tests {
         };
         let mut shown = |txid: [u8; 32], amount| -> Vec<u128> {
             let records = record_unmined(&watched, &mut state, txid, &paying(txid, amount));
-            assert!(records.iter().all(|record| record.height.is_none()));
+            assert!(records.iter().all(|record| record.height.value().is_none()));
             records.iter().map(|record| record.amount.base_units()).collect()
         };
         assert_eq!(shown([0xbb; 32], 12_000), [2_000]);

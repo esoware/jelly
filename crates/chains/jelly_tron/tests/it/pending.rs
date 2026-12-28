@@ -80,7 +80,7 @@ async fn a_landed_send_is_reported_with_the_fee_the_network_charged() {
         Some(Amount::from_base_units(265_000)),
         "the charged fee, not the estimate"
     );
-    assert_eq!(record.height, Some(85_304_890));
+    assert_eq!(record.height.value(), Some(85_304_890));
     assert_eq!(record.timestamp, Some(1_786_585_800), "milliseconds become seconds");
     assert_eq!(
         harness.adapter.in_flight(),
@@ -272,7 +272,7 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
     assert_eq!(record.outcome, TxOutcome::Failed);
     assert_eq!(record.amount, Amount::from_base_units(1_000_000), "what was attempted");
     assert_eq!(record.fee, Some(Amount::ZERO), "nothing was charged, because nothing ran");
-    assert_eq!(record.height, None);
+    assert_eq!(record.height.value(), None);
     assert_eq!(
         record.timestamp,
         Some(1_786_599_999),

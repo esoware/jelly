@@ -70,7 +70,7 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
     assert_eq!(record.amount.base_units(), 2 * ETH);
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
     assert_eq!(record.txid.value(), TXID);
-    assert_eq!(record.height, Some(TIP + 5));
+    assert_eq!(record.height.value(), Some(TIP + 5));
 
     let filters = harness.node.calls_to(Method::GetLogs);
     assert_eq!(filters.len(), 4, "both sides of the tokens and of the coin");

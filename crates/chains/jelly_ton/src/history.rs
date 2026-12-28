@@ -390,8 +390,7 @@ impl Reader<'_> {
                     direction,
                     Amount::from_base_units(amount),
                 )
-                .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
-                .stand_in_height();
+                .confirmed_near(self.tip, Some(i64::from(tx.utime)), self.tip);
                 // A mint names no sender.
                 if sender != TonAddress::NULL {
                     record = record.counterparty(non_bounceable(&sender));
@@ -674,8 +673,7 @@ impl Reader<'_> {
         )
         .fee(Amount::from(sent.fee_nanogram))
         .outcome(sent.outcome)
-        .confirmed_at(sent.height, Some(i64::from(sent.utime)), self.tip)
-        .stand_in_height();
+        .confirmed_near(sent.height, Some(i64::from(sent.utime)), self.tip);
         if let Some(counterparty) = &sent.counterparty {
             record = record.counterparty(counterparty);
         }
@@ -695,8 +693,7 @@ impl Reader<'_> {
         )
         .fee(Amount::from(orphan.fee_nanogram))
         .counterparty(non_bounceable(&from))
-        .confirmed_at(orphan.height, Some(i64::from(orphan.utime)), self.tip)
-        .stand_in_height()
+        .confirmed_near(orphan.height, Some(i64::from(orphan.utime)), self.tip)
         .build())
     }
 
@@ -750,8 +747,7 @@ impl Reader<'_> {
         )
         .fee(Amount::from(fee_nanogram))
         // The provider doesn't say which block, so the tip at detection stands in.
-        .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
-        .stand_in_height();
+        .confirmed_near(self.tip, Some(i64::from(tx.utime)), self.tip);
         if let Some(counterparty) = counterparty {
             record = record.counterparty(non_bounceable(counterparty));
         }

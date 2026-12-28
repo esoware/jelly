@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, TxSource, WalletEvent,
 };
 use tokio::time::timeout;
 use tonlib_core::types::TonAddress;
@@ -481,8 +481,13 @@ impl Pass<'_> {
         let is_self = payment.to.parse().is_ok_and(|to: TonAddress| to == self.entry.address);
         let direction = if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
         let address_id = self.entry.address_id;
+        let source = match outcome {
+            TxOutcome::Unknown => TxSource::Broadcast,
+            TxOutcome::Success | TxOutcome::Failed | TxOutcome::Replaced => TxSource::Partial,
+        };
         let record =
             TxRecord::builder(payment.asset(), address_id, txid, direction, payment.amount())
+                .source(source)
                 .counterparty(&payment.to)
                 .outcome(outcome)
                 .fee(fee)
@@ -635,7 +640,7 @@ impl Pass<'_> {
                 record.amount =
                     if gram.outcome == TxOutcome::Failed { Amount::ZERO } else { payment.amount() };
                 record.fee = None;
-                record.is_whole = true;
+                record.source = TxSource::Whole;
                 record.counterparty = Some(payment.to.clone());
                 records.push(record);
             }

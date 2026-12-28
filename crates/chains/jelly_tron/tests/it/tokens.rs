@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts,
-    TokenReader as _, TxDirection,
+    TokenReader as _, TxDirection, TxSource,
     test_util::{FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_tron::{
@@ -157,8 +157,10 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
         let sink = FakeEventSink::new();
         pass(&harness, &sink).await;
         let reported = records(&sink.drain());
-        let is_trx_whole =
-            reported.iter().filter(|record| record.asset == TRX).all(|record| record.is_whole);
+        let is_trx_whole = reported
+            .iter()
+            .filter(|record| record.asset == TRX)
+            .all(|record| record.source == TxSource::Whole);
         assert!(is_trx_whole, "a stored fee would stay on the TRX row");
         let mut recorded: Vec<(AssetId, Option<u128>)> = reported
             .iter()

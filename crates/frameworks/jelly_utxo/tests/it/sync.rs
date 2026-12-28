@@ -17,7 +17,7 @@ use bitcoin::{
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
-    TxId, TxOutcome, TxRecord, TxWarningKind, UnsignedTx, WalletEvent, confirmations,
+    TxId, TxOutcome, TxRecord, TxSource, TxWarningKind, UnsignedTx, WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_electrum::{
@@ -122,7 +122,7 @@ async fn replays_a_discarded_replacement(should_confirm: bool) {
     let rows = records(&replay);
     assert!(
         rows.iter().any(|row| row.txid.value() == replacement.compute_txid().to_string()
-            && row.height == should_confirm.then_some(u64::from(MINED_LATER))
+            && row.height.value() == should_confirm.then_some(u64::from(MINED_LATER))
             && row.amount == units(160_000)
             && row.fee == Some(units(30_000))),
         "uncommitted replacement must replay even without wallet change: {rows:?}"
@@ -211,7 +211,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         assert_eq!(record.detection, TxDetection::Full);
         assert_eq!(record.counterparty.as_deref(), Some(wallet.theirs.address()));
         assert_eq!(record.confirmations, confirmations(Some(u64::from(MINED_AT)), u64::from(TIP)));
-        assert_eq!(record.height, Some(u64::from(MINED_AT)));
+        assert_eq!(record.height.value(), Some(u64::from(MINED_AT)));
         assert_eq!(record.timestamp, Some(i64::from(BLOCK_UNIX_SECONDS)));
 
         assert!(emitted.iter().any(|event| matches!(
@@ -374,12 +374,12 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
         assert_eq!(records.len(), 1, "{}: {records:?}", params.chain);
         let record = &records[0];
         assert_eq!(record.txid.value(), spend.compute_txid().to_string());
-        assert_eq!(record.height, Some(u64::from(MINED_LATER)));
+        assert_eq!(record.height.value(), Some(u64::from(MINED_LATER)));
         assert_eq!(record.timestamp, Some(i64::from(BLOCK_UNIX_SECONDS)));
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount, units(50_000));
         assert_eq!(record.fee, Some(units(FUNDING_SAT - 50_000 - 130_000)));
-        assert!(record.is_whole, "{}", params.chain);
+        assert!(record.source == TxSource::Whole, "{}", params.chain);
         assert!(emitted.iter().any(|event| matches!(
             *event,
             WalletEvent::BalanceChanged(ref update) if update.balance == units(130_000)
@@ -785,7 +785,10 @@ impl Pooled {
         let progress = harness.sync().await.expect("a pass");
         assert!(progress.is_history_complete, "one pass reads it all");
         let records = harness.records();
-        assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
+        assert!(
+            records.iter().all(|record| record.source == TxSource::Whole),
+            "a stored fee would stay"
+        );
         records
             .into_iter()
             .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
@@ -1139,7 +1142,7 @@ async fn a_height_no_block_has_yet_never_turns_a_current_server_away() {
         assert_eq!(outcome.is_ok(), is_current, "{outcome:?}");
         if is_current {
             let heights: Vec<Option<u64>> =
-                harness.records().into_iter().map(|record| record.height).collect();
+                harness.records().into_iter().map(|record| record.height.value()).collect();
             assert_eq!(heights, [Some(u64::from(MINED_AT))]);
         }
     }
@@ -1356,7 +1359,7 @@ async fn an_old_mined_send_that_fails_the_check_keeps_its_record_and_its_change(
     let emitted = harness.drain();
     let recorded: Vec<(String, Amount, Option<u64>)> = records(&emitted)
         .into_iter()
-        .map(|record| (record.txid.value().to_owned(), record.amount, record.height))
+        .map(|record| (record.txid.value().to_owned(), record.amount, record.height.value()))
         .collect();
     let mined = Some(u64::from(MINED_LATER));
     assert_eq!(recorded, [(old.compute_txid().to_string(), units(50_000), mined)]);
@@ -1435,8 +1438,11 @@ async fn a_mined_payment_a_reorg_took_back_is_pending_until_another_block_has_it
 
                 let (seen, dropped) = sightings(&harness.drain(), &wallet.payment);
                 let [record] = seen.as_slice() else { panic!("{}: {seen:?}", params.chain) };
-                assert_eq!(record.height, height.map(u64::from), "{}", params.chain);
-                assert!(record.is_whole, "a store keeps the height of any other record");
+                assert_eq!(record.height.value(), height.map(u64::from), "{}", params.chain);
+                assert!(
+                    record.source == TxSource::Whole,
+                    "a store keeps the height of any other record"
+                );
                 assert_eq!((record.amount, dropped), (units(FUNDING_SAT), 0));
                 let send = harness.request(wallet.theirs.address(), 50_000, "2");
                 let built = harness.adapter.build_tx(&send).await;
@@ -1468,7 +1474,7 @@ async fn a_replaced_send_whose_rival_a_reorg_took_back_is_pending_again() {
     let emitted = harness.drain();
     let (seen, _) = sightings(&emitted, &original);
     let [record] = seen.as_slice() else { panic!("{seen:?}") };
-    assert_eq!((record.outcome, record.height), (TxOutcome::Success, None));
+    assert_eq!((record.outcome, record.height.value()), (TxOutcome::Success, None));
     assert_eq!((record.amount, record.fee), (units(170_000), Some(units(20_000))));
     let (_, dropped) = sightings(&emitted, &rival);
     assert_eq!(dropped, 1, "the rival is in no block any more");
@@ -1485,7 +1491,7 @@ async fn bug_a_payment_listed_both_mined_and_pending_keeps_its_height() {
         .serve(&harness);
     harness.sync().await.unwrap();
     let (seen, _) = sightings(&harness.drain(), &wallet.payment);
-    assert!(seen.iter().all(|record| record.height.is_some()), "{seen:?}");
+    assert!(seen.iter().all(|record| record.height.value().is_some()), "{seen:?}");
     let txid = TxId::new(BITCOIN.chain, wallet.payment.compute_txid().to_string());
     let bump = harness.adapter.fee_bump().unwrap();
     let error = bump.quote_bump(&txid, &FeeSelection::NORMAL).await.expect_err("it is mined");
@@ -1984,7 +1990,9 @@ async fn a_deep_reorg_counts_once_every_server_asked_agrees_on_it() {
             assert!(servers_asked(&harness, Method::GetHistory).len() <= 3);
             let emitted = harness.drain();
             let (seen, dropped) = sightings(&emitted, &wallet.payment);
-            let is_pending = seen.iter().any(|record| record.is_whole && record.height.is_none());
+            let is_pending = seen
+                .iter()
+                .any(|record| record.source == TxSource::Whole && record.height.value().is_none());
             assert_eq!(dropped == 1 || is_pending, is_reachable, "{other_servers}: {seen:?}");
         }
     }
@@ -2099,13 +2107,15 @@ async fn bug_a_confirmation_a_cut_pass_reported_is_taken_back_by_a_reorg() {
     let pass = harness.adapter.sync(deadline, &stalling);
     timeout(Duration::from_secs(1), pass).await.expect_err("it is cut at the second address");
     let (seen, _) = sightings(&stalling.inner.drain(), &wallet.payment);
-    assert_eq!(seen.last().and_then(|record| record.height), Some(u64::from(TIP)));
+    assert_eq!(seen.last().and_then(|record| record.height.value()), Some(u64::from(TIP)));
 
     harness.drain();
     ledger(0).serve(&harness, &keys);
     harness.sync().await.unwrap();
     let (seen, dropped) = sightings(&harness.drain(), &wallet.payment);
-    let is_taken_back = seen.iter().any(|record| record.is_whole && record.height.is_none());
+    let is_taken_back = seen
+        .iter()
+        .any(|record| record.source == TxSource::Whole && record.height.value().is_none());
     assert!(is_taken_back || dropped > 0, "the row would stay confirmed: {seen:?}");
 }
 
@@ -2154,7 +2164,7 @@ async fn bug_an_incoming_payment_no_server_lists_any_more_stops_being_pending() 
             harness.sync().await.unwrap();
             let (seen, _) = sightings(&harness.drain(), &wallet.payment);
             let [record] = seen.as_slice() else { panic!("{seen:?}") };
-            let back = (record.outcome, record.amount, record.is_whole);
+            let back = (record.outcome, record.amount, record.source == TxSource::Whole);
             assert_eq!(back, (TxOutcome::Success, units(FUNDING_SAT), true), "it came back");
         }
     }
@@ -2331,7 +2341,7 @@ async fn an_upgrade_reads_on_from_the_cursor_a_released_version_wrote() {
         mined().confirmed(&send, TIP).unspent(&send, 1, 399_000, TIP).serve(&harness);
         harness.sync().await.unwrap();
         let (seen, _) = sightings(&harness.drain(), &send);
-        assert_eq!(seen[0].height, Some(u64::from(TIP)), "{version}");
+        assert_eq!(seen[0].height.value(), Some(u64::from(TIP)), "{version}");
 
         let (harness, wallet) = upgraded(version, "send_unlisted").await;
         wallet.ledger().serve(&harness);

@@ -379,7 +379,7 @@ async fn heights_reported(served: Served) -> Vec<Option<u64>> {
     let mut heights = Vec::new();
     for _ in 0..3u8 {
         let reported = records(&hosts.pass_events(&adapter).await);
-        heights.extend(reported.iter().map(|record| record.height));
+        heights.extend(reported.iter().map(|record| record.height.value()));
         hosts.clock.advance(HISTORY_SWEEP);
     }
     heights

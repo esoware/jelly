@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CustomToken, TokenId, TokenLogo, TxDirection, TxId,
-    TxOutcome, TxRecord, TxRetraction,
+    TxOutcome, TxRecord, TxRetraction, TxSource,
 };
 use jelly_store::{
     StoreError, SyncBatch, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite,
@@ -159,8 +159,10 @@ async fn a_pending_send_of_a_hidden_or_removed_token_stays_in_activity_until_it_
     let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
     let sent = |txid: &str, direction, outcome| {
         let txid = TxId::new(ChainId::Ethereum, txid);
+        let is_pending = outcome == TxOutcome::Unknown;
         TxRecord::builder(ape_asset(), address.id, txid, direction, Amount::from_base_units(5))
             .outcome(outcome)
+            .source(if is_pending { TxSource::Broadcast } else { TxSource::Partial })
             .seen_at(1_700_000_000)
             .build()
     };

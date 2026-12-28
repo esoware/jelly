@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxSource};
 
 use crate::abi;
 use crate::history::{InternalRow, NativeRow, TokenRow};
@@ -49,7 +49,7 @@ pub(crate) fn of_receipt(
         record = record.confirmed_at(landing.height, None, tip);
     }
     if matches!(tracked.intent().asset, AssetId::Token(_)) {
-        record = record.read_from_call();
+        record = record.source(TxSource::Call);
     }
     record.build()
 }
@@ -88,6 +88,7 @@ pub(crate) fn of_sent(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecor
     )
     .counterparty(tracked.intent().to.to_string())
     .outcome(TxOutcome::Unknown)
+    .source(TxSource::Broadcast)
     .build()
 }
 
@@ -606,8 +607,8 @@ mod tests {
         let asset = AssetId::Token(TokenId::LinkErc20.into());
         let intent = Intent { asset, ..native.intent() };
         let token = Tracked::held(payload(intent, 0, pair(1_000)));
-        assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
-        assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
+        assert_eq!(of_receipt(&token, 1, &receipt, 100).source, TxSource::Call);
+        assert_ne!(of_receipt(&native, 1, &receipt, 100).source, TxSource::Call);
     }
 
     #[test]
@@ -773,7 +774,7 @@ mod tests {
         assert_eq!(record.amount.base_units(), 7_000);
         assert_eq!(record.counterparty.as_deref(), Some(address(2).to_string().as_str()));
         assert_eq!(record.detection, TxDetection::Full);
-        assert_eq!(record.height, Some(100));
+        assert_eq!(record.height.value(), Some(100));
         assert_eq!(record.timestamp, Some(1_700_000_000));
         assert_eq!(record.fee, None, "the log says nothing of who paid for the gas");
 
@@ -879,7 +880,7 @@ mod tests {
         assert_eq!(record.amount.base_units(), 750);
         assert_eq!(record.fee, None, "whoever called the contract paid for the gas");
         assert_eq!(record.counterparty.as_deref(), Some(address(3).to_string().as_str()));
-        assert_eq!(record.height, Some(100));
+        assert_eq!(record.height.value(), Some(100));
         assert_eq!(record.timestamp, Some(1_700_000_000));
     }
 
@@ -1012,7 +1013,7 @@ mod tests {
         assert_eq!(up.amount.base_units(), 200);
         assert_eq!(up.detection, TxDetection::BalanceDelta);
         assert_eq!(up.outcome, TxOutcome::Unknown);
-        assert_eq!(up.height, Some(42));
+        assert_eq!(up.height.value(), Some(42));
         assert_eq!(up.confirmations, 1);
 
         let down = of_balance_delta(&entry, asset, 300, 100, 42);

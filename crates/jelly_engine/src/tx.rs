@@ -5,7 +5,8 @@ use std::time::Duration;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeBump, FeeQuote,
     FeeSelection, PendingTxId, SecretText, SignedTx, TxCancel, TxDirection, TxId, TxOutcome,
-    TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes, wire_enum,
+    TxPreview, TxRecord, TxRequest, TxSource, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
+    wire_enum,
 };
 use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use tokio::sync::OwnedMutexGuard;
@@ -499,6 +500,7 @@ fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64
     .fee(preview.fee)
     .counterparty(to)
     .outcome(TxOutcome::Unknown)
+    .source(TxSource::Broadcast)
     .seen_at(seen_unix_secs);
     if let Some(rent) = preview.rent {
         record = record.rent(rent);

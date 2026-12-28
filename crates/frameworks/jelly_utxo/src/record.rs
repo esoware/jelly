@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use bitcoin::{Script, Transaction, Txid};
-use jelly_core::{Amount, AssetId, TxDirection, TxRecord};
+use jelly_core::{Amount, AssetId, TxDirection, TxRecord, TxSource};
 
 use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
@@ -171,7 +171,7 @@ pub(crate) fn tx_record(
         direction,
         amount,
     )
-    .whole();
+    .source(TxSource::Whole);
     if !can_be_speed_up {
         builder = builder.not_a_speed_up();
     }

@@ -69,7 +69,8 @@ pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;
 pub use crate::random::{EntropyError, full_jitter, random_bytes, random_fill};
 pub use crate::record::{
-    TxDetection, TxDirection, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
+    TxDetection, TxDirection, TxHeight, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
+    confirmations,
 };
 pub use crate::script::ScriptKind;
 pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};

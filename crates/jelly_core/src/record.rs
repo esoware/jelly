@@ -40,6 +40,40 @@ wire_enum! {
     }
 }
 
+/// How much of a transaction a record was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxSource {
+    /// What one list or lookup says, which can leave out what another says.
+    Partial,
+    /// A payment that no mempool or block shows, such as one just sent. It can name the whole
+    /// amount and an estimated fee under one address, so it changes nothing that was read already.
+    Broadcast,
+    /// What a token call asked for, which the transfers it logged can differ from. A stored row
+    /// keeps its amount, direction, and counterparty unless the call reverted.
+    Call,
+    /// The whole transaction, so a missing fee is one this row doesn't carry, not one still
+    /// unknown.
+    Whole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxHeight {
+    Unknown,
+    /// Only about when it was mined, since the provider names no block. A stored row keeps the
+    /// height it has.
+    StandIn(u64),
+    Block(u64),
+}
+
+impl TxHeight {
+    pub const fn value(self) -> Option<u64> {
+        match self {
+            Self::Unknown => None,
+            Self::StandIn(height) | Self::Block(height) => Some(height),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct TxRecord {
@@ -50,13 +84,8 @@ pub struct TxRecord {
     pub outcome: TxOutcome,
     pub amount: Amount,
     pub fee: Option<Amount>,
-    /// Read from the whole transaction, so a missing fee is one this row doesn't carry, not one
-    /// still unknown. Never persisted.
-    pub is_whole: bool,
-    /// Read from what a token call asked for, which the transfers it logged can differ from. A
-    /// stored row keeps its amount, direction, and counterparty unless the call reverted. Never
-    /// persisted.
-    pub is_from_call: bool,
+    /// Never persisted.
+    pub source: TxSource,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,
     pub counterparty: Option<String>,
@@ -68,10 +97,7 @@ pub struct TxRecord {
     /// A balance-delta placeholder of the same address and asset that this transaction accounts
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
-    pub height: Option<u64>,
-    /// The height is only the tip when this was read, since the provider names no block. A stored
-    /// row keeps the height it has.
-    pub has_stand_in_height: bool,
+    pub height: TxHeight,
     /// The transaction this one was sent to take the place of.
     pub replaced: Option<TxId>,
     /// The comment or destination tag it carries, empty when it was read and carries none.
@@ -100,15 +126,13 @@ impl TxRecord {
                 outcome: TxOutcome::Success,
                 amount,
                 fee: None,
-                is_whole: false,
-                is_from_call: false,
+                source: TxSource::Partial,
                 rent: None,
                 counterparty: None,
                 pays_for: None,
                 can_be_speed_up: true,
                 replaces: None,
-                height: None,
-                has_stand_in_height: false,
+                height: TxHeight::Unknown,
                 replaced: None,
                 reference: None,
                 timestamp: None,
@@ -131,13 +155,8 @@ impl TxRecordBuilder {
         self
     }
 
-    pub const fn whole(mut self) -> Self {
-        self.record.is_whole = true;
-        self
-    }
-
-    pub const fn read_from_call(mut self) -> Self {
-        self.record.is_from_call = true;
+    pub const fn source(mut self, source: TxSource) -> Self {
+        self.record.source = source;
         self
     }
 
@@ -162,14 +181,16 @@ impl TxRecordBuilder {
     }
 
     pub fn confirmed_at(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
-        self.record.height = Some(height);
+        self.record.height = TxHeight::Block(height);
         self.record.timestamp = unix_secs;
         self.record.confirmations = confirmations(Some(height), tip);
         self
     }
 
-    pub const fn stand_in_height(mut self) -> Self {
-        self.record.has_stand_in_height = true;
+    /// For a provider that doesn't name the block.
+    pub fn confirmed_near(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
+        self = self.confirmed_at(height, unix_secs, tip);
+        self.record.height = TxHeight::StandIn(height);
         self
     }
 

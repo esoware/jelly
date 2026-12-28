@@ -249,7 +249,8 @@ pub(super) async fn indexed_history(
         if cursor.frontiers.forward_to != stored_to
             && cursor.frontiers.forward_to != state.emitted_to
         {
-            read_records.retain(|record| record.height.is_none_or(|height| height >= next_start));
+            read_records
+                .retain(|record| record.height.value().is_none_or(|height| height >= next_start));
             state.emitted = read_records;
             state.emitted_to = cursor.frontiers.forward_to;
         }

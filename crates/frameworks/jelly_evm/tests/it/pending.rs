@@ -329,7 +329,7 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
     assert_eq!(record.direction, TxDirection::Outgoing);
     assert_eq!(record.amount.base_units(), ETH);
     assert_eq!(record.fee.map(Amount::base_units), Some(65_000 * 20_000_000_000));
-    assert_eq!(record.height, Some(18_000_001));
+    assert_eq!(record.height.value(), Some(18_000_001));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
 
     let confirmed = drained
@@ -401,7 +401,7 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
     harness.sync().await.unwrap();
     let records = harness.records();
     assert_eq!(records.len(), 1, "the new inclusion is recorded");
-    assert_eq!(records[0].height, Some(18_000_002));
+    assert_eq!(records[0].height.value(), Some(18_000_002));
 }
 
 /// The node has the send in its mempool, so a pass neither resends it nor counts its nonce
@@ -1324,7 +1324,7 @@ async fn bug_income_from_an_own_address_that_lands_again_after_a_drop_is_reporte
         let income = income_in(&records).unwrap_or_else(|| {
             panic!("behind {is_recipient_behind}, cut short {is_drop_cut_short}: {records:?}")
         });
-        assert_eq!(income.height, Some(OWN_PAYMENT_AT));
+        assert_eq!(income.height.value(), Some(OWN_PAYMENT_AT));
         assert_eq!(income.replaces, delta, "the coin is shown once: {income:?}");
     }
 }

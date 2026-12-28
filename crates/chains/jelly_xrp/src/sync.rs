@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
     Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend, SendStage,
-    TxDirection, TxOutcome, TxRecord, WalletEvent,
+    TxDirection, TxOutcome, TxRecord, TxSource, WalletEvent,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -311,18 +311,20 @@ impl Pass<'_> {
             return Ok(());
         }
         let record = |outcome: TxOutcome, fee: Amount| {
-            let record = TxRecord::builder(
+            TxRecord::builder(
                 XRP,
                 entry.address_id,
                 signed.txid.clone(),
                 TxDirection::Outgoing,
                 Amount::from(payment.amount_drops),
-            );
-            let record = record.counterparty(&payment.to).outcome(outcome).fee(fee).build();
-            WalletEvent::TxDetected(record)
+            )
+            .counterparty(&payment.to)
+            .outcome(outcome)
+            .fee(fee)
         };
         // Its submission may never have got to record it.
-        events.emit(record(TxOutcome::Unknown, Amount::from(payment.fee_drops))).await;
+        let sent = record(TxOutcome::Unknown, Amount::from(payment.fee_drops));
+        events.emit(WalletEvent::TxDetected(sent.source(TxSource::Broadcast).build())).await;
         let hash = signed.txid.value();
         let verdict = if !has_expired {
             match client.tx(hash).await? {
@@ -356,7 +358,8 @@ impl Pass<'_> {
             }
             Verdict::NeverApplied => {}
         }
-        events.emit(record(TxOutcome::Failed, Amount::ZERO)).await;
+        let failed = record(TxOutcome::Failed, Amount::ZERO).build();
+        events.emit(WalletEvent::TxDetected(failed)).await;
         states.settle(entry.address_id).await
     }
 }

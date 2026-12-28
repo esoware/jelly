@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
-    CustomToken, ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome,
-    TxRecord, WalletEvent,
+    CustomToken, ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxHeight,
+    TxOutcome, TxRecord, WalletEvent,
     test_util::{FakeEventSink, MemoryCursorStore, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
@@ -318,7 +318,10 @@ async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_car
     assert!(settled.is_empty(), "the whole history is read once");
     assert_eq!(gram_txids(&removed), gram_txids(&before), "removing it brings back what it hid");
     assert!(
-        [before, after, removed].iter().flatten().all(|record| record.has_stand_in_height),
+        [before, after, removed]
+            .iter()
+            .flatten()
+            .all(|record| matches!(record.height, TxHeight::StandIn(_))),
         "a reread at a later tip moves no stored height"
     );
 }
@@ -506,7 +509,11 @@ async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
         let adapter = node.adapter_carrying(kept, watched()).await;
         let (_, events) = pass(&node, &adapter).await;
         let records = records(&events);
-        assert!(records.iter().all(|record| record.txid == signed.txid && record.height.is_some()));
+        assert!(
+            records
+                .iter()
+                .all(|record| record.txid == signed.txid && record.height.value().is_some())
+        );
         let read: Vec<(AssetId, TxOutcome, u128, bool)> = records
             .iter()
             .map(|record| {

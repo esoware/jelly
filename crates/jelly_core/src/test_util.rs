@@ -26,7 +26,7 @@ use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
-use crate::record::{TxDetection, TxOutcome, TxRecord};
+use crate::record::{TxRecord, TxSource};
 use crate::secret::{KeyKind, KeyMaterial};
 use crate::send::{SendAmount, TxRequest};
 
@@ -67,11 +67,7 @@ pub fn endpoint() -> EndpointLabel {
 /// Without what every pass says about a send still on its way, which [`detected`] has too.
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
     let mut records = detected(events);
-    records.retain(|record| {
-        record.outcome != TxOutcome::Unknown
-            || record.detection != TxDetection::Full
-            || record.height.is_some()
-    });
+    records.retain(|record| record.source != TxSource::Broadcast);
     records
 }
 

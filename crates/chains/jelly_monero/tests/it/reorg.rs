@@ -263,7 +263,9 @@ async fn bug_a_transaction_a_reorganization_removed_is_reported_as_no_longer_in_
     harness.node.set_tip(landed);
     let (_, events) = harness.sync().await;
     assert!(
-        records(&events).iter().any(|row| row.txid == signed.txid && row.height == Some(landed)),
+        records(&events)
+            .iter()
+            .any(|row| row.txid == signed.txid && row.height.value() == Some(landed)),
         "the send was reported in block {landed}"
     );
 
@@ -441,7 +443,7 @@ async fn a_transaction_mined_again_in_another_block_moves_with_it() {
     let heights: Vec<_> = records(&events)
         .into_iter()
         .filter(|record| record.txid == paid.txid)
-        .map(|record| record.height)
+        .map(|record| record.height.value())
         .collect();
     assert_eq!(heights, [Some(second)], "history names the new block once");
     let moved = account_balance(&harness.adapter, 0);

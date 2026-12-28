@@ -47,7 +47,7 @@ async fn paid_to_stranger(harness: &Harness, amount: u64) -> (UnsignedTx, Signed
 }
 
 fn unmined(events: &[WalletEvent]) -> Vec<TxRecord> {
-    records(events).into_iter().filter(|record| record.height.is_none()).collect()
+    records(events).into_iter().filter(|record| record.height.value().is_none()).collect()
 }
 
 fn retracted(events: &[WalletEvent]) -> Vec<TxRetraction> {
@@ -135,7 +135,7 @@ async fn bug_a_payment_shows_before_a_block_has_it() {
     serve(&harness, base().landed(mined, 1, &signed).run(mined + 1, 1, 1));
     let events = sync(&harness, &payee).await;
     let [record] = <[TxRecord; 1]>::try_from(records(&events)).unwrap();
-    assert_eq!((&record.txid, record.height), (&signed.txid, Some(mined)));
+    assert_eq!((&record.txid, record.height.value()), (&signed.txid, Some(mined)));
     serve(&harness, base().run(mined, 3, 2));
     let events = sync(&harness, &payee).await;
     assert!(events.contains(&WalletEvent::TxDropped(signed.txid.clone())), "{events:?}");

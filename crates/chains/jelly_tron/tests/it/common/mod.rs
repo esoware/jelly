@@ -477,7 +477,7 @@ pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
         if let WalletEvent::TxDetected(record) = event
             && record.txid.value() == txid
         {
-            kept = record.height.or(kept);
+            kept = record.height.value().or(kept);
         } else if let WalletEvent::TxDropped(dropped) = event
             && dropped.value() == txid
         {

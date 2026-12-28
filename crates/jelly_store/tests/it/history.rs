@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, Clock as _, TokenId, TxDetection, TxDirection, TxId, TxOutcome,
-    TxRecord,
+    Amount, AssetId, ChainId, Clock as _, TokenId, TxDetection, TxDirection, TxHeight, TxId,
+    TxOutcome, TxRecord, TxSource,
 };
 use jelly_store::{
     Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter, TxRow, TxWrite,
@@ -108,7 +108,7 @@ async fn a_height_that_only_stands_in_never_moves_a_stored_one() {
             Amount::from_base_units(5),
         );
         match tip {
-            Some(tip) => builder.confirmed_at(tip, Some(1_700_000_000), tip).stand_in_height(),
+            Some(tip) => builder.confirmed_near(tip, Some(1_700_000_000), tip),
             None => builder.seen_at(1_700_000_000),
         }
         .build()
@@ -141,7 +141,7 @@ async fn only_a_record_of_the_whole_transaction_takes_a_stored_fee_away() {
                 Amount::from_base_units(1_000),
             );
             if is_whole {
-                builder = builder.whole();
+                builder = builder.source(TxSource::Whole);
             }
             if let Some(fee) = fee {
                 builder = builder.fee(Amount::from_base_units(fee));
@@ -219,8 +219,10 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
     for (txid, is_call_last) in [("logged-first", true), ("called-first", false)] {
         // The token charges 3 on top.
         let logged = transfer(txid, 103, "Tpaid").build();
-        let called =
-            transfer(txid, 100, "Tcalled").fee(Amount::from_base_units(9)).read_from_call().build();
+        let called = transfer(txid, 100, "Tcalled")
+            .fee(Amount::from_base_units(9))
+            .source(TxSource::Call)
+            .build();
         let order = if is_call_last { [logged, called] } else { [called, logged] };
         for record in order {
             write(&harness.store, vec![record]).await.unwrap();
@@ -232,8 +234,10 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
         assert_eq!(row.counterparty.as_deref(), Some("Tpaid"), "{txid}");
     }
 
-    let reverted =
-        transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).read_from_call().build();
+    let reverted = transfer("logged-first", 0, "Tcalled")
+        .outcome(TxOutcome::Failed)
+        .source(TxSource::Call)
+        .build();
     write(&harness.store, vec![reverted]).await.unwrap();
     let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");
@@ -259,7 +263,7 @@ async fn a_utxo_returning_to_the_mempool_loses_its_mined_position() {
             TxDirection::Incoming,
             Amount::from_base_units(5_000),
         )
-        .whole();
+        .source(TxSource::Whole);
         let first_stored = harness.clock.now_secs().unwrap();
         write(
             &harness.store,
@@ -303,11 +307,17 @@ async fn a_mempool_sighting_keeps_the_time_a_send_was_broadcast() {
     );
     write(
         &harness.store,
-        vec![send.clone().outcome(TxOutcome::Unknown).seen_at(1_700_000_000).build()],
+        vec![
+            send.clone()
+                .outcome(TxOutcome::Unknown)
+                .source(TxSource::Broadcast)
+                .seen_at(1_700_000_000)
+                .build(),
+        ],
     )
     .await
     .unwrap();
-    write(&harness.store, vec![send.whole().build()]).await.unwrap();
+    write(&harness.store, vec![send.source(TxSource::Whole).build()]).await.unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
@@ -327,7 +337,7 @@ async fn a_whole_tron_record_without_a_block_keeps_the_mined_position() {
         TxDirection::Outgoing,
         Amount::from_base_units(5_000),
     )
-    .whole();
+    .source(TxSource::Whole);
     let mined = sighting.clone().confirmed_at(100, Some(1_700_000_000), 110).build();
     write(&harness.store, vec![mined, sighting.build()]).await.unwrap();
 
@@ -663,7 +673,7 @@ async fn a_record_that_says_nothing_new_leaves_its_row_unchanged() {
     assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Inserted);
     assert_eq!(one(mined().fee(fee).build()).await, TxWrite::Unchanged);
     assert_eq!(one(mined().build()).await, TxWrite::Unchanged, "a log carries no fee");
-    let sent = transfer.clone().outcome(TxOutcome::Unknown).build();
+    let sent = transfer.clone().outcome(TxOutcome::Unknown).source(TxSource::Broadcast).build();
     assert_eq!(one(sent).await, TxWrite::Unchanged, "a late record of the send");
     let other_fee = Amount::from_base_units(10);
     assert_eq!(one(mined().fee(other_fee).build()).await, TxWrite::Updated);
@@ -1188,7 +1198,8 @@ async fn bug_a_send_recorded_after_a_pass_read_it_mined_keeps_the_time_of_its_bl
     let mined = transfer(address.id, "sent", TxDirection::Outgoing, ETH, 100);
     let block_time = mined.timestamp;
     let mut send = mined.clone();
-    send.height = None;
+    send.height = TxHeight::Unknown;
+    send.source = TxSource::Broadcast;
     send.outcome = TxOutcome::Unknown;
     send.timestamp = block_time.map(|unix_secs| unix_secs - 30);
     write(&harness.store, vec![mined, send]).await.unwrap();
@@ -1213,11 +1224,12 @@ async fn bug_a_pooled_send_recorded_after_a_pass_read_it_keeps_the_share_of_each
     };
     let mut shares = vec![paid(first.id, 50_000), paid(second.id, 70_000)];
     for record in &mut shares {
-        record.is_whole = true;
+        record.source = TxSource::Whole;
     }
     write(&harness.store, shares).await.unwrap();
     let mut send = paid(first.id, 120_000);
     send.outcome = TxOutcome::Unknown;
+    send.source = TxSource::Broadcast;
     write(&harness.store, vec![send]).await.unwrap();
 
     let page = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
@@ -1235,26 +1247,29 @@ async fn a_height_that_only_stands_in_is_marked_until_the_block_is_known() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "heights").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Tron, "TOwner").await;
-    let sighting = |height: Option<u64>, is_stand_in: bool| {
-        let mut record = TxRecord::builder(
+    let unix_secs = Some(1_700_000_000);
+    let sighting = |height| {
+        let record = TxRecord::builder(
             AssetId::Native(ChainId::Tron),
             address.id,
             TxId::new(ChainId::Tron, "transfer"),
             TxDirection::Incoming,
             Amount::from_base_units(5),
         );
-        if let Some(height) = height {
-            record = record.confirmed_at(height, Some(1_700_000_000), height);
+        match height {
+            TxHeight::Unknown => record,
+            TxHeight::StandIn(height) => record.confirmed_near(height, unix_secs, height),
+            TxHeight::Block(height) => record.confirmed_at(height, unix_secs, height),
         }
-        if is_stand_in { record.stand_in_height() } else { record }.build()
+        .build()
     };
     for (record, expected) in [
-        (sighting(None, false), (None, false)),
-        (sighting(Some(100), true), (Some(100), true)),
-        (sighting(None, false), (Some(100), true)),
-        (sighting(Some(103), true), (Some(100), true)),
-        (sighting(Some(101), false), (Some(101), false)),
-        (sighting(Some(103), true), (Some(101), false)),
+        (sighting(TxHeight::Unknown), (None, false)),
+        (sighting(TxHeight::StandIn(100)), (Some(100), true)),
+        (sighting(TxHeight::Unknown), (Some(100), true)),
+        (sighting(TxHeight::StandIn(103)), (Some(100), true)),
+        (sighting(TxHeight::Block(101)), (Some(101), false)),
+        (sighting(TxHeight::StandIn(103)), (Some(101), false)),
     ] {
         write(&harness.store, vec![record]).await.unwrap();
         let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;

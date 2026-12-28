@@ -340,7 +340,7 @@ async fn read_window(
     let undated: BTreeSet<u64> = records
         .iter()
         .filter(|record| record.timestamp.is_none())
-        .filter_map(|record| record.height)
+        .filter_map(|record| record.height.value())
         .collect();
     let undated: Vec<u64> = undated.into_iter().collect();
     for heights in undated.chunks(READ_BATCH) {
@@ -356,7 +356,7 @@ async fn read_window(
         };
         let times: BTreeMap<u64, Option<u64>> = heights.iter().copied().zip(times).collect();
         for record in &mut records {
-            let time = record.height.and_then(|height| *times.get(&height)?);
+            let time = record.height.value().and_then(|height| *times.get(&height)?);
             if let Some(unix_secs) = time {
                 record.timestamp = i64::try_from(unix_secs).ok();
             }

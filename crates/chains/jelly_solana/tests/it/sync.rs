@@ -139,7 +139,7 @@ mod records {
         assert_eq!(record.amount, Amount::from_base_units(1_000_000_000_000_000));
         assert_eq!(record.fee, Some(Amount::from_base_units(11_360)));
         assert_eq!(record.counterparty.as_deref(), Some(PEER));
-        assert_eq!(record.height, Some(438_915_421));
+        assert_eq!(record.height.value(), Some(438_915_421));
     }
 
     #[tokio::test]
@@ -413,7 +413,7 @@ mod version_one {
         assert_eq!(sent.amount, Amount::from_base_units(5_065));
         assert_eq!(sent.fee, Some(Amount::from_base_units(5_000)), "no priority fee was set");
         assert_eq!(sent.counterparty.as_deref(), Some(NATIVE_RECIPIENT));
-        assert_eq!(sent.height, Some(456_882_235));
+        assert_eq!(sent.height.value(), Some(456_882_235));
         assert_eq!(sent.timestamp, Some(1_791_990_408));
 
         let received = only(&records, 8);
@@ -455,7 +455,7 @@ mod version_one {
         assert_eq!(sent.amount, Amount::from_base_units(46_743_270));
         assert_eq!(sent.fee, None, "a signer that is not the fee payer paid nothing");
         assert_eq!(sent.counterparty.as_deref(), Some(USDC_RECIPIENT));
-        assert_eq!(sent.height, Some(456_882_643));
+        assert_eq!(sent.height.value(), Some(456_882_643));
 
         let received = only(&records, 8);
         assert_eq!(received.asset, usdc());
@@ -487,7 +487,7 @@ mod version_one {
         assert_eq!(paid.outcome, TxOutcome::Failed);
         assert_eq!(paid.amount, Amount::ZERO);
         assert_eq!(paid.fee, Some(Amount::from_base_units(5_010)));
-        assert_eq!(paid.height, Some(456_882_036));
+        assert_eq!(paid.height.value(), Some(456_882_036));
     }
 
     #[tokio::test]

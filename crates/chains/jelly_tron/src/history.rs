@@ -7,7 +7,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
+use jelly_core::{
+    Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
+};
 use serde::Deserialize;
 
 use crate::abi;
@@ -202,7 +204,7 @@ impl NativeRow {
         let mut record = moved
             .record(AssetId::Token(token), address_id, &self.txid, watched)?
             .outcome(outcome)
-            .read_from_call();
+            .source(TxSource::Call);
         // Only the sender pays the fee the row reports.
         if is_sender {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
@@ -263,7 +265,7 @@ impl NativeRow {
                 None => record,
             }
         };
-        let record = record.outcome(outcome).whole();
+        let record = record.outcome(outcome).source(TxSource::Whole);
         Some(match fee {
             Some(sun) => record.fee(Amount::from_base_units(sun)),
             None => record,
@@ -689,7 +691,7 @@ mod tests {
         assert_eq!(sent.amount, Amount::from_base_units(7));
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(sent.fee, Some(Amount::ZERO), "the sender pays, and this one paid nothing");
-        assert_eq!(sent.height, Some(100));
+        assert_eq!(sent.height.value(), Some(100));
         assert_eq!(sent.timestamp, Some(1_786_585_806), "milliseconds become seconds");
         assert_eq!(sent.confirmations, 1);
         assert_eq!(sent.detection, TxDetection::Full);
@@ -746,7 +748,7 @@ mod tests {
         let record = placed(&unmined, 4, TRX_OWNER, 100).expect("a record");
         assert_eq!(record.outcome, TxOutcome::Unknown);
         assert_eq!(record.amount, Amount::from_base_units(9), "unknown is not failed");
-        assert_eq!(record.height, None);
+        assert_eq!(record.height.value(), None);
         assert_eq!(record.confirmations, 0);
         assert_eq!(record.timestamp, Some(1_786_585_806));
     }
@@ -760,8 +762,8 @@ mod tests {
         assert_eq!(sent.amount, Amount::from_base_units(5_000_000));
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(sent.fee, Some(Amount::from_base_units(13_026_600)));
-        assert_eq!(sent.height, Some(100));
-        assert!(sent.is_from_call, "a token with a fee can log another amount");
+        assert_eq!(sent.height.value(), Some(100));
+        assert!(sent.source == TxSource::Call, "a token with a fee can log another amount");
 
         let longer =
             placed(&token_call("a9059cbb", "ff", "SUCCESS"), 4, TRX_OWNER, 100).expect("a record");
@@ -991,7 +993,7 @@ mod tests {
         assert_eq!(sent.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
         assert_eq!(sent.amount.base_units(), 1_500_000_000);
         assert_eq!(sent.counterparty, Some(recipient));
-        assert_eq!((sent.txid.value(), sent.height), ("34a574df", Some(85_304_868)));
+        assert_eq!((sent.txid.value(), sent.height.value()), ("34a574df", Some(85_304_868)));
         assert!(listed.of_receipt(&TransactionInfo::default()).is_none(), "no node has it yet");
     }
 

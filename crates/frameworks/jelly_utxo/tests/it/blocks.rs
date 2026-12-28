@@ -85,7 +85,7 @@ async fn pass(harness: &Harness) -> Seen {
 
 impl Seen {
     fn heights(&self) -> Vec<Option<u64>> {
-        self.records.iter().map(|record| record.height).collect()
+        self.records.iter().map(|record| record.height.value()).collect()
     }
 }
 
@@ -225,7 +225,7 @@ async fn a_users_own_server_is_believed_about_old_blocks_and_a_shipped_one_is_no
         harness.watch(&[wallet.address()]).await.unwrap();
         let outcome = harness.sync().await;
         let heights: Vec<Option<u64>> =
-            harness.records().iter().map(|record| record.height).collect();
+            harness.records().iter().map(|record| record.height.value()).collect();
         if is_believed {
             assert!(outcome.unwrap().is_history_complete);
             assert_eq!(heights, [Some(u64::from(OLD))], "{origin:?}");
@@ -249,7 +249,7 @@ async fn bug_a_payment_mined_again_at_the_same_height_takes_its_new_blocks_time(
     let second = holding(&[(&wallet.payment, NEW, 1_650_000_600)]);
     serve(&harness, 0, &listing(&wallet, NEW), &second);
     let seen = pass(&harness).await;
-    let read: Vec<_> = seen.records.iter().map(|row| (row.height, row.timestamp)).collect();
+    let read: Vec<_> = seen.records.iter().map(|row| (row.height.value(), row.timestamp)).collect();
     assert_eq!(read, [(Some(u64::from(NEW)), Some(1_650_000_600))]);
     assert_eq!(seen.balance, Some(units(FUNDING_SAT)));
     assert!(pass(&harness).await.records.is_empty(), "once");
@@ -281,7 +281,7 @@ async fn a_transaction_of_64_bytes_never_counts_as_mined() {
         let seen = pass(&harness).await;
         let txid = short.compute_txid().to_string();
         let record = seen.records.iter().find(|record| record.txid.value() == txid).unwrap();
-        assert_eq!(record.height, height, "{has_short_txs}");
+        assert_eq!(record.height.value(), height, "{has_short_txs}");
     }
 }
 
@@ -331,7 +331,7 @@ async fn an_upgrade_asks_for_no_proof_of_what_is_stored() {
     let height = 799_950;
     wallet.ledger().known(&funding).confirmed(&new, height).serve(&harness);
     let _ = harness.sync().await;
-    assert!(harness.records().iter().all(|record| record.height.is_none()));
+    assert!(harness.records().iter().all(|record| record.height.value().is_none()));
 }
 
 /// Mainnet blocks on both sides of each compiled root, against the tables the app ships.

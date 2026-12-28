@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, Witness};
 use jelly_core::{
-    ChainAdapter as _, ChainId, FeeSelection, ScriptKind, TxId, TxOutcome, UnsignedTx, WalletEvent,
+    ChainAdapter as _, ChainId, FeeSelection, ScriptKind, TxId, TxOutcome, TxSource, UnsignedTx,
+    WalletEvent,
 };
 use jelly_electrum::{
     Method,
@@ -473,8 +474,8 @@ impl World {
                     let key = (record.address_id, parsed(&record.txid));
                     let row = self.rows.entry(key).or_insert((record.outcome, None));
                     row.0 = record.outcome;
-                    if record.is_whole || record.height.is_some() {
-                        row.1 = record.height;
+                    if record.source == TxSource::Whole || record.height.value().is_some() {
+                        row.1 = record.height.value();
                     }
                 }
                 WalletEvent::TxDropped(txid) => {

@@ -87,7 +87,7 @@ async fn native_history_classifies_direction_amount_and_fee() {
     assert_eq!(first.asset, TRX);
     assert_eq!(first.amount, Amount::from_base_units(7));
     assert_eq!(first.address_id, 4);
-    assert_eq!(first.height, Some(85_304_913));
+    assert_eq!(first.height.value(), Some(85_304_913));
     assert_eq!(first.confirmations, 1, "the tip block is one confirmation deep");
     assert_eq!(first.fee, Some(Amount::ZERO), "the sender pays, and this one paid nothing");
     assert_eq!(first.counterparty.as_deref(), Some(TRX_RECIPIENT));
@@ -112,7 +112,7 @@ async fn token_history_classifies_direction_amount_and_block() {
     assert_eq!(first.asset, USDT_ASSET);
     assert_eq!(first.direction, TxDirection::Outgoing);
     assert_eq!(first.amount, Amount::from_base_units(125_000_000));
-    assert_eq!(first.height, Some(85_304_913));
+    assert_eq!(first.height.value(), Some(85_304_913));
     assert!(first.confirmations > 0, "a mined transfer is at least one deep");
     assert_eq!(first.fee, None, "the TRX burned is on the native record for the same id");
     assert!(records.iter().all(|record| record.asset == USDT_ASSET));
@@ -696,7 +696,7 @@ async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
     for record in reported {
         assert_eq!((record.direction, record.amount.base_units()), (TxDirection::Outgoing, 100));
         assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
-        assert_eq!(record.height, Some(85_304_913));
+        assert_eq!(record.height.value(), Some(85_304_913));
     }
 }
 
@@ -728,7 +728,7 @@ async fn an_incoming_trc20_transfer_listed_before_its_receipt_is_placed_once_a_n
             records(&sink.drain())
                 .into_iter()
                 .filter(|record| record.txid.value() == TOKEN_TXID)
-                .map(|record| record.height),
+                .map(|record| record.height.value()),
         );
         harness.clock.advance(HISTORY_SWEEP);
     }

@@ -319,7 +319,7 @@ impl ScanCursor {
     /// Names the placeholder a mined native transaction accounts for, one that moved the balance
     /// by as much the same way between judgments that bracket the transaction's block.
     pub(crate) fn claim(&mut self, owner: Address, record: &mut TxRecord) {
-        let Some(height) = record.height else { return };
+        let Some(height) = record.height.value() else { return };
         let (is_incoming, moved) = match record.direction {
             TxDirection::Incoming => (true, Some(record.amount)),
             TxDirection::Outgoing => {

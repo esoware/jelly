@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxSource};
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::coinbase::is_coinbase;
 use zcash_protocol::value::{BalanceError, Zatoshis};
@@ -106,10 +106,12 @@ impl Record {
             self.direction,
             Amount::from(self.amount_zat),
         )
-        .outcome(outcome);
-        if outcome == TxOutcome::Success {
-            builder = builder.whole();
-        }
+        .outcome(outcome)
+        .source(match outcome {
+            TxOutcome::Success => TxSource::Whole,
+            TxOutcome::Unknown => TxSource::Broadcast,
+            TxOutcome::Failed | TxOutcome::Replaced => TxSource::Partial,
+        });
         if let Some(fee_zat) = self.fee_zat {
             builder = builder.fee(Amount::from(fee_zat));
         }

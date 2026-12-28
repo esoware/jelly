@@ -11,7 +11,7 @@ use crate::rpc::Receipt;
 pub(super) fn positions_of<'a>(records: impl Iterator<Item = &'a TxRecord>) -> Vec<Newest> {
     records
         .filter_map(|record| {
-            Some(Newest { height: record.height?, txid: record.txid.value().parse().ok()? })
+            Some(Newest { height: record.height.value()?, txid: record.txid.value().parse().ok()? })
         })
         .collect()
 }

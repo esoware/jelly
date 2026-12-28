@@ -692,7 +692,7 @@ async fn bug_a_window_one_host_finds_too_wide_is_read_from_the_next() {
     let adapter = following(POLYGON, &[&narrow, &wide]).await;
     let recorded = pass(&adapter).await.records();
     assert!(
-        recorded.iter().any(|record| record.height == Some(PAID_AT)),
+        recorded.iter().any(|record| record.height.value() == Some(PAID_AT)),
         "the second host serves the whole window: {recorded:?}"
     );
 }
@@ -789,7 +789,7 @@ async fn bug_a_transfer_missing_from_a_node_behind_the_reported_height_is_read_a
     tip.store(TIP + 30, Ordering::SeqCst);
     let recorded = pass(&adapter).await.records();
     assert!(
-        recorded.iter().any(|record| record.height == Some(PAID_AT)),
+        recorded.iter().any(|record| record.height.value() == Some(PAID_AT)),
         "nothing asks for block {PAID_AT} again: {recorded:?}"
     );
 }
@@ -830,7 +830,7 @@ async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorde
         recorded.extend(pass(&adapter).await.records());
     }
     assert!(
-        recorded.iter().any(|record| record.height == Some(PAID_AT)),
+        recorded.iter().any(|record| record.height.value() == Some(PAID_AT)),
         "the node was four blocks short of the payment, and nothing asks for block {PAID_AT} \
          again: {recorded:?}"
     );

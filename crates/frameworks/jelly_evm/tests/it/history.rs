@@ -70,7 +70,7 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
         .expect("the incoming coin transfer");
     assert_eq!(incoming.amount.base_units(), ETH);
     assert_eq!(incoming.outcome, TxOutcome::Success);
-    assert_eq!(incoming.height, Some(18_000_000));
+    assert_eq!(incoming.height.value(), Some(18_000_000));
     assert_eq!(incoming.timestamp, Some(1_692_000_000));
     assert_eq!(incoming.fee, None, "the sender paid, not us");
     assert_eq!(incoming.detection, TxDetection::Full);
@@ -444,7 +444,7 @@ async fn coin_a_contract_pays_back_or_pays_out_is_netted_into_one_record_per_tra
     assert_eq!(payout.amount.base_units(), 500_000_000_000_000_000);
     assert_eq!(payout.fee, None, "the contract's caller paid for the gas, not us");
     assert_eq!(payout.detection, TxDetection::Full);
-    assert_eq!(payout.height, Some(18_000_030));
+    assert_eq!(payout.height.value(), Some(18_000_030));
 }
 
 #[tokio::test]
@@ -1383,7 +1383,7 @@ async fn recorded_over(
         clock.advance(EvmConfig::default().history_sweep);
     }
     let records = events.records();
-    records.iter().filter_map(|record| Some((record.address_id, record.height?))).collect()
+    records.iter().filter_map(|record| Some((record.address_id, record.height.value()?))).collect()
 }
 
 /// Etherscan's documented answer to a query over more rows than it can list in time.

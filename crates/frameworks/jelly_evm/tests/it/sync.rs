@@ -58,7 +58,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20.into()));
     assert_eq!(incoming.amount.base_units(), 2_500_000);
     assert_eq!(incoming.counterparty.as_deref(), Some(PEER));
-    assert_eq!(incoming.height, Some(18_000_000));
+    assert_eq!(incoming.height.value(), Some(18_000_000));
     assert_eq!(incoming.timestamp, Some(1_692_000_000));
     assert_eq!(incoming.confirmations, confirmations(Some(18_000_000), TIP));
     assert_eq!(incoming.detection, TxDetection::Full);
@@ -176,7 +176,8 @@ async fn bug_a_transfer_from_a_node_that_leaves_out_the_time_is_dated_by_its_blo
         assert_eq!(record.timestamp, Some(0x64d9_df00), "{record:?}");
     }
     let asked = harness.node.calls_to(Method::GetBlockByNumber);
-    let heights: HashSet<Option<u64>> = records.iter().map(|record| record.height).collect();
+    let heights: HashSet<Option<u64>> =
+        records.iter().map(|record| record.height.value()).collect();
     assert_eq!(asked.len(), heights.len(), "each block once: {asked:?}");
 }
 
@@ -1263,7 +1264,7 @@ async fn paid_in_the_newest_block() -> (Harness, TxRecord) {
 #[tokio::test]
 async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
     let (harness, paid) = paid_in_the_newest_block().await;
-    assert_eq!((paid.direction, paid.height), (TxDirection::Incoming, Some(TIP)));
+    assert_eq!((paid.direction, paid.height.value()), (TxDirection::Incoming, Some(TIP)));
 
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));

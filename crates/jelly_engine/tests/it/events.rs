@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, ErrorCode, TxDirection,
-    TxId, TxOutcome, TxRecord, WalletEvent,
+    TxHeight, TxId, TxOutcome, TxRecord, TxSource, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
@@ -99,7 +99,7 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
 
     let seen = |height: u64| {
         let mut seen = record(added.id, "seen");
-        seen.height = Some(height);
+        seen.height = TxHeight::Block(height);
         WalletEvent::TxDetected(seen)
     };
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
@@ -224,7 +224,11 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     assert_eq!(common::next_detected(&mut events).await, txid);
 
     sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
-    let orphaned = transfer.seen_at(1_700_000_000).outcome(TxOutcome::Unknown).build();
+    let orphaned = transfer
+        .seen_at(1_700_000_000)
+        .outcome(TxOutcome::Unknown)
+        .source(TxSource::Broadcast)
+        .build();
     sink.emit(WalletEvent::TxDetected(orphaned)).await;
     test_util::settled(&harness.engine).await;
 
@@ -253,7 +257,7 @@ async fn bug_a_reorg_one_wallet_saw_leaves_the_block_of_another_wallets_row() {
         let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
         let sink = test_util::event_sink(&harness.engine);
         let mut mined = record(added.id, txid.value());
-        mined.height = Some(100);
+        mined.height = TxHeight::Block(100);
         sink.emit(WalletEvent::TxDetected(mined)).await;
         test_util::settled(&harness.engine).await;
         sinks.push(sink);
@@ -314,7 +318,7 @@ async fn bug_a_row_the_database_never_takes_holds_up_no_other_chain() {
 
     let sink = test_util::event_sink(&harness.engine);
     let mut unstorable = record(lied_to.id, "beyond any block");
-    unstorable.height = Some(u64::MAX);
+    unstorable.height = TxHeight::Block(u64::MAX);
     sink.emit(WalletEvent::TxDetected(unstorable)).await;
     let update = BalanceUpdate {
         address_id: honest.id,
@@ -364,7 +368,7 @@ async fn rows_refused_for_what_they_hold_say_nothing_about_the_disk() {
     harness.seed_wallet("poisoned").await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let mut unstorable = record(added.id, "beyond any block");
-    unstorable.height = Some(u64::MAX);
+    unstorable.height = TxHeight::Block(u64::MAX);
     let sink = test_util::event_sink(&harness.engine);
     sink.emit(WalletEvent::TxDetected(unstorable)).await;
     test_util::settled(&harness.engine).await;

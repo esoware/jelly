@@ -125,7 +125,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let events = sink.drain();
     assert!(events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))));
-    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid.value() == node.funding.txid().to_string() && record.height.is_none() && record.outcome == TxOutcome::Success)));
+    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid.value() == node.funding.txid().to_string() && record.height.value().is_none() && record.outcome == TxOutcome::Success)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -893,7 +893,7 @@ async fn a_payment_taken_back_under_one_address_is_reported_again_under_the_othe
         assert!(events.any(|event| event == dropped));
         assert!(
             events.any(|event| matches!(event, WalletEvent::TxDetected(record)
-                if record.address_id == 2 && record.height == Some(u64::from(HEIGHT - 5)))),
+                if record.address_id == 2 && record.height.value() == Some(u64::from(HEIGHT - 5)))),
             "the other address still lists it"
         );
     }
@@ -925,7 +925,7 @@ async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
     assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     let last = sink.detected().into_iter().rfind(|record| record.txid.value() == txid);
     assert_eq!(
-        last.map(|record| (record.outcome, record.height)),
+        last.map(|record| (record.outcome, record.height.value())),
         Some((TxOutcome::Unknown, None))
     );
 }

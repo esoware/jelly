@@ -166,8 +166,13 @@ fn history(events: &[WalletEvent]) -> History {
     records(events)
         .into_iter()
         .map(|record| {
-            let row =
-                (record.direction, record.amount, record.fee, record.height, record.timestamp);
+            let row = (
+                record.direction,
+                record.amount,
+                record.fee,
+                record.height.value(),
+                record.timestamp,
+            );
             ((record.txid.value().to_owned(), record.address_id), row)
         })
         .collect()

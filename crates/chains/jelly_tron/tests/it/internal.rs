@@ -178,7 +178,7 @@ async fn a_contract_payout_is_recorded_as_incoming_trx_from_the_contract() {
     );
     assert_eq!(record.fee, None, "the account that called the contract paid the fee");
     assert_eq!(record.outcome, TxOutcome::Success);
-    assert_eq!((record.height, record.timestamp), (Some(82_494_721), Some(1_778_152_395)));
+    assert_eq!((record.height.value(), record.timestamp), (Some(82_494_721), Some(1_778_152_395)));
 
     let calls = harness.fake.calls();
     let internal = format!("/v1/accounts/{PAID}/internal-transactions");
@@ -207,7 +207,7 @@ async fn a_payout_of_the_accounts_own_call_is_one_record_with_the_calls_fee() {
     assert_eq!((record.asset, record.direction), (TRX, TxDirection::Incoming));
     assert_eq!(record.amount, Amount::from_base_units(6_471_728_420));
     assert_eq!(record.fee, Some(Amount::from_base_units(990_300)));
-    assert_eq!(record.height, Some(82_524_820));
+    assert_eq!(record.height.value(), Some(82_524_820));
 }
 
 #[tokio::test]
@@ -283,7 +283,7 @@ async fn bug_a_payout_its_senders_history_never_lists_is_recorded_from_its_own_s
             assert_eq!(record.direction, TxDirection::Incoming);
             assert_eq!(record.counterparty, Some(canonical(OPERATOR_HEX)), "the larger payer");
             assert_eq!((record.outcome, record.fee), (TxOutcome::Success, None));
-            assert_eq!(record.height, Some(85_304_911));
+            assert_eq!(record.height.value(), Some(85_304_911));
         }
     }
 }

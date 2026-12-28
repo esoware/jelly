@@ -1,4 +1,7 @@
-use jelly_core::{Amount, AssetId, ChainId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
+use jelly_core::{
+    Amount, AssetId, ChainId, TxDetection, TxHeight, TxId, TxOutcome, TxRecord, TxRetraction,
+    TxSource,
+};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -161,19 +164,15 @@ impl Writer<'_> {
                 constraint: String::from("the asset and the address belong to different chains"),
             });
         }
-        let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
+        let height = codec::optional_u64_to_db(record.height.value(), HEIGHT)?;
         // On other chains, a record without a height is one whose block isn't known yet. It can't
         // undo a mined position.
-        let is_mempool_sighting =
-            record.is_whole && record.height.is_none() && owner.chain.is_utxo();
+        let is_mempool_sighting = record.source == TxSource::Whole
+            && record.height == TxHeight::Unknown
+            && owner.chain.is_utxo();
         // A reverted call logged no transfer to yield to.
         let should_yield = record.detection == TxDetection::BalanceDelta
-            || (record.is_from_call && record.outcome != TxOutcome::Failed);
-        let is_only_broadcast = record.detection == TxDetection::Full
-            && record.outcome == TxOutcome::Unknown
-            && record.height.is_none()
-            && !record.is_whole
-            && !record.is_from_call;
+            || (record.source == TxSource::Call && record.outcome != TxOutcome::Failed);
         let asset = record.asset.key();
         let is_known: bool = sql::required(
             self.connection,
@@ -202,12 +201,12 @@ impl Writer<'_> {
                 height,
                 record.timestamp,
                 self.now_unix_secs,
-                record.is_whole,
+                record.source == TxSource::Whole,
                 is_mempool_sighting,
                 should_yield,
                 record.can_be_speed_up,
-                record.has_stand_in_height,
-                is_only_broadcast,
+                matches!(record.height, TxHeight::StandIn(_)),
+                record.source == TxSource::Broadcast,
                 record.replaced.as_ref().map(TxId::value),
                 record.reference,
             ],

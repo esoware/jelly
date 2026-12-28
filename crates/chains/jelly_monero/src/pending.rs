@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
+use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, TxSource, WalletEvent};
 use monero_wallet::transaction::Transaction;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -152,7 +152,11 @@ async fn report_sent(pass: &Pass<'_>, send: &InFlight) {
         if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
         Amount::from(send.amount_piconero),
     );
-    let record = record.counterparty(send.recipient.clone()).outcome(TxOutcome::Unknown).build();
+    let record = record
+        .counterparty(send.recipient.clone())
+        .outcome(TxOutcome::Unknown)
+        .source(TxSource::Broadcast)
+        .build();
     pass.events.emit(WalletEvent::TxDetected(record)).await;
 }
 

@@ -1,7 +1,9 @@
 //! After an ambiguous failure, resend the identical bytes. A fresh timestamp would make a
 //! second payment.
 
-use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
+use jelly_core::{
+    Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, TxSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::TronError;
@@ -65,7 +67,7 @@ impl Tracked {
 
     /// For one whose submission never got to record it.
     pub(crate) fn sent_record(&self) -> TxRecord {
-        self.record(self.amount, TxOutcome::Unknown).build()
+        self.record(self.amount, TxOutcome::Unknown).source(TxSource::Broadcast).build()
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
@@ -76,7 +78,7 @@ impl Tracked {
             .fee(Amount::from(landed.fee_sun))
             .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height);
         if self.is_call() {
-            record = record.read_from_call();
+            record = record.source(TxSource::Call);
         }
         record.build()
     }
@@ -203,8 +205,8 @@ mod tests {
             Landed { height: 9, timestamp_millis: None, fee_sun: 0, outcome: TxOutcome::Success };
         let token =
             Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
-        assert!(token.landed_record(&landed, 9).is_from_call);
-        assert!(!tracked("aa", 7).landed_record(&landed, 9).is_from_call);
+        assert_eq!(token.landed_record(&landed, 9).source, TxSource::Call);
+        assert_ne!(tracked("aa", 7).landed_record(&landed, 9).source, TxSource::Call);
     }
 
     #[test]

@@ -71,7 +71,7 @@ async fn a_send_that_landed_is_reported_and_stops_being_followed() {
     assert_eq!(record.detection, TxDetection::Full);
     assert_eq!(record.amount, Amount::from_base_units(1_000));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
-    assert_eq!(record.height, Some(common::SLOT - 5));
+    assert_eq!(record.height.value(), Some(common::SLOT - 5));
     assert_eq!(record.confirmations, 6);
     assert_eq!(record.fee, None, "the fee the submission recorded is not overwritten");
     assert_eq!(harness.adapter.in_flight(), 0, "a voted transaction needs no more watching");
@@ -122,7 +122,7 @@ async fn a_token_send_that_landed_and_failed_settles_its_own_row_and_reads_as_th
     assert_eq!(own_row.amount, Amount::ZERO, "a failure never contributes to a total");
     assert_eq!(own_row.fee, Some(Amount::ZERO), "the fee was paid in SOL and is counted once");
     assert_eq!(own_row.rent, Some(Amount::ZERO), "a failed send opened no account");
-    assert_eq!(own_row.height, Some(common::SLOT), "it no longer reads as pending");
+    assert_eq!(own_row.height.value(), Some(common::SLOT), "it no longer reads as pending");
     assert_eq!(harness.adapter.in_flight(), 0);
 }
 
@@ -173,7 +173,7 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
         Some(harness.clock.now_secs().unwrap()),
         "it is timed at the moment the wallet gave up on it"
     );
-    assert_eq!(record.height, None, "it never reached a block");
+    assert_eq!(record.height.value(), None, "it never reached a block");
     assert_eq!(record.amount, Amount::from_base_units(1_000), "what was attempted");
     assert_eq!(harness.adapter.in_flight(), 0);
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
@@ -309,7 +309,8 @@ async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed()
 
     harness.sync().await.expect_err("the walk cannot read the transaction");
     let records = harness.records();
-    let landed: Vec<_> = records.iter().map(|record| (record.outcome, record.height)).collect();
+    let landed: Vec<_> =
+        records.iter().map(|record| (record.outcome, record.height.value())).collect();
     assert_eq!(landed, [(TxOutcome::Success, Some(7))]);
     assert_eq!(harness.adapter.in_flight(), 0);
 }

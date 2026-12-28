@@ -351,7 +351,7 @@ async fn bug_a_forged_conflict_claimed_mined_never_settles_the_real_send() {
                 let emitted = sent.harness.drain();
                 let recorded: Vec<(String, Option<u64>)> = records(&emitted)
                     .into_iter()
-                    .map(|record| (record.txid.value().to_owned(), record.height))
+                    .map(|record| (record.txid.value().to_owned(), record.height.value()))
                     .collect();
                 let expected = (pass == 0).then(|| (txid.clone(), Some(u64::from(TIP))));
                 assert_eq!(recorded, Vec::from_iter(expected), "{context}: pass {pass}");

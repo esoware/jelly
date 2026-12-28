@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
     Deadline, ErrorCode, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream,
-    ScriptKind, SendAmount, TxOutcome, TxRecord, TxRequest,
+    ScriptKind, SendAmount, TxOutcome, TxRecord, TxRequest, TxSource,
     test_util::{FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -271,7 +271,10 @@ async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &
     let progress = adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
-    assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
+    assert!(
+        records.iter().all(|record| record.source == TxSource::Whole),
+        "a stored fee would stay"
+    );
     rows.retain(|(address_id, _), _| ids.contains(address_id));
     rows.extend(
         records
