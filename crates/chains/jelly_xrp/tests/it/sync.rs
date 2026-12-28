@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, EndpointAttempt, FailureKind, KeyKind, ScanStream, SignedTx, TxId, TxOutcome,
-    WalletEvent, WatchedAddress,
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, Clock as _,
+    CursorBytes, CursorScope, CursorStore as _, Deadline, EndpointAttempt, FailureKind, HeldReason,
+    KeyKind, ScanStream, SignedTx, TxId, TxOutcome, WalletEvent, WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
-        key_material_of, records,
+        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balance_updates,
+        balances, endpoint, key_material_of, records,
     },
 };
 use jelly_xrp::{ENTRY, Method, XrpAdapter, XrpError, XrpNode};
@@ -655,4 +655,25 @@ async fn a_history_marker_resumed_on_another_server_skips_no_transaction() {
          ledgers {missing:?} were skipped when a marker stored by one server was resumed on \
          another"
     );
+}
+
+#[tokio::test]
+async fn the_reserve_of_an_account_is_the_held_part_of_its_balance() {
+    for (balance_drops, owner_count, held_drops) in
+        [(10_000_000, 2, 1_400_000), (1_000_000, 0, 1_000_000), (900_000, 0, 900_000)]
+    {
+        let node = Node::new();
+        {
+            let mut state = node.state.lock();
+            state.balance_drops = balance_drops;
+            state.owner_count = owner_count;
+        }
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        let expected =
+            BalanceUpdate::new(1, AssetId::Native(ChainId::Xrp), Amount::from(balance_drops))
+                .holding(HeldReason::Reserve, Amount::from(held_drops));
+        assert_eq!(balance_updates(&sink.drain()), [expected]);
+    }
 }

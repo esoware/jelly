@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend, SendStage,
-    TxDirection, TxOutcome, TxRecord, TxSource, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason, HeldSend,
+    SendStage, TxDirection, TxOutcome, TxRecord, TxSource, WalletEvent,
 };
 use serde_json::Value;
 use tokio::time::timeout;
@@ -176,11 +176,16 @@ impl Pass<'_> {
         let balance_drops =
             account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
         if states.admit_balance(entry.address_id, ledger, clock.now_secs()?) {
-            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
-                entry.address_id,
-                XRP,
-                Amount::from(balance_drops),
-            )));
+            // The build refuses an account whose reserve makes no sense.
+            let reserve_drops = account
+                .as_ref()
+                .and_then(|account| account.reserve_drops(ledger).ok())
+                .unwrap_or(0);
+            let balance = Amount::from(balance_drops);
+            events.try_emit(WalletEvent::BalanceChanged(
+                BalanceUpdate::new(entry.address_id, XRP, balance)
+                    .holding(HeldReason::Reserve, Amount::from(reserve_drops)),
+            ));
         }
         Ok(account)
     }

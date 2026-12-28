@@ -440,6 +440,15 @@ impl EvmClient {
         answered.decode(Method::FeeHistory)
     }
 
+    /// Only for a figure that can do without it.
+    pub(crate) async fn base_fee(&self) -> Option<u128> {
+        let history = self.fee_history(self.params.fee_history_blocks).await;
+        history
+            .and_then(|history| history.predicted_base_fee())
+            .inspect_err(|error| tracing::debug!(target: TARGET, %error, "no base fee was read"))
+            .ok()
+    }
+
     /// Public endpoints are paced, so the reads share one batch.
     ///
     /// An endpoint that counts fewer than `least_nonce` is behind, or that nonce was wrong.

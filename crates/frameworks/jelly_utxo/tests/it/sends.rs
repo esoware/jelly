@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use bitcoin::{OutPoint, Transaction};
 use jelly_core::{
-    ChainAdapter as _, ChainError, FeeSelection, ScriptKind, SignedTx, TxDirection, TxId,
-    TxOutcome, TxSource, UnsignedTx,
+    AssetId, BalanceUpdate, ChainAdapter as _, ChainError, FeeSelection, HeldReason, ScriptKind,
+    SignedTx, TxDirection, TxId, TxOutcome, TxSource, UnsignedTx, test_util::balance_updates,
 };
 use jelly_electrum::{Method, test_util::Answer};
-use jelly_utxo::test_util::{MINED_AT, TIP, claimed, tx_paying, tx_spending};
+use jelly_utxo::test_util::{MINED_AT, TIP, claimed, tx_paying, tx_spending, units};
 use tokio::join;
 use tokio::task::yield_now;
 use tokio::time::timeout;
@@ -402,5 +402,28 @@ async fn a_payment_built_again_goes_out_as_it_was_first_signed() {
         let again = send(&restarted, &wallet, PAYMENT_SAT).await;
         assert_eq!(again, first, "{kind:?}");
         assert_eq!(restarted.calls(Method::Broadcast), 1, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_coins_of_a_payment_no_server_lists_yet_show_as_held() {
+    for params in CHAINS {
+        let values = [FUNDING_SAT, 40_000];
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &values).await;
+        let signed = send(&harness, &wallet, PAYMENT_SAT).await;
+        harness.drain();
+        wallet.ledger().serve(&harness);
+        harness.sync().await.unwrap();
+        let asset = AssetId::Native(params.chain);
+        let whole = BalanceUpdate::new(7, asset, units(FUNDING_SAT + 40_000))
+            .holding(HeldReason::Sending, units(FUNDING_SAT));
+        assert_eq!(balance_updates(&harness.drain()), [whole], "{}", params.chain);
+
+        let tx = decode(signed.raw.as_bytes());
+        listing(&wallet, &tx, 0).unspent(&wallet.payment, 1, 40_000, MINED_AT).serve(&harness);
+        harness.sync().await.unwrap();
+        let change = tx.output[CHANGE_VOUT as usize].value.to_sat();
+        let left = BalanceUpdate::new(7, asset, units(change + 40_000));
+        assert_eq!(balance_updates(&harness.drain()), [left], "{}", params.chain);
     }
 }

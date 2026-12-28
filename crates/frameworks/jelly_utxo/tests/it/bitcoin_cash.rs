@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use bitcoin::{ScriptBuf, Transaction};
+use bitcoin::{ScriptBuf, Transaction, transaction::Version};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeRate, FeeSelection,
-    ScriptKind, TxDirection, TxWarningKind, WalletEvent,
-    test_util::{MemoryCursorStore, TxRequestBuilder, balances, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeRate,
+    FeeSelection, HeldReason, ScriptKind, TxDirection, TxWarningKind, WalletEvent,
+    test_util::{MemoryCursorStore, TxRequestBuilder, balance_updates, balances, records},
 };
 use jelly_electrum::Method;
 use jelly_utxo::{
@@ -17,7 +17,7 @@ use jelly_utxo::{
 
 use crate::common::{
     BITCOIN, BITCOIN_CASH, CHANGE_VOUT, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header,
-    decode, drain, every_level_at, payload, synced, watched,
+    coinbase_paying, decode, drain, every_level_at, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -373,4 +373,33 @@ async fn a_send_another_wallet_signed_with_schnorr_is_recorded_and_its_change_sp
     assert_eq!(amounts(&emitted), [units(399_000)]);
     let next = harness.request(wallet.theirs.address(), PAYMENT_SAT, "1");
     harness.adapter.build_tx(&next).await.expect("the change is the wallet's own");
+}
+
+#[tokio::test]
+async fn what_cannot_be_spent_is_told_apart_by_its_reason() {
+    let Holding { harness, ours, theirs, payment } =
+        holding(&BITCOIN_CASH, Arc::new(MemoryCursorStore::new())).await;
+    let coinbase = coinbase_paying(ours.script_pubkey(), 3_000, Version::TWO);
+    let source = tx_paying(&[(theirs.script_pubkey(), 9_000)]);
+    let waiting = tx_spending(&source, 0, &[(ours.script_pubkey(), 7_000)]);
+    let ledger = Ledger::new()
+        .known(&source)
+        .confirmed(&payment, MINED_AT)
+        .unspent(&payment, 0, FUNDING_SAT, MINED_AT)
+        .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT);
+    let mined = TIP - 98;
+    ledger
+        .confirmed(&coinbase, mined)
+        .unspent(&coinbase, 0, 3_000, mined)
+        .mempool(&waiting)
+        .unconfirmed(&waiting, 0, 7_000)
+        .serve(&harness);
+    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    harness.sync().await.unwrap();
+    let asset = AssetId::Native(ChainId::BitcoinCash);
+    let expected = BalanceUpdate::new(7, asset, units(FUNDING_SAT + TOKEN_DUST_SAT + 10_000))
+        .holding(HeldReason::WithTokens, units(TOKEN_DUST_SAT))
+        .holding(HeldReason::Maturing, units(3_000))
+        .holding(HeldReason::Confirming, units(7_000));
+    assert_eq!(balance_updates(&harness.drain()), [expected]);
 }

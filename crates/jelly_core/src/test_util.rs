@@ -24,7 +24,7 @@ use crate::cursor::{
 };
 use crate::endpoint::EndpointLabel;
 use crate::error::{ChainError, CoreError, KeyError};
-use crate::event::{EventSink, WalletEvent};
+use crate::event::{BalanceUpdate, EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
 use crate::record::{TxRecord, TxSource};
@@ -81,17 +81,22 @@ pub fn detected(events: &[WalletEvent]) -> Vec<TxRecord> {
         .collect()
 }
 
-pub fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
+pub fn balance_updates(events: &[WalletEvent]) -> Vec<BalanceUpdate> {
     events
         .iter()
         .filter_map(|event| {
             if let WalletEvent::BalanceChanged(update) = event {
-                Some((update.address_id, update.asset, update.balance))
+                Some(update.clone())
             } else {
                 None
             }
         })
         .collect()
+}
+
+pub fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
+    let updates = balance_updates(events).into_iter();
+    updates.map(|update| (update.address_id, update.asset, update.balance)).collect()
 }
 
 #[derive(Debug)]

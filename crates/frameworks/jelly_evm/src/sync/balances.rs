@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use alloy::primitives::{B256, U256};
-use jelly_core::{Amount, BalanceUpdate, Clock, Deadline, WalletEvent};
+use jelly_core::{Amount, AssetId, BalanceUpdate, Clock, Deadline, HeldReason, WalletEvent};
 
 use super::indexed::Indexed;
 use super::sends::{Credit, Spend};
@@ -112,6 +112,8 @@ pub(super) struct Sheets {
     pub(super) height: u64,
     /// The height no sheet is older than.
     pub(super) since: u64,
+    /// Read only while a send is pending.
+    base_fee_wei_per_gas: Option<u128>,
 }
 
 /// `missing_until` is when a tip whose balances no endpoint has counts as one no chain has. Until
@@ -155,7 +157,9 @@ pub(super) async fn read_sheets(
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
         .collect();
-    Ok(Sheets { rows, height, since: tip.min(height) })
+    let has_sent = inputs.ledger.lock().has_sent();
+    let base_fee_wei_per_gas = if has_sent { inputs.client.base_fee().await } else { None };
+    Ok(Sheets { rows, height, since: tip.min(height), base_fee_wei_per_gas })
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of
@@ -214,12 +218,28 @@ pub(super) fn judge_balances(
             outdated_until.remove(&entry.address_id);
         }
         reported_since.insert(entry.address_id, sheets.since);
+        let report = |asset: AssetId, balance: u128| {
+            // The nonce of the same sheet says which sends its balances count already.
+            let sending = sheet.nonce.map_or(Ok(0), |mined| {
+                inputs.ledger.lock().expected(
+                    entry.owner,
+                    asset,
+                    mined,
+                    sheets.base_fee_wei_per_gas,
+                )
+            });
+            let sending = sending.unwrap_or_else(|error| {
+                tracing::warn!(target: TARGET, %error, "a pending send has no price");
+                0
+            });
+            let balance = Amount::from_base_units(balance);
+            inputs.events.try_emit(WalletEvent::BalanceChanged(
+                BalanceUpdate::new(entry.address_id, asset, balance)
+                    .holding(HeldReason::Sending, Amount::from_base_units(sending)),
+            ));
+        };
         if let Some(balance) = sheet.native {
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
-                entry.address_id,
-                native_asset,
-                Amount::from_base_units(balance),
-            )));
+            report(native_asset, balance);
             let nonce = sheet.nonce;
             let own = match (cursor.native_nonce, nonce) {
                 (_, None) => Explained::Deferred,
@@ -274,11 +294,7 @@ pub(super) fn judge_balances(
         }
         for (token, slot) in table.iter().zip(sheet.tokens.iter().copied()) {
             let Some(balance) = slot else { continue };
-            inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
-                entry.address_id,
-                token.asset(),
-                Amount::from_base_units(balance),
-            )));
+            report(token.asset(), balance);
         }
     }
     unexplained

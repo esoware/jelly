@@ -240,6 +240,47 @@ impl Ledger {
         }))
     }
 
+    pub(crate) fn has_sent(&self) -> bool {
+        self.entries.iter().any(Tracked::is_sent)
+    }
+
+    /// What the sends at and above the mined count will likely take of `asset`, to show it apart
+    /// from the balance. A nonce counts for the dearest of its sends, as in [`Self::outgoing`].
+    ///
+    /// Without a base fee, a send counts for all that it may pay.
+    pub(crate) fn expected(
+        &self,
+        from: Address,
+        asset: AssetId,
+        mined: u64,
+        base_fee_wei_per_gas: Option<u128>,
+    ) -> Result<u128, EvmError> {
+        let mut by_nonce: BTreeMap<u64, u128> = BTreeMap::new();
+        for (entry, _) in self.outbound(from, None).filter(|(entry, _)| entry.nonce() >= mined) {
+            let intent = entry.intent();
+            let moved = if intent.asset == asset && intent.to != from {
+                intent.amount.base_units()
+            } else {
+                0
+            };
+            let taken = match asset {
+                AssetId::Token(_) => moved,
+                AssetId::Native(_) => {
+                    let gas_limit = entry.payload.tx().gas_limit;
+                    let fee = entry.payload.fee()?;
+                    let fee_wei = match base_fee_wei_per_gas {
+                        Some(base_fee) => fee.expected_cost_wei(gas_limit, base_fee)?,
+                        None => fee.max_cost_wei(gas_limit)?,
+                    };
+                    fee_wei.saturating_add(moved)
+                }
+            };
+            let dearest = by_nonce.entry(entry.nonce()).or_default();
+            *dearest = taken.max(*dearest);
+        }
+        Ok(by_nonce.into_values().fold(0, u128::saturating_add))
+    }
+
     pub(crate) fn replacement_floor(
         &self,
         from: Address,

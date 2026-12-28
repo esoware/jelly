@@ -1,10 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 
-use bitcoin::Txid;
+use bitcoin::{OutPoint, Txid};
 use jelly_core::{
-    AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    HeldSend, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline,
+    EventSink, HeldReason, HeldSend, WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -19,7 +19,7 @@ use crate::pass::{
     WatchedScript,
 };
 use crate::sent::SentTx;
-use crate::utxo::Utxo;
+use crate::utxo::{Utxo, sum};
 
 const TARGET: &str = "jelly::utxo::sync";
 
@@ -121,7 +121,8 @@ impl UtxoAdapter {
                         "an unspent entry the server listed was dropped"
                     );
                 }
-                publish(params, events, &pass).await;
+                let balance = self.balance(&pass, snapshot.tip.height);
+                publish(params, events, &pass, balance).await;
                 if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
@@ -161,6 +162,30 @@ impl UtxoAdapter {
                 return Ok(Some(progress));
             }
         }
+    }
+
+    fn balance(&self, pass: &AddressPass, tip_height: u32) -> BalanceUpdate {
+        let taken: BTreeSet<OutPoint> =
+            self.sent().flat_map(|sent| sent.pending().spends).collect();
+        let mut held: BTreeMap<HeldReason, Amount> = BTreeMap::new();
+        for coin in &pass.coins {
+            let reason = if coin.has_tokens() {
+                HeldReason::WithTokens
+            } else if coin.blocks_to_maturity(&self.params, tip_height) > 0 {
+                HeldReason::Maturing
+            } else if taken.contains(&coin.outpoint()) {
+                HeldReason::Sending
+            } else if !coin.is_trusted() {
+                HeldReason::Confirming
+            } else {
+                continue;
+            };
+            let total = held.entry(reason).or_default();
+            *total = sum([*total, coin.value()]);
+        }
+        let asset = AssetId::Native(self.params.chain);
+        let balance = BalanceUpdate::new(pass.address_id, asset, Utxo::total(&pass.coins));
+        held.into_iter().fold(balance, |balance, (reason, amount)| balance.holding(reason, amount))
     }
 
     /// Has the cursors remember what the wallet sent, so a pass follows it before any server lists
@@ -288,8 +313,12 @@ impl UtxoAdapter {
 ///
 /// An unchanged address still reports its balance, since `try_emit` may have dropped
 /// the last one.
-async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass) {
-    let balance = Utxo::total(&pass.coins);
+async fn publish(
+    params: &UtxoParams,
+    events: &dyn EventSink,
+    pass: &AddressPass,
+    balance: BalanceUpdate,
+) {
     // A record without a height leaves the one its row holds, so this goes before a settled one.
     for txid in &pass.dropped {
         events.emit(WalletEvent::TxDropped(params.txid(*txid))).await;
@@ -300,9 +329,5 @@ async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass
             events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
         }
     }
-    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate::new(
-        pass.address_id,
-        AssetId::Native(params.chain),
-        balance,
-    )));
+    events.try_emit(WalletEvent::BalanceChanged(balance));
 }

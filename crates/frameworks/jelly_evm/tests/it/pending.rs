@@ -5,10 +5,13 @@ use std::time::Duration;
 use alloy::hex;
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope,
-    CursorStore as _, CustomToken, EventSink, FeeSelection, ReservationSlot, ScanStream,
-    TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent, WatchedAddress,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, detected, records},
+    Amount, AssetId, BalanceUpdate, ChainAdapter as _, ChainError, ChainId, CursorBytes,
+    CursorScope, CursorStore as _, CustomToken, EventSink, FeeSelection, HeldReason,
+    ReservationSlot, ScanStream, TokenId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord,
+    WalletEvent, WatchedAddress,
+    test_util::{
+        ControlledCursorStore, FakeClock, FakeEventSink, balance_updates, detected, records,
+    },
 };
 use jelly_evm::{EvmAdapter, Method};
 use tokio::time::timeout;
@@ -16,7 +19,7 @@ use tokio::time::timeout;
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
     TEST_KEY, TIP, TIP_HEX, USDT, aggregate, key_material, payment, pinned, quantity, receipt,
-    receipt_for, sheet, sheets_on, usdt, watched, word,
+    receipt_for, sheet, sheet_index, sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -431,7 +434,7 @@ async fn a_send_no_receipt_answers_for_is_watched_however_long_that_takes() {
 }
 
 #[tokio::test]
-async fn a_pending_send_costs_a_pass_one_request() {
+async fn a_pending_send_costs_a_pass_one_batch_and_one_fee_read() {
     let harness = Harness::signer(Setup::default().one_window(), 12).await;
     harness.node.quiet(&sheet(5 * ETH));
     harness.sync().await.unwrap();
@@ -443,8 +446,10 @@ async fn a_pending_send_costs_a_pass_one_request() {
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
     known(&harness);
     let before = harness.node.batch_count();
+    harness.node.forget_calls();
     harness.sync().await.unwrap();
     assert_eq!(harness.node.batch_count() - before, quiet + 1);
+    assert_eq!(harness.node.calls_to(Method::FeeHistory).len(), 1);
     assert_eq!(harness.adapter.in_flight(), 1);
 
     // Nodes that keep no old state, or refuse to say who sent what, still give its receipt.
@@ -1423,4 +1428,69 @@ async fn bug_a_payment_that_was_never_recorded_is_listed_after_a_restart() {
     assert_eq!((record.asset, record.amount), (AssetId::Native(ChainId::Ethereum), sum));
     assert_eq!((record.direction, record.timestamp), (TxDirection::Outgoing, None));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
+}
+
+/// What the pass says of `asset`, or `None` if it says nothing.
+async fn told(harness: &Harness, asset: AssetId) -> Option<BalanceUpdate> {
+    harness.drain();
+    harness.sync().await.expect("the pass syncs");
+    balance_updates(&harness.drain()).into_iter().find(|update| update.asset == asset)
+}
+
+#[tokio::test]
+async fn bug_a_pending_send_is_held_from_the_balance_until_it_is_mined() {
+    let native = ETHEREUM.native();
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    known(&harness);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.quiet(&sheet(5 * ETH));
+    let whole = BalanceUpdate::new(7, native, Amount::from_base_units(5 * ETH));
+    assert_eq!(told(&harness, native).await, Some(whole.clone()));
+
+    let unsigned = harness.adapter.build_tx(&payment(PEER, 12)).await.unwrap();
+    let signed = harness.send_built(&unsigned).await;
+    let fee = unsigned.preview.fee;
+    let taken = fee.checked_add(Amount::from_base_units(ETH)).unwrap();
+    let held = whole.holding(HeldReason::Sending, taken);
+    for _ in 0..2 {
+        assert_eq!(told(&harness, native).await, Some(held.clone()), "it is held once");
+    }
+
+    let left = 4 * ETH - 21_000 * 20 * GWEI;
+    harness.node.quiet(&sheet(left));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(
+        Method::GetTransactionReceipt,
+        Answer::ok(&receipt_for(signed.txid.value(), TIP - 1)),
+    );
+    let mined = BalanceUpdate::new(7, native, Amount::from_base_units(left));
+    assert_eq!(told(&harness, native).await, Some(mined), "the balance counts it now");
+
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    assert_eq!(told(&harness, native).await, None, "a node that lags is not believed");
+}
+
+#[tokio::test]
+async fn a_pending_token_send_holds_the_token_and_the_fee_and_one_to_oneself_only_the_fee() {
+    const HELD_USDT: u128 = 9_000_000;
+    let (native, usdt) = (ETHEREUM.native(), AssetId::Token(TokenId::UsdtErc20.into()));
+    for (to, moved) in [(PEER, 2_000_000), (SIGNER, 0)] {
+        let harness = Harness::signer(Setup::default().one_window(), 12).await;
+        known(&harness);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::Call, Answer::ok(&word(HELD_USDT)));
+        harness.send(&pinned(to, usdt, 2_000_000, 30 * GWEI, GWEI, 65_000)).await;
+        let mut balances = sheet(5 * ETH);
+        balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(HELD_USDT);
+        harness.node.quiet(&balances);
+
+        let told_usdt = told(&harness, usdt).await.unwrap();
+        let token = BalanceUpdate::new(7, usdt, Amount::from_base_units(HELD_USDT));
+        let expected = token.holding(HeldReason::Sending, Amount::from_base_units(moved));
+        assert_eq!(told_usdt, expected, "{to}");
+        let told_native = told(&harness, native).await.unwrap();
+        let fee_wei = told_native.held[&HeldReason::Sending].base_units();
+        assert!((1..=65_000 * 30 * GWEI).contains(&fee_wei), "{to}: {fee_wei}");
+    }
 }
