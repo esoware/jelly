@@ -15,7 +15,7 @@ use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, TIP_LAG_SLOTS, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
-use crate::rpc::{SignatureRow, TransactionRow};
+use crate::rpc::{SignatureRow, SignatureStatus, TransactionRow};
 use crate::state::{States, TokenAccountSeen, Walked};
 use crate::token::SolanaToken;
 use crate::watched::Watched;
@@ -80,10 +80,17 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
-    let tip = inputs.client.tip(memory.least_slot(inputs.clock)).await?;
+    let least_slot = memory.least_slot(inputs.clock);
+    let tip = inputs.client.tip(least_slot).await?;
     memory.accept(tip, inputs.clock);
     inputs.states.set_block_height(tip.block_height);
-    inputs.states.cap_expiries(tip.block_height);
+    if let Ok(now_secs) = inputs.clock.now_secs() {
+        inputs.states.date_sends(tip.block_height, now_secs);
+        // The pool settles for a lower one when no endpoint is past the last.
+        if tip.slot >= least_slot {
+            inputs.states.cap_expiries(tip.block_height, now_secs);
+        }
+    }
 
     let holdings = emit_balances(inputs, watched, tip, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
@@ -160,14 +167,31 @@ async fn follow_up(
     let mut touched: Vec<i64> = Vec::new();
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
     let least_slot = tip.slot.saturating_sub(STATE_LAG_SLOTS);
+    let now_secs = inputs.clock.now_secs().ok();
+    // Nobody else may ever answer. By then one endpoint's finalized word is enough, since a payment
+    // the others don't know can't land anymore either.
+    let is_long_closed = |entry: &Tracked| {
+        tip.block_height > entry.expiry_height
+            && now_secs.is_some_and(|now_secs| entry.is_long_closed(now_secs))
+    };
     let readings = inputs.client.statuses(&signatures, least_slot).await?;
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
         let verdict = pending::verdict(&reading, tip, entry.expiry_height);
         let verdict = match verdict {
-            Verdict::Expired => judge_expired(inputs, entry, &reading.endpoint).await,
+            Verdict::Expired => {
+                let first = Some(&reading.endpoint);
+                match judge_expired(inputs, entry, least_slot, first).await {
+                    None if is_long_closed(entry) => {
+                        judge_expired(inputs, entry, least_slot, None).await
+                    }
+                    judged => judged,
+                }
+            }
             Verdict::Landed { is_failed: true, is_settled: true, .. } => {
-                confirm_failure(inputs, entry, least_slot, &reading.endpoint).await
+                let second = confirm_failure(inputs, entry, least_slot, &reading.endpoint).await;
+                let is_final = status.is_some_and(SignatureStatus::is_final);
+                second.or_else(|| (is_final && is_long_closed(entry)).then_some(verdict))
             }
             Verdict::Landed { .. } | Verdict::InFlight => Some(verdict),
         };
@@ -194,8 +218,8 @@ async fn follow_up(
     Ok(())
 }
 
-/// `None` keeps the send followed. A user told that a payment failed pays again, so it takes a second
-/// endpoint to say so.
+/// `None` when no second endpoint can say. A user told that a payment failed pays again, so it takes
+/// one to say so.
 async fn confirm_failure(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
@@ -216,11 +240,13 @@ async fn confirm_failure(
     Some(pending::landed(&status))
 }
 
-/// Like [`confirm_failure`], for a send without a status past its window.
+/// Like [`confirm_failure`], for a send without a status past its window, and without `first` by the
+/// word of any one endpoint.
 async fn judge_expired(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
-    first: &EndpointLabel,
+    least_slot: u64,
+    first: Option<&EndpointLabel>,
 ) -> Option<Verdict> {
     let log = |error: &SolanaError| {
         tracing::debug!(
@@ -230,7 +256,7 @@ async fn judge_expired(
             "no endpoint listed the payer's signatures for a send past its window"
         );
     };
-    let tip = inputs.client.finalized_tip(first).await.inspect_err(log).ok()?;
+    let tip = inputs.client.finalized_tip(least_slot, first).await.inspect_err(log).ok()?;
     let through_slot = tip.slot_past(entry.expiry_height)?;
     let listing = inputs.client.listing(entry, tip, through_slot, Source::Any, first).await;
     let verdict = listing.inspect_err(log).ok().and_then(|listing| listing.verdict(entry));

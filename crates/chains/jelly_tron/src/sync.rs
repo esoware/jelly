@@ -19,6 +19,8 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::sync";
 
+const LONG_OVER_MILLIS: i64 = 3_600_000;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
     pub(crate) client: &'a TronClient,
@@ -49,16 +51,16 @@ pub(crate) async fn run(
         follow_up(inputs, &head, events).await?
     };
 
-    let first = watched.iter().position(|entry| inputs.states.is_next(entry.address_id));
-    let first = first.unwrap_or_default();
     let mut failure = None;
     let mut can_read_tokens = true;
-    let mut sheets = Vec::with_capacity(watched.len());
-    // Every balance first, since a history can take many passes.
-    for index in (first..watched.len()).chain(0..first) {
+    let mut sheets = HashMap::with_capacity(watched.len());
+    // Balances first, since a history can take many passes. They get half of the pass, since those of
+    // a few hundred addresses would take all of every one.
+    let balances_until = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
+    for index in inputs.states.balance_turn.order(watched) {
         let entry = &watched[index];
-        if deadline.is_expired(inputs.clock) {
-            inputs.states.begin_next_at(entry.address_id);
+        if balances_until.is_expired(inputs.clock) {
+            inputs.states.balance_turn.pass_to(entry);
             break;
         }
         let mut balances = Vec::new();
@@ -80,7 +82,7 @@ pub(crate) async fn run(
             Err(error) => return Err(error),
         }
         for &token in inputs.tokens.all() {
-            if !can_read_tokens || deadline.is_expired(inputs.clock) {
+            if !can_read_tokens || balances_until.is_expired(inputs.clock) {
                 break;
             }
             match inputs.client.token_balance(&entry.body, token, &head).await {
@@ -103,19 +105,21 @@ pub(crate) async fn run(
                 }
             }
         }
-        sheets.push((index, balances));
+        sheets.insert(index, balances);
     }
 
-    for (index, balances) in sheets {
+    for index in inputs.states.history_turn.order(watched) {
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let entry = &watched[index];
         // Moved on before the read, so an address that uses up a pass can't starve the others.
-        inputs.states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
+        inputs.states.history_turn.pass_to(&watched[(index + 1) % watched.len()]);
         let gate = gates.entry(entry.address_id).or_default();
         // Not before its history can be read, since news is read again only for a minute.
-        gate.observe(&balances, inputs.clock);
+        if let Some(balances) = sheets.get(&index) {
+            gate.observe(balances, inputs.clock);
+        }
         let has_own_send = reported_sends.contains(&entry.address_id);
         walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
@@ -201,11 +205,18 @@ async fn follow_up_send(
         // A user told that a payment failed pays again, so it takes a second endpoint to say so.
         let first = &receipt.endpoint;
         let second =
-            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await?;
-        if second.row.height().is_none() {
-            return Ok(FollowedUp::Waiting);
+            inputs.client.receipt_from_another(&entry.txid, mined_millis, head, first).await;
+        // Nobody else may ever have the block, as once the other full nodes dropped it. By then one
+        // endpoint's word is enough, since a payment the others don't know can't land anymore either.
+        let is_long_over = is_over
+            && now_millis.is_some_and(|now| now - mined_millis >= LONG_OVER_MILLIS)
+            && receipt.row.height().is_some_and(|height| tip.has_settled(height));
+        match second {
+            Ok(second) if second.row.height().is_some() => second,
+            Ok(_) | Err(_) if is_long_over => receipt,
+            Ok(_) => return Ok(FollowedUp::Waiting),
+            Err(error) => return Err(error),
         }
-        second
     } else {
         receipt
     };

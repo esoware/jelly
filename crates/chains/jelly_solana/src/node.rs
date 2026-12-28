@@ -67,8 +67,8 @@ impl RpcCall {
     /// Asks an endpoint other than one that has given its word already, unless there is none or the
     /// user pinned one. Goes on the first call of a batch.
     #[must_use]
-    pub(crate) fn but(mut self, endpoint: &EndpointLabel) -> Self {
-        self.but = Some(endpoint.clone());
+    pub(crate) fn but(mut self, endpoint: Option<&EndpointLabel>) -> Self {
+        self.but = endpoint.cloned();
         self
     }
 
@@ -1095,8 +1095,10 @@ mod tests {
         node.take_no_batches();
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
         let tip = Tip { slot: 1_000, block_height: 1_000 };
-        let listing =
-            client.listing(&tracked("sig", 7), tip, 900, Source::Any, &endpoint()).await.unwrap();
+        let listing = client
+            .listing(&tracked("sig", 7), tip, 900, Source::Any, Some(&endpoint()))
+            .await
+            .unwrap();
         assert_eq!(listing.first_slot, Some(500));
     }
 
@@ -1249,7 +1251,12 @@ mod tests {
     }
 
     /// The first endpoint is the user's pin if `is_pinned`.
-    fn node_over(servers: &[&LoopbackHttp], is_pinned: bool) -> PooledNode {
+    fn node_over(
+        servers: &[&LoopbackHttp],
+        is_pinned: bool,
+        pool_clock: Arc<dyn Clock>,
+        clock: Arc<dyn Clock>,
+    ) -> PooledNode {
         let endpoint = |(index, server): (usize, &&LoopbackHttp)| {
             let origin =
                 if is_pinned && index == 0 { EndpointOrigin::Pinned } else { EndpointOrigin::User };
@@ -1258,9 +1265,7 @@ mod tests {
                 .with_origin(origin)
         };
         let endpoints = servers.iter().enumerate().map(endpoint).collect();
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let pool =
-            http_pool_over(ChainId::Solana, Transport::HttpJsonrpc, Arc::clone(&clock), endpoints);
+        let pool = http_pool_over(ChainId::Solana, Transport::HttpJsonrpc, pool_clock, endpoints);
         PooledNode::new(pool, clock)
     }
 
@@ -1281,13 +1286,20 @@ mod tests {
         block_height: u64,
         status: Value,
         listed: Value,
+        is_down: bool,
     }
 
     impl Word {
-        const HEIGHT: u64 = 1_000;
+        const HEIGHT: u64 = 100_000;
 
         const fn new(reply: Reply) -> Self {
-            Self { reply, block_height: Self::HEIGHT, status: Value::Null, listed: Value::Null }
+            Self {
+                reply,
+                block_height: Self::HEIGHT,
+                status: Value::Null,
+                listed: Value::Null,
+                is_down: false,
+            }
         }
     }
 
@@ -1295,7 +1307,13 @@ mod tests {
         let word = Arc::clone(word);
         answering(move |method, params| {
             let word = word.lock().clone();
+            if word.is_down {
+                return Err(-32603);
+            }
             let slot = word.block_height * 10;
+            if params[1]["minContextSlot"].as_u64().is_some_and(|wanted| wanted > slot) {
+                return Err(MIN_CONTEXT_SLOT_NOT_REACHED);
+            }
             let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
             Ok(match method {
                 "getEpochInfo" => {
@@ -1344,6 +1362,9 @@ mod tests {
 
     struct Payment {
         adapter: SolanaAdapter,
+        clock: Arc<FakeClock>,
+        cursors: Arc<MemoryCursorStore>,
+        is_pinned: bool,
         servers: Vec<LoopbackHttp>,
         words: Vec<Arc<Mutex<Word>>>,
         signature: String,
@@ -1358,19 +1379,39 @@ mod tests {
             for word in &words {
                 servers.push(giving(word).await);
             }
-            let node = node_over(&servers.iter().collect::<Vec<_>>(), is_pinned);
-            let cursors = Arc::new(MemoryCursorStore::new());
-            let adapter =
-                SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
-            let owner = WatchedAddressBuilder::new(7, ChainId::Solana, SENDER).build();
-            adapter.set_watch_set(&[owner]).await.expect("the sender is watched");
+            let (clock, cursors) = <(Arc<FakeClock>, Arc<MemoryCursorStore>)>::default();
+            let adapter = Self::open(&servers, is_pinned, &clock, &cursors).await;
             let amount = Amount::from(1_000_000_u64);
             let request = TxRequestBuilder::new(7, &PEER.to_string(), NATIVE, amount).build();
             let unsigned = adapter.build_tx(&request).await.expect("the payment builds");
             let key = key_material(KeyKind::Ed25519Seed, 7);
             let signed = adapter.sign_tx(&unsigned, &[key]).expect("the sender signs");
             let broadcast = adapter.broadcast(&signed).await;
-            Self { adapter, servers, words, signature: signed.txid.value().to_owned(), broadcast }
+            let signature = signed.txid.value().to_owned();
+            Self { adapter, clock, cursors, is_pinned, servers, words, signature, broadcast }
+        }
+
+        async fn open(
+            servers: &[LoopbackHttp],
+            is_pinned: bool,
+            clock: &Arc<FakeClock>,
+            cursors: &Arc<MemoryCursorStore>,
+        ) -> SolanaAdapter {
+            let servers: Vec<&LoopbackHttp> = servers.iter().collect();
+            // A cooldown has to end by itself, since the pool waits for it.
+            let pool_clock = Arc::new(SystemClock);
+            let clock = Arc::<FakeClock>::clone(clock);
+            let node = node_over(&servers, is_pinned, pool_clock, Arc::<FakeClock>::clone(&clock));
+            let cursors = Arc::<MemoryCursorStore>::clone(cursors);
+            let adapter = SolanaAdapter::builder(Arc::new(node), cursors, clock).build();
+            let owner = WatchedAddressBuilder::new(7, ChainId::Solana, SENDER).build();
+            adapter.set_watch_set(&[owner]).await.expect("the sender is watched");
+            adapter
+        }
+
+        async fn restart(&mut self) {
+            self.adapter =
+                Self::open(&self.servers, self.is_pinned, &self.clock, &self.cursors).await;
         }
 
         fn sends_to(&self, index: usize) -> usize {
@@ -1460,6 +1501,101 @@ mod tests {
         assert_eq!(payment.adapter.in_flight(), 0);
     }
 
+    /// The good endpoint fails one pass, and the other one stopped blocks ago.
+    #[tokio::test]
+    async fn bug_one_stale_tip_does_not_shorten_the_window_of_a_live_payment() {
+        /// How far a wrong local clock is set forward after the payment.
+        const CORRECTION_MILLIS: u64 = 7_200_000;
+        let check = async |behind: u64, is_pinned: bool, is_restarted: bool, is_corrected: bool| {
+            let case = format!("{behind}, {is_pinned}, {is_restarted}, {is_corrected}");
+            let mut payment = Payment::make(&[Reply::Taken, Reply::Taken], is_pinned).await;
+            payment.broadcast.as_ref().expect("the first endpoint takes it");
+            payment.change(1, |word| word.block_height = Word::HEIGHT - behind);
+            assert_eq!(payment.outcomes().await, [], "{case}: a healthy pass");
+
+            if is_restarted {
+                payment.restart().await;
+            }
+            if is_corrected {
+                let now_millis = payment.clock.now_millis().unwrap();
+                payment.clock.set_unix_millis(now_millis + CORRECTION_MILLIS);
+            }
+            payment.change(0, |word| word.is_down = true);
+            assert_eq!(payment.outcomes().await, [], "{case}: a pass on the stale tip");
+
+            // Past the first endpoint's cooldown.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for index in 0..2 {
+                payment.change(index, |word| {
+                    word.is_down = false;
+                    word.block_height = Word::HEIGHT + 10;
+                });
+            }
+            assert_eq!(payment.outcomes().await, [], "{case}: 140 blocks are left");
+            assert_eq!(payment.adapter.in_flight(), 1, "{case}");
+        };
+        tokio::join!(
+            check(1_400, false, false, false),
+            check(9_000, false, false, false),
+            check(9_000, true, false, false),
+            check(9_000, false, true, false),
+            check(9_000, false, false, true),
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_dead_payment_settles_once_no_other_endpoint_can_say_for_an_hour() {
+        const NOW: u64 = Word::HEIGHT + 9_000;
+        const INSIDE: u64 = Word::HEIGHT + 100;
+        const FAILED: Option<TxOutcome> = Some(TxOutcome::Failed);
+        const SUCCESS: Option<TxOutcome> = Some(TxOutcome::Success);
+        let status = |failure: Value, commitment: &str| json!({ "slot": 5, "err": failure, "confirmationStatus": commitment });
+        let failed = status(json!("AccountInUse"), "finalized");
+        let unfinished = status(json!("AccountInUse"), "confirmed");
+        let landed = status(Value::Null, "finalized");
+        for (case, first, second, at_once, later) in [
+            ("expired", Value::Null, None, None, FAILED),
+            ("expired, it stopped", Value::Null, Some((Value::Null, INSIDE)), None, FAILED),
+            ("failed", failed.clone(), None, None, FAILED),
+            ("failed, unknown to it", failed.clone(), Some((Value::Null, NOW)), None, FAILED),
+            ("failed, it landed there", failed, Some((landed.clone(), NOW)), SUCCESS, None),
+            ("not final", unfinished, None, None, None),
+            ("landed", landed, None, SUCCESS, None),
+        ] {
+            let payment = Payment::make(&[Reply::Taken; 2], false).await;
+            payment.change(0, |word| {
+                word.block_height = NOW;
+                word.status = first;
+            });
+            payment.change(1, |word| {
+                word.is_down = second.is_none();
+                (word.status, word.block_height) = second.unwrap_or_default();
+            });
+            payment.clock.advance(Duration::from_secs(300));
+            let is_followed = |payment: &Payment| payment.adapter.in_flight() == 1;
+            assert_eq!(payment.outcomes().await.first().copied(), at_once, "{case}");
+            assert_eq!(is_followed(&payment), at_once.is_none(), "{case}");
+
+            payment.clock.advance(Duration::from_secs(3_600));
+            assert_eq!(payment.outcomes().await.first().copied(), later, "{case}, an hour later");
+            let is_over = at_once.or(later).is_some();
+            assert_eq!(is_followed(&payment), !is_over, "{case}, an hour later");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_an_endpoint_that_stopped_does_not_keep_an_expired_payment_pending() {
+        let payment = Payment::make(&[Reply::Taken; 2], false).await;
+        payment.change(0, |word| word.block_height = Word::HEIGHT + 100);
+        assert_eq!(payment.outcomes().await, [], "the first one stops inside the window");
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 9_000);
+        payment.clock.advance(Duration::from_mins(5));
+        assert_eq!(payment.outcomes().await, []);
+        payment.clock.advance(Duration::from_mins(60));
+        assert_eq!(payment.outcomes().await, [TxOutcome::Failed]);
+        assert_eq!(payment.adapter.in_flight(), 0);
+    }
+
     async fn taking_everything() -> LoopbackHttp {
         answering(|_, _| Ok(json!("sig"))).await
     }
@@ -1468,7 +1604,8 @@ mod tests {
     async fn a_resend_goes_to_an_endpoint_that_has_not_had_the_payment() {
         for (is_pinned, asked) in [(false, [2, 1]), (true, [3, 0])] {
             let servers = [taking_everything().await, taking_everything().await];
-            let node = node_over(&servers.each_ref(), is_pinned);
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let node = node_over(&servers.each_ref(), is_pinned, Arc::clone(&clock), clock);
             let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
             let mut had_by = Vec::new();
             for index in 0..3 {

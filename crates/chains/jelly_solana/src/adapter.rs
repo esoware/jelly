@@ -247,6 +247,7 @@ impl ChainAdapter for SolanaAdapter {
             amount: payload.amount(),
             recipient: payload.recipient().to_owned(),
             expiry_height: payload.expiry_height(),
+            closes_secs: None,
             charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
             raw: BASE64.encode(signed.raw.as_bytes()),
             is_sent: false,
