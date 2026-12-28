@@ -92,7 +92,7 @@ fn step<'a>(entry: &'a WatchedScript<'_>, item: &HistoryEntry) -> Step<'a> {
         .as_ref()
         .is_some_and(|cursor| cursor.pending().iter().any(|pending| pending.txid == item.txid));
     let decoded = entry.pending.iter().find(|tx| tx.txid == item.txid && is_committed);
-    let Some(height) = item.confirmation.height() else {
+    let Some(height) = item.height else {
         return decoded.map_or(Step::Decode, Step::Pending);
     };
     if entry.cursor.as_ref().is_some_and(|cursor| cursor.is_seen_at(item.txid, height)) {
@@ -187,7 +187,7 @@ impl Snapshot {
                 });
                 !is_current
                     || history.iter().any(|item| {
-                        !item.confirmation.is_confirmed()
+                        item.height.is_none()
                             && !entry.pending.iter().any(|tx| tx.txid == item.txid)
                     })
             })
@@ -254,7 +254,7 @@ impl Snapshot {
                 if matches!(step(entry, item), Step::Decode)
                     && !self.unsigned.contains_key(&item.txid)
                 {
-                    undecoded.insert(item.txid, item.confirmation.height());
+                    undecoded.insert(item.txid, item.height);
                 }
             }
         }
@@ -271,7 +271,7 @@ impl Snapshot {
             for item in &self.histories[index] {
                 match step(entry, item) {
                     Step::Decode if !txids.contains(&item.txid) => {}
-                    Step::Decode | Step::Confirm(_) => heights.extend(item.confirmation.height()),
+                    Step::Decode | Step::Confirm(_) => heights.extend(item.height),
                     Step::Pending(_) | Step::Unchanged => {}
                 }
             }
@@ -465,9 +465,7 @@ fn restored(
     let pending = entry
         .pending
         .iter()
-        .filter(|tx| {
-            history.iter().any(|item| item.txid == tx.txid && !item.confirmation.is_confirmed())
-        })
+        .filter(|tx| history.iter().any(|item| item.txid == tx.txid && item.height.is_none()))
         .cloned()
         .collect();
     let records: Vec<TxRecord> = cursor
@@ -494,7 +492,7 @@ fn restored(
 fn heights_of(histories: &[Vec<HistoryEntry>]) -> HashMap<Txid, Option<u32>> {
     let mut heights: HashMap<Txid, Option<u32>> = HashMap::new();
     for item in histories.iter().flatten() {
-        let height = item.confirmation.height();
+        let height = item.height;
         let known = heights.entry(item.txid).or_insert(height);
         if known.is_none() {
             *known = height;
@@ -537,7 +535,7 @@ fn refreshed(
     let mut remembered: Vec<CursorPending> = Vec::new();
     let mut read_history = Vec::with_capacity(history.len());
     for item in history {
-        let confirmed = item.confirmation.height().map(|height| Confirmed {
+        let confirmed = item.height.map(|height| Confirmed {
             height,
             unix_seconds: headers.get(&height).map(|header| i64::from(header.time)),
         });
@@ -572,10 +570,8 @@ fn refreshed(
                     record: record.clone(),
                     fee,
                 };
-                remembered.push(CursorPending {
-                    height: item.confirmation.height(),
-                    ..CursorPending::from(&decoded)
-                });
+                remembered
+                    .push(CursorPending { height: item.height, ..CursorPending::from(&decoded) });
                 if confirmed.is_none() {
                     pending.push(decoded);
                 }
@@ -711,7 +707,6 @@ mod tests {
     use std::slice::from_ref;
 
     use jelly_core::{ScriptKind, TxDirection, TxId, test_util::FakeEventSink};
-    use jelly_electrum::Confirmation;
 
     use super::*;
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
@@ -892,10 +887,7 @@ mod tests {
             },
             WatchedScript { address_id: 8, script: other.script(), cursor: None, pending: decoded },
         ];
-        let mined = HistoryEntry {
-            txid: replacement.compute_txid(),
-            confirmation: Confirmation::Confirmed { height: MINED_AT },
-        };
+        let mined = HistoryEntry { txid: replacement.compute_txid(), height: Some(MINED_AT) };
         let heights = heights_of(&[vec![mined], Vec::new()]);
 
         let txs = BTreeMap::from([(replacement.compute_txid(), replacement)]);

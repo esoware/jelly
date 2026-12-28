@@ -41,7 +41,7 @@ impl ChainState {
         history: &[HistoryEntry],
         pending: Arc<[PendingTx]>,
     ) {
-        let heights = history.iter().map(|item| (item.txid, item.confirmation.height())).collect();
+        let heights = history.iter().map(|item| (item.txid, item.height)).collect();
         self.addresses.insert(address_id, AddressState { coins, heights, pending });
     }
 
@@ -103,8 +103,6 @@ impl ChainState {
 
 #[cfg(test)]
 mod tests {
-    use jelly_electrum::Confirmation;
-
     use super::*;
     use crate::test_util::fixture_txid;
 
@@ -112,21 +110,8 @@ mod tests {
     fn a_confirmed_sighting_is_not_hidden_by_an_earlier_unconfirmed_address() {
         let txid = fixture_txid(1);
         let mut state = ChainState::at_tip(102);
-        state.record(
-            1,
-            Vec::new(),
-            &[HistoryEntry {
-                txid,
-                confirmation: Confirmation::Mempool { has_unconfirmed_parents: false },
-            }],
-            Arc::default(),
-        );
-        state.record(
-            2,
-            Vec::new(),
-            &[HistoryEntry { txid, confirmation: Confirmation::Confirmed { height: 100 } }],
-            Arc::default(),
-        );
+        state.record(1, Vec::new(), &[HistoryEntry { txid, height: None }], Arc::default());
+        state.record(2, Vec::new(), &[HistoryEntry { txid, height: Some(100) }], Arc::default());
 
         assert_eq!(state.confirmations(&txid), 3);
     }

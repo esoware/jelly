@@ -4,46 +4,15 @@ use bitcoin::Txid;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Confirmation {
-    Confirmed { height: u32 },
-    Mempool { has_unconfirmed_parents: bool },
-}
-
-impl Confirmation {
-    pub(crate) fn from_wire(height: i32) -> Self {
-        match u32::try_from(height) {
-            Ok(0) | Err(_) => Self::Mempool { has_unconfirmed_parents: height < 0 },
-            Ok(height) => Self::Confirmed { height },
-        }
-    }
-
-    fn wire_height(self) -> i32 {
-        match self {
-            Self::Confirmed { height } => {
-                i32::try_from(height).expect("a confirmed height arrives as a positive i32")
-            }
-            Self::Mempool { has_unconfirmed_parents: false } => 0,
-            Self::Mempool { has_unconfirmed_parents: true } => -1,
-        }
-    }
-
-    pub const fn height(self) -> Option<u32> {
-        match self {
-            Self::Confirmed { height } => Some(height),
-            Self::Mempool { .. } => None,
-        }
-    }
-
-    pub const fn is_confirmed(self) -> bool {
-        matches!(self, Self::Confirmed { .. })
-    }
+/// A mempool transaction is listed at 0, or at -1 when it spends an unconfirmed one.
+pub(crate) fn mined_height(listed: i32) -> Option<u32> {
+    u32::try_from(listed).ok().filter(|height| *height > 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub txid: Txid,
-    pub confirmation: Confirmation,
+    pub height: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for HistoryEntry {
@@ -58,7 +27,7 @@ impl<'de> Deserialize<'de> for HistoryEntry {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        Ok(Self { txid: wire.tx_hash, confirmation: Confirmation::from_wire(wire.height) })
+        Ok(Self { txid: wire.tx_hash, height: mined_height(wire.height) })
     }
 }
 
@@ -78,17 +47,11 @@ impl HistoryDigest {
             return None;
         }
         let mut sorted_entries: Vec<&HistoryEntry> = history.iter().collect();
-        sorted_entries.sort_unstable_by_key(|entry| {
-            let confirmation = entry.confirmation;
-            (
-                u8::from(!confirmation.is_confirmed()),
-                confirmation.wire_height().unsigned_abs(),
-                entry.txid,
-            )
-        });
+        sorted_entries
+            .sort_unstable_by_key(|entry| (entry.height.is_none(), entry.height, entry.txid));
         let mut preimage = String::new();
         for entry in sorted_entries {
-            let _ = write!(preimage, "{}:{}:", entry.txid, entry.confirmation.wire_height());
+            let _ = write!(preimage, "{}:{}:", entry.txid, entry.height.unwrap_or(0));
         }
         Some(Self(Sha256::digest(preimage.as_bytes()).into()))
     }
@@ -104,31 +67,28 @@ impl HistoryDigest {
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::hashes::Hash as _;
+
     use super::*;
 
     #[test]
-    fn the_three_protocol_heights_read_into_two_cases() {
-        assert_eq!(Confirmation::from_wire(2473), Confirmation::Confirmed { height: 2473 });
-        assert_eq!(
-            Confirmation::from_wire(0),
-            Confirmation::Mempool { has_unconfirmed_parents: false }
-        );
-        assert_eq!(
-            Confirmation::from_wire(-1),
-            Confirmation::Mempool { has_unconfirmed_parents: true }
-        );
-        assert_eq!(Confirmation::from_wire(-7), Confirmation::from_wire(-1));
+    fn only_a_positive_height_is_a_block() {
+        for (listed, height) in
+            [(-7, None), (-1, None), (0, None), (1, Some(1)), (2473, Some(2473))]
+        {
+            assert_eq!(mined_height(listed), height, "{listed}");
+        }
     }
 
     #[test]
-    fn the_wire_height_is_canonical_in_both_directions() {
-        for height in [-7i32, -1, 0, 1, 2473, i32::MAX] {
-            let confirmation = Confirmation::from_wire(height);
-            assert_eq!(Confirmation::from_wire(confirmation.wire_height()), confirmation);
-        }
-        assert_eq!(Confirmation::from_wire(-7).wire_height(), -1);
-        assert_eq!(Confirmation::from_wire(0).height(), None);
-        assert_eq!(Confirmation::from_wire(9).height(), Some(9));
+    fn the_digest_a_cursor_stores_never_moves() {
+        let entry =
+            |byte: u8, height| HistoryEntry { txid: Txid::from_byte_array([byte; 32]), height };
+        // SHA-256 of `22..22:100:11..11:0:`.
+        let stored = "9deaeb2d0a32f087b5a4de3a88d1609584383546a2d5362ec1e68d8782197785";
+        let history = [entry(0x11, None), entry(0x22, Some(100))];
+        let digest = HistoryDigest::of(&history).expect("a history");
+        assert_eq!(hex::encode(digest.as_bytes()), stored);
     }
 
     #[test]
