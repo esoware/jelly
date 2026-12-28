@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, SendAmount, TxDirection, TxOutcome, TxRequest, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
 };
 use jelly_zcash::ENTRY;
 use serde_json::json;
@@ -385,10 +385,8 @@ async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
     let payload: serde_json::Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
     assert_eq!(payload["expiry_height"], activation - 1);
     node.state.lock().height = activation;
-    assert_refused(
-        &adapter.broadcast(&signed).await.unwrap_err(),
-        "This Zcash payment has expired. Build it again.",
-    );
+    let refused = adapter.broadcast(&signed).await;
+    assert!(matches!(refused, Err(ChainError::Expired)), "{refused:?}");
     assert!(node.state.lock().submissions.is_empty());
 }
 

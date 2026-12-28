@@ -24,6 +24,10 @@ pub enum ChainError {
     /// The transaction may have landed or may still land, so paying again could pay twice.
     #[error("unresolved broadcast: {0}")]
     Unresolved(#[source] Box<Self>),
+    /// The network stopped taking the transaction before any endpoint was offered it, so building
+    /// it again can't pay twice.
+    #[error("the transaction expired before it was sent")]
+    Expired,
     #[error("rpc: {0}")]
     Rpc(#[source] BoxedSource),
     #[error("invalid address: {0}")]
@@ -108,6 +112,7 @@ impl ChainError {
             Self::EndpointsDown { .. } => ErrorCode::EndpointsDown,
             Self::Rejected(_) => ErrorCode::Rejected,
             Self::Unresolved(_) => ErrorCode::Unresolved,
+            Self::Expired => ErrorCode::RebuildRequired,
             Self::Rpc(_) => ErrorCode::Rpc,
             Self::InvalidAddress(_) => ErrorCode::InvalidAddress,
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,

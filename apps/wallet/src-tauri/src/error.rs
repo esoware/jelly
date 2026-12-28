@@ -123,6 +123,7 @@ impl From<CoreError> for IpcError {
             }
             CoreError::Chain(
                 ChainError::Unresolved(_)
+                | ChainError::Expired
                 | ChainError::Rpc(_)
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)

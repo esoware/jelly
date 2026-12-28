@@ -214,7 +214,7 @@ impl States {
             .flatten()
             .find(|send| send.signed() == Some(signed))
             .map(|send| send.payment.clone())
-            .ok_or(ZcashError::Invalid("Build the Zcash payment again before sending."))
+            .ok_or(ZcashError::Expired)
     }
 
     /// Stores before marking, so a failed write keeps the payment from being broadcast.
@@ -319,11 +319,7 @@ impl States {
                 is_held = true;
             }
         }
-        if is_held {
-            Ok(())
-        } else {
-            Err(ZcashError::Invalid("Build the Zcash payment again before signing."))
-        }
+        if is_held { Ok(()) } else { Err(ZcashError::Expired) }
     }
 }
 

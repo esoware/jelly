@@ -70,7 +70,7 @@ impl ZcashAdapter {
             }
             let tip = self.client.signing_tip(self.clock.as_ref()).await?;
             if tip.height >= payment.expiry_height || tip.branch != decoded.consensus_branch_id() {
-                return Err(ZcashError::Invalid("This Zcash payment has expired. Build it again."));
+                return Err(ZcashError::Expired);
             }
             self.states.mark_sent(&payment).await
         };

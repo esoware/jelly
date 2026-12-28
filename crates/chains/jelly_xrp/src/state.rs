@@ -207,7 +207,7 @@ impl States {
         let entry = pending
             .values_mut()
             .find(|entry| entry.payment == *payment)
-            .ok_or(XrpError::Invalid("Build the XRP payment again before signing."))?;
+            .ok_or(XrpError::Expired)?;
         if entry.is_sent() {
             return Err(XrpError::Busy);
         }
@@ -230,7 +230,7 @@ impl States {
                 let signed = entry.signed().filter(|signed| signed.txid == tx.txid)?;
                 Some((*address_id, entry.payment.clone(), signed.clone()))
             })
-            .ok_or(XrpError::Invalid("Build the XRP payment again before sending."))?;
+            .ok_or(XrpError::Expired)?;
         if let Err(error) = self.persist_sent(address_id, &payment, &signed).await {
             self.release_unsent(&payment);
             return Err(error);
@@ -240,6 +240,15 @@ impl States {
             .write()
             .insert(address_id, HeldSend { payment, stage: SendStage::Sent(signed) });
         Ok(kind)
+    }
+
+    pub(crate) fn unsent(&self, tx: &SignedTx) -> Option<Payment> {
+        let pending = self.pending.read();
+        let mut unsent = pending.values().filter(|entry| !entry.is_sent());
+        let is_same = |entry: &&HeldSend<Payment>| {
+            entry.signed().is_some_and(|signed| signed.txid == tx.txid)
+        };
+        unsent.find(is_same).map(|entry| entry.payment.clone())
     }
 
     pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {

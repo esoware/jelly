@@ -92,6 +92,7 @@ fn is_answer(error: &XrpError) -> bool {
         XrpError::Net(error) => error.has_answer(),
         XrpError::Protocol => true,
         XrpError::Invalid(_)
+        | XrpError::Expired
         | XrpError::Busy
         | XrpError::Funds { .. }
         | XrpError::Reserve { .. }

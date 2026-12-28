@@ -442,11 +442,8 @@ async fn discard_releases_an_unsent_reservation_and_signing_refuses_an_expired_p
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     let tx = adapter.build_tx(&request()).await.unwrap();
     node.clock.advance(Duration::from_secs(300));
-    assert_refused(
-        &adapter.sign_tx(&tx, &[key()]).unwrap_err(),
-        "This TON payment has expired. Build it again.",
-    );
-    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    let refused = adapter.sign_tx(&tx, &[key()]);
+    assert!(matches!(refused, Err(ChainError::Expired)), "{refused:?}");
     adapter.build_tx(&request()).await.unwrap();
 }
 

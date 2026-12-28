@@ -125,7 +125,9 @@ impl ChainAdapter for TonAdapter {
         let key = sole_key(keys)?;
         self.states.ensure_readable()?;
         let payment = Payment::decode(&tx.payload)?;
-        payment.ensure_unexpired(self.clock.as_ref())?;
+        payment
+            .ensure_unexpired(self.clock.as_ref())
+            .inspect_err(|_| self.states.release_unsent(&payment))?;
         let signed = sign::sign(&payment, &tx.preview, key)?;
         self.states.attach_signed(&payment, &signed)?;
         Ok(signed)

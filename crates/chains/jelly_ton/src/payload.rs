@@ -83,7 +83,7 @@ impl Payment {
 
     pub(crate) fn ensure_unexpired(&self, clock: &dyn Clock) -> Result<(), TonError> {
         if clock.now_secs()? >= i64::from(self.valid_until) {
-            return Err(TonError::Invalid("This TON payment has expired. Build it again."));
+            return Err(TonError::Expired);
         }
         Ok(())
     }

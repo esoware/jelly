@@ -10,6 +10,8 @@ pub enum XrpError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("the XRP payment expired before it was sent")]
+    Expired,
     #[error("the XRP node returned an invalid response")]
     Protocol,
     #[error("Wait for the pending XRP payment to finish before sending again.")]
@@ -58,6 +60,7 @@ impl From<XrpError> for ChainError {
     fn from(error: XrpError) -> Self {
         match error {
             XrpError::Net(source) => source.into(),
+            XrpError::Expired => Self::Expired,
             error @ (XrpError::Invalid(_)
             | XrpError::Busy
             | XrpError::Reserve { .. }

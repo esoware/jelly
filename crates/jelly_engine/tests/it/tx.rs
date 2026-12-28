@@ -12,7 +12,7 @@ use jelly_keypair::test_util::TEST_PHRASE;
 use tokio::time::{pause, sleep, timeout};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, add_synced_address, detected_so_far, harness,
+    Harness, OTHER_PASSWORD, PASSWORD, Step, add_synced_address, detected_so_far, harness,
     next_announced, run_pass, secret,
 };
 
@@ -321,6 +321,24 @@ async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
     assert_eq!(state.signs.load(Ordering::SeqCst), 1, "it expired during signing, not before");
     assert_eq!(state.broadcast_count(), 0);
     assert_eq!(state.discards(), 1);
+}
+
+#[tokio::test]
+async fn a_payment_its_adapter_finds_expired_is_released_and_built_again() {
+    for step in [Step::Sign, Step::Broadcast] {
+        let (harness, from) = ready().await;
+        let state = harness.builder.state(CHAIN);
+        *state.expires_at.lock() = Some(step);
+        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+        let digest = prepared.preview_digest;
+        let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD), digest).await;
+        assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{step:?}: {refused:?}");
+        assert_eq!((state.broadcast_count(), state.discards()), (0, 1), "{step:?}");
+
+        *state.expires_at.lock() = None;
+        send(&harness, request(from)).await;
+        assert_eq!(state.broadcast_count(), 1, "{step:?}");
+    }
 }
 
 #[tokio::test]

@@ -120,14 +120,22 @@ impl WalletEngine {
         let authorized = self.authorized(id, digest).await?;
         let adapter = self.adapter(authorized.chain())?;
         let _paused = self.pause_passes(authorized.chain());
-        let (signed, _sending) = sign(
+        let signing = sign(
             Arc::clone(&session),
             Arc::clone(&adapter),
             authorized.signers,
             authorized.unsigned,
             sending,
-        )
-        .await?;
+        );
+        let (signed, _sending) = match signing.await {
+            Err(CoreError::Chain(ChainError::Expired)) => {
+                if let Ok(expired) = self.inner.pending.take(id) {
+                    self.release(&expired).await;
+                }
+                return Err(CoreError::RebuildRequired);
+            }
+            signed => signed?,
+        };
 
         if session.cancel.is_cancelled() {
             return Err(CoreError::Locked);
@@ -160,7 +168,11 @@ impl WalletEngine {
                 if !matches!(error, ChainError::Unresolved(_)) {
                     self.release(&spent).await;
                 }
-                return Err(CoreError::Chain(error));
+                return Err(if matches!(error, ChainError::Expired) {
+                    CoreError::RebuildRequired
+                } else {
+                    CoreError::Chain(error)
+                });
             }
         };
         let to = spent.preview().to.clone();

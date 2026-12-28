@@ -278,7 +278,7 @@ impl States {
         let entry = pending
             .values_mut()
             .find(|entry| entry.payment == *payment)
-            .ok_or(TonError::Invalid("Build the TON payment again before signing."))?;
+            .ok_or(TonError::Expired)?;
         if entry.is_sent() {
             return Err(TonError::Busy);
         }
@@ -302,7 +302,7 @@ impl States {
                 let signed = entry.signed().filter(|signed| signed.txid == tx.txid)?;
                 Some((*address_id, entry.payment.clone(), signed.clone()))
             })
-            .ok_or(TonError::Invalid("Build the TON payment again before sending."))?;
+            .ok_or(TonError::Expired)?;
         let reserved = async {
             if signed.raw != tx.raw {
                 return Err(INVALID);

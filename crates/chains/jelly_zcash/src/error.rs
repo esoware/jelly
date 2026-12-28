@@ -14,6 +14,8 @@ pub enum ZcashError {
     Net(#[from] NetError),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("the Zcash payment expired before it was sent")]
+    Expired,
     #[error(transparent)]
     Address(#[from] AddressError),
     #[error("the Zcash endpoint returned inconsistent data")]
@@ -82,6 +84,7 @@ impl From<ZcashError> for ChainError {
     fn from(error: ZcashError) -> Self {
         match error {
             ZcashError::Net(source) => source.into(),
+            ZcashError::Expired => Self::Expired,
             error @ (ZcashError::Invalid(_)
             | ZcashError::Address(_)
             | ZcashError::Dust { .. }

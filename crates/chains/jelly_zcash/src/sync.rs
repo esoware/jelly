@@ -152,6 +152,7 @@ fn is_answer(error: &ZcashError) -> bool {
         ZcashError::Net(error) => error.has_answer(),
         ZcashError::Protocol | ZcashError::Invalid(_) => true,
         ZcashError::Address(_)
+        | ZcashError::Expired
         | ZcashError::Funds { .. }
         | ZcashError::Dust { .. }
         | ZcashError::FeeBelowMinimum { .. }

@@ -147,6 +147,8 @@ pub(crate) struct FakeState {
     pub(crate) should_panic_next_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) should_hang_broadcast: AtomicBool,
+    /// Where the adapter finds that the payment expired.
+    pub(crate) expires_at: Mutex<Option<Step>>,
     /// Like the chains that follow a send, stores the bytes before they go out.
     pub(crate) should_reserve: AtomicBool,
     pub(crate) read_started: Notify,
@@ -448,6 +450,9 @@ impl ChainAdapter for FakeAdapter {
         if !self.state.built_previews.lock().contains(&tx.preview) {
             return Err(ChainError::signing("the preview is not one this adapter built"));
         }
+        if *self.state.expires_at.lock() == Some(Step::Sign) {
+            return Err(ChainError::Expired);
+        }
         self.state.signed_key_counts.lock().push(keys.len());
         if let Some((clock, by)) = self.state.sign_delay.lock().as_ref() {
             clock.advance(*by);
@@ -466,6 +471,9 @@ impl ChainAdapter for FakeAdapter {
             let signed = CursorBytes::new(vec![7; 1 << 16]);
             let slot = ReservationSlot::EvmNonces;
             self.cursors.reserve(CursorScope::Address(from), slot, signed).await?;
+        }
+        if *self.state.expires_at.lock() == Some(Step::Broadcast) {
+            return Err(ChainError::Expired);
         }
         self.state.broadcasts.fetch_add(1, Ordering::SeqCst);
         if self.state.should_hang_broadcast.load(Ordering::SeqCst) {
@@ -531,6 +539,12 @@ impl TokenReader for FakeAdapter {
         self.state.read_from_node().await;
         Ok(self.state.token_facts.lock().clone())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Sign,
+    Broadcast,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

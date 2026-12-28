@@ -101,6 +101,30 @@ async fn a_sent_payment_is_stored_in_the_format_every_release_wrote() {
 }
 
 #[tokio::test]
+async fn bug_a_payment_confirmed_after_its_last_ledger_is_built_again_and_never_submitted() {
+    for has_synced in [false, true] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        node.state.lock().ledger += 21;
+        if has_synced {
+            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        }
+        // The pass already released it.
+        let refused = match adapter.sign_tx(&unsigned, &[key()]) {
+            Ok(signed) => adapter.broadcast(&signed).await,
+            Err(error) => Err(error),
+        };
+        assert!(matches!(refused, Err(ChainError::Expired)), "synced {has_synced}: {refused:?}");
+        assert!(node.state.lock().submissions.is_empty(), "synced {has_synced}");
+
+        let signed = send(&adapter).await;
+        let submitted = vec![hex::encode_upper(signed.raw.as_bytes())];
+        assert_eq!(node.state.lock().submissions, submitted, "synced {has_synced}");
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_submission_survives_restart_and_retries_identical_bytes() {
     let node = Node::new();
     let adapter = node.adapter().await;

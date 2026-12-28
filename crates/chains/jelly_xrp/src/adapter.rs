@@ -124,6 +124,13 @@ impl ChainAdapter for XrpAdapter {
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
+        // Without an answer the payment still goes out, and a pass finds out how it ends.
+        if let Some(payment) = self.states.unsent(tx)
+            && self.client.ledger().await.is_ok_and(|ledger| ledger.seq >= payment.last_ledger)
+        {
+            self.states.release_unsent(&payment);
+            return Err(XrpError::Expired.into());
+        }
         let kind = self.states.mark_sent(tx).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;

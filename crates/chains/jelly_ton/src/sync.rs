@@ -112,6 +112,7 @@ fn is_answer(error: &TonError) -> bool {
             true
         }
         TonError::Invalid(_)
+        | TonError::Expired
         | TonError::Busy
         | TonError::Funds { .. }
         | TonError::Key(_)
