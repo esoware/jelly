@@ -1,7 +1,7 @@
 use std::fmt;
 
-use bitcoin::NetworkKind;
-use bitcoin::bip32::{Xpriv, Xpub};
+use bitcoin::bip32::{Fingerprint, Xpriv, Xpub};
+use bitcoin::{NetworkKind, base58};
 use jelly_core::KeyError;
 use zeroize::Zeroizing;
 
@@ -40,6 +40,16 @@ impl Bip32Node {
     /// why account levels and above are hardened.
     pub(crate) fn to_xpub_string(&self) -> String {
         Xpub::from_priv(signing_context(), &self.inner).to_string()
+    }
+
+    pub(crate) fn to_xpub_string_under(&self, version: [u8; 4]) -> String {
+        let mut encoded = Xpub::from_priv(signing_context(), &self.inner).encode();
+        encoded[..4].copy_from_slice(&version);
+        base58::encode_check(&encoded)
+    }
+
+    pub(crate) fn fingerprint(&self) -> Fingerprint {
+        self.inner.fingerprint(signing_context())
     }
 
     #[cfg(test)]

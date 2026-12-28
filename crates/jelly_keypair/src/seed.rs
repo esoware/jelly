@@ -1,9 +1,10 @@
 use std::fmt;
 
-use jelly_core::{KeyError, KeyKind, KeyMaterial};
+use jelly_core::{AccountKeyFormat, KeyError, KeyKind, KeyMaterial};
 use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::bip32::Bip32Node;
+use crate::descriptor::with_checksum;
 use crate::ed25519::Ed25519Key;
 use crate::monero_spend::monero_spend_material;
 use crate::path::Bip32Path;
@@ -37,6 +38,23 @@ impl Seed {
 
     pub fn xpub_at(&self, path: &Bip32Path) -> Result<String, KeyError> {
         Ok(self.bip32_at(path)?.to_xpub_string())
+    }
+
+    pub fn account_key_at(
+        &self,
+        path: &Bip32Path,
+        format: AccountKeyFormat,
+    ) -> Result<String, KeyError> {
+        let account = self.bip32_at(path)?;
+        Ok(match format {
+            AccountKeyFormat::Xpub { version } => account.to_xpub_string_under(version),
+            AccountKeyFormat::TaprootDescriptor => {
+                let master = self.with_bytes(|bytes| Bip32Node::from_seed_bytes(bytes))?;
+                let fingerprint = master.fingerprint();
+                let xpub = account.to_xpub_string();
+                with_checksum(&format!("tr([{fingerprint}/{path}]{xpub}/<0;1>/*)"))
+            }
+        })
     }
 
     pub fn secp256k1_at(&self, path: &Bip32Path) -> Result<Secp256k1Key, KeyError> {
