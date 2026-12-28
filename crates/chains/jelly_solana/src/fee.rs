@@ -286,8 +286,11 @@ mod tests {
         assert_eq!(units.source(), UnitSource::Simulated);
         assert!(!units.is_fallback());
 
-        let capped = ComputeUnits::measured(u64::from(u32::MAX)).expect("a capped measurement");
-        assert_eq!(capped.limit(), MAX_COMPUTE_UNIT_LIMIT);
+        // The third with its margin is 2^32, a limit of zero if narrowed before the cap.
+        for consumed in [1_400_000, 1_400_001, 3_579_139_413, 3_904_515_724, u64::from(u32::MAX)] {
+            let capped = ComputeUnits::measured(consumed).expect("a capped measurement");
+            assert_eq!(capped.limit(), 1_400_000, "{consumed}");
+        }
     }
 
     #[test]

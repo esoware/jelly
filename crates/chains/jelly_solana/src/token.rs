@@ -784,4 +784,17 @@ mod tests {
             assert_eq!(listed(token).account_of(&owner).to_string(), expected, "{owner} {mint}");
         }
     }
+
+    #[test]
+    fn a_token_2022_associated_address_matches_the_published_one() {
+        let root: Value = serde_json::from_str(VECTORS).unwrap();
+        let row = &root["token2022AssociatedAddress"];
+        let text = |field: &str| row[field].as_str().unwrap();
+        let owner: Pubkey = text("owner").parse().unwrap();
+        let mint: Pubkey = text("mint").parse().unwrap();
+        let custom = CustomToken::new(CHAIN, text("mint"), 6).unwrap();
+        let token = SolanaToken::custom(custom, mint, &recorded_mint("paxg")).unwrap();
+        assert!(token.is_token_2022(), "the mint's account belongs to Token-2022");
+        assert_eq!(token.account_of(&owner).to_string(), text("address"));
+    }
 }
