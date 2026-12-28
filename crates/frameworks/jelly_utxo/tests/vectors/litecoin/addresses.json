@@ -47,7 +47,7 @@
     ],
     "refused": [
         {
-            "address": "ltcmweb1qqfyxdrgtqzrsfsjtlnywsn6vswdla2wsuqw4vfhkq0nug5xy0enq8q",
+            "address": "ltcmweb1qqfwtmurydewmf64rnrektuh20g8r6svm0cpnpcuuay4ammw2cnumcqmhftnlsk9fgy09aapyddcvvk4v2eyeszl9c9ufrwlvz7y4mgqgev6am6al",
             "reason": "mweb",
             "note": "a MimbleWimble stealth address: not an output script, and invisible to a scripthash index"
         }

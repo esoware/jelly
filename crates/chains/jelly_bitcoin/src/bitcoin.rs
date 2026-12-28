@@ -6,8 +6,8 @@ use jelly_core::{
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoCodec, UtxoEntry,
-    UtxoParams, WifFormat,
+    AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock,
+    UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -48,8 +48,19 @@ pub const SPEC: ChainSpec = ChainSpec {
     needs_account_key: false,
 };
 
+const LIGHTNING: &str =
+    "This is a Lightning invoice, which Jelly cannot pay. Ask for a Bitcoin address.";
+
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[
+        AddressRefusal { prefix: "lightning:", message: LIGHTNING },
+        AddressRefusal { prefix: "lnbc", message: LIGHTNING },
+        AddressRefusal {
+            prefix: "sp1",
+            message: "This is a silent payment address, which Jelly cannot pay. Ask for a regular Bitcoin address.",
+        },
+    ],
     segwit_hrp: Some("bc"),
     base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
 };
@@ -109,7 +120,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
     // Core's `-maxtxfee` default.
     fee_ceiling: Amount::from_base_units(10_000_000),
     // Core's `consolidatefeerate` of 10 sat/vB.

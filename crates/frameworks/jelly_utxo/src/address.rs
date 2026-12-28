@@ -8,9 +8,27 @@ use crate::legacy::{Base58Versions, Legacy};
 /// Above the longest base58 encoding of a 21-byte payload and its checksum.
 const MAX_LEGACY_CHARS: usize = 50;
 
+#[derive(Debug, Clone, Copy)]
+pub struct AddressRefusal {
+    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
+    pub prefix: &'static str,
+    /// Copy the interface renders verbatim.
+    pub message: &'static str,
+}
+
+/// Goes before any decoding, which can fail with an error that hides what the address is.
+pub fn check_refusals(refusals: &[AddressRefusal], trimmed: &str) -> Result<(), AddressError> {
+    let lowered = trimmed.to_ascii_lowercase();
+    match refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix)) {
+        Some(refusal) => Err(AddressError::Refused { message: refusal.message }),
+        None => Ok(()),
+    }
+}
+
 #[derive(Debug)]
 pub struct UtxoCodec {
     pub chain: ChainId,
+    pub refusals: &'static [AddressRefusal],
     /// `None` on a chain without segwit, which reads every segwit address as another
     /// network's.
     pub segwit_hrp: Option<&'static str>,
@@ -55,6 +73,7 @@ impl UtxoCodec {
         if trimmed.is_empty() {
             return Err(AddressError::Empty { chain });
         }
+        check_refusals(self.refusals, trimmed)?;
         if let Some(hrp) = self.segwit_hrp
             && let Some(error) = segwit_error(chain, hrp, trimmed)
         {

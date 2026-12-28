@@ -49,6 +49,20 @@ pub const SPEC: ChainSpec = ChainSpec {
 /// address is valid on both chains.
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[
+        AddressRefusal {
+            prefix: "ltcmweb",
+            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1g",
+            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1f",
+            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
+        },
+    ],
     segwit_hrp: Some("ltc"),
     base58: Base58Versions { p2pkh: 0x30, p2sh: 0x32, superseded_p2sh: Some(0x05) },
 };
@@ -109,20 +123,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // An MWEB address isn't an output script, and Electrum's scripthash index can't see
     // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
     // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`.
-    address_refusals: &[
-        AddressRefusal {
-            prefix: "ltcmweb",
-            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1g",
-            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
-        },
-        AddressRefusal {
-            prefix: "ltc1f",
-            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
-        },
-    ],
     // Litecoin Core's `-maxtxfee` default.
     fee_ceiling: Amount::from_base_units(10_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection

@@ -92,17 +92,10 @@ pub const PARAMS: UtxoParams = UtxoParams {
     block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
-    address_notes: &[
-        AddressNote {
-            prefix: "1",
-            message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-        AddressNote {
-            prefix: "3",
-            message: "This legacy 3... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
-        },
-    ],
-    address_refusals: &[],
+    address_notes: &[AddressNote {
+        prefix: "1",
+        message: "This legacy 1... address is valid on both Bitcoin Cash and Bitcoin. Confirm the recipient expects Bitcoin Cash before sending.",
+    }],
     fee_ceiling: Amount::from_base_units(2_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
 };

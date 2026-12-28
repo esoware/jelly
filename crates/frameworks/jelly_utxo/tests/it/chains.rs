@@ -198,23 +198,9 @@ fn each_chain_warns_about_its_own_ambiguous_address_forms() {
     assert!(note.message.contains("Bitcoin"), "{}", note.message);
 
     let prefixes: Vec<&str> = BITCOIN_CASH.address_notes.iter().map(|note| note.prefix).collect();
-    assert_eq!(prefixes, ["1", "3"], "both legacy forms are Bitcoin's too");
+    assert_eq!(prefixes, ["1"], "a 3... address is refused");
     for note in BITCOIN_CASH.address_notes {
         assert!(note.message.contains("Bitcoin Cash"), "{}", note.message);
-    }
-}
-
-#[test]
-fn only_litecoin_refuses_an_address_form_by_name() {
-    for params in [BITCOIN, BITCOIN_CASH, DOGECOIN] {
-        assert!(params.address_refusals.is_empty(), "{}", params.chain);
-    }
-    let prefixes: Vec<&str> =
-        LITECOIN.address_refusals.iter().map(|refusal| refusal.prefix).collect();
-    assert_eq!(prefixes, ["ltcmweb", "ltc1g", "ltc1f"]);
-    for refusal in LITECOIN.address_refusals {
-        assert_eq!(refusal.prefix, refusal.prefix.to_ascii_lowercase());
-        assert!(refusal.message.contains("MWEB"), "{}", refusal.message);
     }
 }
 

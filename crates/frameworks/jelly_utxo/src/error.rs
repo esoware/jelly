@@ -103,8 +103,6 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
-    #[error("{message}")]
-    RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
     ForeignAsset { asset: AssetId, chain: ChainId },
     #[error(
@@ -216,7 +214,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -264,7 +261,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
             | Self::NotWatched { .. }
@@ -309,8 +305,7 @@ impl UtxoError {
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }
             | Self::UnnameableRecipient { .. }) => ChainError::unsupported(error),
-            error @ (Self::RefusedAddress { .. }
-            | Self::AboveMaxMoney { .. }
+            error @ (Self::AboveMaxMoney { .. }
             | Self::Dust { .. }
             | Self::BelowRelayFloor { .. }
             | Self::FeeCeiling { .. }

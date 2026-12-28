@@ -57,7 +57,6 @@ pub struct UtxoParams {
     /// Litecoin Core's `PEGOUT_MATURITY`, for an output a `HogEx` pays out of MWEB.
     pub pegout_maturity: u32,
     pub address_notes: &'static [AddressNote],
-    pub address_refusals: &'static [AddressRefusal],
     pub fee_ceiling: Amount,
     pub long_term_fee_rate: FeeRate,
 }
@@ -102,14 +101,6 @@ pub struct Auction {
 
 #[derive(Debug, Clone, Copy)]
 pub struct AddressNote {
-    pub prefix: &'static str,
-    /// Copy the interface renders verbatim.
-    pub message: &'static str,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AddressRefusal {
-    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
     pub prefix: &'static str,
     /// Copy the interface renders verbatim.
     pub message: &'static str,
@@ -169,12 +160,6 @@ impl UtxoParams {
 
     /// Every external address, watch rows and recipients alike, passes through here.
     pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
-        let lowered = address.trim().to_ascii_lowercase();
-        if let Some(refusal) =
-            self.address_refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
-        {
-            return Err(UtxoError::RefusedAddress { message: refusal.message });
-        }
         Ok(self.codec.validate(address)?.into_value())
     }
 

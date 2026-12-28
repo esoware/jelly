@@ -63,11 +63,6 @@
             "address": "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu",
             "script_pubkey": "76a91476a04053bda0a88bda5177b86a15c3b29f55987388ac",
             "why": "legacy: read as written"
-        },
-        {
-            "address": "3CWFddi6m4ndiGyKqzYvsFYagqDLPVMTzC",
-            "script_pubkey": "a91476a04053bda0a88bda5177b86a15c3b29f55987387",
-            "why": "legacy: read as written"
         }
     ],
     "invalid": [

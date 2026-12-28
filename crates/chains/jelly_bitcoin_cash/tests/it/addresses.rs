@@ -22,15 +22,27 @@ struct Translation {
 
 #[test]
 fn each_address_vector_gives_its_recorded_result() {
-    assert_address_vectors(ENTRY, VECTORS_JSON, 4, 8);
+    assert_address_vectors(ENTRY, VECTORS_JSON, 4, 7);
 }
 
 #[test]
-fn a_legacy_address_pays_the_script_of_its_published_cashaddr_translation() {
+fn a_legacy_key_hash_pays_the_script_of_its_cashaddr_and_a_script_hash_is_refused() {
     let file: Translations = serde_json::from_str(CASHADDR_JSON).unwrap();
     assert_eq!(file.legacy.len(), 6);
     let codec = ENTRY.codec();
-    for row in &file.legacy {
+    let (script_hashes, legacy): (Vec<&Translation>, Vec<&Translation>) =
+        file.legacy.iter().partition(|row| row.legacy.starts_with('3'));
+    assert_eq!((script_hashes.len(), legacy.len()), (3, 3));
+    for row in script_hashes {
+        // Most of these are Bitcoin addresses that wrap segwit.
+        for spelling in [row.legacy.clone(), format!("bitcoincash:{}?amount=1", row.legacy)] {
+            let refused = ENTRY.validate_address(&spelling).unwrap_err();
+            assert!(matches!(refused, AddressError::Refused { .. }), "{spelling}: {refused}");
+            assert!(refused.to_string().contains("bitcoincash: address"), "{refused}");
+        }
+        ENTRY.validate_address(&row.cashaddr).expect("the form to ask for");
+    }
+    for row in legacy {
         let script_pubkey = codec.script_pubkey(&row.legacy).unwrap();
         assert_eq!(script_pubkey, codec.script_pubkey(&row.cashaddr).unwrap(), "{}", row.legacy);
         assert_eq!(

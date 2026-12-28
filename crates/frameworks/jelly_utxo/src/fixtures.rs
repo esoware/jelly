@@ -10,7 +10,7 @@ use crate::cpfp::Waiting;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{
-    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 use crate::preview::PreviewQuote;
 use crate::select::{HeldCoins, LeftOut, Selection, SelectionRequest, select_coins};
@@ -80,7 +80,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         coinbase_maturity,
         pegout_maturity,
         address_notes,
-        address_refusals,
         fee_ceiling,
         long_term_fee_rate,
     } = *params;
@@ -126,14 +125,6 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         address_notes: address_notes
             .iter()
             .map(|&jelly_utxo::AddressNote { prefix, message }| AddressNote { prefix, message })
-            .collect::<Vec<_>>()
-            .leak(),
-        address_refusals: address_refusals
-            .iter()
-            .map(|&jelly_utxo::AddressRefusal { prefix, message }| AddressRefusal {
-                prefix,
-                message,
-            })
             .collect::<Vec<_>>()
             .leak(),
         fee_ceiling,

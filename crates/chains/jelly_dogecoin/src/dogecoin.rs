@@ -44,6 +44,7 @@ pub const SPEC: ChainSpec = ChainSpec {
 
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
+    refusals: &[],
     segwit_hrp: None,
     base58: Base58Versions { p2pkh: 0x1e, p2sh: 0x16, superseded_p2sh: None },
 };
@@ -90,7 +91,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     coinbase_maturity: 240,
     pegout_maturity: 0,
     address_notes: &[],
-    address_refusals: &[],
     // Dogecoin Core's `-maxtxfee` default of 100 DOGE.
     fee_ceiling: Amount::from_base_units(10_000_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250_000),
