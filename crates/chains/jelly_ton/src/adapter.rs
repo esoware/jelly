@@ -9,11 +9,9 @@ use jelly_core::{
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 
 use crate::address::TonDestination;
 use crate::client::TonClient;
-use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::jetton::{LISTED, listed_wallet};
 use crate::node::TonNode;
@@ -96,12 +94,8 @@ impl ChainAdapter for TonAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let _pass = self.pass.lock().await;
         let watched = self.watch_set();
-        let running =
-            sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
-        timeout(deadline.cutoff(self.clock.as_ref()), running)
-            .await
-            .map_err(|_| ChainError::endpoints_down(CHAIN, "TON sync", Vec::new()))?
-            .map_err(ChainError::from)
+        let clock = self.clock.as_ref();
+        Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

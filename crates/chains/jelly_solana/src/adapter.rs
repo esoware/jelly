@@ -14,7 +14,6 @@ use jelly_core::{
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
 
 use crate::broadcast::{self, Attempt, Delivery};
 use crate::client::{self, SolanaClient};
@@ -173,26 +172,15 @@ impl ChainAdapter for SolanaAdapter {
         let mut memory = self.pass.lock().await;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
-        let cutoff = deadline.cutoff(self.clock.as_ref());
-        let running = async {
-            let tokens = self.tokens.load(&self.client).await?;
-            let inputs = PassInputs {
-                client: &self.client,
-                config: &self.config,
-                states: &self.states,
-                tokens: &tokens,
-                clock: self.clock.as_ref(),
-            };
-            sync::run(&inputs, &mut memory, &watched, deadline, events).await
+        let tokens = self.tokens.load(&self.client).await?;
+        let inputs = PassInputs {
+            client: &self.client,
+            config: &self.config,
+            states: &self.states,
+            tokens: &tokens,
+            clock: self.clock.as_ref(),
         };
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                CHAIN,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
-        Ok(progress?)
+        Ok(sync::run(&inputs, &mut memory, &watched, deadline, events).await?)
     }
 
     /// Public endpoints never answer `logsSubscribe`, so this subscribes to each account

@@ -138,6 +138,7 @@ pub(crate) struct FakeState {
     built_previews: Mutex<Vec<TxPreview>>,
     discarded: Mutex<Vec<Vec<u8>>>,
     pub(crate) should_fail_watch_set: AtomicBool,
+    pub(crate) should_hang_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) hurries: AtomicU64,
     /// Holds a pass until `unpark`.
@@ -333,6 +334,9 @@ impl FakeAdapter {
 impl ChainAdapter for FakeAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         self.state.watch_sets.send_modify(|handed| *handed += 1);
+        if self.state.should_hang_watch_set.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
         if self.state.should_fail_watch_set.load(Ordering::SeqCst) {
             return Err(ChainError::rpc("the fake watch set was refused"));
         }

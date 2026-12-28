@@ -263,7 +263,6 @@ impl ChainAdapter for EvmAdapter {
             carried.hurry();
         }
         let watched = self.watch_set();
-        let cutoff = deadline.cutoff(self.clock.as_ref());
         let inputs = PassInputs {
             params: self.params,
             config: &self.config,
@@ -277,14 +276,7 @@ impl ChainAdapter for EvmAdapter {
             events,
             deadline,
         };
-        let running = sync::run(&inputs, &watched, &mut carried);
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                self.params.chain,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
+        let progress = sync::run(&inputs, &watched, &mut carried).await;
         self.has_old_tip.store(carried.has_old_tip, Ordering::Release);
         self.is_behind.store(carried.is_behind, Ordering::Release);
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)

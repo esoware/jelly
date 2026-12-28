@@ -11,7 +11,6 @@ use jelly_core::{
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::timeout;
 
 use crate::broadcast::{self, BroadcastReply};
 use crate::client::TronClient;
@@ -145,7 +144,6 @@ impl ChainAdapter for TronAdapter {
         }
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
-        let cutoff = deadline.cutoff(self.clock.as_ref());
         let inputs = PassInputs {
             client: &self.client,
             config: &self.config,
@@ -153,8 +151,7 @@ impl ChainAdapter for TronAdapter {
             tokens: &self.tokens,
             clock: self.clock.as_ref(),
         };
-        let running = sync::run(&inputs, &watched, &mut gates, deadline, events);
-        Ok(timeout(cutoff, running).await.map_err(|_| TronError::OutOfTime)??)
+        Ok(sync::run(&inputs, &watched, &mut gates, deadline, events).await?)
     }
 
     fn hurry(&self) {

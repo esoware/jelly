@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, CustomToken, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
     TxRecord, WalletEvent, confirmations,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
@@ -687,20 +687,6 @@ async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
     assert!(harness.node.calls_to(Method::GetLogs).is_empty(), "no window was asked for");
     let cursor = harness.stored_cursor().await;
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), None, "nothing was scanned");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_waited_on() {
-    let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(ETH));
-    harness.node.slow_by(Duration::from_secs(300));
-
-    let error = harness.sync().await.expect_err("the budget is sixty seconds");
-    let ChainError::EndpointsDown { operation, .. } = error else {
-        panic!("unexpected {error:?}");
-    };
-    assert_eq!(operation, "a sync pass inside its deadline");
 }
 
 #[tokio::test(start_paused = true)]

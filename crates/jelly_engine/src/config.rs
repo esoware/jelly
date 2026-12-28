@@ -6,9 +6,8 @@ use jelly_vault::Argon2Params;
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub pass_budget: Duration,
-    /// Guards against an adapter that ignores its deadline. Keep it above
-    /// [`jelly_core::Deadline::GRACE`], so an adapter that cuts its own pass off reports
-    /// that failure itself.
+    /// For the request in flight at the deadline and the writes that save progress. Less would cut
+    /// off slow Monero passes.
     pub pass_grace: Duration,
     /// Bounds both the event sink and the broadcast the interface subscribes to. Neither
     /// channel takes a bound of zero.
@@ -30,18 +29,5 @@ impl Default for EngineConfig {
             retry_delay: Duration::from_secs(2),
             vault_kdf: Argon2Params::RECOMMENDED,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use jelly_core::Deadline;
-
-    use super::*;
-
-    #[test]
-    fn the_watchdog_waits_longer_than_an_adapter_waits_on_itself() {
-        let config = EngineConfig::default();
-        assert!(config.pass_grace > Deadline::GRACE);
     }
 }

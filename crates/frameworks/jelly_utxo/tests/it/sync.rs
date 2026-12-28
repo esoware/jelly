@@ -618,10 +618,9 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
             .unspent(&spend, 1, 130_000, MINED_LATER);
         moved.serve(&harness);
         let stalling = StallingSink { stalled_address_id: 8, inner: FakeEventSink::new() };
-        let cut = harness
-            .adapter
-            .sync(harness.clock.deadline_in(Duration::from_millis(300)), &stalling)
-            .await;
+        let deadline = harness.clock.deadline_in(Duration::from_millis(300));
+        let pass = harness.adapter.sync(deadline, &stalling);
+        let cut = timeout(Duration::from_secs(1), pass).await;
         assert!(cut.is_err(), "{}: the pass was cut at the second address", params.chain);
         let stored = harness
             .cursors
@@ -1959,7 +1958,8 @@ async fn bug_a_confirmation_a_cut_pass_reported_is_taken_back_by_a_reorg() {
         .serve(&harness, &keys);
     let stalling = StallingSink { stalled_address_id: 8, inner: FakeEventSink::new() };
     let deadline = harness.clock.deadline_in(Duration::from_millis(300));
-    harness.adapter.sync(deadline, &stalling).await.expect_err("it is cut at the second address");
+    let pass = harness.adapter.sync(deadline, &stalling);
+    timeout(Duration::from_secs(1), pass).await.expect_err("it is cut at the second address");
     let (seen, _) = sightings(&stalling.inner.drain(), &wallet.payment);
     assert_eq!(seen.last().and_then(|record| record.height), Some(u64::from(TIP)));
 

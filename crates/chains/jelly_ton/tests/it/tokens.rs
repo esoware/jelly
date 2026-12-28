@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
     CustomToken, ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome,
-    TxRecord, WalletEvent, duration_millis,
+    TxRecord, WalletEvent,
     test_util::{FakeEventSink, MemoryCursorStore, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
@@ -766,9 +766,9 @@ async fn bug_jettons_too_many_to_look_up_in_one_pass_are_all_found_over_several(
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let events = FakeEventSink::new();
     for _ in 0..3 {
-        // The engine's `pass_budget`.
+        // The engine's `pass_budget`, and its `pass_grace` on top.
         let deadline = node.clock.deadline_in(Duration::from_secs(120));
-        let cutoff = node.clock.elapsed_millis() + duration_millis(deadline.cutoff(&*node.clock));
+        let cutoff = node.clock.elapsed_millis() + 150_000;
         slow.cutoff_millis.store(cutoff, Ordering::SeqCst);
         let _ = timeout(Duration::from_secs(1), adapter.sync(deadline, &events)).await;
     }

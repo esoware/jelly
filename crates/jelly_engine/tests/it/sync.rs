@@ -370,20 +370,23 @@ async fn a_watch_set_failure_fails_the_pass_until_one_succeeds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_adapter_that_never_returns_is_abandoned() {
     let budget = EngineConfig {
-        pass_budget: Duration::from_millis(20),
-        pass_grace: Duration::from_millis(20),
+        pass_budget: Duration::from_millis(500),
+        pass_grace: Duration::from_millis(500),
         ..test_util::config()
     };
     let harness = harness_with(budget).await;
     watching(&harness).await;
-    harness.builder.state(CHAIN).should_hang_sync.store(true, Ordering::SeqCst);
-
-    run_pass(&harness, CHAIN).await;
-
-    assert_eq!(
-        test_util::last_sync_failure(&harness.engine, CHAIN).as_deref(),
-        Some("the adapter did not return inside its budget")
-    );
+    let state = harness.builder.state(CHAIN);
+    for should_hang in [&state.should_hang_sync, &state.should_hang_watch_set] {
+        should_hang.store(true, Ordering::SeqCst);
+        // It takes a new address for the adapter to be handed another watch set.
+        add_synced_address(&harness, CHAIN).await;
+        let failure = test_util::last_sync_failure(&harness.engine, CHAIN).unwrap();
+        assert!(failure.contains("a sync pass inside its deadline"), "{failure}");
+        should_hang.store(false, Ordering::SeqCst);
+        run_pass(&harness, CHAIN).await;
+        assert_eq!(test_util::last_sync_failure(&harness.engine, CHAIN), None);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

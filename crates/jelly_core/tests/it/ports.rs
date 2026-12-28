@@ -72,16 +72,6 @@ mod clock {
     }
 
     #[test]
-    fn a_pass_is_cut_off_a_grace_past_its_deadline_even_one_already_passed() {
-        let clock = FakeClock::default();
-        let deadline = clock.deadline_in(Duration::from_secs(30));
-        assert_eq!(deadline.cutoff(&clock), Duration::from_secs(30) + Deadline::GRACE);
-        clock.advance(Duration::from_secs(3600));
-        assert_eq!(deadline.cutoff(&clock), Deadline::GRACE);
-        assert_eq!(Deadline::EXPIRED.cutoff(&clock), Deadline::GRACE);
-    }
-
-    #[test]
     fn the_system_clock_moves_forward_only() {
         let clock = SystemClock;
         let first = clock.elapsed_millis();

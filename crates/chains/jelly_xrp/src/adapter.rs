@@ -8,10 +8,8 @@ use jelly_core::{
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 
 use crate::client::{Submission, XrpClient};
-use crate::config::CHAIN;
 use crate::error::XrpError;
 use crate::node::XrpNode;
 use crate::payload::{Payment, SendKind};
@@ -84,12 +82,8 @@ impl ChainAdapter for XrpAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let _pass = self.pass.lock().await;
         let watched = self.watch_set();
-        let running =
-            sync::run(&self.client, &self.states, &watched, self.clock.as_ref(), deadline, events);
-        timeout(deadline.cutoff(self.clock.as_ref()), running)
-            .await
-            .map_err(|_| ChainError::endpoints_down(CHAIN, "XRP sync", Vec::new()))?
-            .map_err(ChainError::from)
+        let clock = self.clock.as_ref();
+        Ok(sync::run(&self.client, &self.states, &watched, clock, deadline, events).await?)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {

@@ -11,6 +11,7 @@ use jelly_core::{
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, detected, records},
 };
 use jelly_evm::{EvmAdapter, Method};
+use tokio::time::timeout;
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
@@ -304,8 +305,8 @@ async fn a_pass_cut_off_while_it_reports_a_receipt_leaves_the_record_to_the_next
     harness.node.quiet(&sheet(4 * ETH));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
 
-    let cut_off = harness.adapter.sync(harness.deadline(), &StalledSink).await;
-    assert!(cut_off.is_err(), "the pass ran out of budget while it reported");
+    let pass = harness.adapter.sync(harness.deadline(), &StalledSink);
+    timeout(Duration::from_secs(150), pass).await.expect_err("it hangs while it reports");
 
     harness.sync().await.unwrap();
     let records = harness.records();

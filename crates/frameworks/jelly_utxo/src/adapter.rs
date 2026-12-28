@@ -26,7 +26,7 @@ use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use crate::adapter::client::UtxoClient;
 use crate::adapter::market::{FeeCache, FeeContext};
@@ -242,11 +242,9 @@ impl ChainAdapter for UtxoAdapter {
         // A pass that fails waits out its backoff.
         self.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
-        let cutoff = deadline.cutoff(self.clock.as_ref());
-        let running = self.run_pass(&watched, &mut fetched, deadline, events);
-        let passed = timeout(cutoff, running)
+        let passed = self
+            .run_pass(&watched, &mut fetched, deadline, events)
             .await
-            .unwrap_or(Ok(None))
             .inspect_err(|error| self.block_if_unreadable(error))
             .map_err(|error| error.into_chain_error(self.params.chain))?;
         let Some(progress) = passed else {

@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use jelly_core::{
-    Address, ChainAdapter, ChainId, ChainSyncProgress, CoreError, KeyKind, TxId, WalletEvent,
-    WatchedAddress, confirmations, full_jitter,
+    Address, ChainAdapter, ChainError, ChainId, ChainSyncProgress, CoreError, Deadline, KeyKind,
+    TxId, WalletEvent, WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
 use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
@@ -49,7 +49,7 @@ impl ChainLoop {
                 return;
             };
             let began_elapsed_millis = inner.clock.elapsed_millis();
-            let pass = AssertUnwindSafe(self.pass(&inner, &mut accepted)).catch_unwind();
+            let pass = AssertUnwindSafe(self.bounded_pass(&inner, &mut accepted)).catch_unwind();
             let pass = tokio::select! {
                 biased;
                 // The next one reads again what this one hadn't stored.
@@ -115,12 +115,27 @@ impl ChainLoop {
         }
     }
 
+    /// One that never returned would stop the chain until a lock, and a kick couldn't reach it.
+    async fn bounded_pass(
+        &self,
+        inner: &Inner,
+        accepted: &mut Option<Vec<AddressRow>>,
+    ) -> Result<bool, CoreError> {
+        let deadline = inner.clock.deadline_in(inner.config.pass_budget);
+        let cutoff = inner.config.pass_budget + inner.config.pass_grace;
+        timeout(cutoff, self.pass(inner, accepted, deadline)).await.unwrap_or_else(|_elapsed| {
+            let operation = "a sync pass inside its deadline";
+            Err(ChainError::endpoints_down(self.chain, operation, Vec::new()).into())
+        })
+    }
+
     /// Canceling the supervision token or a send drops the pass at an await. Committed batches
     /// stay atomic, and uncommitted work resumes from the last cursor.
     async fn pass(
         &self,
         inner: &Inner,
         accepted: &mut Option<Vec<AddressRow>>,
+        deadline: Deadline,
     ) -> Result<bool, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
@@ -149,29 +164,19 @@ impl ChainLoop {
         }
 
         let sink = inner.events.sink(session.wallet_id());
-        let deadline = inner.clock.deadline_in(inner.config.pass_budget);
-        let watchdog = inner.config.pass_budget + inner.config.pass_grace;
-        let pass = timeout(watchdog, self.adapter.sync(deadline, &sink));
-        match pass.await {
-            Ok(Ok(progress)) => {
-                let now_unix_secs = inner.clock.now_secs().ok();
-                inner.chains.status.record_success(chain, progress, now_unix_secs);
-                self.persist_progress(inner, session.wallet_id(), progress).await;
-                if let Some(tip) = progress.tip_height {
-                    let prior_tip = self.slot.announce_tip(tip);
-                    announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
-                }
-                if list_paid_subaddresses(inner, &session, chain, self.adapter.as_ref()).await {
-                    // Their balances and payments come with the next pass.
-                    self.slot.kick();
-                }
-                Ok(true)
-            }
-            Ok(Err(error)) => Err(CoreError::Chain(error)),
-            Err(_) => Err(CoreError::internal_without_source(
-                "the adapter did not return inside its budget",
-            )),
+        let progress = self.adapter.sync(deadline, &sink).await?;
+        let now_unix_secs = inner.clock.now_secs().ok();
+        inner.chains.status.record_success(chain, progress, now_unix_secs);
+        self.persist_progress(inner, session.wallet_id(), progress).await;
+        if let Some(tip) = progress.tip_height {
+            let prior_tip = self.slot.announce_tip(tip);
+            announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
         }
+        if list_paid_subaddresses(inner, &session, chain, self.adapter.as_ref()).await {
+            // Their balances and payments come with the next pass.
+            self.slot.kick();
+        }
+        Ok(true)
     }
 
     async fn persist_progress(&self, inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {

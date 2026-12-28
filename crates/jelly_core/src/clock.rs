@@ -62,16 +62,8 @@ impl Deadline {
 
     pub const EXPIRED: Self = Self { at_elapsed_millis: 0 };
 
-    /// Covers the request in flight and the writes that save progress. Shorter than the
-    /// engine's watchdog grace, so a pass cut off here still reports its own failure.
-    pub const GRACE: Duration = Duration::from_secs(15);
-
     pub fn remaining(self, clock: &dyn Clock) -> Duration {
         Duration::from_millis(self.at_elapsed_millis.saturating_sub(clock.elapsed_millis()))
-    }
-
-    pub fn cutoff(self, clock: &dyn Clock) -> Duration {
-        self.remaining(clock).saturating_add(Self::GRACE)
     }
 
     pub fn is_expired(self, clock: &dyn Clock) -> bool {

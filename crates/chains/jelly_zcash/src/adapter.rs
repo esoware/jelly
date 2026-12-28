@@ -9,7 +9,6 @@ use jelly_core::{
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 
 use crate::client::ZcashClient;
 use crate::config::CHAIN;
@@ -126,24 +125,18 @@ impl ChainAdapter for ZcashAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let running = async {
-            let mut progress = self.gate.lock().await;
-            let watched = self.watch_set();
-            sync::run(
-                &self.client,
-                &self.states,
-                &watched,
-                &mut progress,
-                self.clock.as_ref(),
-                deadline,
-                events,
-            )
-            .await
-        };
-        timeout(deadline.cutoff(self.clock.as_ref()), running)
-            .await
-            .map_err(|_| ChainError::endpoints_down(CHAIN, "Zcash sync", Vec::new()))?
-            .map_err(ChainError::from)
+        let mut progress = self.gate.lock().await;
+        let watched = self.watch_set();
+        let progressed = sync::run(
+            &self.client,
+            &self.states,
+            &watched,
+            &mut progress,
+            self.clock.as_ref(),
+            deadline,
+            events,
+        );
+        Ok(progressed.await?)
     }
 
     /// The custom fee excludes dropped change, so choosing it rebuilds the same

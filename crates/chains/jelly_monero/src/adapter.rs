@@ -344,8 +344,6 @@ impl ChainAdapter for MoneroAdapter {
         Ok(())
     }
 
-    /// Has no timeout of its own. The engine's watchdog is the hard cutoff, and a timeout
-    /// at the deadline would discard the progress made.
     async fn sync(
         &self,
         deadline: Deadline,
