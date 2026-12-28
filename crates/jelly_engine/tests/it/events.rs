@@ -6,6 +6,7 @@ use jelly_core::{
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
+use tokio::time::timeout;
 
 use crate::common::{self, PASSWORD, harness, harness_with, record, secret};
 
@@ -304,8 +305,8 @@ async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
 }
 
 #[tokio::test]
-async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
-    let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };
+async fn bug_a_row_the_database_never_takes_holds_up_no_other_chain() {
+    let config = EngineConfig { retry_delay: Duration::from_hours(1), ..test_util::config() };
     let harness = harness_with(config).await;
     harness.seed_wallet("poisoned").await;
     let lied_to = harness.engine.add_address(CHAIN, None, None).await.unwrap();
@@ -321,7 +322,9 @@ async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
         balance: Amount::from_base_units(7),
     };
     sink.emit(WalletEvent::BalanceChanged(update)).await;
-    test_util::settled(&harness.engine).await;
+    timeout(Duration::from_secs(30), test_util::settled(&harness.engine))
+        .await
+        .expect("another try could not go better");
 
     let balances = harness.engine.list_balances().await.unwrap();
     assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);

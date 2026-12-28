@@ -531,7 +531,8 @@ async fn run(
             failures = 0;
         } else {
             failures += 1;
-            if failures >= attempts {
+            // Every chain waits behind a retry, which a row the database never takes can't pass.
+            if failures >= attempts || carry.refusal == Some(Refusal::Final) {
                 take(&mut carry).abandon(&inner, failures, capacity).await;
                 failures = 0;
             }
