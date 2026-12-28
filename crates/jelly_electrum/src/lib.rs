@@ -22,6 +22,7 @@ pub use crate::client::ElectrumClient;
 pub use crate::connector::ElectrumConnector;
 pub use crate::error::{ElectrumError, classify, classify_broadcast};
 pub use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo, read_sat_per_vb};
+pub use crate::header::Tip;
 pub use crate::history::{HistoryDigest, HistoryEntry};
 pub use crate::method::Method;
 pub use crate::rpc_socket::MAX_BATCH;

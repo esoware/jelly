@@ -9,7 +9,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::chain::ElectrumChain;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
-use crate::header::{header_from_hex, is_linked};
+use crate::header::{Tip, header_from_hex, is_linked};
 use crate::history::{HistoryEntry, without_repeats};
 use crate::method::Method;
 use crate::reject::classify_rejection;
@@ -61,11 +61,11 @@ impl Connection {
     }
 
     /// The protocol has no plain tip read, so this also subscribes the socket to header
-    /// pushes. The header is decoded only to refuse a malformed one.
-    pub(crate) async fn tip_height(&self) -> Result<u32, ElectrumError> {
+    /// pushes.
+    pub(crate) async fn tip(&self) -> Result<Tip, ElectrumError> {
         let wire: TipWire = self.socket.call(Method::HeadersSubscribe, &[(); 0]).await?;
-        self.header(Method::HeadersSubscribe, &wire.hex)?;
-        Ok(wire.height)
+        let header = self.header(Method::HeadersSubscribe, &wire.hex)?;
+        Ok(Tip { height: wire.height, unix_seconds: header.time })
     }
 
     /// Waits without the lock so concurrent callers all wake on the next push.
@@ -73,7 +73,7 @@ impl Connection {
         let seen = {
             let mut registration = self.registration.lock().await;
             let Some(registered) = registration.as_mut() else {
-                self.tip_height().await?;
+                self.tip().await?;
                 self.register_scripts(scripts).await?;
                 let seen = *self.socket.notices().borrow();
                 *registration = Some(Registration { scripts: scripts.to_vec(), seen });

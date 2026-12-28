@@ -40,7 +40,7 @@ async fn a_server_push_wakes_a_waiting_watch() {
 
     // The fake sends queued pushes with its next answer.
     fake.push_notification(Method::HeadersSubscribe, r#"[{"height":101}]"#);
-    client.tip_height().await.expect("a request that flushes the push");
+    client.tip().await.expect("a request that flushes the push");
 
     timeout(Duration::from_secs(5), waiter)
         .await
@@ -94,7 +94,7 @@ async fn a_dead_socket_fails_the_watch_and_the_next_call_reregisters() {
     });
 
     fake.on(Method::HeadersSubscribe, Answer::HangUp);
-    let _ = client.tip_height().await;
+    let _ = client.tip().await;
     let outcome = timeout(Duration::from_secs(5), waiter)
         .await
         .expect("the close wakes the watch")

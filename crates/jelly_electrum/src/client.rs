@@ -13,6 +13,7 @@ use crate::chain::ElectrumChain;
 use crate::connection::Connection;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
+use crate::header::Tip;
 use crate::history::HistoryEntry;
 use crate::unspent::Unspent;
 #[cfg(feature = "test-util")]
@@ -93,8 +94,8 @@ impl ElectrumClient {
         }
     }
 
-    pub async fn tip_height(&self) -> Result<u32, ElectrumError> {
-        self.read(async |connection| connection.tip_height().await).await
+    pub async fn tip(&self) -> Result<Tip, ElectrumError> {
+        self.read(async |connection| connection.tip().await).await
     }
 
     pub async fn block_headers(

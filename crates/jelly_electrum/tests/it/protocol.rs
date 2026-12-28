@@ -1,7 +1,7 @@
 use bitcoin::consensus::deserialize;
 use bitcoin::{Transaction, Txid};
 use jelly_electrum::{
-    ElectrumError, HistoryDigest, HistoryEntry, Method,
+    ElectrumError, HistoryDigest, HistoryEntry, Method, Tip,
     test_util::{Answer, FakeElectrum},
 };
 use jelly_net::NetError;
@@ -195,11 +195,12 @@ mod headers {
     use super::*;
 
     #[tokio::test]
-    async fn the_tip_decodes_into_its_height() {
+    async fn the_tip_decodes_into_its_height_and_time() {
         let fake = FakeElectrum::new();
         fake.always(Method::HeadersSubscribe, Answer::Result(raw(BLOCK_HEADER, "/tip")));
         let client = fake.client().await.expect("the fake negotiates");
-        assert_eq!(client.tip_height().await.expect("a tip"), 1);
+        let mined = Tip { height: 1, unix_seconds: 1_231_469_665 };
+        assert_eq!(client.tip().await.expect("a tip"), mined);
     }
 
     #[tokio::test]
@@ -210,7 +211,7 @@ mod headers {
             Answer::Result(r#"{"height":1,"hex":"0100"}"#.to_owned()),
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client.tip_height().await.expect_err("a refusal");
+        let error = client.tip().await.expect_err("a refusal");
         assert!(
             matches!(error, ElectrumError::Protocol { method: Method::HeadersSubscribe, .. }),
             "{error}"

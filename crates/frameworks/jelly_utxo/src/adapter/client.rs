@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,7 +7,8 @@ use std::time::Duration;
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, is_too_young_to_lag};
 use jelly_electrum::{
-    ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
+    ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, Tip,
+    classify_broadcast,
 };
 use jelly_net::{Endpoint, NetError, Pool, Standing};
 use parking_lot::Mutex;
@@ -17,14 +19,42 @@ use crate::pass::{Fetched, Snapshot, WatchedScript};
 
 const MAX_REFUSALS: usize = 3;
 
+/// A node whose newest block is older has stopped, or the chain has. Electrum's figure.
+const STALE_AFTER_SECONDS: i64 = 8 * 3_600;
+
+/// The newest blocks of two servers that keep up can be one apart, and Bitcoin's can take over an
+/// hour.
+const TIPS_APART_SECONDS: u32 = 2 * 3_600;
+
 /// Long enough for a node to catch up, short enough that a user's own server isn't left for good.
-const DEMOTED_FOR: Duration = Duration::from_secs(600);
+const DEMOTED_FOR: Duration = Duration::from_mins(10);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Horizon {
     pub(super) highest_seen: u32,
-    pub(super) now_unix_seconds: i64,
+    /// `None` when the system clock can't be read.
+    pub(super) now_unix_seconds: Option<i64>,
     pub(super) block_interval_seconds: u32,
+}
+
+impl Horizon {
+    fn age_seconds(self, tip: Tip) -> Option<i64> {
+        Some(self.now_unix_seconds?.saturating_sub(i64::from(tip.unix_seconds)))
+    }
+
+    /// An earlier server may have overstated `highest_seen`, as a tip too young to lag that far
+    /// shows.
+    fn is_past(self, tip: Tip) -> bool {
+        let lag_blocks = self.highest_seen.saturating_sub(tip.height);
+        let is_young = self.age_seconds(tip).is_some_and(|age_seconds| {
+            is_too_young_to_lag(lag_blocks, age_seconds, self.block_interval_seconds)
+        });
+        lag_blocks > 0 && !is_young
+    }
+
+    fn is_stale(self, tip: Tip) -> bool {
+        self.age_seconds(tip).is_some_and(|age_seconds| age_seconds > STALE_AFTER_SECONDS)
+    }
 }
 
 #[derive(Debug)]
@@ -57,7 +87,7 @@ impl UtxoClient {
     }
 
     pub(super) async fn tip_height(&self) -> Result<u32, UtxoError> {
-        self.call("tip", async |client| Ok(client.tip_height().await?)).await
+        self.call("tip", async |client| Ok(client.tip().await?.height)).await
     }
 
     pub(super) async fn mempool_info(&self) -> Result<MempoolInfo, UtxoError> {
@@ -133,35 +163,52 @@ impl UtxoClient {
     /// is passed over rather than failed.
     ///
     /// Servers limit an address's history differently, so another may serve one this one refuses.
+    /// An old tip can also mean that the clock is wrong or the chain has stalled, so the newest of
+    /// those counts when no server does better.
     pub(super) async fn snapshot(
         &self,
         watched: &[WatchedScript<'_>],
         horizon: Horizon,
     ) -> Result<Snapshot, UtxoError> {
-        let partial: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
+        let set_aside: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
         let whole = self
             .call("sync", async |client| {
-                let tip = client.tip_height().await?;
-                if is_stale(&client, tip, horizon).await? {
+                let tip = client.tip().await?;
+                if horizon.is_past(tip) {
                     let detail = "it is behind a block the wallet has seen";
                     return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
                 }
                 let snapshot = Snapshot::fetch(&client, watched, tip)
                     .await
                     .map_err(|error| UtxoError::from_server(client.label(), error))?;
-                if snapshot.refused.is_empty() {
-                    return Ok(snapshot);
-                }
-                let mut partial = partial.lock();
-                partial.push(snapshot);
-                if partial.len() < MAX_REFUSALS {
-                    let detail = "it won't serve the history of every address";
+                let detail = if horizon.is_stale(tip) {
+                    "its newest block is hours old"
+                } else if !snapshot.refused.is_empty() {
+                    "it won't serve the history of every address"
+                } else {
+                    return Ok(Some(snapshot));
+                };
+                let mut set_aside = set_aside.lock();
+                set_aside.push(snapshot);
+                if set_aside.len() < MAX_REFUSALS {
                     return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
                 }
-                Ok(fullest(&mut partial).expect("one was just added"))
+                Ok(None)
             })
             .await;
-        whole.or_else(|error| fullest(&mut partial.lock()).ok_or(error))
+        let mut set_aside = set_aside.into_inner();
+        let used = match whole {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => best(&mut set_aside, horizon).expect("one was just added"),
+            Err(error) => best(&mut set_aside, horizon).ok_or(error)?,
+        };
+        for other in set_aside {
+            let newer_seconds = used.tip.unix_seconds.saturating_sub(other.tip.unix_seconds);
+            if horizon.is_stale(other.tip) && newer_seconds > TIPS_APART_SECONDS {
+                self.demote(&other.server);
+            }
+        }
+        Ok(used)
     }
 
     /// `fetched` fills a batch at a time, so a server too slow for all of it still brings the next
@@ -229,24 +276,12 @@ impl UtxoClient {
     }
 }
 
-fn fullest(partial: &mut Vec<Snapshot>) -> Option<Snapshot> {
-    let fewest = (0..partial.len()).min_by_key(|&index| partial[index].refused.len())?;
-    Some(partial.swap_remove(fewest))
-}
-
-/// An earlier server may have overstated `highest_seen`, as a tip too young to lag that far shows.
-async fn is_stale(
-    client: &ElectrumClient,
-    tip_height: u32,
-    horizon: Horizon,
-) -> Result<bool, UtxoError> {
-    let Horizon { highest_seen, now_unix_seconds, block_interval_seconds } = horizon;
-    let lag_blocks = highest_seen.saturating_sub(tip_height);
-    if lag_blocks == 0 {
-        return Ok(false);
-    }
-    let headers = client.block_headers(&[tip_height]).await?;
-    let mined_unix_seconds = headers.first().map_or(0, |header| i64::from(header.time));
-    let age_seconds = now_unix_seconds.saturating_sub(mined_unix_seconds);
-    Ok(!is_too_young_to_lag(lag_blocks, age_seconds, block_interval_seconds))
+/// A current tip first, then the newest, then the fewest addresses refused.
+fn best(set_aside: &mut Vec<Snapshot>, horizon: Horizon) -> Option<Snapshot> {
+    let rank = |snapshot: &Snapshot| {
+        let stale_since = horizon.is_stale(snapshot.tip).then_some(snapshot.tip.unix_seconds);
+        (stale_since.is_none(), stale_since, Reverse(snapshot.refused.len()))
+    };
+    let index = (0..set_aside.len()).rev().max_by_key(|&index| rank(&set_aside[index]))?;
+    Some(set_aside.swap_remove(index))
 }

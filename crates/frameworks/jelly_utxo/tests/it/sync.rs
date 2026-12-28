@@ -1662,3 +1662,85 @@ async fn bug_only_the_server_that_listed_a_transaction_nobody_has_loses_its_plac
         assert_eq!(asked, [is_known_elsewhere, !is_known_elsewhere]);
     }
 }
+
+/// Serves `ledger` from each server, whose tip is as many hours old as `ages` says and whose height
+/// falls with that age.
+async fn watching_with_tips(wallet: &Wallet, ages_hours: &[u32]) -> Harness {
+    let harness =
+        Harness::new(Setup { other_servers: ages_hours.len() - 1, ..Setup::on(&BITCOIN) });
+    let now_unix_seconds = BLOCK_UNIX_SECONDS + 100 * 3_600;
+    harness.clock.set_unix_millis(u64::from(now_unix_seconds) * 1_000);
+    for (chain, age_hours) in harness.servers().zip(ages_hours) {
+        wallet.ledger().serve_on(chain);
+        chain.tip(TIP - age_hours, now_unix_seconds - 3_600 * age_hours);
+        chain.server.always(Method::ScripthashSubscribe, Answer::Result("null".to_owned()));
+    }
+    harness.watch(&[wallet.address()]).await.expect("the address is watchable");
+    harness
+}
+
+fn servers_asked(harness: &Harness, method: Method) -> Vec<usize> {
+    let servers = harness.servers().enumerate();
+    let asked = servers.filter(|(_, chain)| chain.server.has_been_called(method));
+    asked.map(|(index, _)| index).collect()
+}
+
+fn forget_calls_everywhere(harness: &Harness) {
+    for chain in harness.servers() {
+        chain.server.forget_calls();
+    }
+}
+
+#[tokio::test]
+async fn bug_a_server_stuck_at_an_old_block_is_left_for_a_current_one() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    // Each case ends with the server the pass should use.
+    let cases: [(&[u32], usize); 6] =
+        [(&[72, 0], 1), (&[24, 1], 1), (&[72, 24], 1), (&[24, 72], 0), (&[24], 0), (&[7, 0], 0)];
+    for (ages_hours, used) in cases {
+        let harness = watching_with_tips(&wallet, ages_hours).await;
+        let progress = harness.sync().await.expect("a chain that stalled still syncs");
+        let tip = u64::from(TIP - ages_hours[used]);
+        assert_eq!(progress.tip_height, Some(tip), "{ages_hours:?}");
+        assert!(progress.is_history_complete);
+        let balance = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
+        assert_eq!(balance, Some(units(FUNDING_SAT)), "{ages_hours:?}");
+
+        forget_calls_everywhere(&harness);
+        harness.sync().await.unwrap();
+        harness.adapter.wait_activity().await;
+        for method in [Method::GetHistory, Method::ScripthashSubscribe] {
+            let asked = servers_asked(&harness, method);
+            assert_eq!(asked.first(), Some(&used), "{ages_hours:?}: {method} went to {asked:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_clock_hours_ahead_never_takes_a_pass_through_every_server() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    let harness = watching_with_tips(&wallet, &[10; 6]).await;
+    for pass in 0..3 {
+        forget_calls_everywhere(&harness);
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        assert_eq!(servers_asked(&harness, Method::GetHistory), [0, 1, 2], "{pass}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_was_stuck_is_asked_first_again_after_a_while() {
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    let harness = watching_with_tips(&wallet, &[0, 0]).await;
+    harness.sync().await.unwrap();
+    harness.clock.advance(Duration::from_hours(9));
+    let now_unix_seconds = BLOCK_UNIX_SECONDS + 109 * 3_600;
+    harness.others[0].tip(TIP + 54, now_unix_seconds);
+    harness.sync().await.unwrap();
+    harness.chain.tip(TIP + 54, now_unix_seconds);
+    for (waited_minutes, asked) in [(0, 1), (15, 0)] {
+        harness.clock.advance(Duration::from_mins(waited_minutes));
+        forget_calls_everywhere(&harness);
+        harness.sync().await.unwrap();
+        assert_eq!(servers_asked(&harness, Method::GetHistory), [asked], "{waited_minutes}");
+    }
+}

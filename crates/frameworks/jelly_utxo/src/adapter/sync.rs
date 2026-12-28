@@ -59,8 +59,7 @@ impl UtxoAdapter {
             .max();
         let horizon = Horizon {
             highest_seen: last_tip.max(mined).unwrap_or(0),
-            // Without a clock no tip counts as young.
-            now_unix_seconds: self.clock.now_secs().unwrap_or(i64::MAX),
+            now_unix_seconds: self.clock.now_secs().ok(),
             block_interval_seconds: params.block_interval_seconds,
         };
         let mut snapshot = self.client.snapshot(&scripts, horizon).await?;
@@ -70,7 +69,7 @@ impl UtxoAdapter {
             let mut round = snapshot.next_round(&scripts, ROUND_TXS);
             if !self.fetch_round(&round, fetched, deadline).await? {
                 self.is_behind.store(!is_late, Ordering::Release);
-                let tip = u64::from(snapshot.tip_height);
+                let tip = u64::from(snapshot.tip.height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
             let unread = fetched.unread(&round);

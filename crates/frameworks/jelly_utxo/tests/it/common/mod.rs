@@ -2,7 +2,7 @@
 //! failover, and the chain guard run as they would over a socket.
 
 use std::collections::BTreeMap;
-use std::iter::repeat_with;
+use std::iter::{once, repeat_with};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -350,6 +350,11 @@ impl Harness {
             clock,
             events: FakeEventSink::new(),
         }
+    }
+
+    /// In the pool's order.
+    pub(crate) fn servers(&self) -> impl Iterator<Item = &FakeChain> {
+        once(&self.chain).chain(&self.others)
     }
 
     pub(crate) fn deadline(&self) -> Deadline {

@@ -7,7 +7,7 @@ use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxOutcome, TxRecord, WalletEvent,
     confirmations,
 };
-use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, Unspent};
+use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, Tip, Unspent};
 
 use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
 use crate::error::UtxoError;
@@ -144,7 +144,7 @@ impl PassOutcome {
 #[derive(Debug)]
 pub(crate) struct Snapshot {
     pub(crate) server: EndpointLabel,
-    pub(crate) tip_height: u32,
+    pub(crate) tip: Tip,
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     /// Keyed by watch index. An address changed exactly when it has an entry here.
     unspents: BTreeMap<usize, Vec<Unspent>>,
@@ -165,7 +165,7 @@ impl Snapshot {
     pub(crate) async fn fetch(
         client: &ElectrumClient,
         watched: &[WatchedScript<'_>],
-        tip_height: u32,
+        tip: Tip,
     ) -> Result<Self, UtxoError> {
         let scripts: Vec<ScriptBuf> =
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
@@ -225,7 +225,7 @@ impl Snapshot {
         }
         Ok(Self {
             server: client.label().clone(),
-            tip_height,
+            tip,
             histories,
             unspents,
             refused,
@@ -458,14 +458,14 @@ pub(crate) fn reconcile(
         unsigned: &snapshot.unsigned,
     };
     let read = Read {
-        tip_height: snapshot.tip_height,
+        tip_height: snapshot.tip.height,
         round,
         headers: &fetched.headers,
         funding: &funding,
         replaced: &replaced,
         heights: &heights,
     };
-    let tip = u64::from(snapshot.tip_height);
+    let tip = u64::from(snapshot.tip.height);
     let progress = ChainSyncProgress::at_tip(params.chain, tip, false);
     events.try_emit(WalletEvent::SyncProgress(progress));
     for ((index, entry), history) in watched.iter().enumerate().zip(&snapshot.histories) {
@@ -490,7 +490,7 @@ pub(crate) fn reconcile(
         .filter(|address| !snapshot.refused.contains(&address.index))
         .all(|address| !address.cursor.is_partial());
     PassOutcome {
-        tip_height: snapshot.tip_height,
+        tip_height: snapshot.tip.height,
         addresses,
         is_caught_up,
         has_refused: !snapshot.refused.is_empty(),
@@ -767,6 +767,8 @@ mod tests {
     const CHANGE_SAT: u64 = 120_000;
     const RETURNED_SAT: u64 = 110_000;
 
+    const TIP_NOW: Tip = Tip { height: TIP, unix_seconds: BLOCK_UNIX_SECONDS };
+
     struct Chain {
         ours: TestKey,
         theirs: TestKey,
@@ -822,7 +824,7 @@ mod tests {
         watched: &[WatchedScript<'_>],
         events: &dyn EventSink,
     ) -> Result<PassOutcome, UtxoError> {
-        let mut snapshot = Snapshot::fetch(client, watched, client.tip_height().await?).await?;
+        let mut snapshot = Snapshot::fetch(client, watched, client.tip().await?).await?;
         let mut watched = watched.to_vec();
         snapshot.forget_reshared(&mut watched);
         let watched = watched.as_slice();
@@ -1088,7 +1090,7 @@ mod tests {
         let client = chain.client().await;
         let events = FakeEventSink::new();
         let mut snapshot =
-            Snapshot::fetch(&client, &chain.watched(Some(cursor.clone())), TIP).await.unwrap();
+            Snapshot::fetch(&client, &chain.watched(Some(cursor.clone())), TIP_NOW).await.unwrap();
         let mut decoded = Vec::new();
         for _ in 0..3 {
             let watched = chain.watched(Some(cursor));
@@ -1120,7 +1122,7 @@ mod tests {
         let client = chain.client().await;
         let events = FakeEventSink::new();
         let watched = chain.watched(None);
-        let mut snapshot = Snapshot::fetch(&client, &watched, TIP).await.unwrap();
+        let mut snapshot = Snapshot::fetch(&client, &watched, TIP_NOW).await.unwrap();
 
         let round = snapshot.next_round(&watched, 1);
         let wanted = BTreeSet::from([chain.payment.compute_txid(), newer.compute_txid()]);

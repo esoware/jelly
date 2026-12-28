@@ -184,12 +184,12 @@ async fn a_merge_mined_tip_reads_only_on_a_merge_mined_chain() {
 
     let merge_mined = ElectrumChain { is_merge_mined: true, ..bitcoin_chain() };
     let client = fake.client_expecting(merge_mined).await.expect("the fake negotiates");
-    let tip_height = client.tip_height().await.expect("the tip reads");
-    assert_eq!(u64::from(tip_height), height);
+    let tip = client.tip().await.expect("the tip reads");
+    assert_eq!(u64::from(tip.height), height);
 
     let plain = fake.client().await.expect("the fake negotiates");
     assert!(matches!(
-        plain.tip_height().await,
+        plain.tip().await,
         Err(ElectrumError::Protocol { method: Method::HeadersSubscribe, .. })
     ));
 }
