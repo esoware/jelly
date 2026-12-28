@@ -308,29 +308,8 @@ export type CandleInterval = "hour" | "day" | "week";
 /**  The wallet lists chains in declaration order. */
 export type ChainId = "bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero";
 
-/**  Templates take `{index}`, `{txid}`, and `{address}` placeholders. */
 export type ChainMeta = {
-	chain: ChainId,
 	name: string,
-	feeRateUnit: string | null,
-	/**  Slowest first. Empty when the protocol fixes the fee. */
-	feeLevels: FeeLevel[],
-	customFee: CustomFee | null,
-	canPinNonce: boolean,
-	canCarryData: boolean,
-	settledConfirmations: number,
-	defaultPath: string,
-	scriptKinds: ScriptKind[],
-	defaultScript: ScriptKind | null,
-	explorerTxUrl: string | null,
-	explorerAddressUrl: string | null,
-	canBumpFee: boolean,
-	canCancel: boolean,
-	canDeleteAccount: boolean,
-	hasDestinationTags: boolean,
-	hasComments: boolean,
-	hasSubaddresses: boolean,
-	hasTokens: boolean,
 	/**  Who answers a token search. */
 	tokenIndex: string | null,
 	canHoldStandaloneKeys: boolean,
@@ -340,6 +319,36 @@ export type ChainMeta = {
 	 *  of the account.
 	 */
 	hasAccountKey: boolean,
+} & ChainSpec;
+
+/**  Templates use `{index}`, `{txid}`, and `{address}` placeholders. */
+export type ChainSpec = {
+	chain: ChainId,
+	defaultPath: string,
+	scriptKinds: ScriptKind[],
+	defaultScript: ScriptKind | null,
+	/**
+	 *  Where a reversal stops being a practical concern, short of exchange finality. The
+	 *  interface shows progress up to it.
+	 */
+	settledConfirmations: number,
+	/**  `None` when the chain doesn't price fees by size. */
+	feeRateUnit: string | null,
+	/**  Slowest first. Empty when the protocol fixes the fee. */
+	feeLevels: FeeLevel[],
+	customFee: CustomFee | null,
+	canPinNonce: boolean,
+	canCarryData: boolean,
+	explorerTxUrl: string | null,
+	explorerAddressUrl: string | null,
+	canBumpFee: boolean,
+	canCancel: boolean,
+	canDeleteAccount: boolean,
+	hasDestinationTags: boolean,
+	hasComments: boolean,
+	hasSubaddresses: boolean,
+	/**  Anyone can deploy a token on the chain, and an address needs no setup to receive one. */
+	hasTokens: boolean,
 };
 
 /**

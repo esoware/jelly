@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 use crate::amount::Amount;
 use crate::chain::ChainId;
 use crate::error::KeyError;
@@ -7,10 +9,14 @@ use crate::secret::KeyKind;
 use crate::transport::Transport;
 
 /// Templates use `{index}`, `{txid}`, and `{address}` placeholders.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChainSpec {
     pub chain: ChainId,
+    #[serde(skip)]
     pub slip44: u32,
+    #[serde(skip)]
     pub key_kind: KeyKind,
     pub default_path: &'static str,
     pub script_kinds: &'static [ScriptKind],
@@ -20,9 +26,11 @@ pub struct ChainSpec {
     pub settled_confirmations: u32,
     /// A safety net on a chain with push notifications, and the update latency on one
     /// without.
+    #[serde(skip)]
     pub poll_secs: u32,
     /// How long a review can be sent as it is. After that it's built again, so set it well short of
     /// when the network stops taking the transaction.
+    #[serde(skip)]
     pub review_secs: u32,
     /// `None` when the chain doesn't price fees by size.
     pub fee_rate_unit: Option<&'static str>,
@@ -31,18 +39,22 @@ pub struct ChainSpec {
     pub custom_fee: Option<CustomFee>,
     /// About $2 when set, or an ordinary send's cost where that's more. Fixed because a fiat
     /// price can be off or stale.
+    #[serde(skip)]
     pub high_fee: Amount,
     pub can_pin_nonce: bool,
     pub can_carry_data: bool,
+    #[serde(skip)]
     pub uri_scheme: &'static str,
     pub explorer_tx_url: Option<&'static str>,
     pub explorer_address_url: Option<&'static str>,
     /// [`ChainSpec::primary_transport`] first. The endpoint registry refuses an endpoint on
     /// any other.
+    #[serde(skip)]
     pub transports: &'static [Transport],
     pub can_bump_fee: bool,
     pub can_cancel: bool,
     /// Sync passes follow each send until they report how it ends, even one no node kept.
+    #[serde(skip)]
     pub can_track_sends: bool,
     pub can_delete_account: bool,
     pub has_destination_tags: bool,
@@ -50,6 +62,7 @@ pub struct ChainSpec {
     pub has_subaddresses: bool,
     /// Anyone can deploy a token on the chain, and an address needs no setup to receive one.
     pub has_tokens: bool,
+    #[serde(skip)]
     pub needs_account_key: bool,
 }
 
