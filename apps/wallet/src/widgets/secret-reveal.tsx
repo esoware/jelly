@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 
-import { attempt, ipc } from "@/ipc/client.ts"
+import { attemptAndWait, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MS_PER_SECOND, phraseWords } from "@/lib/format.ts"
 import { Button } from "@/ui/button.tsx"
@@ -23,15 +23,15 @@ import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 
-function setSecretScreen(isProtected: boolean): void {
-    attempt("Secret screen protection", () => ipc.setSecretScreen(isProtected))
+export function setSecretScreen(isProtected: boolean): Promise<void> {
+    return attemptAndWait("Secret screen protection", () => ipc.setSecretScreen(isProtected))
 }
 
 export function useSecretScreen(): void {
     useEffect(() => {
-        setSecretScreen(true)
+        void setSecretScreen(true)
         return () => {
-            setSecretScreen(false)
+            void setSecretScreen(false)
         }
     }, [])
 }
@@ -131,7 +131,7 @@ export function SecretRevealDialog({
                     <DialogTitle>{title}</DialogTitle>
                     <DialogDescription>
                         Keep this private. Never share it with support staff or enter it on a
-                        website.
+                        website. Close any screen sharing first.
                     </DialogDescription>
                 </DialogHeader>
 

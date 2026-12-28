@@ -42,6 +42,7 @@ import { Textarea } from "@/ui/textarea.tsx"
 import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
+import { useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 
@@ -287,6 +288,8 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
 
+    useSecretScreen()
+
     const trimmedMaterial = material.trim()
     const isKeystore = trimmedMaterial.startsWith("{") && /"[cC]rypto"/u.test(trimmedMaterial)
     const isTonPhrase = chain === "ton" && phraseWords(trimmedMaterial).length > 1
@@ -322,10 +325,11 @@ export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
                 importKey.mutate()
             }}
         >
-            <Field label="Private key">
+            <Field label="Private key" hint="Close any screen sharing first.">
                 <Textarea
                     rows={KEY_ROWS}
                     autoComplete="off"
+                    spellCheck={false}
                     value={material}
                     onChange={(e) => {
                         setMaterial(e.target.value)

@@ -28,7 +28,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
-import { WordGrid, useSecretScreen } from "@/widgets/secret-reveal.tsx"
+import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
@@ -145,6 +145,35 @@ const PASSPHRASE_HINTS: Record<PassphrasePolicy, string> = {
     prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds. Without it, the seed phrase opens a different wallet.",
 }
 
+interface PhraseFieldProps {
+    phrase: string
+    error: string | undefined
+    onPhraseChange: (phrase: string) => void
+}
+
+function PhraseField({ phrase, error, onPhraseChange }: PhraseFieldProps) {
+    useSecretScreen()
+
+    return (
+        <Field
+            label="Seed phrase"
+            error={error}
+            hint="Separate the words with spaces. Close any screen sharing first."
+        >
+            <Textarea
+                rows={3}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="Enter your seed phrase."
+                value={phrase}
+                onChange={(e) => {
+                    onPhraseChange(e.target.value)
+                }}
+            />
+        </Field>
+    )
+}
+
 interface WalletFieldsProps {
     flow: SetupFlow
     form: WalletFormState
@@ -189,21 +218,13 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             ) : null}
 
             {flow === "restore" ? (
-                <Field
-                    label="Seed phrase"
+                <PhraseField
+                    phrase={form.phrase}
                     error={errors.phrase}
-                    hint="Separate the words with spaces."
-                >
-                    <Textarea
-                        rows={3}
-                        autoComplete="off"
-                        placeholder="Enter your seed phrase."
-                        value={form.phrase}
-                        onChange={(e) => {
-                            onChange({ phrase: e.target.value })
-                        }}
-                    />
-                </Field>
+                    onPhraseChange={(phrase) => {
+                        onChange({ phrase })
+                    }}
+                />
             ) : null}
 
             <div className="grid grid-cols-2 items-start gap-3">
@@ -325,7 +346,8 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
 
             <Callout tone="danger" heading="Keep your seed phrase private">
                 These words can restore your wallet. Back up your passphrase too, if you use one.
-                You can view the phrase again in Security settings with your password.
+                You can view the phrase again in Security settings with your password. Close any
+                screen sharing before you show the words.
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">
@@ -388,6 +410,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
                 form.words,
                 toPassphraseInput(form),
             )
+            await setSecretScreen(true)
             onCreated(created)
         } catch (error) {
             setCreateAttempt({ kind: "failed", message: describeFailure(error) })

@@ -76,12 +76,12 @@ pub(crate) async fn export_private_key(
 }
 
 /// The component that shows the secret turns protection off on cleanup.
+// Not async, so Tauri runs it on the main thread, where calls keep their order and the window is
+// protected before this answers.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn set_secret_screen(
-    window: WebviewWindow,
-    is_protected: bool,
-) -> Result<(), IpcError> {
+#[expect(clippy::needless_pass_by_value, reason = "Tauri passes a command its window by value")]
+pub(crate) fn set_secret_screen(window: WebviewWindow, is_protected: bool) -> Result<(), IpcError> {
     window.set_content_protected(is_protected).map_err(|error| {
         tracing::warn!(target: TARGET, %error, is_protected, "screen capture protection was refused");
         IpcError::internal("The window could not change screen capture protection.")

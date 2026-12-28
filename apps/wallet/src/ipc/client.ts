@@ -173,17 +173,18 @@ export const ipc = {
     listAssetMetadata: unwrapped(commands.listAssetMetadata),
 } satisfies Record<keyof typeof commands, unknown>
 
-export function attempt(action: string, call: () => Promise<unknown>): void {
-    async function run(): Promise<void> {
-        try {
-            await call()
-        } catch (error) {
-            if (import.meta.env.DEV) {
-                reportError(new Error(`${action} was refused`, { cause: error }))
-            }
+export async function attemptAndWait(action: string, call: () => Promise<unknown>): Promise<void> {
+    try {
+        await call()
+    } catch (error) {
+        if (import.meta.env.DEV) {
+            reportError(new Error(`${action} was refused`, { cause: error }))
         }
     }
-    void run()
+}
+
+export function attempt(action: string, call: () => Promise<unknown>): void {
+    void attemptAndWait(action, call)
 }
 
 interface EventChannel<T> {
