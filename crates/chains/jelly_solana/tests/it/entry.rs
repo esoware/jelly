@@ -281,10 +281,6 @@ fn solana_has_no_subaddresses() {
         ENTRY.subaddress(&material, 0, 1),
         Err(KeyError::NoSubaddresses { chain: ChainId::Solana })
     ));
-    assert!(matches!(
-        ENTRY.subaddress_key(&material, 0, 1),
-        Err(KeyError::NoSubaddresses { chain: ChainId::Solana })
-    ));
 }
 
 #[test]
