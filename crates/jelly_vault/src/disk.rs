@@ -1,6 +1,7 @@
 //! Windows inherits the directory's permissions. A vault's confidentiality rests on its
 //! encryption, not on file permissions.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -12,12 +13,13 @@ use crate::vault_file::VaultFile;
 
 const TARGET: &str = "jelly::vault::disk";
 
+pub(crate) const STATE_EXTENSION: &str = "state";
+
 const STAGED_PREFIX: &str = ".jelly-";
 const STAGED_SUFFIX: &str = ".tmp";
 
 pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    let directory = parent_of(destination);
-    let staged = stage(directory, bytes).map_err(|error| VaultError::io(destination, error))?;
+    let staged = stage(destination, bytes).map_err(|error| VaultError::io(destination, error))?;
     staged.persist_noclobber(destination).map_err(|error| {
         if error.error.kind() == ErrorKind::AlreadyExists {
             VaultError::AlreadyExists(destination.to_path_buf())
@@ -31,8 +33,7 @@ pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError>
 
 /// Atomic, and creates a missing file or directory.
 pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
-    let directory = parent_of(destination);
-    let staged = stage(directory, bytes)?.into_temp_path().keep().map_err(|error| error.error)?;
+    let staged = stage(destination, bytes)?.into_temp_path().keep().map_err(|error| error.error)?;
     // Not `persist`, which on Windows can't replace a file another program holds open.
     fs::rename(&staged, destination).inspect_err(|_| {
         let _ = fs::remove_file(&staged);
@@ -45,7 +46,8 @@ pub fn replace_file(destination: &Path, bytes: &[u8]) -> io::Result<()> {
 ///
 /// A power cut can also take back a rename that was already reported done, and then the leftover
 /// is the newest copy of a vault. So one that is a whole vault goes only once the file at
-/// `vault_path` was written after it.
+/// `vault_path` was written after it. The state beside a vault holds sends that nothing else
+/// remembers, so the same goes for it while its vault is there.
 pub fn remove_leftovers(directory: &Path, vault_path: impl Fn(&str) -> PathBuf) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -54,14 +56,27 @@ pub fn remove_leftovers(directory: &Path, vault_path: impl Fn(&str) -> PathBuf) 
     };
     for entry in entries {
         let entry = entry?;
-        let is_leftover = entry
-            .file_name()
+        let name = entry.file_name();
+        let staged = name
             .to_str()
-            .is_some_and(|name| name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX));
-        if !is_leftover {
+            .and_then(|name| name.strip_prefix(STAGED_PREFIX)?.strip_suffix(STAGED_SUFFIX));
+        let Some(staged) = staged else { continue };
+        let leftover = entry.path();
+        // Sealed under a key from the vault, so only the name says whose it is.
+        if let Some((file, _)) = staged.rsplit_once('-')
+            && let state = directory.join(file)
+            && state.extension().is_some_and(|extension| extension == STATE_EXTENSION)
+            && state.with_extension("").is_file()
+            && !is_newer(&state, &leftover)
+        {
+            tracing::warn!(
+                target: TARGET,
+                file,
+                "an unfinished write may hold the newest copy of the state beside a vault and was \
+                 kept"
+            );
             continue;
         }
-        let leftover = entry.path();
         if let Ok(vault) = VaultFile::parse(&fs::read(&leftover)?)
             && !is_newer(&vault_path(&vault.wallet_id), &leftover)
         {
@@ -90,7 +105,9 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), VaultError> {
     }
 }
 
-fn stage(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
+/// The name carries the destination's, so [`remove_leftovers`] can tell what a leftover was for.
+fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
+    let directory = parent_of(destination);
     // The mode applies only to directories this creates.
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
@@ -101,8 +118,11 @@ fn stage(directory: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     }
     directories.create(directory)?;
 
+    let mut prefix = OsString::from(STAGED_PREFIX);
+    prefix.push(destination.file_name().unwrap_or_default());
+    prefix.push("-");
     let mut builder = tempfile::Builder::new();
-    builder.prefix(STAGED_PREFIX).suffix(STAGED_SUFFIX);
+    builder.prefix(&prefix).suffix(STAGED_SUFFIX);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -141,6 +161,8 @@ fn flush_rename(destination: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use super::*;
 
     #[test]
@@ -174,6 +196,37 @@ mod tests {
         let written = replace_file(&path, b"second");
         assert!(written.is_ok(), "an open reader must not block a write: {written:?}");
         assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+
+    #[test]
+    fn bug_leftover_state_goes_unless_it_may_be_the_newest_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        let vault = directory.join("wallet-1.vault");
+        let state = directory.join("wallet-1.vault.state");
+        let leave = |destination: &Path, at: SystemTime| {
+            let (file, path) = stage(destination, b"sends in flight").unwrap().keep().unwrap();
+            file.set_modified(at).unwrap();
+            path
+        };
+        let sweep = || remove_leftovers(directory, |_| vault.clone()).unwrap();
+        for path in [&vault, &state] {
+            replace_file(path, b"sealed").unwrap();
+        }
+        let written_at = fs::metadata(&state).unwrap().modified().unwrap();
+        let minute = Duration::from_secs(60);
+        let older = leave(&state, written_at - minute);
+        let newer = leave(&state, written_at + minute);
+        let settings = leave(&directory.join("settings.json"), written_at + minute);
+        sweep();
+        assert_eq!([&older, &newer, &settings].map(|path| path.exists()), [false, true, false]);
+
+        fs::remove_file(&state).unwrap();
+        sweep();
+        assert!(newer.exists(), "it's the only copy");
+        fs::remove_file(&vault).unwrap();
+        sweep();
+        assert!(!newer.exists(), "nothing can open it without its vault");
     }
 
     #[cfg(unix)]

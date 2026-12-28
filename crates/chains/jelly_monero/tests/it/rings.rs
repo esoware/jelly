@@ -298,3 +298,20 @@ async fn bug_two_builds_at_once_offer_a_coin_with_one_ring() {
     let (one, other) = tokio::join!(abandoned(&harness, 1_000), abandoned(&harness, 2_000));
     assert_eq!(rings_in(&one), rings_in(&other));
 }
+
+#[tokio::test]
+async fn bug_a_node_whose_counts_give_only_old_rings_is_asked_last() {
+    // About one ring in five looks new enough, so more than one wallet has to try.
+    for _ in 0..20 {
+        let harness = Harness::new().await;
+        // Every block claims the whole count, so decoys come from anywhere on the chain.
+        harness.node.distribute(5, |_| 100_000);
+        if harness.adapter.build_tx(&harness.request(Some(1_000))).await.is_ok() {
+            continue;
+        }
+        assert!(harness.node.ring_requests().is_empty(), "the node never saw the ring");
+        assert!(harness.node.is_distrusted(), "and would be asked again until one passes");
+        return;
+    }
+    panic!("no ring was refused");
+}

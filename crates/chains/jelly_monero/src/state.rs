@@ -189,6 +189,8 @@ pub(crate) struct Sends {
     first_attempts: BTreeSet<[u8; 32]>,
     /// Never persisted.
     resent_at: BTreeMap<[u8; 32], u64>,
+    /// Never persisted. Offers no node has answered, which are made again.
+    open_offers: BTreeSet<[u8; 32]>,
 }
 
 impl Sends {
@@ -254,12 +256,19 @@ impl Sends {
         self.resent_at.insert(txid, tip) != Some(tip)
     }
 
-    /// Returns whether it was the first.
-    pub(crate) fn note_offer(&mut self, txid: &[u8; 32], tip: u64) -> bool {
-        let Some(send) = self.in_flight.get_mut(txid) else { return false };
-        let is_first = send.offered_at_height.is_none();
-        send.offered_at_height.get_or_insert(tip);
-        is_first
+    /// Returns the height noted before.
+    pub(crate) fn open_offer(&mut self, txid: &[u8; 32], at_height: Option<u64>) -> Option<u64> {
+        let send = self.in_flight.get_mut(txid)?;
+        self.open_offers.insert(*txid);
+        mem::replace(&mut send.offered_at_height, at_height)
+    }
+
+    pub(crate) fn is_offer_open(&self, txid: &[u8; 32]) -> bool {
+        self.open_offers.contains(txid)
+    }
+
+    pub(crate) fn close_offer(&mut self, txid: &[u8; 32]) {
+        self.open_offers.remove(txid);
     }
 
     pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
@@ -513,6 +522,11 @@ impl ScanState {
         let tip = self.tip_height();
         let mut gone = Vec::new();
         for (txid, mut unmined) in mem::take(&mut self.unmined) {
+            // Its coins stay held for as long as a pool may keep it, and the row says why.
+            if self.has_orphaned_spend(&txid) && !self.has_mined(&txid) {
+                self.unmined.insert(txid, unmined);
+                continue;
+            }
             let is_displaced = unmined
                 .spends
                 .iter()
@@ -893,6 +907,7 @@ impl ScanState {
             .fold(self.settled_through, u64::max)
             + 1;
         self.sends.resent_at.remove(txid);
+        self.sends.close_offer(txid);
         if let Some(send) = self.sends.in_flight.remove(txid) {
             self.sends.terminal.push(TerminalSend {
                 txid: send.txid,
