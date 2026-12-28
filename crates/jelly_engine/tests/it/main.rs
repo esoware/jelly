@@ -15,6 +15,7 @@ mod history;
 mod imports;
 mod message;
 mod passphrase;
+mod resend;
 mod search;
 mod shutdown;
 mod sources;

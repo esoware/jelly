@@ -55,6 +55,12 @@ pub struct TxEntry {
     pub timestamp_unix_secs: Option<i64>,
     pub confirmations: u32,
     pub detection: TxDetection,
+    /// A payment of the wallet that no server has shown for a while, so it may never have gone out.
+    #[serde(skip)]
+    pub is_unseen: bool,
+    /// [`WalletEngine::resend_tx`] can offer an unseen one again.
+    #[serde(skip)]
+    pub can_resend: bool,
 }
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -123,13 +129,12 @@ impl WalletEngine {
                 }
             }
         }
-        Ok(TxPage {
-            rows: entries
-                .into_iter()
-                .map(|entry| entry.into_entry(&tips))
-                .collect::<Result<_, _>>()?,
-            next_cursor: next_cursor.map(PageCursor::token),
-        })
+        let mut rows = entries
+            .into_iter()
+            .map(|entry| entry.into_entry(&tips))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.mark_unseen(&mut rows);
+        Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }
 }
 
@@ -191,6 +196,8 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         timestamp_unix_secs: row.timestamp_unix_secs,
         confirmations,
         detection: row.detection,
+        is_unseen: false,
+        can_resend: false,
     }
 }
 
@@ -283,6 +290,8 @@ pub(crate) fn entry_of_group(
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),
         detection,
+        is_unseen: false,
+        can_resend: false,
     })
 }
 

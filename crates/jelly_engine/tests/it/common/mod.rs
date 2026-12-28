@@ -11,10 +11,10 @@ use jelly_core::{
     AdapterBuilder, AdapterSet, Address, AddressSearch, Amount, AssetId, BalanceUpdate,
     BuildRequest, ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes,
     CursorScope, CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial,
-    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, ReservationSlot, RetryPolicy,
-    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses,
-    TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord,
-    TxRequest, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, Resender, ReservationSlot,
+    RetryPolicy, ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason,
+    Subaddresses, TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview,
+    TxRecord, TxRequest, UnseenTx, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     AddressRecord, CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -179,6 +179,8 @@ pub(crate) struct FakeState {
     /// How a probe ends once it has handed out what it found.
     pub(crate) probe_ending: Mutex<ProbeEnding>,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
+    pub(crate) unseen: Mutex<Vec<UnseenTx>>,
+    pub(crate) resent: Mutex<Vec<TxId>>,
     /// Every address a search asked about, by lookup.
     pub(crate) searched: Mutex<Vec<Vec<String>>>,
     /// The next lookups of a search that no server answers.
@@ -536,6 +538,11 @@ impl ChainAdapter for FakeAdapter {
         Some(self)
     }
 
+    /// The other chains send a pending payment again by themselves.
+    fn resender(&self) -> Option<&dyn Resender> {
+        self.chain.is_utxo().then_some::<&dyn Resender>(self)
+    }
+
     fn address_search(&self) -> Option<&dyn AddressSearch> {
         (self.chain != ChainId::Monero).then_some::<&dyn AddressSearch>(self)
     }
@@ -565,6 +572,20 @@ pub(crate) enum ProbeEnding {
     Finished,
     Failed,
     Hung,
+}
+
+#[async_trait]
+impl Resender for FakeAdapter {
+    fn unseen(&self) -> Vec<UnseenTx> {
+        self.state.unseen.lock().clone()
+    }
+
+    async fn resend(&self, txid: &TxId) -> Result<(), ChainError> {
+        self.state.resent.lock().push(txid.clone());
+        self.state.read_from_node().await;
+        let refusal = self.state.refusal.lock().clone();
+        refusal.map_or(Ok(()), |refusal| Err(ChainError::unresolved(ChainError::Rejected(refusal))))
+    }
 }
 
 #[async_trait]

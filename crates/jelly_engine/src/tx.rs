@@ -216,7 +216,9 @@ impl WalletEngine {
     }
 
     /// Refuses a session a lock canceled while this waited for the guard.
-    async fn begin_send(&self) -> Result<(Arc<Session>, OwnedMutexGuard<()>), CoreError> {
+    pub(crate) async fn begin_send(
+        &self,
+    ) -> Result<(Arc<Session>, OwnedMutexGuard<()>), CoreError> {
         let session = self.require_session().await?;
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
         if session.cancel.is_cancelled() {
@@ -407,7 +409,11 @@ impl WalletEngine {
 
     /// An incoming row isn't enough, since a send between the wallet's own addresses leaves
     /// one for an address whose key signed nothing.
-    async fn require_sent_tx(&self, wallet_id: i64, txid: &TxId) -> Result<(), CoreError> {
+    pub(crate) async fn require_sent_tx(
+        &self,
+        wallet_id: i64,
+        txid: &TxId,
+    ) -> Result<(), CoreError> {
         for direction in [TxDirection::Outgoing, TxDirection::SelfTransfer] {
             let filter = TxFilter {
                 chain: Some(txid.chain()),
