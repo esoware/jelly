@@ -7,10 +7,10 @@ use std::time::Duration;
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{Clock, Deadline, EndpointLabel, FeeRate, RejectionKind, is_too_young_to_lag};
 use jelly_electrum::{
-    ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, Tip,
-    classify_broadcast,
+    ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo,
+    OldBlocks, Tip, classify_broadcast,
 };
-use jelly_net::{Endpoint, NetError, Pool, Standing};
+use jelly_net::{Endpoint, EndpointOrigin, NetError, Pool, Standing};
 use parking_lot::Mutex;
 use tokio::join;
 
@@ -273,30 +273,51 @@ impl UtxoClient {
         if refusals.into_inner() == 0 { outcome } else { Ok(()) }
     }
 
-    pub(super) async fn fetch_headers(
+    /// Fills in batches, as [`Self::fetch_txs`] does. Leaves out what none of [`MAX_REFUSALS`]
+    /// servers can show the block of.
+    pub(super) async fn fetch_blocks(
         &self,
-        heights: &[u32],
+        mined: &[(Txid, u32)],
         fetched: &mut Fetched,
     ) -> Result<(), UtxoError> {
-        let headers = Mutex::new(&mut fetched.headers);
-        self.call("block headers", async |client| {
-            let missing: Vec<u32> = {
-                let headers = headers.lock();
-                heights.iter().filter(|height| !headers.contains_key(*height)).copied().collect()
-            };
-            let fetch = async |batch: &[u32]| -> Result<(), ElectrumError> {
-                let served = client.block_headers(batch).await?;
-                headers.lock().extend(batch.iter().copied().zip(served));
-                Ok(())
-            };
-            for pair in missing.chunks(2 * MAX_BATCH) {
-                let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
-                let (first, second) = join!(Box::pin(fetch(first)), Box::pin(fetch(second)));
-                first.and(second)?;
-            }
-            Ok(())
-        })
-        .await
+        let fetched = Mutex::new(fetched);
+        let refusals = AtomicUsize::new(0);
+        let outcome = self
+            .call("block proofs", async |client| {
+                let old_blocks = self.old_blocks(client.label());
+                let missing = fetched.lock().lacking_blocks(mined);
+                let fetch = async |batch: &[(Txid, u32)]| -> Result<(), ElectrumError> {
+                    let headers = client.inclusions(batch, old_blocks).await?;
+                    let shown = batch.iter().copied().zip(headers);
+                    let shown = shown.filter_map(|(mined, header)| Some((mined, header?)));
+                    fetched.lock().included.extend(shown);
+                    Ok(())
+                };
+                for pair in missing.chunks(2 * MAX_BATCH) {
+                    let (first, second) = pair.split_at(pair.len().min(MAX_BATCH));
+                    let (first, second) = join!(Box::pin(fetch(first)), Box::pin(fetch(second)));
+                    first.and(second)?;
+                }
+                if fetched.lock().lacking_blocks(mined).is_empty()
+                    || refusals.fetch_add(1, Ordering::Relaxed) + 1 == MAX_REFUSALS
+                {
+                    return Ok(());
+                }
+                let detail = "it can't show the block of a transaction it calls mined";
+                Err(UtxoError::Net(NetError::set_aside(client.label(), detail)))
+            })
+            .await;
+        if refusals.into_inner() == 0 { outcome } else { Ok(()) }
+    }
+
+    /// The user vouches for a server they added or pinned.
+    fn old_blocks(&self, server: &EndpointLabel) -> OldBlocks {
+        let mut rows = self.pool.endpoints().iter();
+        if rows.any(|row| row.label() == server && row.origin() == EndpointOrigin::Default) {
+            OldBlocks::Proven
+        } else {
+            OldBlocks::Trusted
+        }
     }
 
     async fn call<T, F, Fut>(&self, operation: &'static str, attempt: F) -> Result<T, UtxoError>

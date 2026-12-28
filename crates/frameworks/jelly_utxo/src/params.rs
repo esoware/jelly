@@ -1,6 +1,7 @@
 use bitcoin::hashes::Hash as _;
 use bitcoin::{
-    BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid, WitnessVersion,
+    BlockHash, CompactTarget, CompressedPublicKey, Script, ScriptBuf, Sequence, Transaction, Txid,
+    WitnessVersion,
 };
 use jelly_core::{
     AddressCodec, AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream,
@@ -25,6 +26,10 @@ pub struct UtxoParams {
     pub checkpoint: Option<KnownBlock>,
     /// Headers carry the parent chain's proof of work after their 80 bytes.
     pub is_merge_mined: bool,
+    /// What a block has to show before a payment in it counts as confirmed. `None` where checking a
+    /// header's work takes more than its 80 bytes and SHA-256, as Litecoin's scrypt and Dogecoin's
+    /// parent chain do. There, one server's word is enough to call a payment confirmed.
+    pub block_proof: Option<BlockProof>,
     pub scan_stream: ScanStream,
     pub dust: DustRule,
     pub min_relay_fee: FeeRate,
@@ -68,6 +73,21 @@ pub struct UtxoParams {
 pub struct KnownBlock {
     pub height: u32,
     pub hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockProof {
+    /// The last block under `root`.
+    pub height: u32,
+    /// The merkle root over the hashes of all blocks up to `height`, in display byte order. The
+    /// protocol's `cp_height` asks a server for a branch to it.
+    pub root: [u8; 32],
+    /// The easiest target of any block after `height`, in the compact form of a header. It has to
+    /// leave room for all the work the chain could lose while a build is in use, since a block
+    /// that is easier fails every server.
+    pub max_target: u32,
+    /// Whether a transaction can be 64 bytes long, as an inner node of a block's tree is.
+    pub has_short_txs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +169,12 @@ impl UtxoParams {
                 .checkpoint
                 .map(|block| Checkpoint { height: block.height, hash: display_hash(block.hash) }),
             is_merge_mined: self.is_merge_mined,
+            block_proof: self.block_proof.map(|proof| jelly_electrum::BlockProof {
+                height: proof.height,
+                root: display_hash(proof.root).to_raw_hash(),
+                max_target: CompactTarget::from_consensus(proof.max_target),
+                has_short_txs: proof.has_short_txs,
+            }),
         }
     }
 

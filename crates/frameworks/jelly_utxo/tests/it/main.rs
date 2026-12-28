@@ -2,6 +2,7 @@ mod common;
 
 mod addresses;
 mod bitcoin_cash;
+mod blocks;
 mod broadcast;
 mod chains;
 mod cpfp;

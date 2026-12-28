@@ -82,6 +82,8 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         address_notes,
         fee_ceiling,
         long_term_fee_rate,
+        // The fakes serve blocks nobody mined.
+        ..
     } = *params;
     UtxoParams {
         chain,
@@ -92,6 +94,7 @@ fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
         checkpoint: checkpoint
             .map(|jelly_utxo::KnownBlock { height, hash }| KnownBlock { height, hash }),
         is_merge_mined,
+        block_proof: None,
         scan_stream,
         dust: match dust {
             jelly_utxo::DustRule::RelayFee(rate) => DustRule::RelayFee(rate),

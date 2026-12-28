@@ -1,19 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::hashes::sha256d;
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
 use jelly_net::{NetError, Sockets};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::join;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::chain::ElectrumChain;
+use crate::chain::{BlockProof, ElectrumChain, OldBlocks};
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
-use crate::header::{Tip, header_from_hex, is_linked};
+use crate::header::{Tip, has_work, header_from_hex, is_linked};
 use crate::history::{HistoryEntry, Listing};
+use crate::merkle::{Flaw, root_of};
 use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
@@ -180,18 +183,142 @@ impl Connection {
     ) -> Result<Vec<block::Header>, ElectrumError> {
         let params: Vec<(u32,)> = heights.iter().map(|height| (*height,)).collect();
         let hexes: Vec<String> = self.socket.call_many(Method::BlockHeader, &params).await?;
-        let headers = hexes
-            .iter()
-            .map(|text| self.header(Method::BlockHeader, text))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !is_linked(heights, &headers) {
-            return Err(ElectrumError::protocol(
-                self.label(),
-                Method::BlockHeader,
-                "two consecutive headers do not chain",
-            ));
+        hexes.iter().map(|text| self.header(Method::BlockHeader, text)).collect()
+    }
+
+    /// The header of the block that holds each of `mined`. `None` where this server can't show that
+    /// it does, as for a while after a reorganization.
+    pub(crate) async fn inclusions(
+        &self,
+        mined: &[(Txid, u32)],
+        old_blocks: OldBlocks,
+    ) -> Result<Vec<Option<block::Header>>, ElectrumError> {
+        let distinct: BTreeSet<u32> = mined.iter().map(|(_, height)| *height).collect();
+        let heights: Vec<u32> = distinct.into_iter().collect();
+        let Some(proof) = self.chain.block_proof else {
+            let headers = self.block_headers(&heights).await?;
+            let by_height: BTreeMap<u32, block::Header> =
+                heights.into_iter().zip(headers).collect();
+            return Ok(mined.iter().map(|(_, height)| by_height.get(height).copied()).collect());
+        };
+        let (headers, branches) = join!(
+            self.real_headers(proof, &heights, old_blocks),
+            self.socket.call_each::<_, MerkleWire>(Method::GetMerkle, mined)
+        );
+        let headers = headers?;
+        let mut included = Vec::with_capacity(mined.len());
+        for (&(txid, height), branch) in mined.iter().zip(branches?) {
+            let header = headers[&height];
+            let is_included = match branch {
+                Ok(branch) if branch.block_height == height => {
+                    self.is_included(proof, txid, height, &header, &branch).await?
+                }
+                Ok(_) | Err(_) => false,
+            };
+            included.push(is_included.then_some(header));
         }
-        Ok(headers)
+        Ok(included)
+    }
+
+    /// Fails the server over a header that no real block could have.
+    async fn real_headers(
+        &self,
+        proof: BlockProof,
+        heights: &[u32],
+        old_blocks: OldBlocks,
+    ) -> Result<BTreeMap<u32, block::Header>, ElectrumError> {
+        let (old, new): (Vec<u32>, Vec<u32>) =
+            heights.iter().partition(|height| **height <= proof.height);
+        let headers = self.block_headers(&new).await?;
+        let refusal = |detail| ElectrumError::protocol(self.label(), Method::BlockHeader, detail);
+        if !headers.iter().all(|header| has_work(header, proof.max_target)) {
+            return Err(refusal("a header does not show the work its chain asks for"));
+        }
+        if !is_linked(&new, &headers) {
+            return Err(refusal("two consecutive headers do not chain"));
+        }
+        let mut real: BTreeMap<u32, block::Header> = new.into_iter().zip(headers).collect();
+
+        let params: Vec<(u32, u32)> = old.iter().map(|height| (*height, proof.height)).collect();
+        let answers: Vec<Result<OldHeaderWire, ElectrumError>> =
+            self.socket.call_each(Method::BlockHeader, &params).await?;
+        let mut unproven = Vec::new();
+        for (height, answer) in old.into_iter().zip(answers) {
+            let Ok(OldHeaderWire::Proven { header, branch }) = answer else {
+                unproven.push(height);
+                continue;
+            };
+            let header = self.header(Method::BlockHeader, &header)?;
+            let hash = header.block_hash().to_raw_hash();
+            if root_of(hash, height, &branch, true) != Ok(proof.root) {
+                return Err(refusal("an old header is not of the chain this build knows"));
+            }
+            real.insert(height, header);
+        }
+        if !unproven.is_empty() {
+            match old_blocks {
+                OldBlocks::Proven => {
+                    let detail = "it can't prove that an old block is in the chain";
+                    return Err(NetError::passed_over(self.label(), detail).into());
+                }
+                OldBlocks::Trusted => {
+                    let headers = self.block_headers(&unproven).await?;
+                    real.extend(unproven.into_iter().zip(headers));
+                }
+            }
+        }
+        Ok(real)
+    }
+
+    async fn is_included(
+        &self,
+        proof: BlockProof,
+        txid: Txid,
+        height: u32,
+        header: &block::Header,
+        branch: &MerkleWire,
+    ) -> Result<bool, ElectrumError> {
+        let root = header.merkle_root.to_raw_hash();
+        let leads_there =
+            |can_be_tx| root_of(txid.to_raw_hash(), branch.pos, &branch.merkle, can_be_tx);
+        let is_included = match leads_there(!proof.has_short_txs) {
+            Err(Flaw::ReadsAsTransaction) => {
+                let Some(depth) = self.tree_depth(height, header).await? else {
+                    return Ok(false);
+                };
+                depth == branch.merkle.len() && leads_there(true) == Ok(root)
+            }
+            read => read == Ok(root),
+        };
+        if is_included {
+            return Ok(true);
+        }
+        Err(ElectrumError::protocol(
+            self.label(),
+            Method::GetMerkle,
+            "a merkle branch does not lead to its block",
+        ))
+    }
+
+    /// How deep the block's tree is, by its coinbase. Making up one of those is as hard as a block,
+    /// since its first input is all zeros. `None` when the server doesn't say.
+    async fn tree_depth(
+        &self,
+        height: u32,
+        header: &block::Header,
+    ) -> Result<Option<usize>, ElectrumError> {
+        let answer: Result<FirstTxWire, ElectrumError> =
+            self.socket.call(Method::TxidFromPosition, &(height, 0, true)).await;
+        let first = match answer {
+            Ok(first) => first,
+            Err(ElectrumError::Rpc { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let root = header.merkle_root.to_raw_hash();
+        let is_first =
+            self.txs(&[first.tx_hash]).await?.iter().flatten().any(Transaction::is_coinbase)
+                && root_of(first.tx_hash.to_raw_hash(), 0, &first.merkle, true) == Ok(root);
+        Ok(is_first.then_some(first.merkle.len()))
     }
 
     /// Leaves out what this server lists as it did before. A busy address's history is megabytes,
@@ -381,6 +508,27 @@ impl Connection {
             )
         })
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct MerkleWire {
+    block_height: u32,
+    pos: u32,
+    merkle: Vec<sha256d::Hash>,
+}
+
+/// With a `cp_height`. A server that doesn't know it can also ignore it.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OldHeaderWire {
+    Proven { header: String, branch: Vec<sha256d::Hash> },
+    Bare(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+struct FirstTxWire {
+    tx_hash: Txid,
+    merkle: Vec<sha256d::Hash>,
 }
 
 #[derive(Debug, Deserialize)]

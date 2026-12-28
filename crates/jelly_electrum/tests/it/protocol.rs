@@ -261,29 +261,6 @@ mod headers {
     }
 
     #[tokio::test]
-    async fn consecutive_headers_that_do_not_chain_are_refused() {
-        let fake = FakeElectrum::new();
-        fake.serves_bitcoin();
-        fake.always(
-            Method::BlockHeader,
-            Answer::Each(vec![quoted(&header_hex(1)), quoted(&header_hex(0))]),
-        );
-        let client = fake.client().await.expect("the fake negotiates");
-        let error = client.block_headers(&[0, 1]).await.expect_err("a refusal");
-        assert!(
-            matches!(
-                error,
-                ElectrumError::Protocol {
-                    method: Method::BlockHeader,
-                    detail: "two consecutive headers do not chain",
-                    ..
-                }
-            ),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
     async fn a_header_that_is_not_eighty_bytes_is_refused() {
         let fake = FakeElectrum::new();
         let client = fake.client().await.expect("the fake negotiates");

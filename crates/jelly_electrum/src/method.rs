@@ -11,6 +11,8 @@ wire_enum! {
         GetHistory => "blockchain.scripthash.get_history",
         ListUnspent => "blockchain.scripthash.listunspent",
         GetTransaction => "blockchain.transaction.get",
+        GetMerkle => "blockchain.transaction.get_merkle",
+        TxidFromPosition => "blockchain.transaction.id_from_pos",
         Broadcast => "blockchain.transaction.broadcast",
         EstimateFee => "blockchain.estimatefee",
         /// Protocol 1.6 replaced it with `mempool.get_info`.

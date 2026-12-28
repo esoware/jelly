@@ -9,7 +9,7 @@ use jelly_net::{Identity, NetError, Sockets, TimeoutPolicy};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{Interval, MissedTickBehavior, interval, timeout};
 
-use crate::chain::ElectrumChain;
+use crate::chain::{ElectrumChain, OldBlocks};
 use crate::connection::Connection;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
@@ -118,6 +118,18 @@ impl ElectrumClient {
         heights: &[u32],
     ) -> Result<Vec<block::Header>, ElectrumError> {
         self.read(async |connection| connection.block_headers(heights).await).await
+    }
+
+    /// The header of the block that holds each of `mined`. `None` where the server can't show that
+    /// it does. A chain without a [`BlockProof`] has to believe the server.
+    ///
+    /// [`BlockProof`]: crate::chain::BlockProof
+    pub async fn inclusions(
+        &self,
+        mined: &[(Txid, u32)],
+        old_blocks: OldBlocks,
+    ) -> Result<Vec<Option<block::Header>>, ElectrumError> {
+        self.read(async |connection| connection.inclusions(mined, old_blocks).await).await
     }
 
     /// `ElectrumX` and Blockstream's electrs refuse an address with a long history.

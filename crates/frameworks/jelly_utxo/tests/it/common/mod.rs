@@ -24,7 +24,9 @@ use jelly_electrum::{
     ElectrumClient, Method,
     test_util::{Answer, FakeConnector, bitcoin_genesis_header},
 };
-use jelly_net::{Connect, Endpoint, Identity, NetError, NetRuntime, PacerPolicy, Pool};
+use jelly_net::{
+    Connect, Endpoint, EndpointOrigin, Identity, NetError, NetRuntime, PacerPolicy, Pool,
+};
 use jelly_utxo::{
     FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
@@ -57,9 +59,11 @@ const FLOOR: &str =
 /// Five base units per vbyte, above Bitcoin's wallet floor and below Litecoin's.
 const ESTIMATE: &str = "0.00005000";
 
-pub(crate) const BITCOIN: UtxoParams = jelly_bitcoin::PARAMS;
+/// The fakes serve blocks nobody mined. `tests/it/blocks.rs` covers the proofs.
+pub(crate) const BITCOIN: UtxoParams = UtxoParams { block_proof: None, ..jelly_bitcoin::PARAMS };
 pub(crate) const LITECOIN: UtxoParams = jelly_litecoin::PARAMS;
-pub(crate) const BITCOIN_CASH: UtxoParams = jelly_bitcoin_cash::PARAMS;
+pub(crate) const BITCOIN_CASH: UtxoParams =
+    UtxoParams { block_proof: None, ..jelly_bitcoin_cash::PARAMS };
 pub(crate) const DOGECOIN: UtxoParams = jelly_dogecoin::PARAMS;
 
 pub(crate) const TABLES: [UtxoParams; 4] = [BITCOIN, LITECOIN, BITCOIN_CASH, DOGECOIN];
@@ -225,6 +229,8 @@ pub(crate) struct Setup {
     pub(crate) connector: Option<Arc<dyn Connect<ElectrumClient>>>,
     /// Besides the first one, in the pool's order.
     pub(crate) other_servers: usize,
+    /// Of every server.
+    pub(crate) origin: EndpointOrigin,
 }
 
 /// Each endpoint's port says which fake serves it.
@@ -267,6 +273,7 @@ impl Setup {
             checkpoint_hex: checkpoint_header(params),
             connector: None,
             other_servers: 0,
+            origin: EndpointOrigin::Default,
         }
     }
 
@@ -331,6 +338,7 @@ impl Harness {
             .map(|(index, _)| {
                 Endpoint::parse(params.chain, Transport::ElectrumSsl, &server_url(index))
                     .expect("the fake endpoint parses")
+                    .with_origin(setup.origin)
             })
             .collect();
         let pool: Arc<Pool<ElectrumClient>> =

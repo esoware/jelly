@@ -101,6 +101,7 @@ impl Replacing {
             spends: self.original.spends(),
             fee: Some(self.original.fee()),
             height: None,
+            block: None,
             unlisted_since: None,
         }
     }

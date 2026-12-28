@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::take;
 use std::sync::Arc;
 
-use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid, block};
+use bitcoin::{BlockHash, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid, block};
 use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EndpointLabel, EventSink, TxOutcome, TxRecord, WalletEvent,
     confirmations,
@@ -22,6 +22,9 @@ use crate::utxo::Utxo;
 use crate::verify::{Commitment, is_signed};
 
 pub(crate) const CONFIRMATION_WATCH_DEPTH: u32 = 6;
+
+/// Two hashes, as an inner node of a block's tree has. A transaction this long could be either.
+const INNER_NODE_BYTES: usize = 64;
 
 /// The first input names the sender, unless nothing can say an address for what it spends.
 const NAMING_INPUTS: usize = 2;
@@ -109,6 +112,8 @@ pub(crate) struct Snapshot {
     /// history gives. The next pass reads it again, since another server can have the right
     /// witness.
     unsigned: BTreeMap<Txid, Option<u32>>,
+    /// Listed at the height it had, but in another block.
+    remined: BTreeSet<Txid>,
     /// The cursors [`Self::forget_reshared`] took transactions from, until a round reads those
     /// again.
     remembered: BTreeMap<usize, SyncCursor>,
@@ -134,6 +139,7 @@ impl Snapshot {
             }));
         }
         let shared = shared_among(watched, &histories);
+        let remined = remined_since(client, watched, &histories).await?;
 
         let changed: Vec<usize> = watched
             .iter()
@@ -146,7 +152,10 @@ impl Snapshot {
                         cursor.matches(history)
                             && cursor.reshared(history, &shared[*index]).is_empty()
                     });
-                !is_current || !history.iter().all(|item| fetched.has_read(entry, item))
+                !is_current
+                    || history
+                        .iter()
+                        .any(|item| remined.contains(&item.txid) || !fetched.has_read(entry, item))
             })
             .map(|(index, _)| index)
             .collect();
@@ -192,6 +201,7 @@ impl Snapshot {
             taken_back,
             shared,
             unsigned: BTreeMap::new(),
+            remined,
             remembered: BTreeMap::new(),
         })
     }
@@ -213,11 +223,42 @@ impl Snapshot {
             .map(|(index, _)| *index)
             .collect();
         for index in listing {
-            if let Some(cursor) = self.remembered.remove(&index) {
-                watched[index].cursor = Some(cursor);
-            }
-            self.refuse(index, watched);
+            self.withdraw(index, watched);
         }
+    }
+
+    /// Takes the height from what no server could show the block of. An address that has it mined
+    /// already stays as its cursor has it.
+    pub(crate) fn unmine(
+        &mut self,
+        unproven: &BTreeSet<(Txid, u32)>,
+        watched: &mut [WatchedScript<'_>],
+    ) {
+        let is_unproven = |item: &HistoryEntry| {
+            item.height.is_some_and(|height| unproven.contains(&(item.txid, height)))
+        };
+        for index in 0..self.histories.len() {
+            let known = watched[index].cursor.iter().flat_map(SyncCursor::mined);
+            let known: BTreeSet<Txid> = known.map(|(txid, _)| txid).collect();
+            let mut doubted = self.histories[index].iter().filter(|item| is_unproven(item));
+            if self.unspents.contains_key(&index) && doubted.any(|item| known.contains(&item.txid))
+            {
+                self.withdraw(index, watched);
+                continue;
+            }
+            for item in &mut self.histories[index] {
+                if is_unproven(item) {
+                    item.height = None;
+                }
+            }
+        }
+    }
+
+    fn withdraw(&mut self, index: usize, watched: &mut [WatchedScript<'_>]) {
+        if let Some(cursor) = self.remembered.remove(&index) {
+            watched[index].cursor = Some(cursor);
+        }
+        self.refuse(index, watched);
     }
 
     fn refuse(&mut self, index: usize, watched: &[WatchedScript<'_>]) {
@@ -268,7 +309,7 @@ impl Snapshot {
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
-    /// the transactions it shares with the others.
+    /// the transactions it shares with the others, and a reorganization when one was mined.
     ///
     /// No round reads a refused address again, so its cursor keeps them until a server serves it.
     pub(crate) fn forget_reshared(&mut self, watched: &mut [WatchedScript<'_>]) {
@@ -279,6 +320,7 @@ impl Snapshot {
                     self.remembered.insert(index, cursor.clone());
                     cursor.forget(&reshared);
                 }
+                cursor.recheck(&self.remined);
             }
         }
     }
@@ -330,16 +372,16 @@ impl Snapshot {
         let is_mined = |txid: &&Txid| known.get(*txid).is_some_and(Option::is_some);
         let mined = txids.iter().filter(is_mined).copied().collect();
 
-        let mut heights: BTreeSet<u32> = BTreeSet::new();
+        let mut mined_at: BTreeSet<(Txid, u32)> = BTreeSet::new();
         for &index in self.unspents.keys() {
             let entry = &watched[index];
             for item in &self.histories[index] {
                 if txids.contains(&item.txid) && !fetched.has_read(entry, item) {
-                    heights.extend(item.height);
+                    mined_at.extend(item.height.map(|height| (item.txid, height)));
                 }
             }
         }
-        Round { txids, heights, later, mined, payers: self.payers(watched) }
+        Round { txids, mined_at, later, mined, payers: self.payers(watched) }
     }
 }
 
@@ -362,6 +404,29 @@ fn unsigned_among(
         .filter(|(_, tx)| !is_signed(tx, prevouts, own_scripts, Commitment::Any))
         .map(|(txid, _)| *txid)
         .collect()
+}
+
+/// What the wallet saw mined of late and the server lists at the same height, but in another block.
+async fn remined_since(
+    client: &ElectrumClient,
+    watched: &[WatchedScript<'_>],
+    histories: &[Vec<HistoryEntry>],
+) -> Result<BTreeSet<Txid>, UtxoError> {
+    let listed: HashSet<(Txid, Option<u32>)> =
+        histories.iter().flatten().map(|item| (item.txid, item.height)).collect();
+    let cursors = watched.iter().filter_map(|entry| entry.cursor.as_ref());
+    let recent: BTreeSet<(u32, Txid, BlockHash)> = cursors
+        .flat_map(SyncCursor::pending)
+        .filter(|tx| listed.contains(&(tx.txid, tx.height)))
+        .filter_map(|tx| Some((tx.height?, tx.txid, tx.block?)))
+        .collect();
+    let distinct: BTreeSet<u32> = recent.iter().map(|(height, ..)| *height).collect();
+    let heights: Vec<u32> = distinct.into_iter().collect();
+    let headers = client.block_headers(&heights).await?;
+    let current: BTreeMap<u32, BlockHash> =
+        heights.into_iter().zip(headers.iter().map(block::Header::block_hash)).collect();
+    let is_remined = |(height, _, block): &(u32, Txid, BlockHash)| current[height] != *block;
+    Ok(recent.into_iter().filter(is_remined).map(|(_, txid, _)| txid).collect())
 }
 
 fn shared_among(
@@ -387,7 +452,8 @@ fn shared_among(
 #[derive(Debug)]
 pub(crate) struct Round {
     txids: BTreeSet<Txid>,
-    pub(crate) heights: BTreeSet<u32>,
+    /// What a record needs the block of.
+    mined_at: BTreeSet<(Txid, u32)>,
     /// Undecoded history left for the next rounds.
     later: BTreeSet<Txid>,
     /// Those of `txids` in a block.
@@ -410,6 +476,15 @@ impl Round {
         let (read, unread) = take(&mut self.txids).into_iter().partition(|txid| fetched.has(txid));
         self.txids = read;
         self.later.extend::<BTreeSet<Txid>>(unread);
+        self.mined_at.retain(|(txid, _)| self.txids.contains(txid));
+    }
+
+    /// Goes with [`Snapshot::unmine`]. What isn't mined needs all of its parents.
+    pub(crate) fn unmine(&mut self, unproven: &BTreeSet<(Txid, u32)>) {
+        self.mined_at.retain(|mined| !unproven.contains(mined));
+        for (txid, _) in unproven {
+            self.mined.remove(txid);
+        }
     }
 
     pub(crate) fn leave_out(&mut self, unread: &BTreeSet<Txid>) {
@@ -427,7 +502,8 @@ pub(crate) struct Fetched {
     /// What a round needs of the parents that it doesn't decode. A payout by an exchange has a
     /// hundred kilobytes of others. `None` when the parent has no such output.
     spent: HashMap<OutPoint, Option<TxOut>>,
-    pub(crate) headers: BTreeMap<u32, block::Header>,
+    /// The headers of the blocks that hold them.
+    pub(crate) included: BTreeMap<(Txid, u32), block::Header>,
     /// Lasts the session, so what confirms isn't fetched twice.
     pub(crate) decoded: BTreeMap<Txid, Arc<Decoded>>,
 }
@@ -454,6 +530,26 @@ impl Fetched {
 
     pub(crate) fn missing(&self, round: &Round) -> Vec<Txid> {
         self.lacking(&round.txids)
+    }
+
+    pub(crate) fn lacking_blocks(&self, mined: &[(Txid, u32)]) -> Vec<(Txid, u32)> {
+        mined.iter().filter(|mined| !self.included.contains_key(*mined)).copied().collect()
+    }
+
+    pub(crate) fn missing_blocks(&self, round: &Round) -> Vec<(Txid, u32)> {
+        self.lacking_blocks(&Vec::from_iter(round.mined_at.iter().copied()))
+    }
+
+    /// What no server could show the block of.
+    pub(crate) fn unproven(&self, params: &UtxoParams, round: &Round) -> BTreeSet<(Txid, u32)> {
+        let has_short_txs = params.block_proof.is_some_and(|proof| proof.has_short_txs);
+        let is_unproven = |mined: &&(Txid, u32)| {
+            let tx = self.txs.get(&mined.0);
+            let is_ambiguous =
+                has_short_txs && tx.is_some_and(|tx| tx.base_size() == INNER_NODE_BYTES);
+            is_ambiguous || !self.included.contains_key(*mined)
+        };
+        round.mined_at.iter().filter(is_unproven).copied().collect()
     }
 
     /// Call once the round itself has been asked for, and again for each answer, since a sender
@@ -555,7 +651,7 @@ impl Fetched {
         self.decoded = decoded;
         self.txs.retain(|txid, _| round.later.contains(txid));
         self.spent.clear();
-        self.headers.clear();
+        self.included.clear();
     }
 }
 
@@ -586,6 +682,7 @@ pub(crate) fn reconcile(
         own_scripts,
         unsigned: &snapshot.unsigned,
         later: &round.later,
+        heights: &heights,
     };
     let settled = settled_pending(watched, &heights, round, &funding, snapshot.tip.height);
     let read = Read {
@@ -719,9 +816,10 @@ fn refreshed(
             // Counts as read, or the pass would ask for it again until its deadline.
         } else if round.txids.contains(&item.txid) {
             let tx = funding.txs[&item.txid];
+            let block = item.height.and_then(|height| fetched.included.get(&(item.txid, height)));
             let confirmed = item.height.map(|height| Confirmed {
                 height,
-                unix_seconds: fetched.headers.get(&height).map(|header| i64::from(header.time)),
+                unix_seconds: block.map(|header| i64::from(header.time)),
             });
             let (record, fee) =
                 tx_record(params, &viewpoint, tx, funding.prevouts, confirmed, tip_height);
@@ -731,6 +829,9 @@ fn refreshed(
                 spends: spends_of(tx),
                 fee,
                 height: item.height,
+                block: block
+                    .filter(|_| params.block_proof.is_some())
+                    .map(block::Header::block_hash),
                 unlisted_since: None,
             });
             records.push(record);
@@ -743,7 +844,7 @@ fn refreshed(
         if read.settled.contains(&left.txid) {
             records.push(settled(params, entry.address_id, left));
         } else if !read_history.iter().any(|item| item.txid == left.txid) {
-            remembered.push(CursorPending { height: None, ..left.clone() });
+            remembered.push(CursorPending { height: None, block: None, ..left.clone() });
         }
     }
     // An old send with a signature no node relays any more fails the check too, so a mined one
@@ -872,6 +973,7 @@ mod tests {
     use std::slice::from_ref;
 
     use jelly_core::{ScriptKind, TxDirection, TxId, test_util::FakeEventSink};
+    use jelly_electrum::OldBlocks;
 
     use super::*;
     use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
@@ -951,9 +1053,9 @@ mod tests {
         let parents: Vec<Txid> = fetched.missing_parents(&BITCOIN, &round).into_iter().collect();
         fetched.add(client.txs(&parents).await?.into_iter().flatten());
         assert!(fetched.unread(&round).is_empty());
-        let heights: Vec<u32> = round.heights.iter().copied().collect();
-        let headers = client.block_headers(&heights).await?;
-        fetched.headers.extend(heights.into_iter().zip(headers));
+        let mined = fetched.missing_blocks(&round);
+        let headers = client.inclusions(&mined, OldBlocks::Proven).await?;
+        fetched.included.extend(mined.into_iter().zip(headers.into_iter().flatten()));
         let outcome = reconcile(&BITCOIN, watched, &mut snapshot, &round, fetched, events);
         fetched.keep_later(&round, outcome.decoded.clone());
         Ok(outcome)
@@ -1035,6 +1137,7 @@ mod tests {
             spends: spends_of(tx),
             fee: None,
             height: None,
+            block: None,
             unlisted_since: Some(0),
         };
         let sent = [&original, &later].map(|tx| pending(tx, TxDirection::Outgoing)).to_vec();
@@ -1053,7 +1156,7 @@ mod tests {
         let txs = BTreeMap::from([(replacement.compute_txid(), &replacement)]);
         let round = Round {
             txids: txs.keys().copied().collect(),
-            heights: BTreeSet::new(),
+            mined_at: BTreeSet::new(),
             later: BTreeSet::new(),
             mined: BTreeSet::new(),
             payers: None,
@@ -1067,6 +1170,7 @@ mod tests {
                 own_scripts: Vec::new(),
                 unsigned: &unsigned,
                 later: &round.later,
+                heights: &heights,
             };
             settled_pending(&watched, &heights, &round, &funding, TIP)
         };
@@ -1193,6 +1297,7 @@ mod tests {
             spends: spends_of(tx),
             fee: Some(units(fee)),
             height: None,
+            block: None,
             unlisted_since: None,
         };
         let kept = remembered(send, 1_000);
@@ -1317,7 +1422,7 @@ mod tests {
         let later = tx_paying(&[(ScriptBuf::new(), 1)]);
         let round = Round {
             txids: BTreeSet::from([tx.compute_txid()]),
-            heights: BTreeSet::new(),
+            mined_at: BTreeSet::new(),
             later: BTreeSet::from([later.compute_txid()]),
             mined: BTreeSet::new(),
             payers: None,

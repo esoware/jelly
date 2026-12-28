@@ -178,6 +178,7 @@ mod tests {
             spends: parents.iter().map(spent).collect(),
             fee: Some(units(10_u64.pow(u32::try_from(seed).unwrap()))),
             height: None,
+            block: None,
             unlisted_since: None,
         }
     }

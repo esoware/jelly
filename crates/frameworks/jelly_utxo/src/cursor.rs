@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bitcoin::hashes::Hash as _;
-use bitcoin::{OutPoint, Txid};
+use bitcoin::{BlockHash, OutPoint, Txid};
 use jelly_core::{Amount, TxDirection, confirmations};
 use jelly_electrum::HistoryEntry;
 
@@ -46,6 +46,7 @@ const SELF_TRANSFER: u8 = 2;
 const HAS_FEE: u8 = 0b100;
 const MINED: u8 = 0b1000;
 const UNLISTED: u8 = 0b1_0000;
+const HAS_BLOCK: u8 = 0b10_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorUtxo {
@@ -65,6 +66,8 @@ pub(crate) struct CursorPending {
     /// The whole transaction's, whoever paid it.
     pub(crate) fee: Option<Amount>,
     pub(crate) height: Option<u32>,
+    /// The one that showed it at `height`. A reorganization can leave it at that height in another.
+    pub(crate) block: Option<BlockHash>,
     /// The tip of the first pass in which no history of the wallet listed it.
     pub(crate) unlisted_since: Option<u32>,
 }
@@ -89,7 +92,7 @@ enum Coverage {
 /// history   count * { txid [u8; 32], height u32 }
 /// count     u32
 /// pending   count * { txid [u8; 32], flags u8, fee u64 if flagged, height u32 if flagged,
-///                     unlisted since u32 if flagged, count u32,
+///                     unlisted since u32 if flagged, block hash [u8; 32] if flagged, count u32,
 ///                     spends count * { txid [u8; 32], vout u32 } }
 /// count     u32
 /// shared    count * { txid [u8; 32], address id i64 }
@@ -99,7 +102,7 @@ enum Coverage {
 /// own transaction, and 4 for tokens. A history height of zero means the mempool, since
 /// no wallet's history holds the genesis block. The low two pending flag bits are the
 /// direction, 0 for incoming, 1 for outgoing, and 2 for a self-transfer. Bit 2 is for a fee, bit 3
-/// for a height, and bit 4 for the tip since which it is unlisted.
+/// for a height, bit 4 for the tip since which it is unlisted, and bit 5 for its block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncCursor {
     coverage: Coverage,
@@ -109,8 +112,8 @@ pub(crate) struct SyncCursor {
     /// The wallet's other addresses in each seen transaction when it was read. They decide what
     /// this address's record says it moved and paid.
     shared: BTreeSet<(Txid, i64)>,
-    /// Mined of late, by a version that didn't check who signed for it, so it is read again. Never
-    /// stored.
+    /// Read again although it is listed as before. A version that didn't check who signed for it
+    /// stored it, or it is in another block now. Never stored.
     unchecked: BTreeSet<Txid>,
 }
 
@@ -207,6 +210,10 @@ impl SyncCursor {
 
     pub(crate) fn is_seen(&self, item: &HistoryEntry) -> bool {
         self.seen.get(&item.txid) == Some(&item.height) && !self.unchecked.contains(&item.txid)
+    }
+
+    pub(crate) fn recheck(&mut self, txids: &BTreeSet<Txid>) {
+        self.unchecked.extend(txids.iter().filter(|txid| self.seen.contains_key(*txid)));
     }
 
     /// Notes which pending transactions no history of the wallet lists, as `heights` has them all.
@@ -335,12 +342,16 @@ impl SyncCursor {
             let fee_bit = if fee.is_some() { HAS_FEE } else { 0 };
             let mined_bit = if tx.height.is_some() { MINED } else { 0 };
             let unlisted_bit = if tx.unlisted_since.is_some() { UNLISTED } else { 0 };
-            encoded.push(direction | fee_bit | mined_bit | unlisted_bit);
+            let block_bit = if tx.block.is_some() { HAS_BLOCK } else { 0 };
+            encoded.push(direction | fee_bit | mined_bit | unlisted_bit | block_bit);
             if let Some(fee) = fee {
                 encoded.extend_from_slice(&fee.to_le_bytes());
             }
             for height in [tx.height, tx.unlisted_since].into_iter().flatten() {
                 encoded.extend_from_slice(&height.to_le_bytes());
+            }
+            if let Some(block) = tx.block {
+                encoded.extend_from_slice(&block.to_byte_array());
             }
             encoded.extend_from_slice(&count(tx.spends.len()).to_le_bytes());
             for outpoint in &tx.spends {
@@ -416,7 +427,7 @@ impl SyncCursor {
         for _ in 0..pending_count {
             let txid = Txid::from_byte_array(reader.take::<32>()?);
             let [flags] = reader.take::<1>()?;
-            let direction = match flags & !(HAS_FEE | MINED | UNLISTED) {
+            let direction = match flags & !(HAS_FEE | MINED | UNLISTED | HAS_BLOCK) {
                 INCOMING => TxDirection::Incoming,
                 OUTGOING => TxDirection::Outgoing,
                 SELF_TRANSFER => TxDirection::SelfTransfer,
@@ -437,6 +448,11 @@ impl SyncCursor {
             } else {
                 Some(u32::from_le_bytes(reader.take::<HEIGHT_BYTES>()?))
             };
+            let block = if flags & HAS_BLOCK == 0 {
+                None
+            } else {
+                Some(BlockHash::from_byte_array(reader.take::<32>()?))
+            };
             let spend_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
             if reader.remaining() < spend_count.checked_mul(OUTPOINT_BYTES)? {
                 return None;
@@ -447,7 +463,15 @@ impl SyncCursor {
                 let vout = u32::from_le_bytes(reader.take::<4>()?);
                 spends.push(OutPoint { txid, vout });
             }
-            pending.push(CursorPending { txid, direction, spends, fee, height, unlisted_since });
+            pending.push(CursorPending {
+                txid,
+                direction,
+                spends,
+                fee,
+                height,
+                block,
+                unlisted_since,
+            });
         }
         let mut shared = BTreeSet::new();
         if version != UNSHARED_VERSION {
@@ -517,6 +541,7 @@ mod tests {
             ],
             fee: None,
             height: None,
+            block: None,
             unlisted_since: None,
         }];
         let mut cursor = SyncCursor::new(&coins, &history, pending.clone());
@@ -584,6 +609,7 @@ mod tests {
                         spends: vec![OutPoint { txid: fixture_txid(9), vout: 0 }],
                         fee,
                         height,
+                        block: height.map(|_| BlockHash::from_byte_array([7; 32])),
                         unlisted_since,
                     });
                 }
@@ -601,6 +627,7 @@ mod tests {
             spends: Vec::new(),
             fee: None,
             height: None,
+            block: None,
             unlisted_since: None,
         };
         let mut cursor = SyncCursor::new(&[], &[], vec![pending]);
@@ -640,6 +667,7 @@ mod tests {
             spends: vec![OutPoint { txid: fixture_txid(6), vout: 2 }],
             fee: None,
             height: None,
+            block: None,
             unlisted_since: None,
         };
         let bytes = hex::decode(UNSHARED_CURSOR).unwrap();
@@ -722,6 +750,7 @@ mod tests {
             spends: Vec::new(),
             fee: None,
             height: None,
+            block: None,
             unlisted_since: None,
         });
         let seen = [mined(3), mined(4), mined(6)];
@@ -779,6 +808,7 @@ mod tests {
             spends: Vec::new(),
             fee: None,
             height: None,
+            block: None,
             unlisted_since: None,
         }];
         let mut bytes = SyncCursor::new(&[], &[], pending).encode();

@@ -60,6 +60,9 @@ pub(crate) struct Funding<'a> {
     pub(crate) unsigned: &'a BTreeMap<Txid, Option<u32>>,
     /// What this round leaves to the next ones. A coin of it isn't wrong, only unread.
     pub(crate) later: &'a BTreeSet<Txid>,
+    /// By the histories, whose heights were checked where the chain has a proof for them. The
+    /// server's coin list gives heights too, but nothing checks those.
+    pub(crate) heights: &'a HashMap<Txid, Option<u32>>,
 }
 
 impl Funding<'_> {
@@ -87,7 +90,7 @@ pub(crate) fn verified_unspents(
     verified: &[CursorUtxo],
     funding: &Funding<'_>,
 ) -> (Vec<Utxo>, Vec<RefusedUnspent>) {
-    let Funding { params, txs, unsigned, later, .. } = *funding;
+    let Funding { params, txs, unsigned, later, heights, .. } = *funding;
     let mut coins = Vec::with_capacity(listed.len());
     let mut refused = Vec::new();
     let verified: HashMap<OutPoint, &CursorUtxo> =
@@ -95,7 +98,11 @@ pub(crate) fn verified_unspents(
     let mut seen: BTreeSet<OutPoint> = BTreeSet::new();
     for entry in listed {
         let outpoint = entry.outpoint;
-        let height = entry.height;
+        let height = if params.block_proof.is_some() {
+            heights.get(&outpoint.txid).copied().flatten()
+        } else {
+            entry.height
+        };
         let mut refuse = |refusal| refused.push(RefusedUnspent { outpoint, refusal });
         if !seen.insert(outpoint) {
             refuse(UnspentRefusal::Duplicate);
@@ -158,6 +165,7 @@ pub(crate) fn verified_unspents(
 #[cfg(test)]
 mod tests {
     use std::slice::from_ref;
+    use std::sync::LazyLock;
 
     use bitcoin::consensus::deserialize;
     use bitcoin::transaction::Version;
@@ -176,6 +184,7 @@ mod tests {
 
     static SIGNED: BTreeMap<Txid, Option<u32>> = BTreeMap::new();
     static NOTHING_LATER: BTreeSet<Txid> = BTreeSet::new();
+    static NO_HEIGHTS: LazyLock<HashMap<Txid, Option<u32>>> = LazyLock::new(HashMap::new);
 
     fn by_txid<'a>(
         txs: impl IntoIterator<Item = &'a Transaction>,
@@ -195,6 +204,7 @@ mod tests {
             own_scripts: vec![ours.script().script_pubkey()],
             unsigned: &SIGNED,
             later: &NOTHING_LATER,
+            heights: &NO_HEIGHTS,
         }
     }
 
@@ -265,6 +275,7 @@ mod tests {
             own_scripts: vec![ours.script_pubkey()],
             unsigned: &SIGNED,
             later: &NOTHING_LATER,
+            heights: &NO_HEIGHTS,
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &ours, &[], &funding);
         assert!(kept.is_empty());
@@ -417,6 +428,7 @@ mod tests {
             own_scripts: own_scripts.clone(),
             unsigned: &SIGNED,
             later: &NOTHING_LATER,
+            heights: &NO_HEIGHTS,
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &script, &[], &on_bitcoin_cash);
         assert!(refused.is_empty(), "{refused:?}");
@@ -488,6 +500,7 @@ mod tests {
             own_scripts: vec![script.script_pubkey()],
             unsigned: &SIGNED,
             later: &NOTHING_LATER,
+            heights: &NO_HEIGHTS,
         };
 
         let (kept, refused) = verified_unspents(&listed, &script, &[], &on_bitcoin_cash);

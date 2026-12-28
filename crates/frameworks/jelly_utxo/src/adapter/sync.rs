@@ -14,7 +14,7 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{self, AddressPass, Fetched, Round, WatchedScript};
+use crate::pass::{self, AddressPass, Fetched, Round, Snapshot, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
@@ -27,7 +27,7 @@ const ROUND_TXS: usize = 400;
 const ROUND_BYTES: usize = 64 * 1024 * 1024;
 
 const TX_CHUNK: usize = 100;
-const HEADER_CHUNK: usize = 200;
+const BLOCK_CHUNK: usize = 100;
 
 impl UtxoAdapter {
     /// Never advances a cursor past records that haven't been emitted.
@@ -73,7 +73,8 @@ impl UtxoAdapter {
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
-            if !self.fetch_round(&mut round, fetched, deadline).await? {
+            if !self.fetch_round(&mut snapshot, &mut scripts, &mut round, fetched, deadline).await?
+            {
                 self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip.height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
@@ -138,6 +139,8 @@ impl UtxoAdapter {
     /// Puts off the rest of a round whose transactions take too much memory.
     async fn fetch_round(
         &self,
+        snapshot: &mut Snapshot,
+        scripts: &mut [WatchedScript<'_>],
         round: &mut Round,
         fetched: &mut Fetched,
         deadline: Deadline,
@@ -151,6 +154,18 @@ impl UtxoAdapter {
                 round.put_off(fetched);
                 break;
             }
+        }
+        for chunk in fetched.missing_blocks(round).chunks(BLOCK_CHUNK) {
+            if deadline.is_expired(self.clock.as_ref()) {
+                return Ok(false);
+            }
+            self.client.fetch_blocks(chunk, fetched).await?;
+        }
+        let unproven = fetched.unproven(&self.params, round);
+        if !unproven.is_empty() {
+            self.client.demote(&snapshot.server);
+            snapshot.unmine(&unproven, scripts);
+            round.unmine(&unproven);
         }
         let mut asked: BTreeSet<Txid> = BTreeSet::new();
         loop {
@@ -167,18 +182,6 @@ impl UtxoAdapter {
                 fetched.shrink(round, ROUND_BYTES);
             }
             asked.extend(parents);
-        }
-        let missing: Vec<u32> = round
-            .heights
-            .iter()
-            .filter(|height| !fetched.headers.contains_key(*height))
-            .copied()
-            .collect();
-        for chunk in missing.chunks(HEADER_CHUNK) {
-            if deadline.is_expired(self.clock.as_ref()) {
-                return Ok(false);
-            }
-            self.client.fetch_headers(chunk, fetched).await?;
         }
         Ok(true)
     }
