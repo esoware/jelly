@@ -560,7 +560,7 @@ impl WalletEngine {
                 proxy,
                 restore_heights: restore_heights(&states),
                 account_keys: session.account_keys(),
-                imported_accounts: BTreeSet::new(),
+                imported_accounts: session.imported_accounts().clone(),
                 tokens,
             },
             states,

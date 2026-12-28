@@ -200,6 +200,7 @@ async fn a_new_wallet_starts_monero_near_the_tip_and_an_imported_one_does_not() 
             secret(PASSWORD),
             SecretText::new(TEST_PHRASE.to_owned()),
             PassphraseInput::None,
+            None,
         )
         .await
         .unwrap();

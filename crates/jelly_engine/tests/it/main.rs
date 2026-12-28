@@ -1,5 +1,6 @@
 mod common;
 
+mod accounts;
 mod addresses;
 mod autolock;
 mod chains;

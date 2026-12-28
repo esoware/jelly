@@ -41,7 +41,7 @@ pub(crate) async fn create_seed_wallet(
 ) -> Result<CreatedWallet, IpcError> {
     with_engine(&state, async move |engine| {
         engine
-            .create_seed_wallet(&name, color, password, words, passphrase)
+            .create_seed_wallet(&name, color, password, words, passphrase, None)
             .await
             .map(CreatedWallet::from)
     })
@@ -61,7 +61,7 @@ pub(crate) async fn import_seed_wallet(
 ) -> Result<Option<ChainId>, IpcError> {
     with_engine(&state, async move |engine| {
         let second_reading = engine.second_reading(phrase.clone()).await?;
-        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await?;
+        engine.import_seed_wallet(&name, color, password, phrase, passphrase, None).await?;
         Ok(second_reading)
     })
     .await

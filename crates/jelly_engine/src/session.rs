@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
@@ -160,6 +160,10 @@ impl Session {
 
     pub(crate) fn account_keys(&self) -> BTreeMap<ChainId, Arc<KeyMaterial>> {
         self.keys.account_keys.clone()
+    }
+
+    pub(crate) const fn imported_accounts(&self) -> &BTreeSet<ChainId> {
+        &self.keys.imported_accounts
     }
 
     /// Runs `work` on the blocking pool, because key derivation takes too long for a runtime

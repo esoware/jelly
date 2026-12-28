@@ -190,7 +190,14 @@ async fn bug_each_kind_of_vault_damage_reaches_the_page_as_its_own_code() {
     let color = WalletColor::default();
     let password = secret(PASSWORD);
     let created = engine
-        .create_seed_wallet("damaged", color, password, PhraseLength::Twelve, PassphraseInput::None)
+        .create_seed_wallet(
+            "damaged",
+            color,
+            password,
+            PhraseLength::Twelve,
+            PassphraseInput::None,
+            None,
+        )
         .await
         .unwrap();
     let id = created.wallet.id;

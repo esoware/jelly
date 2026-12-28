@@ -1,6 +1,7 @@
 //! Only the engine holds the database handle, so only a surviving engine clone can keep
 //! shutdown from checkpointing it.
 
+mod account;
 mod address;
 mod balance;
 mod chains;
@@ -31,6 +32,7 @@ mod token;
 mod tx;
 mod wallet;
 
+pub use crate::account::{AccountInput, AccountPreview};
 pub use crate::address::{AddressRecord, UnlistedKey};
 pub use crate::balance::{AssetTotal, BalanceRecord};
 pub use crate::config::EngineConfig;
