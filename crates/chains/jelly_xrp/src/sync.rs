@@ -1,8 +1,7 @@
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind, HeldSend,
-    SendStage, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend, SendStage,
+    TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
-use jelly_net::NetError;
 use serde_json::Value;
 
 use crate::client::{AccountRoot, HistoryPage, Ledger, TxLookup, Verdict, XrpClient};
@@ -35,51 +34,84 @@ pub(crate) async fn run(
     states.ensure_readable()?;
     let ledger = client.newest_ledger(clock).await?;
     let tip = u64::from(ledger.seq);
-    let pass = Pass { client, states, ledger, clock, deadline, events };
-    let mut is_complete = true;
+    let mut cursors = states.cursors(watched).await?;
+    let first = watched.iter().position(|entry| states.is_next(entry.address_id)).unwrap_or(0);
     let mut failure = None;
-    let start = states.begin_pass().checked_rem(watched.len()).unwrap_or(0);
-    let (left_out, reached) = watched.split_at(start);
-    for entry in reached.iter().chain(left_out) {
+    let mut accounts = Vec::with_capacity(watched.len());
+    // Every balance first, since a history can take many passes.
+    for index in (first..watched.len()).chain(0..first) {
+        let entry = &watched[index];
         if deadline.is_expired(clock) {
-            is_complete = false;
+            states.begin_next_at(entry.address_id);
             break;
         }
-        match pass.sync_address(entry).await {
-            Ok(is_read) => is_complete &= is_read,
-            Err(error) => {
-                // An endpoint that only lacks this history can still serve the other addresses.
-                let has_answered = matches!(
-                    &error,
-                    XrpError::Net(NetError::AllFailed { attempts, .. })
-                        if attempts.iter().any(|attempt| attempt.kind == FailureKind::MissingData)
-                );
-                let is_unreached =
-                    !has_answered && matches!(&error, XrpError::Net(net) if net.is_unsent());
-                failure = failure.or(Some(error));
-                if is_unreached {
-                    break;
-                }
+        let account = match client.account(&entry.address, &ledger).await {
+            Ok(account) => account,
+            Err(error) if is_answer(&error) => {
+                failure.get_or_insert(error);
+                continue;
             }
-        }
-    }
-    failure.map_or_else(|| Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete)), Err)
-}
-
-impl Pass<'_> {
-    async fn sync_address(&self, entry: &Watched) -> Result<bool, XrpError> {
-        let Self { client, states, ref ledger, clock, events, .. } = *self;
-        let account = client.account(&entry.address, ledger).await?;
+            Err(error) => return Err(error),
+        };
         let balance_drops =
             account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
-        if states.admit_balance(entry.address_id, ledger, clock.now_secs()?) {
+        if states.admit_balance(entry.address_id, &ledger, clock.now_secs()?) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
                 asset: XRP,
                 balance: Amount::from(balance_drops),
             }));
         }
-        let mut cursor = states.cursor(entry.address_id).await?;
+        accounts.push((index, account));
+    }
+    let pass = Pass { client, states, ledger, clock, deadline, events };
+    let mut read_count = 0;
+    for (index, account) in accounts {
+        if deadline.is_expired(clock) {
+            break;
+        }
+        let entry = &watched[index];
+        // Moved on before the read, so an address that uses up a pass can't starve the others.
+        states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
+        let cursor = cursors.remove(&entry.address_id).unwrap_or_default();
+        match pass.sync_address(entry, cursor, account).await {
+            Ok(is_read) => read_count += usize::from(is_read),
+            Err(error) if is_answer(&error) => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let is_complete = read_count == watched.len();
+    failure.map_or_else(|| Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete)), Err)
+}
+
+/// The server answered, so it can still answer something else.
+fn is_answer(error: &XrpError) -> bool {
+    match error {
+        XrpError::Net(error) => error.has_answer(),
+        XrpError::Protocol => true,
+        XrpError::Invalid(_)
+        | XrpError::Busy
+        | XrpError::Funds { .. }
+        | XrpError::Reserve { .. }
+        | XrpError::FeeBelowMinimum { .. }
+        | XrpError::FeeAboveMaximum
+        | XrpError::Key(_)
+        | XrpError::Storage(_)
+        | XrpError::Clock(_)
+        | XrpError::Internal(_) => false,
+    }
+}
+
+impl Pass<'_> {
+    async fn sync_address(
+        &self,
+        entry: &Watched,
+        mut cursor: Cursor,
+        account: Option<AccountRoot>,
+    ) -> Result<bool, XrpError> {
+        let Self { states, ref ledger, .. } = *self;
         let followed_up = self.follow_up(entry, account.as_ref()).await;
         let previous_ledger = account.and_then(|account| account.previous_ledger);
         if cursor.skip_unchanged(previous_ledger, ledger.seq) {

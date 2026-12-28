@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, SignedTx, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
+    Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
+    Deadline, ReservationSlot, SignedTx, TxOutcome, WalletEvent,
+    test_util::{
+        ControlledCursorStore, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder,
+        assert_refused,
+    },
 };
 use jelly_xrp::XrpAdapter;
 use serde_json::{Value, json};
@@ -36,6 +39,18 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
 }
 
 #[tokio::test]
+async fn bug_refreshing_an_unchanged_watch_set_reads_nothing() {
+    let node = Node::new();
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    cursors.reservation_failure().store(true, Ordering::SeqCst);
+    adapter.set_watch_set(&[watched()]).await.expect("nothing is read");
+    let other = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), other]).await.expect_err("a new address has to be");
+}
+
+#[tokio::test]
 async fn only_a_pass_reads_the_stored_history_cursor() {
     let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
@@ -55,7 +70,7 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     for is_watched in [false, true] {
         cursors.reservation_failure().store(true, Ordering::SeqCst);
-        adapter.set_watch_set(&[watched()]).await.unwrap_err();
+        assert_eq!(adapter.set_watch_set(&[watched()]).await.is_ok(), is_watched);
         cursors.reservation_failure().store(false, Ordering::SeqCst);
         assert_eq!(adapter.quote_fee(&request()).await.is_ok(), is_watched);
         adapter.set_watch_set(&[watched()]).await.unwrap();
@@ -415,6 +430,7 @@ async fn an_unreadable_stored_send_blocks_every_build_broadcast_and_pass_and_is_
             .await
             .unwrap();
         let writes = node.cursors.reserve_count();
+        let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors));
         for _ in 0..2 {
             adapter.set_watch_set(&[watched()]).await.unwrap_err();
             adapter.build_tx(&request()).await.unwrap_err();

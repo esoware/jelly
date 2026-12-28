@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use jelly_core::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
-    ScanStream, SendStage, SignedTx, TxId,
+    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use crate::error::XrpError;
 use crate::node::NewestLedger;
 use crate::payload::{Payment, SendKind};
 use crate::sign;
+use crate::watched::Watched;
 
 const TARGET: &str = "jelly::xrp::state";
 const MISMATCH: XrpError = XrpError::Internal("a stored XRP send does not match its hash");
@@ -72,7 +73,8 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
-    passes: AtomicUsize,
+    /// Where the next pass begins.
+    next_address_id: AtomicI64,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
     /// How far this run read histories whose start no server keeps.
     recent: Mutex<BTreeMap<i64, Cursor>>,
@@ -86,17 +88,19 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             pending: RwLock::new(BTreeMap::new()),
-            passes: AtomicUsize::new(0),
+            next_address_id: AtomicI64::new(0),
             balance_ledgers: Mutex::default(),
             recent: Mutex::default(),
             landed: Mutex::default(),
         }
     }
 
-    /// Each pass starts one address further on, so one that runs out of time doesn't always leave
-    /// out the same ones.
-    pub(crate) fn begin_pass(&self) -> usize {
-        self.passes.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn begin_next_at(&self, address_id: i64) {
+        self.next_address_id.store(address_id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_next(&self, address_id: i64) -> bool {
+        self.next_address_id.load(Ordering::Relaxed) == address_id
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), XrpError> {
@@ -106,8 +110,7 @@ impl States {
         Ok(())
     }
 
-    pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), XrpError> {
-        self.ensure_readable()?;
+    pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), XrpError> {
         let scopes: Vec<CursorScope> =
             address_ids.iter().copied().map(CursorScope::Address).collect();
         let _writing = self.write.lock().await;
@@ -116,23 +119,31 @@ impl States {
             restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         for (address_id, stored) in restored {
-            if admitted.contains(&address_id) {
-                pending.entry(address_id).or_insert(stored);
-            }
+            pending.entry(address_id).or_insert(stored);
         }
         Ok(())
     }
 
-    pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, XrpError> {
-        let stored = self
-            .cursors
-            .load_scan(CursorScope::Address(address_id), ScanStream::XrpTransactions)
-            .await?;
-        let Some(stored) = stored else { return Ok(Cursor::default()) };
-        Ok(stored.with_bytes(Cursor::decode).unwrap_or_else(|error| {
-            tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
-            Cursor::default()
-        }))
+    pub(crate) fn retain(&self, address_ids: &[i64]) {
+        self.pending.write().retain(|address_id, _| address_ids.contains(address_id));
+    }
+
+    pub(crate) async fn cursors(
+        &self,
+        watched: &[Watched],
+    ) -> Result<BTreeMap<i64, Cursor>, XrpError> {
+        let scopes: Vec<CursorScope> =
+            watched.iter().map(|entry| CursorScope::Address(entry.address_id)).collect();
+        let stored = self.cursors.load_scans(&scopes, &[ScanStream::XrpTransactions]).await?;
+        let read = |row: ScanAdvance| {
+            let address_id = row.scope.address_id()?;
+            let cursor = row.cursor.with_bytes(Cursor::decode).unwrap_or_else(|error| {
+                tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+                Cursor::default()
+            });
+            Some((address_id, cursor))
+        };
+        Ok(stored.into_iter().filter_map(read).collect())
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {

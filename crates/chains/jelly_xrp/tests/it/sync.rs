@@ -1,14 +1,19 @@
 use std::collections::HashSet;
+use std::mem::take;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ScanStream, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope, CursorStore as _,
+    Deadline, KeyKind, ScanStream, WalletEvent, WatchedAddress,
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances,
+        key_material_of,
+    },
 };
-use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
+use jelly_xrp::{ENTRY, Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -188,17 +193,92 @@ fn balance_ids(sink: &FakeEventSink) -> Vec<i64> {
     balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect()
 }
 
+/// Twenty accounts a transaction changed once, on a server that takes a second for every request.
+#[derive(Debug)]
+struct Crowd {
+    clock: Arc<FakeClock>,
+    calls: Mutex<Vec<(Method, Value)>>,
+}
+
+impl Crowd {
+    fn watched() -> Vec<WatchedAddress> {
+        let one = |id: u8| {
+            let key = key_material_of(KeyKind::Secp256k1, vec![id; 32]);
+            let address = ENTRY.address(&key, None).expect("a key has an address");
+            WatchedAddressBuilder::new(id.into(), ChainId::Xrp, &address).build()
+        };
+        (1..=20).map(one).collect()
+    }
+}
+
+#[async_trait]
+impl XrpNode for Crowd {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
+        self.clock.advance(Duration::from_secs(1));
+        self.calls.lock().push((method, params["account"].clone()));
+        match method {
+            Method::ServerState => Ok(json!({"state":{"validated_ledger":{"seq":90_000_000,
+                "hash":"AB".repeat(32),"reserve_base":1_000_000,"reserve_inc":200_000,
+                "close_time":self.clock.now_secs()? - 946_684_800}}})),
+            Method::AccountInfo => Ok(json!({"validated":true,"ledger_index":90_000_000,
+                "account_data":{"Account":params["account"],"Balance":"10000000","Sequence":7,
+                    "OwnerCount":0,"Flags":0,"PreviousTxnLgrSeq":80_000_000}})),
+            Method::AccountTx => Ok(json!({"account":params["account"],"validated":true,
+                "transactions":[],"ledger_index_min":params["ledger_index_min"],
+                "ledger_index_max":params["ledger_index_max"]})),
+            Method::ServerInfo
+            | Method::AccountObjects
+            | Method::DepositAuthorized
+            | Method::Fee
+            | Method::LedgerEntry
+            | Method::Tx
+            | Method::Submit => panic!("a sync sends no {method} call"),
+        }
+    }
+
+    async fn broadcast(&self, _blob: &str, _should_fail_hard: bool) -> Result<Value, XrpError> {
+        panic!("a sync submits nothing")
+    }
+}
+
 #[tokio::test]
-async fn each_pass_starts_one_address_further_on() {
+async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() {
+    let crowd = Arc::new(Crowd { clock: Arc::new(FakeClock::default()), calls: Mutex::default() });
+    let adapter = XrpAdapter::new(
+        Arc::<Crowd>::clone(&crowd),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&crowd.clock),
+    );
+    adapter.set_watch_set(&Crowd::watched()).await.unwrap();
+    let mut histories = Vec::new();
+    for pass in 1..=5 {
+        let sink = FakeEventSink::new();
+        // The ledger, the twenty accounts, and five histories.
+        let deadline = crowd.clock.deadline_in(Duration::from_secs(26));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        assert_eq!(progress.is_history_complete, pass >= 5, "pass {pass}");
+        let mut shown = balance_ids(&sink);
+        shown.sort_unstable();
+        assert_eq!(shown, (1..=20).collect::<Vec<i64>>(), "pass {pass}");
+        let calls = take(&mut *crowd.calls.lock());
+        let read = calls.into_iter().filter(|(method, _)| *method == Method::AccountTx);
+        histories.extend(read.map(|(_, address)| address));
+    }
+    let every: Vec<Value> =
+        Crowd::watched().iter().map(|entry| json!(entry.address.value())).collect();
+    assert_eq!(histories, every, "each history is read once, from where the last pass stopped");
+}
+
+#[tokio::test]
+async fn bug_a_pass_stops_at_the_first_address_once_no_server_answers() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
     adapter.set_watch_set(&[watched(), second]).await.unwrap();
-    for order in [[1, 2], [2, 1], [1, 2]] {
-        let sink = FakeEventSink::new();
-        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-        assert_eq!(balance_ids(&sink), order);
-    }
+    node.state.lock().has_timeouts = true;
+    let failed = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(matches!(failed, Err(ChainError::EndpointsDown { .. })), "{failed:?}");
+    assert_eq!(node.calls_to(Method::AccountInfo).len(), 1, "each try can take 45 seconds");
 }
 
 #[tokio::test]

@@ -58,6 +58,7 @@ pub(crate) struct State {
     pub(crate) recipient: Recipient,
     pub(crate) is_validated: bool,
     pub(crate) has_no_endpoint_ready: bool,
+    pub(crate) has_timeouts: bool,
     pub(crate) fee: String,
     pub(crate) ledger: u32,
     pub(crate) has_submission_error: bool,
@@ -98,6 +99,7 @@ impl Default for State {
             },
             is_validated: true,
             has_no_endpoint_ready: false,
+            has_timeouts: false,
             fee: String::from("10"),
             ledger: 90_000_000,
             has_submission_error: false,
@@ -166,6 +168,10 @@ impl XrpNode for Node {
                     "reserve_inc":state.reserve_inc,
                     "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
+            }
+            Method::AccountInfo if state.has_timeouts => {
+                let attempt = EndpointAttempt::new(endpoint(), FailureKind::Timeout, "");
+                Err(all_failed(method, attempt))
             }
             Method::AccountInfo if state.has_no_endpoint_ready => {
                 Err(NetError::NoneReady { chain: ChainId::Xrp, operation: method.as_str() }.into())

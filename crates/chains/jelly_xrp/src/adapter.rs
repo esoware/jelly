@@ -60,6 +60,7 @@ impl XrpAdapter {
 impl ChainAdapter for XrpAdapter {
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
+        self.states.ensure_readable()?;
         let resolved = watched::resolve(addresses)?;
         let address_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
         let current = self.watch_set();
@@ -68,7 +69,10 @@ impl ChainAdapter for XrpAdapter {
             .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
-        self.states.load(&address_ids, &admitted).await?;
+        if !admitted.is_empty() {
+            self.states.load(&admitted).await?;
+        }
+        self.states.retain(&address_ids);
         *self.watch.write() = Arc::from(resolved);
         Ok(())
     }
