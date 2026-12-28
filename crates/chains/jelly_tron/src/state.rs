@@ -144,7 +144,9 @@ impl StreamCursors {
     }
 
     const fn is_complete(&self) -> bool {
-        self.native.is_complete && self.token.is_complete && self.internal.is_complete
+        self.native.is_read_through()
+            && self.token.is_read_through()
+            && self.internal.is_read_through()
     }
 }
 

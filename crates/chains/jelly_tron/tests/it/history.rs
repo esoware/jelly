@@ -836,6 +836,28 @@ async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them(
     assert_eq!(reported.len(), row_count, "every row is reported once the walk is done");
 }
 
+#[tokio::test]
+async fn bug_a_history_is_not_complete_while_newer_pages_are_still_unread() {
+    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
+    let first = [(1_786_570_000_000, 1)];
+    let (indexer, clock, adapter) = over_indexer(&first, config).await;
+    let sink = FakeEventSink::new();
+    let pass = async || {
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        clock.advance(HISTORY_SWEEP);
+        (progress.is_history_complete, records(&sink.drain()).len())
+    };
+    assert_eq!(pass().await, (true, 1));
+
+    let while_closed: Vec<(i64, usize)> =
+        (0..120).map(|index| (1_786_580_000_000 - index * 3_000, 1)).chain(first).collect();
+    *indexer.rows.lock() = listed(&while_closed);
+    let passes = [pass().await, pass().await, pass().await];
+    let is_complete = passes.map(|(is_complete, _)| is_complete);
+    assert_eq!(is_complete, [false, false, true], "{passes:?}: one page of fifty rows a pass");
+}
+
 /// `TronGrid` lists the transactions of blocks that aren't solidified yet unless asked not to, and
 /// java-tron's `Manager.switchFork` drops a block that lost a fork.
 #[tokio::test]

@@ -133,8 +133,7 @@ impl Gate {
             }
         };
         is_news
-            || !cursor.is_complete
-            || cursor.resume.is_some()
+            || !cursor.is_read_through()
             || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 

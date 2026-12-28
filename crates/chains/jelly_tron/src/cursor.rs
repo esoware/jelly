@@ -160,6 +160,11 @@ impl StreamCursor {
         }
     }
 
+    /// Whether no page is left, neither below the rows read nor of a forward walk cut short.
+    pub(crate) const fn is_read_through(&self) -> bool {
+        self.is_complete && self.resume.is_none()
+    }
+
     /// Call only after emitting the row.
     ///
     /// Stops at least one lag below the tip, so every walk reads that span again and finds a row
