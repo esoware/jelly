@@ -25,6 +25,9 @@ use crate::unsettled::Unsettled;
 use crate::utxo::{Utxo, sum};
 use crate::verify::{Commitment, is_signed};
 
+/// About a quarter of a DOGE for an ordinary payment, where the ceiling is 100.
+const MAX_FLAT_MULTIPLE: u64 = 100;
+
 /// `DEFAULT_ANCESTOR_LIMIT` in Bitcoin Core and Litecoin Core, less one for the child.
 const MAX_PACKAGE: usize = 24;
 
@@ -61,7 +64,13 @@ impl ResolvedBump {
     /// the most a market asks for, the user has to say so.
     fn at_level(&self, params: &UtxoParams, level_rate: FeeRate) -> Result<BumpRate, UtxoError> {
         let floor = self.floor.max(self.stepped);
-        if matches!(params.fee_market, FeeMarket::Auction(_)) && floor > MAX_MARKET_RATE {
+        let most = match params.fee_market {
+            FeeMarket::Auction(_) => MAX_MARKET_RATE,
+            FeeMarket::Flat => FeeRate::from_sat_per_kwu(
+                level_rate.sat_per_kwu().saturating_mul(MAX_FLAT_MULTIPLE),
+            ),
+        };
+        if floor > most {
             let unit = params.fee_rate_unit;
             return Err(UtxoError::AboveFeeLevels { txid: self.txid, floor, unit });
         }
