@@ -335,6 +335,10 @@ pub enum KeyError {
     SeedPhrase,
     #[error("Jelly does not support uncompressed private keys.")]
     UncompressedKey,
+    #[error("The secret's checksum is incorrect. Check its characters and their order.")]
+    SecretChecksum,
+    #[error("This secret opens an Ed25519 account, which Jelly does not support on {}.", chain.display_name())]
+    Ed25519Unsupported { chain: ChainId },
     #[error("Enter the password for this encrypted key.")]
     PasswordRequired,
     #[error("The password is incorrect.")]
@@ -399,6 +403,8 @@ impl From<KeyError> for CoreError {
             | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
+            | KeyError::SecretChecksum
+            | KeyError::Ed25519Unsupported { .. }
             | KeyError::PasswordRequired
             | KeyError::WrongChain { .. }
             | KeyError::KeystoreMalformed
