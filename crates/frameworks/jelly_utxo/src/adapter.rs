@@ -5,6 +5,7 @@ mod holdings;
 mod market;
 mod quote;
 mod replacing;
+mod resend;
 mod search;
 mod send;
 mod state;
@@ -22,8 +23,8 @@ use bitcoin::{Transaction, Txid};
 use jelly_core::{
     Address, AddressSearch, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock,
     CursorStore, Deadline, EventSink, FeeBump, FeeQuote, HeldSend, KeyMaterial, PendingTracker,
-    ScriptProbe, SendBook, SignedTx, TxCancel, TxDirection, TxPreview, TxRequest, Undelivered,
-    UnsignedTx, WatchedAddress,
+    Resender, ScriptProbe, SendBook, SignedTx, TxCancel, TxDirection, TxPreview, TxRequest,
+    Undelivered, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -372,6 +373,10 @@ impl ChainAdapter for UtxoAdapter {
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
+        Some(self)
+    }
+
+    fn resender(&self) -> Option<&dyn Resender> {
         Some(self)
     }
 

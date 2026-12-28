@@ -140,6 +140,7 @@ impl UtxoAdapter {
             {
                 // Both at once, or a build could read a spent coin whose claim is already gone.
                 let mut published = self.state.write();
+                state.go_on_from(&published, self.unseen_at());
                 *published = state;
                 self.claims.retain_live(&live, |txid| {
                     snapshot.has_failed(txid)

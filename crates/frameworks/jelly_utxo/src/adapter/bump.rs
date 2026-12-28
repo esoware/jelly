@@ -168,9 +168,17 @@ impl UtxoAdapter {
             .ok_or(UtxoError::NoBumpMethod { chain: self.params.chain })?;
         let original = self.pending_original(txid).await?;
         let txid = original.txid();
+        let unsettled = self.unsettled();
+        // A child builds on the original itself.
+        let builds_on = match method {
+            BumpMethod::Replace { .. } => original.spends(),
+            BumpMethod::ChildPaysForParent => vec![OutPoint { txid, vout: 0 }],
+        };
+        if let Some(parent) = self.unseen_parent(&unsettled, &builds_on) {
+            return Err(UtxoError::UnseenParent { parent });
+        }
         let (bumping, ancestors, evicted, stepped) = match method {
             BumpMethod::Replace { level_step } => {
-                let unsettled = self.unsettled();
                 let decoded = self.decoded();
                 let eviction = unsettled.eviction(original.txid(), |tx, taken| {
                     is_descendant_signed(tx, decoded.get(&tx.txid).map(Arc::as_ref), taken)

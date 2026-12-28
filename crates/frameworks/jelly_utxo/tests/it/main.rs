@@ -15,6 +15,7 @@ mod message;
 mod pending;
 mod probe;
 mod replacement;
+mod resend;
 mod search;
 mod send;
 mod sends;
