@@ -1,0 +1,112 @@
+{
+    "_recorded": "The call TQW9QLBUPF2pYvhxSjMeTwBCrhm3s1sn2a sent in block 82524820 and the 6,471.72842 TRX it was paid back, as TronGrid listed them on the native and the internal route. Recorded by LedgerHQ/ledger-live, in coin-tron's contractPayout82524820.ts.",
+    "native": {
+        "data": [
+            {
+                "ret": [
+                    {
+                        "contractRet": "SUCCESS",
+                        "fee": 990300
+                    }
+                ],
+                "txID": "65c351b2a787dd278b4d9425a67cefa41199b9110bfa82450d925fd29348148a",
+                "net_usage": 279,
+                "net_fee": 0,
+                "energy_usage": 0,
+                "blockNumber": 82524820,
+                "block_timestamp": 1778242722000,
+                "energy_fee": 990300,
+                "energy_usage_total": 9903,
+                "raw_data": {
+                    "contract": [
+                        {
+                            "parameter": {
+                                "value": {
+                                    "data": "224ee04f",
+                                    "owner_address": "419f6ba6d6084d49a7ff9bdbc5a2eaf9760a59f0d6",
+                                    "contract_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b"
+                                },
+                                "type_url": "type.googleapis.com/protocol.TriggerSmartContract"
+                            },
+                            "type": "TriggerSmartContract"
+                        }
+                    ],
+                    "ref_block_bytes": "3a7e",
+                    "ref_block_hash": "cdd952f054ceaf9b",
+                    "expiration": 1778242770000,
+                    "fee_limit": 200000000,
+                    "timestamp": 1778242711267
+                },
+                "internal_transactions": [
+                    {
+                        "internal_tx_id": "0487f56c04d23512bd864ecfef782ea64d79d12e5af9d58b4026670e6974f501",
+                        "data": {
+                            "note": "call",
+                            "rejected": false
+                        },
+                        "to_address": "41b4090d337ef8fbf880c1c287412cfb72324d711e",
+                        "from_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b"
+                    },
+                    {
+                        "internal_tx_id": "fa7dcc7bc902c3a577abbf287ff9e825484a428c875351b32840a2c87cac2b58",
+                        "data": {
+                            "note": "call",
+                            "rejected": false
+                        },
+                        "to_address": "41b4090d337ef8fbf880c1c287412cfb72324d711e",
+                        "from_address": "41b4090d337ef8fbf880c1c287412cfb72324d711e"
+                    },
+                    {
+                        "internal_tx_id": "4ec8093934269b27bbda14944a05fd739b057c4e6ca08c771d1b0a7b0df1d44b",
+                        "data": {
+                            "note": "call",
+                            "rejected": false
+                        },
+                        "to_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b",
+                        "from_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b"
+                    },
+                    {
+                        "internal_tx_id": "93cbd435a1375b3d3400e32068223f69ebae189998ef839a6849d838877ad5af",
+                        "data": {
+                            "note": "call",
+                            "rejected": false,
+                            "call_value": {
+                                "_": 6471728420
+                            }
+                        },
+                        "to_address": "419f6ba6d6084d49a7ff9bdbc5a2eaf9760a59f0d6",
+                        "from_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b"
+                    }
+                ]
+            }
+        ],
+        "success": true,
+        "meta": {
+            "at": 1795606476305,
+            "page_size": 1
+        }
+    },
+    "internal": {
+        "data": [
+            {
+                "internal_tx_id": "93cbd435a1375b3d3400e32068223f69ebae189998ef839a6849d838877ad5af",
+                "data": {
+                    "note": "call",
+                    "rejected": false,
+                    "call_value": {
+                        "_": 6471728420
+                    }
+                },
+                "block_timestamp": 1778242722000,
+                "to_address": "419f6ba6d6084d49a7ff9bdbc5a2eaf9760a59f0d6",
+                "tx_id": "65c351b2a787dd278b4d9425a67cefa41199b9110bfa82450d925fd29348148a",
+                "from_address": "41c498c9d3060e7ee29629f4d6f4ce01e92d09125b"
+            }
+        ],
+        "success": true,
+        "meta": {
+            "at": 0,
+            "page_size": 1
+        }
+    }
+}
