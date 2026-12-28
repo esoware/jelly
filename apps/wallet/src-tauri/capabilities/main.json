@@ -79,6 +79,7 @@
         "allow-set-endpoint-enabled",
         "allow-set-endpoint-pinned",
         "allow-probe-endpoint",
+        "allow-trust-endpoint-key",
         "allow-get-settings",
         "allow-set-etherscan-api-key",
         "allow-set-trongrid-api-key",

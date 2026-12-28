@@ -1,6 +1,4 @@
-use std::error::Error as StdError;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -409,29 +407,12 @@ impl Connect<HttpEndpoint> for HttpConnector {
 /// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
 fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
     let kind = if source.is_connect() {
-        if is_tls_failure(&source) { FailureKind::Tls } else { FailureKind::Connect }
+        // reqwest reports a failed TLS handshake as a connect failure.
+        tls::failure_kind(&source).unwrap_or(FailureKind::Connect)
     } else if source.is_timeout() {
         return NetError::timed_out(label, timeout);
     } else {
         FailureKind::Transport
     };
     NetError::endpoint(label, kind, source.without_url())
-}
-
-/// reqwest reports a failed TLS handshake as a connect failure.
-///
-/// The rustls error sits inside `io::Error` wrappers whose `source` skips it, so each is
-/// opened with `get_ref`.
-fn is_tls_failure(error: &reqwest::Error) -> bool {
-    let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
-    while let Some(current) = cause {
-        if current.is::<rustls::Error>() {
-            return true;
-        }
-        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
-            Some(wrapped) => Some(wrapped),
-            None => current.source(),
-        };
-    }
-    false
 }

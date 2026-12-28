@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jelly_chains::AdapterFactory;
 use jelly_core::{
     AdapterBuilder, ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode,
-    FiatCurrency, ProxySetting,
+    FiatCurrency, ProxySetting, SpkiPin, Transport,
 };
 use jelly_engine::{
     DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
@@ -240,11 +240,14 @@ impl Services {
         chain: ChainId,
         url: &str,
     ) -> Result<(), IpcError> {
-        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
+        let endpoint = self.find_listed(chain, url)?;
+        let canonical_url = endpoint.url().to_owned();
         let engine = self.engine()?;
         let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
         if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
             engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
+            let (host, port) = endpoint.host_port();
+            engine.forget_pin(chain, host.to_owned(), port).await;
         }
         engine.delete_endpoint(chain, canonical_url).await?;
         self.endpoints_changed().await
@@ -282,6 +285,22 @@ impl Services {
         self.engine()?;
         let endpoint = self.find_listed(chain, url)?;
         Ok(jelly_chains::probe(&self.network, &endpoint).await)
+    }
+
+    /// Pins the very key the user was shown, since the server could present another by now.
+    pub(crate) async fn trust_endpoint_key(
+        &self,
+        chain: ChainId,
+        url: &str,
+        spki_sha256: &str,
+    ) -> Result<(), IpcError> {
+        let endpoint = self.find_listed(chain, url)?;
+        let pin = SpkiPin::parse(spki_sha256)
+            .filter(|_| endpoint.transport() == Transport::ElectrumSsl)
+            .ok_or_else(|| IpcError::invalid_input("That is not a key of this endpoint."))?;
+        let (host, port) = endpoint.host_port();
+        self.engine()?.pin_store().put(chain, host, port, pin);
+        self.endpoints_changed().await
     }
 
     /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
@@ -395,6 +414,50 @@ mod tests {
         ));
         assert_eq!(broken.code, ErrorCode::Internal.into());
         assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
+    }
+
+    #[tokio::test]
+    async fn bug_a_deleted_endpoint_leaves_no_pinned_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "ssl://node.example.test:50002";
+        let pin = SpkiPin { sha256: [7; 32] };
+        let pinned = |services: &Services| {
+            let pins = services.engine().unwrap().pin_store();
+            pins.get(ChainId::Bitcoin, "node.example.test", 50002)
+        };
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        let pins = services.engine().unwrap().pin_store();
+        pins.put(ChainId::Bitcoin, "node.example.test", 50002, pin);
+        assert_eq!(pinned(&services), Some(pin));
+
+        services.delete_endpoint_override(ChainId::Bitcoin, url).await.unwrap();
+        assert_eq!(pinned(&services), None, "in the same session");
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        assert_eq!(pinned(&reopened), None, "after a restart");
+        reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_key_the_user_trusts_replaces_the_pin_of_a_listed_electrum_server_only() {
+        const KEY: &str = "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9";
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "ssl://node.example.test:50002";
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap_err();
+        services.add_endpoint(ChainId::Bitcoin, url, false).await.unwrap();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, "2942").await.unwrap_err();
+        services.trust_endpoint_key(ChainId::Bitcoin, url, KEY).await.unwrap();
+        let pins = services.engine().unwrap().pin_store();
+        let pinned = pins.get(ChainId::Bitcoin, "node.example.test", 50002).unwrap();
+        assert_eq!(pinned.to_string(), KEY);
+
+        let web = "https://rpc.example.test";
+        services.add_endpoint(ChainId::Ethereum, web, false).await.unwrap();
+        services.trust_endpoint_key(ChainId::Ethereum, web, KEY).await.unwrap_err();
+        services.shutdown().await;
     }
 
     #[tokio::test]

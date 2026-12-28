@@ -114,3 +114,18 @@ pub(crate) async fn probe_endpoint(
 ) -> Result<ProbeReport, IpcError> {
     with_services(&state, async move |services| services.probe_endpoint(chain, &url).await).await
 }
+
+/// Takes the key a [`ProbeReport::KeyChanged`] named, once the user confirmed it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn trust_endpoint_key(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    url: String,
+    spki_sha256: String,
+) -> Result<(), IpcError> {
+    with_services(&state, async move |services| {
+        services.trust_endpoint_key(chain, &url, &spki_sha256).await
+    })
+    .await
+}

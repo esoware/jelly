@@ -144,6 +144,7 @@ fn a_failure_is_reported_by_its_cause_and_never_by_its_text() {
             ProbeFailure::Dropped,
         ),
         (NetError::Status { endpoint: label.clone(), status: 404 }, ProbeFailure::HttpStatus),
+        (NetError::Status { endpoint: label.clone(), status: 401 }, ProbeFailure::LoginRequired),
         (
             NetError::RateLimited { endpoint: label.clone(), retry_after: None },
             ProbeFailure::RateLimited,

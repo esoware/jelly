@@ -1,11 +1,21 @@
-use jelly_core::{ChainId, Transport};
-use serde::Deserialize;
+use jelly_core::{ChainId, SpkiPin, Transport};
+use serde::{Deserialize, Deserializer, de::Error as _};
 
 #[derive(Debug, Deserialize)]
 pub struct DefaultEndpoint {
     pub url: String,
     pub transport: Transport,
     pub note: Option<String>,
+    /// As `openssl x509 -pubkey | openssl pkey -pubin -outform der | sha256sum` prints it.
+    #[serde(default, deserialize_with = "spki_pin")]
+    pub spki_sha256: Option<SpkiPin>,
+}
+
+fn spki_pin<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SpkiPin>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    SpkiPin::parse(&text)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom("the key hash is not 32 bytes of hex"))
 }
 
 /// A chain's `endpoints.json`.

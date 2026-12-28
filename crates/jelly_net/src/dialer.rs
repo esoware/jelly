@@ -68,7 +68,7 @@ impl Dialer {
 
     async fn open(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         let label = endpoint.label();
-        let (host, port) = endpoint.host_port();
+        let (host, _) = endpoint.host_port();
         let tunnel =
             proxy::route_socket(&Route::of(self.proxy.as_ref(), self.purpose)?, endpoint).await?;
         if endpoint.is_plaintext() {
@@ -76,7 +76,7 @@ impl Dialer {
         }
         Ok(Box::new(match &self.trust {
             Trust::CaValidated(connector) => tls::handshake(connector, label, host, tunnel).await?,
-            Trust::Pinned(pinned) => pinned.handshake(label, host, port, tunnel).await?,
+            Trust::Pinned(pinned) => pinned.handshake(endpoint, tunnel).await?,
         }))
     }
 }

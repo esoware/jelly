@@ -8,6 +8,7 @@ use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::{NetError, within};
 use crate::http::{HttpClient, HttpRequest};
 use crate::pool::TimeoutPolicy;
+use crate::tls;
 
 const TARGET: &str = "jelly::net::probe";
 
@@ -19,6 +20,8 @@ wire_enum! {
         TimedOut => "timed_out",
         NoConnection => "no_connection",
         Tls => "tls",
+        CertificateDates => "certificate_dates",
+        LoginRequired => "login_required",
         Dropped => "dropped",
         HttpStatus => "http_status",
         RateLimited => "rate_limited",
@@ -36,6 +39,11 @@ pub enum ProbeReport {
         latency_ms: u64,
     },
     WrongNetwork,
+    /// Only the user can say whether the new key is the operator's.
+    #[serde(rename_all = "camelCase")]
+    KeyChanged {
+        spki_sha256: String,
+    },
     #[serde(rename_all = "camelCase")]
     Unreachable {
         failure: ProbeFailure,
@@ -49,11 +57,15 @@ impl ProbeReport {
 
     pub fn from_failure(label: &EndpointLabel, error: &NetError) -> Self {
         tracing::info!(target: TARGET, endpoint = %label, %error, "the probe failed");
+        if let Some(presented) = tls::changed_key(error) {
+            return Self::KeyChanged { spki_sha256: presented.to_string() };
+        }
         let failure = match *error {
             NetError::WrongNetwork { .. } => return Self::WrongNetwork,
             NetError::Endpoint { kind, .. } => match kind {
                 FailureKind::Connect => ProbeFailure::NoConnection,
-                FailureKind::Tls => ProbeFailure::Tls,
+                FailureKind::Tls | FailureKind::KeyChanged => ProbeFailure::Tls,
+                FailureKind::CertificateDates => ProbeFailure::CertificateDates,
                 FailureKind::Timeout => ProbeFailure::TimedOut,
                 FailureKind::Transport => ProbeFailure::Dropped,
                 FailureKind::Protocol | FailureKind::MissingData => ProbeFailure::BadAnswer,
@@ -62,6 +74,7 @@ impl ProbeReport {
                 FailureKind::Client => ProbeFailure::NotProbed,
             },
             NetError::Timeout { .. } => ProbeFailure::TimedOut,
+            NetError::Status { status: 401, .. } => ProbeFailure::LoginRequired,
             NetError::Status { .. } => ProbeFailure::HttpStatus,
             NetError::RateLimited { .. } => ProbeFailure::RateLimited,
             NetError::Protocol { .. }

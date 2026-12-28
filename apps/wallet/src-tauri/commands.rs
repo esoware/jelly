@@ -86,6 +86,7 @@ jelly_commands! {
         set_endpoint_enabled,
         set_endpoint_pinned,
         probe_endpoint,
+        trust_endpoint_key,
     ],
     setting: [
         get_settings,

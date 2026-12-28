@@ -166,6 +166,8 @@ const fn can_pass(kind: FailureKind) -> bool {
         | FailureKind::Unavailable
         | FailureKind::Server => true,
         FailureKind::Tls
+        | FailureKind::KeyChanged
+        | FailureKind::CertificateDates
         | FailureKind::Timeout
         | FailureKind::Protocol
         | FailureKind::MissingData

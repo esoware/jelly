@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
-use jelly_core::{ChainId, EndpointLabel, Transport, wire_enum};
+use jelly_core::{ChainId, EndpointLabel, SpkiPin, Transport, wire_enum};
 use url::{Host, ParseError, Url};
 
 use crate::error::NetError;
@@ -68,6 +68,7 @@ pub struct Endpoint {
     is_plaintext: bool,
     label: EndpointLabel,
     port: u16,
+    shipped_pin: Option<SpkiPin>,
 }
 
 impl Endpoint {
@@ -91,12 +92,20 @@ impl Endpoint {
             is_plaintext: parts.is_plaintext,
             label: EndpointLabel::new(parts.scheme, &parts.host, parts.named_port),
             port: parts.port,
+            shipped_pin: None,
         })
     }
 
     #[must_use]
     pub(crate) fn with_note(mut self, note: Option<String>) -> Self {
         self.note = note;
+        self
+    }
+
+    /// The key an Electrum server had when this version of Jelly was made.
+    #[must_use]
+    pub const fn with_shipped_pin(mut self, pin: Option<SpkiPin>) -> Self {
+        self.shipped_pin = pin;
         self
     }
 
@@ -134,7 +143,12 @@ impl Endpoint {
         &self.label
     }
 
-    pub(crate) fn host_port(&self) -> (&str, u16) {
+    pub(crate) const fn shipped_pin(&self) -> Option<SpkiPin> {
+        self.shipped_pin
+    }
+
+    /// What a pin is stored under, along with the chain.
+    pub fn host_port(&self) -> (&str, u16) {
         (self.label.host(), self.port)
     }
 
