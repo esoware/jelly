@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use bitcoin::Txid;
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    HeldSend, SendStage, WalletEvent,
+    HeldSend, WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -154,7 +154,7 @@ impl UtxoAdapter {
                             // It was sent after this pass began.
                             None => {
                                 ended.iter().all(|sent| sent.txid() != *txid)
-                                    && self.sent().any(|sent| sent.txid() == *txid)
+                                    && self.sends.is_sent(&params.txid(*txid))
                             }
                         }
                 });
@@ -170,19 +170,16 @@ impl UtxoAdapter {
     }
 
     /// Has the cursors remember what the wallet sent, so a pass follows it before any server lists
-    /// it. Leaves out a first attempt that is still out, since its refusal ends the payment.
+    /// it.
     fn follow(&self, scripts: &mut [WatchedScript<'_>]) -> Vec<SentTx> {
         let mut followed: Vec<SentTx> = Vec::new();
         for entry in scripts {
             let Some(cursor) = &mut entry.cursor else { continue };
-            for HeldSend { payment, stage } in self.sends.at(entry.address_id) {
-                if matches!(stage, SendStage::Sent(signed)
-                    if !self.sends.is_in_first_attempt(&signed.txid))
-                {
-                    cursor.remember(payment.pending());
-                    if !followed.contains(&payment) {
-                        followed.push(payment);
-                    }
+            let held = self.sends.followed_at(entry.address_id).into_iter();
+            for HeldSend { payment, .. } in held.filter(HeldSend::is_sent) {
+                cursor.remember(payment.pending());
+                if !followed.contains(&payment) {
+                    followed.push(payment);
                 }
             }
         }

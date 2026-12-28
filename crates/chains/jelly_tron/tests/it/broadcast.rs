@@ -268,7 +268,7 @@ async fn a_signed_transaction_this_adapter_is_not_following_never_goes_out() {
     let signed = signed(&signer).await;
     let stranger = ready(&fake).await;
     let error = stranger.adapter.broadcast(&signed).await.expect_err("no record of this send");
-    assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
+    assert!(matches!(error, ChainError::Expired), "{error:?}");
     assert_eq!(fake.count(Route::BroadcastHex), 0, "bytes with no record never leave");
 }
 
@@ -461,7 +461,7 @@ async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
 }
 
 #[tokio::test]
-async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
+async fn bug_a_pass_leaves_a_send_alone_while_its_first_attempt_is_out() {
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"));
@@ -493,7 +493,7 @@ async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forw
     let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
     progress.unwrap();
 
-    assert_eq!(fake.count(Route::BroadcastHex), 1, "the pass resent the bytes");
-    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "a node took the resend: {sent:?}");
-    assert_eq!(adapter.in_flight(), 1);
+    assert_eq!(fake.count(Route::BroadcastHex), 0, "a node could take what the pass resends");
+    assert!(matches!(sent, Err(ChainError::Rejected(_))), "no node has it: {sent:?}");
+    assert_eq!(adapter.in_flight(), 0);
 }

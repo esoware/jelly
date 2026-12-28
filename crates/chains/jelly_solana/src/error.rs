@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
-    KeyError, KeyKind, Rejection, Token,
+    KeyError, KeyKind, Rejection, SendBookError, Token,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -147,8 +147,8 @@ pub enum SolanaError {
     KeyNotOwner,
     #[error("this build signs exactly one signature and this message requires {required}")]
     SignerCount { required: u8 },
-    #[error("the signed transaction has no reservation")]
-    Untracked,
+    #[error(transparent)]
+    Sends(#[from] SendBookError),
     #[error("{endpoint}: the node echoed a signature that is not the one it was sent")]
     SignatureEcho { endpoint: EndpointLabel },
 }
@@ -238,7 +238,7 @@ impl SolanaError {
             | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
-            | Self::Untracked
+            | Self::Sends(_)
             | Self::TokenConfiguration
             | Self::TokenPaused
             | Self::UnreadableTokenAccount { .. }
@@ -286,7 +286,7 @@ impl SolanaError {
             | Self::Signing(_)
             | Self::KeyNotOwner
             | Self::SignerCount { .. }
-            | Self::Untracked
+            | Self::Sends(_)
             | Self::SignatureEcho { .. }
             | Self::TokenConfiguration
             | Self::TokenPaused
@@ -347,6 +347,7 @@ impl From<SolanaError> for ChainError {
             SolanaError::Net(inner) => inner.into(),
             SolanaError::Rejected(rejection) => Self::Rejected(rejection),
             SolanaError::Cursor(source) => source.into(),
+            SolanaError::Sends(source) => source.into(),
             SolanaError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -394,8 +395,6 @@ impl From<SolanaError> for ChainError {
             | SolanaError::Signing(_)
             | SolanaError::KeyNotOwner
             | SolanaError::SignerCount { .. }) => Self::signing(error),
-
-            error @ SolanaError::Untracked => Self::internal("solana adapter", error),
         }
     }
 }
@@ -465,8 +464,8 @@ mod tests {
             ChainError::InvalidAddress(_)
         ));
         assert!(matches!(
-            ChainError::from(SolanaError::Untracked),
-            ChainError::Internal { context: "solana adapter", .. }
+            ChainError::from(SolanaError::from(SendBookError::NotHeld)),
+            ChainError::Expired
         ));
         let net = SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana });
         assert!(matches!(ChainError::from(net), ChainError::EndpointsDown { .. }));

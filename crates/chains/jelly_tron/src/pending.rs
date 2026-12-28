@@ -26,14 +26,9 @@ pub(crate) struct Tracked {
     pub(crate) expiration_millis: i64,
     /// Signed bytes, hex, kept for a resend. A signed transaction is public.
     pub(crate) raw: String,
-    #[serde(rename = "sent")]
-    pub(crate) is_sent: bool,
     /// The block it was last reported in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) height: Option<u64>,
-    /// Offered in more than one attempt, so a refusal of one proves nothing.
-    #[serde(skip)]
-    pub(crate) is_reoffered: bool,
 }
 
 impl Tracked {
@@ -227,6 +222,5 @@ mod tests {
         assert_eq!(back, token);
         assert!(json.contains("\"1000\""), "money crosses as a decimal string");
         assert!(json.contains("\"expirationMs\":"), "{json}");
-        assert!(json.contains("\"sent\":"), "{json}");
     }
 }

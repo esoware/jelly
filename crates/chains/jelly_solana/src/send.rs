@@ -173,7 +173,7 @@ fn send_max_amount(
 }
 
 fn sender(inputs: &Inputs<'_>, address_id: i64) -> Result<Pubkey, SolanaError> {
-    inputs.states.ensure_readable()?;
+    inputs.states.sends.ensure_readable()?;
     inputs
         .watched
         .iter()

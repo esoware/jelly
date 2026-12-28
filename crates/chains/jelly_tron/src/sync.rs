@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
-    WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
+    SendStage, SignedTx, TxId, TxOutcome, WalletEvent,
 };
 
 use crate::broadcast::{self, BroadcastReply};
@@ -141,18 +141,23 @@ async fn follow_up(
     head: &Head,
     events: &dyn EventSink,
 ) -> Result<HashSet<i64>, TronError> {
+    let sends = &inputs.states.sends;
     let mut reported_ids = HashSet::new();
-    let mut touched_ids = BTreeSet::new();
-    for entry in inputs.states.pending() {
-        match follow_up_send(inputs, &entry, head, events).await {
+    for HeldSend { payment: entry, stage } in sends.followed() {
+        let SendStage::Sent(signed) = stage else {
+            if pending::has_expired(&head.block, entry.expiration_millis) {
+                sends.release_unsent(|held| held.payment == entry);
+            }
+            continue;
+        };
+        match follow_up_send(inputs, &entry, &signed, head, events).await {
             Ok(FollowedUp::Waiting) => {}
-            Ok(FollowedUp::Reported { changed }) => {
+            Ok(FollowedUp::Reported) => {
                 reported_ids.insert(entry.address_id);
-                touched_ids.extend(changed);
             }
             Ok(FollowedUp::Ended) => {
                 reported_ids.insert(entry.address_id);
-                inputs.states.finish(&entry.txid).await?;
+                sends.settle(&signed.txid).await?;
             }
             Err(error) => tracing::warn!(
                 target: TARGET,
@@ -162,32 +167,34 @@ async fn follow_up(
             ),
         }
     }
-    for address_id in touched_ids {
-        inputs.states.persist_sends(address_id).await?;
-    }
+    sends.save().await?;
     Ok(reported_ids)
 }
 
 #[derive(Debug, Clone, Copy)]
 enum FollowedUp {
     Waiting,
-    Reported { changed: Option<i64> },
+    Reported,
     Ended,
 }
 
 async fn follow_up_send(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
+    signed: &SignedTx,
     head: &Head,
     events: &dyn EventSink,
 ) -> Result<FollowedUp, TronError> {
     let tip = head.block;
-    if !entry.is_sent {
-        if pending::has_expired(&tip, entry.expiration_millis) {
-            inputs.states.forget_unsent(&entry.txid);
-        }
-        return Ok(FollowedUp::Waiting);
-    }
+    let set_height = |height: Option<u64>| {
+        inputs.states.sends.edit(|held| {
+            let has_moved = held.txid == entry.txid && held.height != height;
+            if has_moved {
+                held.height = height;
+            }
+            has_moved
+        });
+    };
     events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
     let mined_millis = entry.expiration_millis;
     let has_expired = pending::has_expired(&tip, mined_millis);
@@ -248,17 +255,18 @@ async fn follow_up_send(
             if is_settled {
                 return Ok(FollowedUp::Ended);
             }
-            let changed = inputs.states.set_height(&entry.txid, Some(landed.height));
-            Ok(FollowedUp::Reported { changed })
+            set_height(Some(landed.height));
+            Ok(FollowedUp::Reported)
         }
         Verdict::InFlight => {
             if !has_expired {
-                resend(inputs, entry).await;
+                resend(inputs, signed).await;
             }
             if !has_lost_block {
                 return Ok(FollowedUp::Waiting);
             }
-            Ok(FollowedUp::Reported { changed: inputs.states.set_height(&entry.txid, None) })
+            set_height(None);
+            Ok(FollowedUp::Reported)
         }
         Verdict::Expired => {
             events
@@ -277,33 +285,22 @@ async fn follow_up_send(
 }
 
 /// Safe to repeat, since the network answers `DUP_TRANSACTION_ERROR` for a transaction it holds.
-async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
-    let Ok(signed) = hex::decode(&entry.raw) else {
-        tracing::warn!(
-            target: TARGET,
-            txid = %entry.txid,
-            "a tracked send's bytes are unreadable and cannot be resent"
-        );
-        return;
-    };
-    if !inputs.states.begin_resend(&entry.txid) {
-        return;
-    }
-    match broadcast::deliver(inputs.client, &signed).await {
+async fn resend(inputs: &PassInputs<'_>, signed: &SignedTx) {
+    match broadcast::deliver(inputs.client, signed.raw.as_bytes()).await {
         Ok(BroadcastReply::Accepted { .. }) => tracing::debug!(
             target: TARGET,
-            txid = %entry.txid,
+            txid = signed.txid.value(),
             "resent a transaction that has not landed yet"
         ),
         Ok(BroadcastReply::Refused { rejection, .. }) => tracing::debug!(
             target: TARGET,
-            txid = %entry.txid,
+            txid = signed.txid.value(),
             kind = rejection.kind.as_str(),
             "a node refused a resend; the next pass asks about the transaction again"
         ),
         Err(error) => tracing::debug!(
             target: TARGET,
-            txid = %entry.txid,
+            txid = signed.txid.value(),
             %error,
             "a resend reached no node; the next pass tries again"
         ),

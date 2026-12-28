@@ -61,7 +61,6 @@ pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {
         closes_secs: None,
         charge_lamports: 5_000,
         raw: String::from("AQID"),
-        is_sent: false,
         had_by: Vec::new(),
     }
 }

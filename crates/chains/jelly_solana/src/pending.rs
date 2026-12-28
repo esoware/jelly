@@ -44,8 +44,6 @@ pub(crate) struct Tracked {
     pub(crate) charge_lamports: u64,
     /// Base64. A signed transaction is public, so storing it is safe.
     pub(crate) raw: String,
-    #[serde(rename = "sent")]
-    pub(crate) is_sent: bool,
     /// Endpoints that took it. A node retries what it took by itself and ignores a resend.
     #[serde(skip)]
     pub(crate) had_by: Vec<EndpointLabel>,
@@ -348,10 +346,8 @@ mod tests {
 
     #[test]
     fn a_tracked_send_round_trips_with_its_asset() {
-        let token =
-            Tracked { asset: AssetId::Token(TokenId::UsdcSpl.into()), is_sent: true, ..tracked() };
+        let token = Tracked { asset: AssetId::Token(TokenId::UsdcSpl.into()), ..tracked() };
         let json = serde_json::to_string(&token).expect("it encodes");
-        assert!(json.contains(r#""sent":true"#), "{json}");
         let back: Tracked = serde_json::from_str(&json).expect("it decodes");
         assert_eq!(back, token);
         assert_eq!(back.landed_record(1, 1, false).asset, AssetId::Token(TokenId::UsdcSpl.into()));

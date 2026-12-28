@@ -38,9 +38,7 @@ pub(crate) fn tracked(txid: &str, address_id: i64) -> Tracked {
         amount: Amount::from_base_units(1_000),
         expiration_millis: 1_000_000,
         raw: String::from("0a00"),
-        is_sent: false,
         height: None,
-        is_reoffered: false,
     }
 }
 

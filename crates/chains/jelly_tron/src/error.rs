@@ -1,5 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError, KeyKind, Rejection,
+    SendBookError,
 };
 use jelly_net::NetError;
 
@@ -25,8 +26,8 @@ pub enum TronError {
     /// Not `#[from]`, so no other [`CoreError`] gets reported as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
-    #[error("the signed transaction has no reservation")]
-    Untracked,
+    #[error(transparent)]
+    Sends(#[from] SendBookError),
     #[error("the pass ran out of time before it could look a transaction up")]
     OutOfTime,
 
@@ -116,7 +117,7 @@ impl TronError {
             | Self::CallFailed { .. }
             | Self::WouldFail => true,
             Self::Cursor(_)
-            | Self::Untracked
+            | Self::Sends(_)
             | Self::OutOfTime
             | Self::ForeignChain { .. }
             | Self::ForeignAsset { .. }
@@ -150,6 +151,7 @@ impl From<TronError> for ChainError {
             TronError::Net(inner) => inner.into(),
             TronError::Rejected(rejection) => Self::Rejected(rejection),
             TronError::Cursor(source) => source.into(),
+            TronError::Sends(source) => source.into(),
             TronError::InsufficientFunds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }
@@ -189,7 +191,6 @@ impl From<TronError> for ChainError {
             }
 
             error @ TronError::Protobuf(_) => Self::internal("tron transaction decode", error),
-            error @ TronError::Untracked => Self::internal("tron adapter", error),
         }
     }
 }
@@ -215,8 +216,8 @@ mod tests {
         ));
         assert!(matches!(ChainError::from(TronError::KeyNotOwner), ChainError::Signing(_)));
         assert!(matches!(
-            ChainError::from(TronError::Untracked),
-            ChainError::Internal { context: "tron adapter", .. }
+            ChainError::from(TronError::from(SendBookError::NotHeld)),
+            ChainError::Expired
         ));
         assert!(matches!(
             ChainError::from(TronError::invalid_address("recipient", "wrong length")),

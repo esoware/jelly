@@ -301,7 +301,8 @@ impl Pass<'_> {
     ) -> Result<(), XrpError> {
         let Self { client, states, ref ledger, events, .. } = *self;
         let tip = ledger.seq;
-        let Some(HeldSend { payment, stage }) = states.sends.at(entry.address_id).pop() else {
+        let Some(HeldSend { payment, stage }) = states.sends.followed_at(entry.address_id).pop()
+        else {
             return Ok(());
         };
         let has_expired = tip > payment.last_ledger;
@@ -311,9 +312,6 @@ impl Pass<'_> {
             }
             return Ok(());
         };
-        if states.sends.is_in_first_attempt(&signed.txid) {
-            return Ok(());
-        }
         let record = |outcome: TxOutcome, fee: Amount| {
             TxRecord::builder(
                 XRP,

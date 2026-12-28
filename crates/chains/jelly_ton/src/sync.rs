@@ -453,12 +453,12 @@ impl Pass<'_> {
     /// Call once the history has shown that the payment did not land by `account`'s block.
     async fn follow_up(&self, account: &Account) -> Result<(), TonError> {
         let address_id = self.entry.address_id;
-        let Some(HeldSend { payment, stage }) = self.states.sends.at(address_id).pop() else {
+        let Some(HeldSend { payment, stage }) = self.states.sends.followed_at(address_id).pop()
+        else {
             return Ok(());
         };
         let is_expired = account.sync_utime > payment.valid_until;
         match stage {
-            SendStage::Sent(signed) if self.states.sends.is_in_first_attempt(&signed.txid) => {}
             SendStage::Sent(signed) if is_expired || account.has_used_sequence_of(&payment) => {
                 // The message can never execute, so it charged no fee.
                 let txid = signed.txid.clone();

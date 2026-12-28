@@ -2,8 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink, TxId,
-    TxRetraction, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink, HeldSend,
+    TxId, TxRetraction, WalletEvent,
 };
 use jelly_net::NetError;
 use solana_pubkey::Pubkey;
@@ -177,15 +177,18 @@ async fn follow_up(
     tip: Tip,
     events: &dyn EventSink,
 ) -> Result<(), SolanaError> {
-    let (sent, unsent): (Vec<Tracked>, Vec<Tracked>) =
-        inputs.states.pending().into_iter().partition(|entry| entry.is_sent);
-    for entry in unsent.iter().filter(|entry| tip.block_height > entry.expiry_height) {
+    let sends = &inputs.states.sends;
+    let (sent, unsent): (Vec<HeldSend<Tracked>>, Vec<HeldSend<Tracked>>) =
+        sends.followed().into_iter().partition(HeldSend::is_sent);
+    let sent: Vec<Tracked> = sent.into_iter().map(|held| held.payment).collect();
+    let unsent = unsent.iter().map(|held| &held.payment);
+    for entry in unsent.filter(|entry| tip.block_height > entry.expiry_height) {
         tracing::debug!(
             target: TARGET,
             signature = %entry.signature,
             "a built transaction was never sent and its blockhash has aged out"
         );
-        inputs.states.forget_unsent(|held| held.signature == entry.signature);
+        sends.release_unsent(|held| held.payment.signature == entry.signature);
     }
 
     for entry in &sent {
@@ -326,7 +329,8 @@ async fn settle(
             );
         }
     }
-    inputs.states.finish(&entry.signature).await
+    inputs.states.sends.settle(&TxId::new(CHAIN, &entry.signature)).await?;
+    Ok(())
 }
 
 /// Skips preflight, because a node that has seen the transaction would refuse one that's
@@ -344,7 +348,7 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
     match broadcast::deliver(inputs.client, &raw, &entry.signature, attempt).await {
         Ok(delivery) => {
             if let Delivery::Accepted { endpoint } = delivery {
-                inputs.states.set_had_by(&entry.signature, endpoint);
+                inputs.states.set_had_by(&entry.signature, &endpoint);
             }
             tracing::debug!(
                 target: TARGET,
@@ -713,7 +717,8 @@ async fn emit_records<'a>(
         match served {
             // The follow-up says so once a second endpoint does.
             Ok(Served::Transaction(transaction))
-                if transaction.has_failed() && inputs.states.is_followed(signature) => {}
+                if transaction.has_failed()
+                    && inputs.states.sends.is_sent(&TxId::new(CHAIN, signature)) => {}
             Ok(Served::Transaction(transaction)) => {
                 emit(inputs, watched, signature, &transaction, tip, events).await;
                 emitted.named.extend(named_accounts(inputs, watched, &transaction));

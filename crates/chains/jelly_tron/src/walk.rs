@@ -520,7 +520,8 @@ impl AddressWalk<'_> {
         for record in records {
             let record = place(record, height, row.timestamp_millis(), tip.number);
             // The follow-up says so once a second endpoint does.
-            if record.outcome == TxOutcome::Failed && self.inputs.states.is_followed(row.txid()) {
+            let sends = &self.inputs.states.sends;
+            if record.outcome == TxOutcome::Failed && sends.is_sent(&TxId::new(CHAIN, row.txid())) {
                 continue;
             }
             if is_forward {

@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
     EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader, TxRequest,
-    UnsignedTx, WatchedAddress, sole_key,
+    Undelivered, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -49,7 +49,7 @@ impl fmt::Debug for SolanaAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SolanaAdapter")
             .field("watched", &self.watch.read().len())
-            .field("in_flight", &self.states.pending_count())
+            .field("in_flight", &self.states.sends.all().len())
             .finish_non_exhaustive()
     }
 }
@@ -72,7 +72,7 @@ impl SolanaAdapter {
 
     #[cfg(feature = "test-util")]
     pub fn in_flight(&self) -> usize {
-        self.states.pending_count()
+        self.states.sends.all().len()
     }
 
     fn watch_set(&self) -> Arc<[Watched]> {
@@ -90,6 +90,27 @@ impl SolanaAdapter {
             rent: &self.rent,
         };
         send::resolve(&inputs, request).await
+    }
+
+    async fn deliver(&self, tx: &SignedTx) -> Result<(), Undelivered> {
+        let signature = tx.txid.value();
+        match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
+            Ok(Delivery::Accepted { endpoint }) => {
+                self.states.set_had_by(signature, &endpoint);
+                Ok(())
+            }
+            Ok(Delivery::AlreadyLanded) => {
+                tracing::info!(
+                    target: TARGET,
+                    "the network already had this transaction, so the send is done"
+                );
+                Ok(())
+            }
+            Err(error) => Err(Undelivered {
+                is_absent: matches!(error, SolanaError::Rejected(_)) || error.is_unsent(),
+                error: error.into(),
+            }),
+        }
     }
 }
 
@@ -145,7 +166,7 @@ impl ChainAdapter for SolanaAdapter {
         let _pass = self.pass.lock().await;
         let resolved = watched::resolve(addresses)?;
         let ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
@@ -153,6 +174,7 @@ impl ChainAdapter for SolanaAdapter {
             .map(|entry| entry.address_id)
             .collect();
         if !admitted.is_empty() {
+            self.states.sends.load(&admitted).await?;
             self.states.load(&admitted).await?;
         }
         self.states.retain(&ids);
@@ -166,6 +188,7 @@ impl ChainAdapter for SolanaAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut memory = self.pass.lock().await;
+        self.states.sends.ensure_readable()?;
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let tokens = self.tokens.load(&self.client).await?;
@@ -213,7 +236,7 @@ impl ChainAdapter for SolanaAdapter {
         let key = sole_key(keys)?;
         let payload = SolanaPayload::of(tx)?;
         let signed = sign::sign(payload, key)?;
-        self.states.ensure_readable()?;
+        self.states.sends.ensure_readable()?;
         let payer = payload.payer();
         let address_id = self
             .watch_set()
@@ -223,7 +246,7 @@ impl ChainAdapter for SolanaAdapter {
             .ok_or(SolanaError::PayerNotWatched)?;
         let rent = tx.preview.rent.unwrap_or(Amount::ZERO);
         let charge = tx.preview.fee.base_units().saturating_add(rent.base_units());
-        self.states.track(Tracked {
+        let send = Tracked {
             signature: signed.txid.value().to_owned(),
             address_id,
             payer: payer.to_string(),
@@ -234,10 +257,9 @@ impl ChainAdapter for SolanaAdapter {
             closes_secs: None,
             charge_lamports: u64::try_from(charge).unwrap_or(u64::MAX),
             raw: BASE64.encode(signed.raw.as_bytes()),
-            is_sent: false,
             had_by: Vec::new(),
-        });
-        Ok(signed)
+        };
+        Ok(self.states.sends.track(vec![address_id], send, signed))
     }
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<(), ChainError> {
@@ -245,36 +267,7 @@ impl ChainAdapter for SolanaAdapter {
         if chain != CHAIN {
             return Err(SolanaError::ForeignChain { chain }.into());
         }
-        let signature = tx.txid.value();
-        let first_attempt = self.states.first_attempt(signature);
-        if let Err(error) = self.states.mark_sent(signature).await {
-            return Err(if self.states.can_have_left(&first_attempt) {
-                ChainError::unresolved(error)
-            } else {
-                error.into()
-            });
-        }
-        match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
-            Ok(Delivery::Accepted { endpoint }) => {
-                self.states.set_had_by(signature, endpoint);
-                Ok(())
-            }
-            Ok(Delivery::AlreadyLanded) => {
-                tracing::info!(
-                    target: TARGET,
-                    "the network already had this transaction, so the send is done"
-                );
-                Ok(())
-            }
-            Err(error) if matches!(error, SolanaError::Rejected(_)) || error.is_unsent() => {
-                match self.states.drop_refused(&first_attempt).await {
-                    Ok(true) => Err(error.into()),
-                    Ok(false) => Err(ChainError::unresolved(error)),
-                    Err(error) => Err(ChainError::unresolved(error)),
-                }
-            }
-            Err(error) => Err(ChainError::unresolved(error)),
-        }
+        self.states.sends.submit(tx, async |_send| self.deliver(tx).await).await
     }
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
@@ -304,7 +297,8 @@ impl PendingTracker for SolanaAdapter {
     /// Matched by message, because the caller has no signature.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let payload = SolanaPayload::of(tx)?;
-        self.states.forget_unsent(|held| held.is_signed_message(payload.message_bytes()));
+        let message = payload.message_bytes();
+        self.states.sends.release_unsent(|held| held.payment.is_signed_message(message));
         Ok(())
     }
 }

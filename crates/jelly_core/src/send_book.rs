@@ -56,9 +56,15 @@ struct Entry<P> {
     /// It is stored under each.
     address_ids: Vec<i64>,
     held: HeldSend<P>,
+    /// Changed since it was stored.
+    is_unsaved: bool,
 }
 
 impl<P> Entry<P> {
+    const fn new(address_ids: Vec<i64>, payment: P, stage: SendStage) -> Self {
+        Self { address_ids, held: HeldSend { payment, stage }, is_unsaved: false }
+    }
+
     fn is(&self, txid: &TxId) -> bool {
         self.held.signed().is_some_and(|signed| signed.txid == *txid)
     }
@@ -122,16 +128,15 @@ impl<P: BookedPayment> SendBook<P> {
                 .map_err(|detail| SendBookError::Unreadable(self.block(detail)))?;
             loaded.extend(sent.into_iter().map(|(payment, signed)| (address_id, payment, signed)));
         }
+        self.offered.lock().extend(loaded.iter().map(|(_, _, signed)| signed.txid.clone()));
         let mut entries = self.entries.lock();
         for (address_id, payment, signed) in loaded {
-            self.offered.lock().insert(signed.txid.clone());
             if let Some(entry) = entries.iter_mut().find(|entry| entry.is(&signed.txid)) {
                 if !entry.is_at(address_id) {
                     entry.address_ids.push(address_id);
                 }
             } else {
-                let held = HeldSend { payment, stage: SendStage::Sent(signed) };
-                entries.push(Entry { address_ids: vec![address_id], held });
+                entries.push(Entry::new(vec![address_id], payment, SendStage::Sent(signed)));
             }
         }
         Ok(())
@@ -146,14 +151,36 @@ impl<P: BookedPayment> SendBook<P> {
         entries.retain(|entry| !entry.address_ids.is_empty());
     }
 
+    fn held(&self, is_wanted: impl Fn(&Entry<P>) -> bool) -> Vec<HeldSend<P>> {
+        let entries = self.entries.lock();
+        entries.iter().filter(|entry| is_wanted(entry)).map(|entry| entry.held.clone()).collect()
+    }
+
     pub fn all(&self) -> Vec<HeldSend<P>> {
-        self.entries.lock().iter().map(|entry| entry.held.clone()).collect()
+        self.held(|_| true)
     }
 
     pub fn at(&self, address_id: i64) -> Vec<HeldSend<P>> {
-        let entries = self.entries.lock();
-        let at_address = entries.iter().filter(|entry| entry.is_at(address_id));
-        at_address.map(|entry| entry.held.clone()).collect()
+        self.held(|entry| entry.is_at(address_id))
+    }
+
+    /// What a pass may look into and send again.
+    ///
+    /// Leaves out a send whose first attempt is still out. If the pass sent it again meanwhile, an
+    /// endpoint could have it when the attempt itself reports that none was offered it.
+    pub fn followed(&self) -> Vec<HeldSend<P>> {
+        self.held(|entry| !self.is_in_first_attempt(entry))
+    }
+
+    /// [`Self::followed`] for one address.
+    pub fn followed_at(&self, address_id: i64) -> Vec<HeldSend<P>> {
+        self.held(|entry| entry.is_at(address_id) && !self.is_in_first_attempt(entry))
+    }
+
+    /// Call with the entries locked. A refused send leaves those before its attempt ends.
+    fn is_in_first_attempt(&self, entry: &Entry<P>) -> bool {
+        let signed = entry.held.signed();
+        signed.is_some_and(|signed| self.first_attempts.lock().contains(&signed.txid))
     }
 
     pub fn is_held(&self, address_id: i64) -> bool {
@@ -164,6 +191,10 @@ impl<P: BookedPayment> SendBook<P> {
         self.entries.lock().iter().find(|entry| entry.is(txid)).map(|entry| entry.held.clone())
     }
 
+    pub fn is_sent(&self, txid: &TxId) -> bool {
+        self.find(txid).is_some_and(|held| held.is_sent())
+    }
+
     /// For a chain that takes one payment of an address at a time. False if one is sent. An unsent
     /// one gives way.
     pub fn hold_alone(&self, address_id: i64, payment: P) -> bool {
@@ -172,8 +203,7 @@ impl<P: BookedPayment> SendBook<P> {
             return false;
         }
         entries.retain(|entry| !entry.is_at(address_id));
-        let held = HeldSend { payment, stage: SendStage::Built };
-        entries.push(Entry { address_ids: vec![address_id], held });
+        entries.push(Entry::new(vec![address_id], payment, SendStage::Built));
         true
     }
 
@@ -186,8 +216,7 @@ impl<P: BookedPayment> SendBook<P> {
             return kept.clone();
         }
         entries.retain(|entry| !entry.is(&signed.txid));
-        let held = HeldSend { payment, stage: SendStage::Signed(signed.clone()) };
-        entries.push(Entry { address_ids, held });
+        entries.push(Entry::new(address_ids, payment, SendStage::Signed(signed.clone())));
         signed
     }
 
@@ -227,10 +256,29 @@ impl<P: BookedPayment> SendBook<P> {
         self.offered.lock().contains(txid) || (self.unreadable.get().is_some() && !is_known())
     }
 
-    /// While the first attempt is out, a pass leaves the send alone. If it sent it again meanwhile, an
-    /// endpoint could have it when the attempt itself reports that none was offered it.
-    pub fn is_in_first_attempt(&self, txid: &TxId) -> bool {
-        self.first_attempts.lock().contains(txid)
+    /// Changes what memory has of the payments. `change` says whether the store needs it too, and
+    /// [`Self::save`] writes that.
+    pub fn edit(&self, change: impl Fn(&mut P) -> bool) {
+        for entry in self.entries.lock().iter_mut() {
+            entry.is_unsaved |= change(&mut entry.held.payment) && entry.held.is_sent();
+        }
+    }
+
+    /// A change whose write fails is written the next time.
+    pub async fn save(&self) -> Result<(), SendBookError> {
+        let _writing = self.write.lock().await;
+        self.ensure_readable()?;
+        let unsaved: Vec<Entry<P>> = {
+            let entries = self.entries.lock();
+            entries.iter().filter(|entry| entry.is_unsaved).cloned().collect()
+        };
+        let address_ids: BTreeSet<i64> =
+            unsaved.iter().flat_map(|entry| &entry.address_ids).copied().collect();
+        self.store(&Vec::from_iter(address_ids), |entry| entry.held.is_sent()).await?;
+        for entry in self.entries.lock().iter_mut() {
+            entry.is_unsaved &= unsaved.iter().all(|saved| saved.held != entry.held);
+        }
+        Ok(())
     }
 
     /// What a broadcast reports that ended before its attempt. A payment that never left is given up
@@ -295,7 +343,10 @@ impl<P: BookedPayment> SendBook<P> {
         let payment = marked.held.payment.clone();
         let mut entries = self.entries.lock();
         match entries.iter_mut().find(|entry| entry.is(&tx.txid)) {
-            Some(entry) => *entry = marked,
+            Some(entry) => {
+                entry.is_unsaved |= entry.held.payment != payment;
+                entry.held.stage = marked.held.stage;
+            }
             // It was given up meanwhile, but it is stored now.
             None => entries.push(marked),
         }

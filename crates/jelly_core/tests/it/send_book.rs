@@ -5,7 +5,7 @@ use jelly_core::{
     BookedPayment, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _, HeldSend,
     RawTx, ReservationSlot, SendBook, SignedTx, TxId, Undelivered, test_util::MemoryCursorStore,
 };
-use tokio::join;
+use tokio::{join, select};
 
 const SLOT: ReservationSlot = ReservationSlot::TronSends;
 
@@ -143,17 +143,19 @@ async fn a_refused_send_the_store_does_not_let_go_of_stays_followed() {
 }
 
 #[tokio::test]
-async fn a_pass_can_tell_a_first_attempt_that_is_still_out() {
+async fn a_pass_leaves_a_send_alone_while_its_first_attempt_is_out() {
     let (_store, book) = book();
     sign(&book, &[7], "one");
     let attempt = async |payment| {
-        assert!(book.is_in_first_attempt(&txid("one")));
+        assert!(book.followed().is_empty() && book.followed_at(7).is_empty());
+        assert_eq!(names(&book), ["one"]);
         lost(payment).await
     };
     book.submit(&signed("one"), attempt).await.unwrap_err();
-    assert!(!book.is_in_first_attempt(&txid("one")), "it is over");
+    assert_eq!((book.followed().len(), book.followed_at(7).len()), (1, 1), "it is over");
+    assert_eq!(book.followed_at(9), []);
     let again = async |payment| {
-        assert!(!book.is_in_first_attempt(&txid("one")), "a pass can have sent it by now");
+        assert_eq!(book.followed().len(), 1, "a pass can have sent it by now");
         accepted(payment).await
     };
     book.submit(&signed("one"), again).await.unwrap();
@@ -190,6 +192,9 @@ async fn an_ended_send_is_forgotten_only_once_the_store_has_let_go_of_it() {
     store.reservation_refusal().store(false, Ordering::SeqCst);
     assert!(book.settle(&txid("one")).await.unwrap());
     assert!(!book.settle(&txid("one")).await.unwrap(), "it is already gone");
+    sign(&book, &[9], "unsent");
+    assert!(!book.settle(&txid("unsent")).await.unwrap());
+    book.release_unsent(|_| true);
     assert_eq!(names(&book), ["two"]);
     assert_eq!(stored(&store, 7).await.as_deref(), Some("two"));
     assert!(book.has_left(&txid("one")), "an endpoint had it");
@@ -287,4 +292,82 @@ async fn an_adopted_payment_is_stored_and_followed_like_one_that_was_sent() {
     assert!(book.has_left(&txid("one")) && book.find(&txid("one")).unwrap().is_sent());
     let error = book.submit(&signed("one"), refused).await.unwrap_err();
     assert!(matches!(error, ChainError::Unresolved(_)), "an endpoint had it: {error:?}");
+}
+
+#[tokio::test]
+async fn a_change_to_a_sent_payment_is_stored_once_the_store_takes_it() {
+    let (store, book) = book();
+    sign(&book, &[7], "one");
+    sign(&book, &[9], "two");
+    book.submit(&signed("one"), accepted).await.unwrap();
+    let writes = store.reserve_count();
+    let rename = |from: &str, to: &str| {
+        book.edit(|payment| {
+            let is_it = payment.0 == from;
+            if is_it {
+                to.clone_into(&mut payment.0);
+            }
+            is_it
+        });
+    };
+    rename("two", "three");
+    book.save().await.unwrap();
+    assert_eq!(store.reserve_count(), writes, "only a sent one is stored");
+
+    rename("one", "uno");
+    store.reservation_refusal().store(true, Ordering::SeqCst);
+    book.save().await.unwrap_err();
+    assert_eq!(stored(&store, 7).await.as_deref(), Some("one"));
+    store.reservation_refusal().store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        book.save().await.unwrap();
+        assert_eq!(stored(&store, 7).await.as_deref(), Some("uno"));
+        assert_eq!(store.reserve_count(), writes + 1, "it is written once");
+    }
+
+    book.edit(|payment| {
+        "memory only".clone_into(&mut payment.0);
+        false
+    });
+    book.save().await.unwrap();
+    assert_eq!(stored(&store, 7).await.as_deref(), Some("uno"));
+}
+
+/// A pass dates a payment while the write before its broadcast is still running.
+#[tokio::test]
+async fn a_change_made_while_a_payment_is_being_stored_is_kept() {
+    let (store, book) = book();
+    sign(&book, &[7], "one");
+    store.reservation_pause().store(true, Ordering::SeqCst);
+    let one = signed("one");
+    let (sent, ()) = join!(book.submit(&one, accepted), async {
+        store.entered().notified().await;
+        book.edit(|payment| {
+            "changed".clone_into(&mut payment.0);
+            true
+        });
+        store.resume().notify_one();
+    });
+    sent.unwrap();
+    let held = book.find(&txid("one")).unwrap();
+    assert_eq!((held.payment.0.as_str(), held.is_sent()), ("changed", true));
+    book.save().await.unwrap();
+    assert_eq!(stored(&store, 7).await.as_deref(), Some("changed"));
+}
+
+#[tokio::test]
+async fn a_send_stays_followed_when_the_write_that_would_end_it_is_canceled() {
+    let (store, book) = book();
+    sign(&book, &[7], "one");
+    book.submit(&signed("one"), accepted).await.unwrap();
+    store.reservation_pause().store(true, Ordering::SeqCst);
+    let one = txid("one");
+    select! {
+        settled = book.settle(&one) => panic!("the store is paused: {settled:?}"),
+        () = store.entered().notified() => {}
+    }
+    assert_eq!(names(&book), ["one"]);
+    assert_eq!(stored(&store, 7).await.as_deref(), Some("one"));
+    assert!(book.settle(&one).await.unwrap());
+    assert_eq!(stored(&store, 7).await.as_deref(), Some(""));
 }
