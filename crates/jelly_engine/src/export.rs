@@ -59,6 +59,18 @@ impl WalletEngine {
         Ok(seed)
     }
 
+    pub async fn export_account_view_key(
+        &self,
+        chain: ChainId,
+        password: SecretString,
+    ) -> Result<Zeroizing<String>, CoreError> {
+        let session = self.require_session().await?;
+        session.verify_password(password).await?;
+        let key = session.entry(chain).account_view_key(session.account_key(chain)?)?;
+        tracing::warn!(target: TARGET, chain = chain.as_str(), "account view key exported");
+        Ok(key)
+    }
+
     pub async fn export_private_key(
         &self,
         address_id: i64,

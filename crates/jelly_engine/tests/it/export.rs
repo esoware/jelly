@@ -18,6 +18,9 @@ async fn every_secret_export_re_authenticates() {
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
     let refused = harness.engine.export_account_seed(ChainId::Monero, secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
+    let refused =
+        harness.engine.export_account_view_key(ChainId::Monero, secret(OTHER_PASSWORD)).await;
+    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
     let refused = harness.engine.export_private_key(id, secret(OTHER_PASSWORD)).await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
 
@@ -120,6 +123,17 @@ async fn bug_a_monero_address_exports_no_key_because_none_opens_it_elsewhere() {
     let words =
         harness.engine.export_account_seed(ChainId::Monero, secret(PASSWORD)).await.unwrap();
     assert_eq!(words.split(' ').count(), 25);
+}
+
+#[tokio::test]
+async fn only_monero_has_a_view_key_to_export() {
+    let harness = harness().await;
+    harness.seed_wallet("monero").await;
+    let engine = &harness.engine;
+    let key = engine.export_account_view_key(ChainId::Monero, secret(PASSWORD)).await.unwrap();
+    assert!(key.len() == 64 && is_hex(&key), "32 bytes in hex");
+    let refused = engine.export_account_view_key(ChainId::Bitcoin, secret(PASSWORD)).await;
+    assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
 }
 
 fn is_hex(value: &str) -> bool {

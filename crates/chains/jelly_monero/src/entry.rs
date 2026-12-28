@@ -85,6 +85,10 @@ impl ChainEntry for MoneroEntry {
         Ok(MoneroAccount::try_from(account)?.to_seed_words())
     }
 
+    fn account_view_key(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
+        Ok(MoneroAccount::try_from(account)?.view_key_hex())
+    }
+
     fn height_range_at(&self, unix_secs: i64) -> Option<RangeInclusive<u64>> {
         Some(params::height_range_at(unix_secs))
     }

@@ -60,6 +60,12 @@ impl MoneroAccount {
             .to_string()
     }
 
+    pub(crate) fn view_key_hex(&self) -> Zeroizing<String> {
+        let spend = Zeroizing::new(<[u8; 32]>::from(*self.spend));
+        let view = Zeroizing::new(<[u8; 32]>::from(Scalar::hash(*spend)));
+        Zeroizing::new(hex::encode(view.as_slice()))
+    }
+
     pub fn public_spend(&self) -> [u8; 32] {
         self.view_pair.spend().compress().to_bytes()
     }
@@ -194,6 +200,11 @@ mod tests {
             assert_eq!(
                 ENTRY.account_seed_words(&material).expect("seed words").as_str(),
                 published.phrase
+            );
+            assert_eq!(
+                ENTRY.account_view_key(&material).expect("a view key").as_str(),
+                published.view_secret,
+                "account {name}"
             );
             let public_view = account.view_pair().view();
             let view = Scalar::read(&mut key_of(&published.view_secret).as_slice());
