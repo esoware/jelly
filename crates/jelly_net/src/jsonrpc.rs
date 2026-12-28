@@ -7,7 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::error::NetError;
-use crate::pool::Outcome;
 
 const TARGET: &str = "jelly::net::jsonrpc";
 
@@ -209,13 +208,6 @@ pub(crate) fn envelope_result<R>(
     envelope
         .result
         .ok_or_else(|| NetError::protocol(label, "response has neither result nor error"))
-}
-
-pub const fn json_rpc_outcome(code: i64) -> Outcome {
-    match code {
-        -32700 | -32600 | -32601 | -32602 => Outcome::Fail,
-        _ => Outcome::Rotate,
-    }
 }
 
 #[cfg(test)]

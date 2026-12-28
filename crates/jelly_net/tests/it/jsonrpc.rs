@@ -1,8 +1,5 @@
 use jelly_core::EndpointLabel;
-use jelly_net::{
-    JsonRpcBatch, JsonRpcRequest, JsonRpcResponse, NetError, Outcome, json_rpc_decode,
-    json_rpc_outcome,
-};
+use jelly_net::{JsonRpcBatch, JsonRpcRequest, JsonRpcResponse, NetError, json_rpc_decode};
 use serde_json::value::RawValue;
 
 fn label() -> EndpointLabel {
@@ -64,14 +61,4 @@ fn a_response_with_neither_result_nor_error_is_a_protocol_failure() {
     let error = json_rpc_decode::<u64>(&label(), r#"{"jsonrpc":"2.0","id":1}"#)
         .expect_err("nothing to read");
     assert!(matches!(error, NetError::Protocol { .. }));
-}
-
-#[test]
-fn a_request_every_endpoint_will_refuse_stops_the_walk() {
-    for code in [-32700, -32600, -32601, -32602] {
-        assert_eq!(json_rpc_outcome(code), Outcome::Fail, "{code}");
-    }
-    for code in [-32000, -32603, 429, 1, 3] {
-        assert_eq!(json_rpc_outcome(code), Outcome::Rotate, "{code}");
-    }
 }
