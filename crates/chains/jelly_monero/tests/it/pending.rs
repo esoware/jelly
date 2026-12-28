@@ -838,6 +838,124 @@ async fn bug_a_send_only_its_ring_node_claims_is_offered_to_another_and_given_up
     assert_eq!(account_balance(&reopened, 0).reserved(), Amount::ZERO);
 }
 
+const FOUR_DAYS: u64 = 2_880;
+const POOL_BLOCKS: u64 = 2_160;
+
+/// A send that only its ring node knows, in a wallet that was closed for four days. The chain goes
+/// on for long enough to give it up.
+async fn kept_to_the_ring_node() -> (Harness, SignedTx) {
+    let settings = MoneroConfig { abandon_after_blocks: FOUR_DAYS, ..config() };
+    let harness = Harness::with(settings).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    harness.node.withhold(bytes32(signed.txid.value()));
+    let blocks = FOUR_DAYS + POOL_BLOCKS + 5;
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, blocks, 1).finish());
+    harness.node.set_tip(harness.tip + FOUR_DAYS);
+    (harness, signed)
+}
+
+fn offers_elsewhere(harness: &Harness) -> usize {
+    let to_other = Some(OTHER_ENDPOINT.to_owned());
+    harness.node.broadcast_endpoints().iter().filter(|&endpoint| *endpoint == to_other).count()
+}
+
+/// Whether the send ended as failed, which frees its coins, in a pass after a restart.
+async fn is_failed_after_a_restart(harness: &Harness, signed: &SignedTx) -> bool {
+    let settings = MoneroConfig { abandon_after_blocks: FOUR_DAYS, ..config() };
+    let reopened = reopen(harness, harness.account.clone(), harness.height, settings).await;
+    let events = FakeEventSink::new();
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    reopened.sync(deadline, &events).await.expect("the pass succeeds");
+    let is_failed = last_outcome(&events.drain(), signed) == Some(TxOutcome::Failed);
+    let is_free = account_balance(&reopened, 0).reserved() == Amount::ZERO;
+    assert_eq!(is_failed, is_free, "a failed send frees its coins, and no other does");
+    is_failed
+}
+
+#[tokio::test]
+async fn bug_a_send_another_node_took_a_moment_ago_is_not_called_failed() {
+    let (harness, signed) = kept_to_the_ring_node().await;
+    harness.sync().await;
+    assert_eq!(offers_elsewhere(&harness), 1);
+
+    // The ring node lets go of it, and the other one has it in its pool.
+    harness.node.deny(bytes32(signed.txid.value()));
+    let (_, events) = harness.sync().await;
+    assert_eq!(
+        last_outcome(&events, &signed),
+        None,
+        "a block could hold the send at any moment, and its coins would be spent twice"
+    );
+    assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
+    assert!(!is_failed_after_a_restart(&harness, &signed).await, "the offer is remembered");
+
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS - 1);
+    assert!(!is_failed_after_a_restart(&harness, &signed).await, "a pool can still hold it");
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
+    assert!(is_failed_after_a_restart(&harness, &signed).await, "no pool can");
+}
+
+#[tokio::test]
+async fn bug_an_offer_whose_answer_was_lost_still_counts() {
+    let (harness, signed) = kept_to_the_ring_node().await;
+    harness.node.lose_named_answers();
+    harness.sync().await;
+    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (1, 2), "it's taken");
+    let txid = bytes32(signed.txid.value());
+    harness.node.withhold(txid);
+    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
+    harness.sync().await;
+    assert_eq!(offers_elsewhere(&harness), 2, "offered again while the other node denies it");
+
+    harness.node.deny(txid);
+    let (_, events) = harness.sync().await;
+    assert_eq!(last_outcome(&events, &signed), None);
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
+    assert!(!is_failed_after_a_restart(&harness, &signed).await, "the last offer counts");
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS + 1);
+    assert!(is_failed_after_a_restart(&harness, &signed).await);
+}
+
+#[tokio::test]
+async fn bug_no_send_is_offered_before_the_offer_is_stored() {
+    let (harness, signed) = kept_to_the_ring_node().await;
+    harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let _outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
+    assert_eq!(offers_elsewhere(&harness), 0, "a restart would know nothing of it");
+
+    harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
+    harness.sync().await;
+    assert_eq!(offers_elsewhere(&harness), 1);
+    harness.node.deny(bytes32(signed.txid.value()));
+    assert!(!is_failed_after_a_restart(&harness, &signed).await);
+}
+
+#[tokio::test]
+async fn an_offer_that_reached_no_node_is_made_again() {
+    let (harness, signed) = kept_to_the_ring_node().await;
+    let node = Arc::clone(&harness.node);
+    harness.node.hook_broadcasts(move |_| {
+        node.set_named_unreachable(true);
+        Box::pin(async {})
+    });
+    harness.sync().await;
+    harness.node.hook_broadcasts(|_| Box::pin(async {}));
+    harness.node.set_named_unreachable(false);
+    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (1, 1), "nobody");
+
+    // Once more after a restart, and then its three days begin.
+    harness.node.set_tip(harness.tip + FOUR_DAYS + 1);
+    assert!(!is_failed_after_a_restart(&harness, &signed).await);
+    assert_eq!((offers_elsewhere(&harness), harness.node.published().len()), (2, 2));
+    harness.node.withhold(bytes32(signed.txid.value()));
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS);
+    assert!(!is_failed_after_a_restart(&harness, &signed).await);
+    harness.node.set_tip(harness.tip + FOUR_DAYS + POOL_BLOCKS + 1);
+    assert!(is_failed_after_a_restart(&harness, &signed).await);
+}
+
 #[tokio::test]
 async fn a_send_no_other_node_was_offered_is_offered_before_it_is_given_up() {
     let budget = 2_200;
