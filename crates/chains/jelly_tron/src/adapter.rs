@@ -202,7 +202,7 @@ impl ChainAdapter for TronAdapter {
             .await
             .map_err(ChainError::unresolved)?;
         match reply {
-            BroadcastReply::Accepted { txid: echoed } => {
+            BroadcastReply::Accepted { txid: echoed, .. } => {
                 // Harmless, since follow-up only asks about our own txid.
                 if let Some(echoed) = echoed.filter(|value| !value.is_empty())
                     && echoed != txid

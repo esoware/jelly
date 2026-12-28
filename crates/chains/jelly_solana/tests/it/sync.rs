@@ -938,9 +938,14 @@ mod walking {
 /// Measured on mainnet. The preferred public node keeps under three days of ledger, lists an
 /// older signature as if it never happened, and answers `null` for its transaction.
 mod pruned {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use jelly_core::Clock as _;
+    use jelly_core::{
+        Clock as _, CursorBytes, CursorScope, CursorStore as _, ScanStream,
+        test_util::MemoryCursorStore,
+    };
 
     use super::*;
 
@@ -980,6 +985,76 @@ mod pruned {
             !methods.contains(&Method::GetFirstAvailableBlock),
             "an archive keeps slot zero, so no batch asks: {methods:?}"
         );
+    }
+
+    /// Agave answers -32020 for it, with its long-term storage and without.
+    #[tokio::test]
+    async fn bug_a_made_up_signature_does_not_end_a_history() {
+        const FALSE_ANCHOR: &str = r#"{"version":3,"scan":{"newest":{"signature":"sig00000",
+            "slot":12},"throughSlot":438900000,"backfillBefore":"made-up",
+            "shouldAskArchive":true,"backfillComplete":false}}"#;
+        let cursors = Arc::new(MemoryCursorStore::new());
+        cursors
+            .advance(
+                CursorScope::Address(9),
+                ScanStream::SolanaSignatures,
+                CursorBytes::copied(FALSE_ANCHOR.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let harness = Harness::over(paged(), cursors);
+        harness.node.quiet();
+        harness.node.seed_signatures(PEER, 12).prepend_signatures(OWNER, 2);
+        harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.prune(OWNER, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.watch(&[watched(9, PEER), watched(7, OWNER)]).await.unwrap();
+
+        for _ in 0..10 {
+            harness.sync().await.unwrap();
+        }
+        let listed = harness.node.archive_listed();
+        assert!(listed.contains(&"new00001".to_owned()), "the other address goes on: {listed:?}");
+        assert!(!listed.contains(&"sig00000".to_owned()), "one answer proves nothing: {listed:?}");
+
+        let mut recorded = BTreeSet::new();
+        let started = harness.clock.elapsed_millis();
+        for _ in 0..40 {
+            let progress = harness.sync().await.unwrap();
+            let records = harness.records();
+            recorded.extend(records.iter().map(|record| record.txid.value().to_owned()));
+            if progress.is_history_complete {
+                break;
+            }
+            harness.clock.advance(Duration::from_secs(8));
+        }
+        let missing: Vec<String> = (0..12)
+            .map(|index| format!("sig{index:05}"))
+            .filter(|signature| !recorded.contains(signature))
+            .collect();
+        assert!(missing.is_empty(), "never recorded: {missing:?}");
+        let waited = Duration::from_millis(harness.clock.elapsed_millis() - started);
+        assert!(waited >= Duration::from_secs(120), "three answers, a minute apart: {waited:?}");
+    }
+
+    /// One of the nodes behind an archive's name can be behind the others.
+    #[tokio::test]
+    async fn an_anchor_the_archive_lacked_twice_keeps_its_place() {
+        let config = SolanaConfig { signature_page_size: 10, ..paged() };
+        let harness = pruned_with(config, 12, Answer::raw(TX_NATIVE_TRANSFER)).await;
+        harness.sync().await.unwrap();
+        harness.node.lose_anchor(PEER, "sig00004", true);
+        for _ in 0..2 {
+            harness.sync().await.unwrap();
+            harness.clock.advance(Duration::from_secs(60));
+        }
+        harness.node.lose_anchor(PEER, "sig00004", false);
+        for _ in 0..10 {
+            if harness.sync().await.unwrap().is_history_complete {
+                break;
+            }
+        }
+        let expected: Vec<String> = (0..12).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(harness.node.archive_listed(), expected, "no archive page is read twice");
     }
 
     #[tokio::test]

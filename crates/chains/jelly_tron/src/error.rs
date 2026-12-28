@@ -99,6 +99,44 @@ impl TronError {
     pub(crate) fn invalid_address(field: &'static str, detail: impl Into<String>) -> Self {
         Self::InvalidAddress { field, detail: detail.into() }
     }
+
+    /// An endpoint answered, so it can still answer something else.
+    pub(crate) fn has_answer(&self) -> bool {
+        match self {
+            Self::Net(error) => error.has_answer(),
+            Self::Rejected(_)
+            | Self::Answer { .. }
+            | Self::Shape { .. }
+            | Self::Fault { .. }
+            | Self::CallFailed { .. }
+            | Self::WouldFail => true,
+            Self::Cursor(_)
+            | Self::Untracked
+            | Self::OutOfTime
+            | Self::ForeignChain { .. }
+            | Self::ForeignAsset { .. }
+            | Self::ForeignFeeSelection
+            | Self::NotWatched { .. }
+            | Self::NotOneSource
+            | Self::OwnerNotWatched
+            | Self::InvalidAddress { .. }
+            | Self::TrxToSelf
+            | Self::KeyCannotSignAlone
+            | Self::HeadTooOld
+            | Self::HeadTooNew
+            | Self::AmountZero
+            | Self::AmountTooLarge
+            | Self::InsufficientFunds { .. }
+            | Self::Overflow { .. }
+            | Self::Payload { .. }
+            | Self::Protobuf(_)
+            | Self::Foreign { .. }
+            | Self::PreviewMismatch
+            | Self::WrongKeyKind { .. }
+            | Self::KeyNotOwner
+            | Self::Signing(_) => false,
+        }
+    }
 }
 
 impl From<TronError> for ChainError {

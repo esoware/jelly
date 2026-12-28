@@ -3,12 +3,76 @@
 use std::time::Duration;
 
 use jelly_core::{EndpointLabel, TxOutcome, confirmations, wire_enum};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+use serde_json::Value;
 
+use crate::abi;
 use crate::address;
 use crate::entry::SPEC;
 use crate::error::TronError;
 use crate::node::Answered;
+use crate::params::ChainParams;
+use crate::route::{Request, Route};
+
+/// Whether an answer says what `request` asks for, so the pool can ask another endpoint. A contract's
+/// own answer and the rows of a history are judged apart, since every endpoint gives the same ones.
+pub(crate) fn is_readable(request: &Request, body: &str) -> bool {
+    fn read<T: DeserializeOwned>(body: &str) -> Option<T> {
+        serde_json::from_str(body).ok()
+    }
+    let asked = |name: &str| -> Option<String> {
+        let sent: Value = read(request.body()?)?;
+        Some(sent.get(name)?.as_str()?.to_owned())
+    };
+    // An account that was never activated, or a transaction the endpoint doesn't have.
+    let is_empty = body.trim() == "{}";
+    match request.route() {
+        Route::NowBlock => read::<NowBlock>(body).is_some_and(|block| block.is_whole()),
+        Route::Account => {
+            let same = |account: Account| {
+                body_of(account.address?.as_str()).zip(body_of(&asked("address")?))
+            };
+            is_empty || read(body).and_then(same).is_some_and(|(held, asked)| held == asked)
+        }
+        Route::AccountResource => read::<Resources>(body).is_some(),
+        Route::ChainParameters => read::<ChainParameters>(body)
+            .is_some_and(|parameters| ChainParams::from(&parameters).is_from_chain),
+        Route::ConstantContract => read::<ConstantCall>(body).is_some_and(|call| {
+            let is_transfer =
+                asked("function_selector").as_deref() == Some(abi::TRANSFER_SIGNATURE);
+            call.failure().is_some()
+                || (call.first_word().is_some() && !(is_transfer && call.energy_used == 0))
+        }),
+        Route::Contract => {
+            read::<SmartContract>(body).is_some_and(|contract| contract.origin_address.is_some())
+        }
+        Route::TransactionById => {
+            is_empty || read::<TransactionRow>(body).is_some_and(|row| row.txid == asked("value"))
+        }
+        Route::TransactionInfoById => {
+            is_empty
+                || read::<TransactionInfo>(body)
+                    .is_some_and(|info| info.height().is_some() && info.id == asked("value"))
+        }
+        Route::NativeHistory | Route::TokenHistory | Route::InternalHistory => {
+            read::<Listed>(body).is_some()
+        }
+        Route::BroadcastHex | Route::BroadcastTransaction => true,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Listed {
+    #[serde(rename = "data")]
+    _rows: Vec<IgnoredAny>,
+}
+
+fn body_of(address: &str) -> Option<address::Body> {
+    address::Body::parse("account", address).ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockRef {
@@ -51,7 +115,7 @@ struct BlockHeader {
     raw_data: BlockHeaderRaw,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 struct BlockHeaderRaw {
     #[serde(default)]
     number: u64,
@@ -64,10 +128,17 @@ impl NowBlock {
         self.block_header.raw_data.timestamp
     }
 
+    fn id(&self) -> Option<[u8; 32]> {
+        hex::decode(&self.block_id).ok()?.try_into().ok()
+    }
+
+    fn is_whole(&self) -> bool {
+        let BlockHeaderRaw { number, timestamp } = self.block_header.raw_data;
+        self.id().is_some() && number > 0 && timestamp > 0
+    }
+
     pub(crate) fn block_ref(&self, answer: &Answered) -> Result<BlockRef, TronError> {
-        let raw = hex::decode(&self.block_id).map_err(|_| answer.unusable("block id"))?;
-        let block_id: [u8; 32] =
-            raw.as_slice().try_into().map_err(|_| answer.unusable("block id"))?;
+        let block_id = self.id().ok_or_else(|| answer.unusable("block id"))?;
         Ok(BlockRef {
             number: self.block_header.raw_data.number,
             block_id,
@@ -346,6 +417,7 @@ impl ReportedResult {
 /// `gettransactioninfobyid` answers a bare `{}` for an unmined transaction.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct TransactionInfo {
+    id: Option<String>,
     #[serde(rename = "blockNumber", default)]
     block_number: Option<u64>,
     #[serde(rename = "blockTimeStamp", default)]
@@ -353,7 +425,7 @@ pub(crate) struct TransactionInfo {
     #[serde(default)]
     fee: u64,
     /// `SUCESS`, which java-tron leaves out, or `FAILED`.
-    result: Option<serde_json::Value>,
+    result: Option<Value>,
     #[serde(default)]
     receipt: Receipt,
     #[serde(rename = "log", default)]
@@ -429,7 +501,6 @@ impl TransactionRow {
 mod tests {
     use super::*;
     use crate::fixtures::{answered, body as body_of};
-    use crate::route::Route;
     use crate::test_util::{OWNER, RECIPIENT};
 
     #[test]

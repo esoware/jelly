@@ -49,70 +49,83 @@ pub(crate) async fn run(
         follow_up(inputs, &head, events).await?
     };
 
-    let start = inputs.states.begin_pass() % watched.len();
-    let (left_out, reached) = watched.split_at(start);
-    for entry in reached.iter().chain(left_out) {
+    let first = watched.iter().position(|entry| inputs.states.is_next(entry.address_id));
+    let first = first.unwrap_or_default();
+    let mut failure = None;
+    let mut can_read_tokens = true;
+    let mut sheets = Vec::with_capacity(watched.len());
+    // Every balance first, since a history can take many passes.
+    for index in (first..watched.len()).chain(0..first) {
+        let entry = &watched[index];
+        if deadline.is_expired(inputs.clock) {
+            inputs.states.begin_next_at(entry.address_id);
+            break;
+        }
+        let mut balances = Vec::new();
+        match inputs.client.account(&entry.address, &head).await {
+            Ok(account) => {
+                let balance = Amount::from(account.balance_sun());
+                emit_balance(events, entry.address_id, TRX, balance);
+                balances.push((TRX, balance));
+            }
+            Err(error) if error.has_answer() => {
+                tracing::warn!(
+                    target: TARGET,
+                    address_id = entry.address_id,
+                    %error,
+                    "no endpoint reported this address's TRX balance this pass"
+                );
+                failure.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+        for &token in inputs.tokens.all() {
+            if !can_read_tokens || deadline.is_expired(inputs.clock) {
+                break;
+            }
+            match inputs.client.token_balance(&entry.body, token, &head).await {
+                Ok(balance) => {
+                    emit_balance(events, entry.address_id, AssetId::Token(token), balance);
+                    balances.push((AssetId::Token(token), balance));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: TARGET,
+                        address_id = entry.address_id,
+                        contract = token.contract(),
+                        %error,
+                        "no endpoint reported this token balance this pass"
+                    );
+                    if !error.has_answer() {
+                        // Each further try can take 45 seconds, and the endpoints still serve TRX.
+                        can_read_tokens = false;
+                    }
+                }
+            }
+        }
+        sheets.push((index, balances));
+    }
+
+    for (index, balances) in sheets {
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        let balances = balances(inputs, entry, &head, deadline, events).await;
-        if deadline.is_expired(inputs.clock) {
-            break;
-        }
+        let entry = &watched[index];
+        // Moved on before the read, so an address that uses up a pass can't starve the others.
+        inputs.states.begin_next_at(watched[(index + 1) % watched.len()].address_id);
         let gate = gates.entry(entry.address_id).or_default();
+        // Not before its history can be read, since news is read again only for a minute.
         gate.observe(&balances, inputs.clock);
         let has_own_send = reported_sends.contains(&entry.address_id);
         walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
     }
-    Ok(progress(inputs, watched, tip))
+    failure.map_or_else(|| Ok(progress(inputs, watched, tip)), Err)
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> ChainSyncProgress {
     let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
     ChainSyncProgress::at_tip(CHAIN, tip.number, is_synced)
-}
-
-async fn balances(
-    inputs: &PassInputs<'_>,
-    entry: &Watched,
-    head: &Head,
-    deadline: Deadline,
-    events: &dyn EventSink,
-) -> Vec<(AssetId, Amount)> {
-    let trx_balance = match inputs.client.account(&entry.address, head).await {
-        Ok(account) => Amount::from(account.balance_sun()),
-        Err(error) => {
-            tracing::warn!(
-                target: TARGET,
-                address_id = entry.address_id,
-                %error,
-                "no endpoint reported this address's TRX balance this pass"
-            );
-            return Vec::new();
-        }
-    };
-    emit_balance(events, entry.address_id, TRX, trx_balance);
-    let mut balances = vec![(TRX, trx_balance)];
-    for &token in inputs.tokens.all() {
-        if deadline.is_expired(inputs.clock) {
-            break;
-        }
-        match inputs.client.token_balance(&entry.body, token, head).await {
-            Ok(balance) => {
-                emit_balance(events, entry.address_id, AssetId::Token(token), balance);
-                balances.push((AssetId::Token(token), balance));
-            }
-            Err(error) => tracing::debug!(
-                target: TARGET,
-                address_id = entry.address_id,
-                contract = token.contract(),
-                %error,
-                "no endpoint reported this token balance this pass"
-            ),
-        }
-    }
-    balances
 }
 
 fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance: Amount) {

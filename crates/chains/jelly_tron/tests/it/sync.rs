@@ -4,12 +4,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
-    WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
+    CursorStore as _, Deadline, KeyKind, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
+    WalletEvent, WatchedAddress,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, key_material_of, records},
 };
 use jelly_tron::{
-    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
+    Answered, ENTRY, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{
         OWNER, OWNER_KEY, RECIPIENT, TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, TRX_RECIPIENT_HEX,
         USDT,
@@ -152,6 +152,90 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     let reported: Vec<String> =
         records(&third.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
     assert_eq!(reported, vec![unread], "the walk goes on below its budget before it moves");
+}
+
+/// Every request takes a second.
+#[derive(Debug)]
+struct Slow {
+    inner: Arc<FakeNode>,
+    clock: Arc<FakeClock>,
+}
+
+#[async_trait]
+impl TronNode for Slow {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        self.clock.advance(Duration::from_secs(1));
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+fn twenty_addresses() -> Vec<WatchedAddress> {
+    let one = |id: u8| {
+        let key = key_material_of(KeyKind::Secp256k1, vec![id; 32]);
+        watched(id.into(), &ENTRY.address(&key, None).expect("a key has an address"))
+    };
+    (1..=20).map(one).collect()
+}
+
+#[tokio::test]
+async fn bug_every_balance_of_a_large_wallet_shows_before_any_history_is_read() {
+    let fake = quiet_history(&balances_only(OWNER));
+    fake.always(Route::Account, account(OWNER, 7));
+    let clock = Arc::new(clock_at_head());
+    let adapter = TronAdapter::new(
+        Arc::new(Slow { inner: Arc::clone(&fake), clock: Arc::clone(&clock) }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    let crowd = twenty_addresses();
+    adapter.set_watch_set(&crowd).await.unwrap();
+    let mut histories = Vec::new();
+    for pass in 1..=4 {
+        fake.forget_calls();
+        let sink = FakeEventSink::new();
+        // The head, TRX and two tokens of twenty addresses, and the three lists of five.
+        let deadline = clock.deadline_in(Duration::from_secs(1 + 20 * 3 + 5 * 3));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        assert_eq!(progress.is_history_complete, pass == 4, "pass {pass}");
+        let mut shown: Vec<i64> = balances(&sink.drain())
+            .into_iter()
+            .filter(|(_, asset, _)| *asset == TRX)
+            .map(|(address_id, ..)| address_id)
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(shown, (1..=20).collect::<Vec<i64>>(), "pass {pass}");
+        let calls = fake.calls();
+        histories.extend(calls.into_iter().filter(|call| call.route.is_indexer()));
+    }
+    for (index, entry) in crowd.iter().enumerate() {
+        let read = &histories[index * 3..(index + 1) * 3];
+        assert!(
+            read.iter().all(|call| call.path.contains(entry.address.value())),
+            "each history is read once, from where the last pass stopped: {read:?}"
+        );
+    }
+    assert_eq!(histories.len(), 60);
+}
+
+#[tokio::test]
+async fn bug_a_pass_in_which_no_account_answered_is_an_error() {
+    let fake = quiet_history(&balances_only(OWNER));
+    fake.always(Route::Account, Answer::Transport);
+    let harness = Harness::new(&fake);
+    harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.expect_err("no balance was read");
+    assert!(balances(&sink.drain()).is_empty());
+    assert_eq!(fake.count(Route::Account), 1, "each try can take 45 seconds");
 }
 
 #[tokio::test]
@@ -316,27 +400,29 @@ async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
 }
 
 #[tokio::test]
-async fn one_address_that_will_not_answer_does_not_abort_the_pass() {
+async fn an_account_the_node_cannot_read_leaves_the_other_addresses_alone() {
     let fake = quiet_history(&balances_only(TRX_OWNER)).on_matching(
         Route::Account,
         OWNER,
-        Answer::Transport,
+        Answer::Status(500),
     );
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
-    let sink = FakeEventSink::new();
-    pass(&harness, &sink).await;
-
-    let events = sink.drain();
-    assert!(
-        balances(&events).iter().any(|(id, _, _)| *id == 4),
-        "the address that answered still reported"
-    );
-    assert!(
-        !balances(&events).iter().any(|(id, _, _)| *id == 1),
-        "the address that did not answer reports nothing rather than a confident zero"
-    );
-    assert!(events.iter().any(|event| matches!(*event, WalletEvent::SyncProgress(_))));
+    for _ in 0..2 {
+        let sink = FakeEventSink::new();
+        let failed = harness.adapter.sync(harness.deadline(), &sink).await;
+        failed.expect_err("a balance is missing, so the engine backs off");
+        let events = sink.drain();
+        let shown = balances(&events);
+        let assets_of = |address_id| -> Vec<AssetId> {
+            shown.iter().filter(|(id, ..)| *id == address_id).map(|(_, asset, _)| *asset).collect()
+        };
+        let wbtc = AssetId::Token(TokenId::WbtcTrc20.into());
+        assert_eq!(assets_of(1), [wbtc, USDT_ASSET], "no TRX rather than a confident zero");
+        assert_eq!(assets_of(4), [TRX, wbtc, USDT_ASSET]);
+        assert!(events.iter().any(|event| matches!(*event, WalletEvent::SyncProgress(_))));
+    }
+    assert!(harness.fake.count(Route::NativeHistory) >= 2, "both histories are read");
 }
 
 #[tokio::test]
@@ -357,6 +443,20 @@ async fn a_token_that_will_not_answer_does_not_cost_the_coin() {
         [TRX, AssetId::Token(TokenId::WbtcTrc20.into())],
         "the token that would not answer is absent, not zero"
     );
+}
+
+/// Each try can take 45 seconds.
+#[tokio::test]
+async fn contract_calls_nobody_answers_are_not_tried_for_every_address() {
+    let fake = quiet_history(&balances_only(OWNER));
+    fake.always(Route::Account, account(OWNER, 7));
+    fake.always(Route::ConstantContract, Answer::Transport);
+    let harness = Harness::new(&fake);
+    harness.adapter.set_watch_set(&twenty_addresses()).await.unwrap();
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    assert_eq!(balances(&sink.drain()).len(), 20, "every address still reports its TRX");
+    assert_eq!(fake.count(Route::ConstantContract), 1);
 }
 
 #[tokio::test]

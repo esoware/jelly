@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use jelly_core::{CoreError, CursorBytes, CursorScope, CursorStore, ReservationSlot, ScanStream};
 use parking_lot::Mutex;
@@ -156,7 +156,7 @@ pub(crate) struct States {
     claimed_millis: Mutex<BTreeSet<i64>>,
     /// Outlasts the entries, which go once they settle or leave the watch set.
     sent_txids: Mutex<BTreeSet<String>>,
-    passes: AtomicUsize,
+    next_address_id: AtomicI64,
     /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
@@ -170,16 +170,18 @@ impl States {
             custom_tokens: tokens.custom_keys(),
             claimed_millis: Mutex::new(BTreeSet::new()),
             sent_txids: Mutex::new(BTreeSet::new()),
-            passes: AtomicUsize::new(0),
+            next_address_id: AtomicI64::new(0),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
     }
 
-    /// Each pass starts one address further on, so one that runs out of time doesn't always leave
-    /// out the same ones.
-    pub(crate) fn begin_pass(&self) -> usize {
-        self.passes.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn begin_next_at(&self, address_id: i64) {
+        self.next_address_id.store(address_id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_next(&self, address_id: i64) -> bool {
+        self.next_address_id.load(Ordering::Relaxed) == address_id
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), TronError> {
