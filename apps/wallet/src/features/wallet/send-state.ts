@@ -240,19 +240,22 @@ function discardableOf(state: SendState): PreparedTx | null {
     return state.status === "preview" || state.status === "error" ? state.prepared : null
 }
 
-function previewsEquivalent(a: TxPreview, b: TxPreview): boolean {
+function isStillApproved(approved: TxPreview, rebuilt: TxPreview): boolean {
     return (
-        a.chain === b.chain &&
-        isSameAsset(a.asset, b.asset) &&
-        a.from.length === b.from.length &&
-        a.from.every((address, i) => address === b.from.at(i)) &&
-        a.to === b.to &&
-        a.amount === b.amount &&
-        a.fee === b.fee &&
-        a.rent === b.rent &&
-        a.destinationTag === b.destinationTag &&
-        a.warnings.length === b.warnings.length &&
-        a.warnings.every((warning, i) => warning.kind === b.warnings.at(i)?.kind)
+        approved.chain === rebuilt.chain &&
+        isSameAsset(approved.asset, rebuilt.asset) &&
+        approved.from.length === rebuilt.from.length &&
+        approved.from.every((address, i) => address === rebuilt.from.at(i)) &&
+        approved.to === rebuilt.to &&
+        approved.amount === rebuilt.amount &&
+        BigInt(rebuilt.fee) <= BigInt(approved.fee) &&
+        approved.rent === rebuilt.rent &&
+        approved.destinationTag === rebuilt.destinationTag &&
+        approved.warnings.length === rebuilt.warnings.length &&
+        approved.warnings.every(({ kind, message }, i) => {
+            const warning = rebuilt.warnings.at(i)
+            return warning?.kind === kind && warning.message === message
+        })
     )
 }
 
@@ -416,9 +419,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 return null
             }
             dispatch({ type: "expired" })
-            notify.warning("The transaction expired", "Nothing was sent. Preparing it again.")
             const rebuilt = await options.prepare(variables.intent)
-            const shouldResubmit = previewsEquivalent(variables.prepared.preview, rebuilt.preview)
+            const shouldResubmit = isStillApproved(variables.prepared.preview, rebuilt.preview)
             dispatch({ type: "rebuilt", prepared: rebuilt, shouldResubmit })
             if (!shouldResubmit) {
                 notify.warning("The transaction changed", "Review it and confirm again.")
