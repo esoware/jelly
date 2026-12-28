@@ -22,6 +22,9 @@ use super::common::{
 const REWARDS_ONLY: &str = "0.01 ZEC of the balance is mining rewards, which Jelly cannot send. To \
                             move them, restore this wallet in one that can shield coins.";
 
+const CLOCK_OR_ENDPOINT: &str = "The newest Zcash block your endpoints report does not match this \
+                                 computer's clock. Check the clock, or try another endpoint.";
+
 #[tokio::test]
 async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
     let node = Node::new();
@@ -279,11 +282,11 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
 async fn stale_nodes_unknown_upgrades_and_shielded_destinations_fail_closed() {
     let node = Node::new();
     let adapter = node.adapter().await;
-    node.state.lock().block_age_secs = 3_500;
-    assert_refused(
-        &adapter.build_tx(&request()).await.unwrap_err(),
-        "The Zcash endpoint is not up to date. Try again shortly.",
-    );
+    // Behind the clock, and ahead of it.
+    for block_age_secs in [3_500, -3_500] {
+        node.state.lock().block_age_secs = block_age_secs;
+        assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), CLOCK_OR_ENDPOINT);
+    }
     node.state.lock().block_age_secs = 0;
     node.state.lock().branch = Some(String::from("ffffffff"));
     assert_refused(
@@ -347,10 +350,7 @@ async fn bug_a_server_that_keeps_counting_up_does_not_hold_up_a_send_for_good() 
     let adapter =
         ZcashAdapter::new(Arc::new(rising), cursors, Arc::<FakeClock>::clone(&node.clock));
     adapter.set_watch_set(&[watched()]).await.unwrap();
-    assert_refused(
-        &adapter.quote_fee(&request()).await.unwrap_err(),
-        "The Zcash endpoint is not up to date. Try again shortly.",
-    );
+    assert_refused(&adapter.quote_fee(&request()).await.unwrap_err(), CLOCK_OR_ENDPOINT);
 }
 
 #[tokio::test]
@@ -678,4 +678,39 @@ async fn a_payment_of_the_maximum_names_what_is_not_confirmed_yet() {
     let expected = "This leaves out 0.003 ZEC from payments that are not confirmed yet. Send it \
                     once they confirm.";
     assert!(unsigned.preview.warnings.iter().any(|warning| warning.message == expected));
+}
+
+#[tokio::test]
+async fn bug_a_payment_of_the_maximum_spends_the_largest_coins_one_payment_can_hold() {
+    let node = Node::new();
+    let values_zat: Vec<u64> = (0..607).map(|index| 100_000 + index).collect();
+    seed_coins(&node, &values_zat);
+    let adapter = node.adapter().await;
+    let largest_zat: u64 = values_zat[7..].iter().sum();
+
+    let exact = adapter.build_tx(&paying(exactly(40_000_000))).await.unwrap();
+    assert_eq!(exact.preview.amount.base_units(), 40_000_000);
+    adapter.pending_tracker().unwrap().discard(&exact).await.unwrap();
+    assert_refused(
+        &adapter.build_tx(&paying(exactly(60_000_000))).await.unwrap_err(),
+        "These addresses have too many inputs for one payment. Send a smaller amount first.",
+    );
+
+    let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
+    // 600 inputs of 5000 zatoshis each.
+    assert_eq!(quote.fee.base_units(), 3_000_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), u128::from(largest_zat) - 3_000_000);
+    let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+    let expected = "One transaction can't spend every coin, so this leaves out 7 coins holding \
+                    0.00700021 ZEC. Send the maximum again to move them.";
+    assert!(
+        unsigned.preview.warnings.iter().any(|warning| warning.message == expected),
+        "{:?}",
+        unsigned.preview.warnings
+    );
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let restarted = node.adapter().await;
+    let rest = restarted.quote_fee(&paying(SendAmount::Max)).await.unwrap();
+    assert_eq!(rest.max_amount.unwrap().base_units(), 700_021 - 35_000);
 }

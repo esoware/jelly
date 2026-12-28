@@ -337,7 +337,10 @@ impl ZcashClient {
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
         let (status, tip) = self.newest(clock).await?;
         if tip.fresh_age_secs(clock)?.is_none() {
-            return Err(NOT_UP_TO_DATE);
+            return Err(ZcashError::Invalid(
+                "The newest Zcash block your endpoints report does not match this computer's \
+                 clock. Check the clock, or try another endpoint.",
+            ));
         }
         let Status { height, backend_height, next_branch } = status;
         let branch = branch_at(height + 1);

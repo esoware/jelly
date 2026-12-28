@@ -133,6 +133,8 @@ pub(crate) struct State {
     pub(crate) balance: String,
     pub(crate) unconfirmed_balance: String,
     pub(crate) has_submission_error: bool,
+    /// The code of the node's refusal.
+    pub(crate) refusal_code: Option<i64>,
     pub(crate) has_wrong_txid: bool,
     pub(crate) is_rate_limited: bool,
     pub(crate) page_size: usize,
@@ -176,6 +178,7 @@ impl Node {
                 balance: String::from("1000000"),
                 unconfirmed_balance: String::from("0"),
                 has_submission_error: false,
+                refusal_code: None,
                 has_wrong_txid: false,
                 is_rate_limited: false,
                 page_size: 1_000,
@@ -289,6 +292,10 @@ impl ZcashNode for Node {
         state.submissions.push(raw_hex.to_owned());
         if state.has_submission_error {
             return Err(ZcashError::Protocol);
+        }
+        if let Some(code) = state.refusal_code {
+            let endpoint = EndpointLabel::new("https", "blockbook.example", None);
+            return Err(NetError::Rpc { endpoint, code, message: String::from("refused") }.into());
         }
         if state.has_wrong_txid { Ok("00".repeat(32)) } else { Ok(tx.txid().to_string()) }
     }

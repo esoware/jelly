@@ -20,7 +20,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             "Change below the minimum output amount is added to the network fee.",
         ));
     }
-    let LeftOut { unconfirmed_zat, rewards_zat } = payment.left_out;
+    let LeftOut { unconfirmed_zat, rewards_zat, overflow_count, overflow_zat } = payment.left_out;
     if unconfirmed_zat > 0 {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
@@ -40,6 +40,24 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
                 zec(rewards_zat)
             ),
         ));
+    }
+    let overflow = zec(overflow_zat);
+    match overflow_count {
+        0 => {}
+        1 => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "One transaction can't spend every coin, so this leaves out 1 coin holding \
+                 {overflow}. Send the maximum again to move it."
+            ),
+        )),
+        count => warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "One transaction can't spend every coin, so this leaves out {count} coins holding \
+                 {overflow}. Send the maximum again to move them."
+            ),
+        )),
     }
     let details = vec![
         TxDetail::new("Payment type", "Transparent"),

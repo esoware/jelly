@@ -4,6 +4,9 @@ use jelly_net::NetError;
 use crate::config::{CHAIN, DUST_ZAT};
 use crate::preview::zec;
 
+/// zcashd's `RPC_DESERIALIZATION_ERROR`, which Zebra answers with too.
+const DESERIALIZATION_ERROR: i64 = -22;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ZcashError {
     #[error(transparent)]
@@ -56,8 +59,11 @@ pub enum ZcashError {
 }
 
 impl ZcashError {
+    /// No node can have the payment. One that refuses it for anything but its encoding can keep it
+    /// and try again by itself.
     pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unsent())
+        matches!(self, Self::Net(NetError::Rpc { code: DESERIALIZATION_ERROR, .. }))
+            || matches!(self, Self::Net(inner) if inner.is_unsent())
     }
 }
 

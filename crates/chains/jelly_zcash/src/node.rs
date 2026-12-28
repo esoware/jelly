@@ -20,15 +20,16 @@ use crate::status::Status;
 const READ: &str = "Zcash read";
 const BROADCAST: &str = "Zcash broadcast";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REFUSAL_CHARS: usize = 300;
 // Zelcore's public Blockbook returns HTTP 429 after about forty reads half a second apart,
 // and keeps up with about thirty a minute.
 pub(crate) const READ_SPACING: Duration = Duration::from_secs(2);
 
 #[async_trait]
 pub trait ZcashNode: Send + Sync + fmt::Debug {
-    /// Fails when the response holds an `error` key.
+    /// Fails with [`NetError::Rpc`] when the response holds an `error` key.
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
-    /// One attempt, never repeated.
+    /// One attempt, never repeated. The node's refusal is a [`NetError::Rpc`] with its code.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
     /// Each [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
@@ -66,6 +67,10 @@ fn behind(endpoint: &HttpEndpoint) -> NetError {
 
 const fn rotate(_error: &NetError) -> Outcome {
     Outcome::Rotate
+}
+
+const fn classify_broadcast(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Rpc { .. }) { Outcome::Accept } else { Outcome::Rotate }
 }
 
 impl PooledNode {
@@ -204,13 +209,27 @@ async fn fetch(
     query: &str,
     request: HttpRequest<'_>,
 ) -> Result<Value, NetError> {
-    let body = endpoint.send_query(path, query, request).await?.into_body()?;
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|_| NetError::protocol(endpoint.label(), "invalid Zcash response"))?;
-    if value.get("error").is_some() {
-        return Err(NetError::protocol(endpoint.label(), "Zcash request refused"));
+    let (status, body) = endpoint.send_query(path, query, request).await?.into_answer()?;
+    let value: Option<Value> = serde_json::from_str(&body).ok();
+    if let Some(error) = value.as_ref().and_then(|value| value.get("error")) {
+        return Err(refusal(endpoint.label(), error));
     }
-    Ok(value)
+    if !(200..300).contains(&status) {
+        return Err(NetError::Status { endpoint: endpoint.label().clone(), status });
+    }
+    value.ok_or_else(|| NetError::protocol(endpoint.label(), "invalid Zcash response"))
+}
+
+/// Blockbook writes the error of the node behind it as `<code>: <message>`, in a string or under
+/// `message`.
+fn refusal(label: &EndpointLabel, error: &Value) -> NetError {
+    let text = error.as_str().or_else(|| error.get("message")?.as_str()).unwrap_or_default();
+    let coded = text
+        .split_once(':')
+        .and_then(|(code, message)| Some((code.trim().parse().ok()?, message.trim())));
+    let (code, message) = coded.unwrap_or((0, text));
+    let message = message.chars().take(MAX_REFUSAL_CHARS).collect();
+    NetError::Rpc { endpoint: label.clone(), code, message }
 }
 
 #[async_trait]
@@ -229,7 +248,7 @@ impl ZcashNode for PooledNode {
         let _guard = self.gate.lock().await;
         let response = self
             .pool
-            .broadcast_once(BROADCAST, rotate, async |endpoint: Arc<HttpEndpoint>| {
+            .broadcast_once(BROADCAST, classify_broadcast, async |endpoint: Arc<HttpEndpoint>| {
                 // An endpoint stuck on an old block would keep the payment from every other node.
                 self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
                 let request =
@@ -441,6 +460,27 @@ mod tests {
              time(s): {hash:?}",
             current.requests().len()
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_payment_keeps_the_nodes_code_and_costs_the_endpoint_nothing() {
+        for (body, expected) in [
+            (r#"{"error":"-25: failed to validate tx"}"#, -25),
+            (r#"{"error":{"message":"-22: TX decode failed"}}"#, -22),
+            (r#"{"error":"Missing tx blob"}"#, 0),
+        ] {
+            let server = LoopbackHttp::start(move |_| ("400 Bad Request", String::from(body)))
+                .await
+                .unwrap();
+            let node = node_over(&[&server]);
+            let refused = node.broadcast("00").await.unwrap_err();
+            assert!(
+                matches!(refused, ZcashError::Net(NetError::Rpc { code, .. }) if code == expected),
+                "{body}: {refused:?}"
+            );
+            node.broadcast("00").await.unwrap_err();
+            assert_eq!(server.requests().len(), 2, "no cooldown holds up the next request");
+        }
     }
 
     #[tokio::test]

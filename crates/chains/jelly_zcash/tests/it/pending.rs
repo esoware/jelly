@@ -467,6 +467,37 @@ async fn bug_a_broadcast_no_endpoint_read_fails_outright_and_releases_its_coins(
 }
 
 #[tokio::test]
+async fn only_a_refusal_to_decode_a_payment_ends_it() {
+    // Zebra answers -25 for a payment whose parent it hasn't seen yet, and tries it again by itself
+    // for five blocks.
+    for (code, is_final) in [(-22, true), (-25, false), (-26, false), (-27, false), (0, false)] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        node.state.lock().refusal_code = Some(code);
+        let error = adapter.broadcast(&signed).await.unwrap_err();
+        assert_eq!(matches!(error, ChainError::Unresolved(_)), !is_final, "{code}: {error:?}");
+        let rebuilt = adapter.build_tx(&request()).await;
+        assert_eq!(rebuilt.is_ok(), is_final, "{code}: {rebuilt:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_that_can_have_landed_outlives_a_refusal_to_decode_it() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().refusal_code = Some(-25);
+    adapter.broadcast(&signed).await.unwrap_err();
+    node.state.lock().refusal_code = Some(-22);
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+    assert_held(&adapter.build_tx(&request()).await.unwrap_err());
+}
+
+#[tokio::test]
 async fn bug_a_send_a_reorg_removes_after_one_confirmation_is_failed_once_it_expires() {
     let node = Node::new();
     let adapter = node.adapter().await;

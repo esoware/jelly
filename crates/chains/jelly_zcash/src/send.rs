@@ -26,6 +26,9 @@ struct Selection {
     change_zat: u64,
     fee_zat: u64,
     dropped_change_zat: u64,
+    /// The coins a payment of the maximum has no room for.
+    overflow_count: usize,
+    overflow_zat: u64,
 }
 
 pub(crate) struct Resolved {
@@ -84,9 +87,12 @@ pub(crate) async fn resolve(
     };
     let left_out = match request.amount {
         SendAmount::Exact { .. } => LeftOut::default(),
-        SendAmount::Max => {
-            LeftOut { unconfirmed_zat: coins.unconfirmed_zat, rewards_zat: coins.rewards_zat }
-        }
+        SendAmount::Max => LeftOut {
+            unconfirmed_zat: coins.unconfirmed_zat,
+            rewards_zat: coins.rewards_zat,
+            overflow_count: selection.overflow_count,
+            overflow_zat: selection.overflow_zat,
+        },
     };
     let moved: Vec<Source> = sources
         .into_iter()
@@ -161,93 +167,116 @@ struct Choice<'a> {
 
 impl Choice<'_> {
     fn select(&self, coins: &[Coin], chosen_zat: Option<u64>) -> Result<Selection, ZcashError> {
-        let Self { amount, target_height, to, change_address } = *self;
-        let recipient = script(to);
-        let change = script(change_address);
-        let marginal_zat =
-            u64::from(marginal_fee(&MAIN_NETWORK, BlockHeight::from_u32(target_height)));
-        // Past the grace actions each input costs the marginal fee, so a coin worth no more adds
-        // nothing.
-        let is_worthless = |coin: &Coin| coin.utxo.value_zat <= marginal_zat;
-        let mut largest_first: Vec<&Coin> = coins.iter().collect();
-        largest_first.sort_by(|left, right| {
-            let (left, right) = (&left.utxo, &right.utxo);
-            right
-                .value_zat
-                .cmp(&left.value_zat)
-                .then_with(|| left.txid.cmp(&right.txid))
-                .then(left.index.cmp(&right.index))
-        });
+        let largest_first = largest_first(coins);
+        let Some(wanted_zat) = self.amount else {
+            return self.sweep(&largest_first, chosen_zat);
+        };
         let mut settled_first = largest_first.clone();
-        settled_first.sort_by_key(|coin| (is_worthless(coin), coin.depth));
-
-        let with_change = [&recipient, &change];
-        let gather = |ordered: &[&Coin]| -> Result<Option<(Vec<Utxo>, u64)>, ZcashError> {
-            let mut inputs = Vec::new();
-            let mut total_zat = 0;
-            for coin in ordered {
-                if inputs.len() >= GRACE_ACTIONS && is_worthless(coin) {
-                    continue;
-                }
-                if inputs.len() == MAX_INPUTS {
-                    return Ok(None);
-                }
-                total_zat = add(total_zat, coin.utxo.value_zat)?;
-                inputs.push(coin.utxo.clone());
-                if let Some(wanted_zat) = amount {
-                    let fee_zat = conventional_fee(target_height, &inputs, &with_change)?;
-                    let fee_zat = chosen_zat.map_or(fee_zat, |chosen| chosen.max(fee_zat));
-                    if total_zat >= wanted_zat + fee_zat {
-                        break;
-                    }
-                }
+        settled_first.sort_by_key(|coin| (self.is_worthless(coin), coin.depth));
+        // The largest coins can fit where the settled ones are too many.
+        for ordered in [settled_first, largest_first] {
+            if let Some(selection) = self.gather(&ordered, wanted_zat, chosen_zat)? {
+                return Ok(selection);
             }
-            Ok(Some((inputs, total_zat)))
-        };
-        let gathered = match amount {
-            // The largest coins may fit where the settled ones are too many.
-            Some(_) => match gather(&settled_first)? {
-                None => gather(&largest_first)?,
-                settled => settled,
-            },
-            None => gather(&largest_first)?,
-        };
-        let (inputs, total_zat) = gathered.ok_or(ZcashError::Invalid(
+        }
+        Err(ZcashError::Invalid(
             "These addresses have too many inputs for one payment. Send a smaller amount first.",
-        ))?;
+        ))
+    }
 
-        let Some(wanted_zat) = amount else {
-            let conventional_zat = conventional_fee(target_height, &inputs, &[&recipient])?;
-            let fee_zat = paid_fee(target_height, conventional_zat, chosen_zat)?;
-            let needed_zat = DUST_ZAT + fee_zat;
-            if total_zat < needed_zat {
-                return Err(ZcashError::Funds { needed_zat, available_zat: total_zat });
+    /// Past the grace actions each input costs the marginal fee, so a coin worth no more adds
+    /// nothing.
+    fn is_worthless(&self, coin: &Coin) -> bool {
+        let target_height = BlockHeight::from_u32(self.target_height);
+        coin.utxo.value_zat <= u64::from(marginal_fee(&MAIN_NETWORK, target_height))
+    }
+
+    /// `None` when the payment takes more coins than one transaction holds.
+    fn gather(
+        &self,
+        ordered: &[&Coin],
+        wanted_zat: u64,
+        chosen_zat: Option<u64>,
+    ) -> Result<Option<Selection>, ZcashError> {
+        let outputs = [&script(self.to), &script(self.change_address)];
+        let mut inputs = Vec::new();
+        let mut total_zat = 0;
+        let mut conventional_zat = conventional_fee(self.target_height, &inputs, &outputs)?;
+        for coin in ordered {
+            if total_zat >= wanted_zat + chosen_zat.unwrap_or_default().max(conventional_zat) {
+                break;
             }
-            let amount_zat = total_zat - fee_zat;
-            return Ok(Selection {
-                inputs,
-                amount_zat,
-                change_zat: 0,
-                fee_zat,
-                dropped_change_zat: 0,
-            });
-        };
-        let conventional_zat = conventional_fee(target_height, &inputs, &with_change)?;
-        let fee_zat = paid_fee(target_height, conventional_zat, chosen_zat)?;
+            if inputs.len() >= GRACE_ACTIONS && self.is_worthless(coin) {
+                continue;
+            }
+            if inputs.len() == MAX_INPUTS {
+                return Ok(None);
+            }
+            total_zat = add(total_zat, coin.utxo.value_zat)?;
+            inputs.push(coin.utxo.clone());
+            conventional_zat = conventional_fee(self.target_height, &inputs, &outputs)?;
+        }
+        let fee_zat = paid_fee(self.target_height, conventional_zat, chosen_zat)?;
         let needed_zat = wanted_zat + fee_zat;
+        let change_zat = total_zat
+            .checked_sub(needed_zat)
+            .ok_or(ZcashError::Funds { needed_zat, available_zat: total_zat })?;
+        let dropped_change_zat = if change_zat < DUST_ZAT { change_zat } else { 0 };
+        Ok(Some(Selection {
+            inputs,
+            amount_zat: wanted_zat,
+            change_zat: change_zat - dropped_change_zat,
+            fee_zat: fee_zat + dropped_change_zat,
+            dropped_change_zat,
+            overflow_count: 0,
+            overflow_zat: 0,
+        }))
+    }
+
+    fn sweep(
+        &self,
+        largest_first: &[&Coin],
+        chosen_zat: Option<u64>,
+    ) -> Result<Selection, ZcashError> {
+        let worth_spending: Vec<&Utxo> = largest_first
+            .iter()
+            .enumerate()
+            .filter(|(position, coin)| *position < GRACE_ACTIONS || !self.is_worthless(coin))
+            .map(|(_, coin)| &coin.utxo)
+            .collect();
+        let (spent, overflow) = worth_spending.split_at(worth_spending.len().min(MAX_INPUTS));
+        let total = |coins: &[&Utxo]| {
+            coins.iter().try_fold(0, |total_zat, coin| add(total_zat, coin.value_zat))
+        };
+        let inputs: Vec<Utxo> = spent.iter().copied().cloned().collect();
+        let conventional_zat = conventional_fee(self.target_height, &inputs, &[&script(self.to)])?;
+        let fee_zat = paid_fee(self.target_height, conventional_zat, chosen_zat)?;
+        let needed_zat = DUST_ZAT + fee_zat;
+        let total_zat = total(spent)?;
         if total_zat < needed_zat {
             return Err(ZcashError::Funds { needed_zat, available_zat: total_zat });
         }
-        let change_zat = total_zat - needed_zat;
-        if change_zat < DUST_ZAT {
-            return Ok(Selection {
-                inputs,
-                amount_zat: wanted_zat,
-                change_zat: 0,
-                fee_zat: fee_zat + change_zat,
-                dropped_change_zat: change_zat,
-            });
-        }
-        Ok(Selection { inputs, amount_zat: wanted_zat, change_zat, fee_zat, dropped_change_zat: 0 })
+        Ok(Selection {
+            inputs,
+            amount_zat: total_zat - fee_zat,
+            change_zat: 0,
+            fee_zat,
+            dropped_change_zat: 0,
+            overflow_count: overflow.len(),
+            overflow_zat: total(overflow)?,
+        })
     }
+}
+
+fn largest_first(coins: &[Coin]) -> Vec<&Coin> {
+    let mut ordered: Vec<&Coin> = coins.iter().collect();
+    ordered.sort_by(|left, right| {
+        let (left, right) = (&left.utxo, &right.utxo);
+        right
+            .value_zat
+            .cmp(&left.value_zat)
+            .then_with(|| left.txid.cmp(&right.txid))
+            .then(left.index.cmp(&right.index))
+    });
+    ordered
 }

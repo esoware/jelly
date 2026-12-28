@@ -66,6 +66,9 @@ pub(crate) struct Payment {
 pub(crate) struct LeftOut {
     pub(crate) unconfirmed_zat: u64,
     pub(crate) rewards_zat: u64,
+    /// The coins past the most one payment can hold.
+    pub(crate) overflow_count: usize,
+    pub(crate) overflow_zat: u64,
 }
 
 impl LeftOut {
