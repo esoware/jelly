@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jelly_core::{
-    ChainId, ChainTable, CoreError, KeyMaterial, PassphrasePolicy, PhraseLength, SecretText,
+    ChainId, ChainTable, CoreError, KeyError, KeyMaterial, PassphrasePolicy, PhraseLength,
+    SecretText,
 };
 use jelly_keypair::{PathTemplate, Seed};
 use jelly_mnemonic::Mnemonic;
@@ -64,7 +65,9 @@ pub(crate) async fn derive_seed(
     blocking(move || {
         let mnemonic = match source {
             SeedSource::Generate(words) => Mnemonic::generate(words)?,
-            SeedSource::Phrase(phrase) => phrase.with_str(Mnemonic::parse)?,
+            SeedSource::Phrase(phrase) => phrase
+                .with_str(Mnemonic::parse)
+                .map_err(|error| name_phrase(error, &phrase, table))?,
         };
         let phrase = mnemonic.phrase();
         let entropy = mnemonic.with_entropy(|bytes| Zeroizing::new(bytes.to_vec()));
@@ -83,6 +86,28 @@ pub(crate) async fn derive_seed(
         Ok::<_, CoreError>((phrase, NewSeed { secrets, keys }))
     })
     .await
+}
+
+/// A phrase one chain's wallets make fails BIP-39's checksum, though nothing is wrong with it.
+fn name_phrase(error: KeyError, phrase: &SecretText, table: &ChainTable) -> KeyError {
+    let is_named_by_its_words = matches!(error, KeyError::PhraseChecksum | KeyError::ElectrumSeed);
+    match is_named_by_its_words.then(|| chain_of_phrase(phrase, table)).flatten() {
+        Some(chain) => KeyError::ChainSeedPhrase { chain },
+        None => error,
+    }
+}
+
+/// The chain that reads `phrase` as a key of its own.
+pub(crate) fn chain_of_phrase(phrase: &SecretText, table: &ChainTable) -> Option<ChainId> {
+    phrase.with_str(|phrase| {
+        table
+            .entries()
+            .iter()
+            .find(|entry| {
+                matches!(entry.import_key(phrase, None), Ok(_) | Err(KeyError::PasswordRequired))
+            })
+            .map(|entry| entry.spec().chain)
+    })
 }
 
 pub(crate) async fn provision(

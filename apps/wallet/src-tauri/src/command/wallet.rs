@@ -1,4 +1,4 @@
-use jelly_core::{PhraseLength, SecretText, WalletColor};
+use jelly_core::{ChainId, PhraseLength, SecretText, WalletColor};
 use jelly_engine::{LockState, PassphraseInput, WalletRecord};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -50,6 +50,7 @@ pub(crate) async fn create_seed_wallet(
     .await
 }
 
+/// Answers with the chain whose own wallets could have made the phrase too.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn import_seed_wallet(
@@ -59,11 +60,13 @@ pub(crate) async fn import_seed_wallet(
     password: String,
     phrase: String,
     passphrase: PassphraseInput,
-) -> Result<(), IpcError> {
+) -> Result<Option<ChainId>, IpcError> {
     let password = SecretString::from(password);
     let phrase = SecretText::new(phrase);
     with_engine(&state, async move |engine| {
-        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await.map(|_| ())
+        let second_reading = engine.second_reading(phrase.clone()).await?;
+        engine.import_seed_wallet(&name, color, password, phrase, passphrase).await?;
+        Ok(second_reading)
     })
     .await
 }

@@ -109,6 +109,9 @@ pub(crate) fn decrypt_keystore_v3(
     let mut plain = Zeroizing::new(ciphertext);
     Aes128Ctr::new(aes_key.into(), (&iv).into()).apply_keystream(&mut plain);
 
+    if is_phrase(&plain) {
+        return Err(KeyError::SeedPhrase);
+    }
     let mut secret = Zeroizing::new([0u8; 32]);
     // Before go-ethereum 7cc6b801e0 (September 2016), geth left out a key's leading zero bytes.
     // A shorter payload may be no key, such as the Ledger path TRON's wallet-cli stores.
@@ -127,6 +130,13 @@ pub(crate) fn decrypt_keystore_v3(
         return Err(KeyError::KeystoreAddressMismatch);
     }
     Ok(key)
+}
+
+/// Trust Wallet and TRON's wallet-cli store a phrase the way they store a key. Some files end it
+/// with a zero byte.
+fn is_phrase(payload: &[u8]) -> bool {
+    let text = payload.strip_suffix(&[0]).unwrap_or(payload);
+    text.contains(&b' ') && text.iter().all(|&byte| byte == b' ' || byte.is_ascii_lowercase())
 }
 
 fn derive_key(
@@ -441,6 +451,14 @@ mod tests {
             let key = decrypt_keystore_v3(document, &secret_text(password)).expect("decrypt");
             assert_eq!(key.with_secret_bytes(|bytes| hex::encode(bytes)), secret);
         }
+    }
+
+    /// From wallet-core's `legacy-mnemonic.json`.
+    #[test]
+    fn bug_a_key_file_that_holds_a_phrase_is_named_a_seed_phrase() {
+        const LEGACY_MNEMONIC: &str = r#"{"id":"629aad29-0b22-488e-a0e7-b4219d4f311c","crypto":{"ciphertext":"64b5b416bb2bef882eb7cc63ed92c064e53c818ec46351e07ac140e5ba871596f1595fe6cad8333147fe68c031ba001b79b64dd1edd513043134217b7ffe1903ca23b1fbe823671827e3b2dff69bbd448d9cb79a3321ec8801f2a995","cipherparams":{"iv":"7aaf7eb6f4b0e7d995e8eac67e4d52eb"},"kdf":"scrypt","kdfparams":{"r":8,"p":6,"n":4096,"dklen":32,"salt":"80132842c6cde8f9d04582932ef92c3cad3ba6b41e1296ef681692372886db86"},"mac":"01816d0a5c31cd03b644f2d756ac8167c2498808040cbace8c35c46dcf06b7a1","cipher":"aes-128-ctr"},"type":"mnemonic","version":3}"#;
+        let refused = decrypt_keystore_v3(LEGACY_MNEMONIC, &secret_text("password"));
+        assert!(matches!(refused, Err(KeyError::SeedPhrase)), "{refused:?}");
     }
 
     /// TRON wallets write either spelling of a TRON address, and neither is a bare EVM one.

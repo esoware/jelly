@@ -189,6 +189,13 @@ impl WalletEngine {
         Ok(created.wallet)
     }
 
+    /// The chain whose own wallets could have made `phrase` too. One BIP-39 phrase of 24 words in
+    /// 128 has such a second reading, and restoring it as a wallet opens other addresses.
+    pub async fn second_reading(&self, phrase: SecretText) -> Result<Option<ChainId>, CoreError> {
+        let table = self.inner.table;
+        blocking(move || Ok::<_, CoreError>(seed::chain_of_phrase(&phrase, table))).await
+    }
+
     pub async fn unlock_wallet(
         &self,
         wallet_id: i64,

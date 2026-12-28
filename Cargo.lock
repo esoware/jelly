@@ -4139,6 +4139,7 @@ dependencies = [
  "bip39",
  "bitcoin",
  "hex",
+ "hmac 0.13.0",
  "jelly_core",
  "jelly_keypair",
  "pbkdf2 0.13.0",
