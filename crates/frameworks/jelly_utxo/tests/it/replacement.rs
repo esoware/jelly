@@ -1319,16 +1319,22 @@ async fn a_bump_that_the_recipient_made_dear_says_so() {
 /// The same child, whose fee a level would otherwise pay without a question.
 #[tokio::test]
 async fn bug_a_fee_level_never_outbids_whatever_a_recipient_claims_to_have_paid() {
-    let recipient = test_key(&BITCOIN, ScriptKind::P2wpkh, 9);
-    // The first comes to some 1,430 sat/vB of the send's 141 vbytes, the second to 1,570.
-    for (claimed, is_refused) in [(200_000, false), (220_000, true)] {
-        let sent = sent_to(&BITCOIN, ScriptKind::P2wpkh, recipient.address()).await;
+    // Some 1,430 sat/vB of the send's 141 vbytes and then 1,570, and on Dogecoin some 89,000 of its
+    // 225 and then 111,000, where the normal rate is 1,000.
+    for (params, claimed, is_refused) in [
+        (&BITCOIN, 200_000, false),
+        (&BITCOIN, 220_000, true),
+        (&DOGECOIN, 20_000_000, false),
+        (&DOGECOIN, 25_000_000, true),
+    ] {
+        let recipient = test_key(params, kind_of(params), 9);
+        let sent = sent_to(params, kind_of(params), recipient.address()).await;
         let made_up = tx_paying(&[(recipient.script_pubkey(), claimed)]);
         let spent =
             [&sent.original, &made_up].map(|tx| OutPoint { txid: tx.compute_txid(), vout: 0 });
-        let outputs = [(sent.wallet.ours.script_pubkey(), PAYMENT_SAT)];
+        let outputs = [(sent.wallet.ours.script_pubkey(), PAYMENT_SAT * scale_of(params))];
         let child = signed_by(
-            &BITCOIN,
+            params,
             &[&recipient],
             &[&sent.original, &made_up],
             tx_spending_each(&spent, &outputs),
@@ -1337,7 +1343,7 @@ async fn bug_a_fee_level_never_outbids_whatever_a_recipient_claims_to_have_paid(
         sent.harness.sync().await.unwrap();
 
         let bump = sent.harness.adapter.fee_bump().expect("the adapter can replace one");
-        for level in FeeLevel::ALL {
+        for &level in params.fee_levels() {
             let fee = FeeSelection::Level { level };
             let quoted = bump.quote_bump(&sent.signed.txid, &fee).await.map(|quote| quote.fee);
             let built = bump.build_bump(&sent.signed.txid, &fee).await;
@@ -1355,7 +1361,8 @@ async fn bug_a_fee_level_never_outbids_whatever_a_recipient_claims_to_have_paid(
         }
         let (quoted, unsigned) = sent.sped_up_on(&sent.harness).await.unwrap();
         assert_eq!(quoted, unsigned.preview.fee);
-        let quote = bump.quote_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap();
+        let custom = at(scaled(params, HIGHER));
+        let quote = bump.quote_bump(&sent.signed.txid, &custom).await.unwrap();
         assert_eq!(quote.levels.is_empty(), is_refused, "{:?}", quote.levels);
     }
 }
