@@ -96,6 +96,8 @@ pub(crate) struct State {
     pub(crate) oldest_lt: u64,
     pub(crate) jettons: Vec<FakeJetton>,
     pub(crate) used: Vec<TonAddress>,
+    /// Accounts no endpoint answers about.
+    pub(crate) unreadable: Vec<TonAddress>,
     /// The code of other active accounts.
     pub(crate) contracts: Vec<(TonAddress, String)>,
     pub(crate) calls: Vec<(Method, Value)>,
@@ -128,6 +130,7 @@ impl Default for State {
             oldest_lt: 0,
             jettons,
             used: Vec::new(),
+            unreadable: Vec::new(),
             contracts: Vec::new(),
             calls: Vec::new(),
             submissions: Vec::new(),
@@ -505,6 +508,10 @@ impl TonNode for Node {
             Method::GetAddressInformation => {
                 let address = address_param(&params, "address");
                 let sync_utime = self.clock.now_secs()? - if state.is_stale { 1000 } else { 0 };
+                if state.unreadable.contains(&address) {
+                    let operation = method.as_str();
+                    return Err(NetError::NoneReady { chain: ChainId::Ton, operation }.into());
+                }
                 if address == state.sender {
                     return Ok(state.sender_account(sync_utime));
                 }

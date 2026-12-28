@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::{iter, mem};
 
 use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, Token,
-    TokenFacts, TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TokenFacts,
+    TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -23,6 +24,8 @@ use crate::sign;
 use crate::state::States;
 use crate::sync;
 use crate::watched::{self, Watched};
+
+const TARGET: &str = "jelly::ton::probe";
 
 #[derive(Debug)]
 pub struct TonAdapter {
@@ -168,28 +171,54 @@ impl PendingTracker for TonAdapter {
 
 /// Takes no gate, since it reads no sync state.
 ///
-/// A wallet that only ever received jettons has no Gram history, so its deployed jetton
-/// wallet is the only sign of use. Calls are paced, so the probe stops at the first sign.
+/// A wallet that only ever received jettons has no Gram history, so its deployed jetton wallet is
+/// the only sign of use. Calls are paced, so an address is asked about no further once it shows
+/// one, and the likeliest signs come first.
 #[async_trait]
 impl ScriptProbe for TonAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
-        let mut used = Vec::new();
+        let used = parking_lot::Mutex::new(Vec::new());
+        let outcome = self.find_used(addresses, &|address| used.lock().push(address)).await;
+        let used = used.into_inner();
+        match outcome {
+            Err(error) if used.is_empty() => Err(error),
+            Err(error) => {
+                tracing::warn!(target: TARGET, %error, "not every wallet version could be checked");
+                Ok(used)
+            }
+            Ok(()) => Ok(used),
+        }
+    }
+
+    async fn find_used(
+        &self,
+        addresses: &[Address],
+        found: &(dyn Fn(Address) + Send + Sync),
+    ) -> Result<(), ChainError> {
+        let mut unused = Vec::with_capacity(addresses.len());
         for address in addresses {
             let invalid = TonError::Invalid("The TON address is not valid.");
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
-            let mut is_used = self.client.is_used(&owner).await?;
-            for token in LISTED.map(Token::Listed) {
-                if is_used {
-                    break;
+            unused.push((address, owner));
+        }
+        let mut failure = None;
+        for token in iter::once(None).chain(LISTED.into_iter().map(Some)) {
+            for (address, owner) in mem::take(&mut unused) {
+                let account = match token {
+                    None => Some(owner.clone()),
+                    Some(token) => listed_wallet(token.into(), &owner)?,
+                };
+                let Some(account) = account else { continue };
+                match self.client.is_used(&account).await {
+                    Ok(true) => found(address.clone()),
+                    Ok(false) => unused.push((address, owner)),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        unused.push((address, owner));
+                    }
                 }
-                if let Some(wallet) = listed_wallet(token, &owner)? {
-                    is_used = self.client.is_used(&wallet).await?;
-                }
-            }
-            if is_used {
-                used.push(address.clone());
             }
         }
-        Ok(used)
+        failure.map_or(Ok(()), |error| Err(error.into()))
     }
 }
