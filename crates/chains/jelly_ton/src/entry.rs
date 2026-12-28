@@ -3,7 +3,8 @@ use jelly_core::{
     KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, phrase_words,
 };
 use jelly_keypair::{
-    Ed25519Key, HEX_KEY_FORMAT, decode_secret_hex, encode_secret_hex, is_secret_hex,
+    Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex, encode_secret_hex,
+    is_secret_hex,
 };
 use zeroize::Zeroizing;
 
@@ -101,6 +102,8 @@ impl ChainEntry for TonEntry {
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
         if is_ton_seed_shape(input) {
             Some(TON_SEED)
+        } else if decode_keypair_hex(input).is_some() {
+            Some("TON keypair")
         } else {
             is_secret_hex(input).then_some(HEX_KEY_FORMAT)
         }
@@ -111,15 +114,15 @@ impl ChainEntry for TonEntry {
         input: &str,
         password: Option<&SecretText>,
     ) -> Result<ImportedKey, KeyError> {
-        let seed = if phrase_words(input).nth(1).is_some() {
-            decode_ton_seed(input, password)?
+        let key = if phrase_words(input).nth(1).is_some() {
+            Ed25519Key::from_seed_bytes(&*decode_ton_seed(input, password)?)
+        } else if let Some(keypair) = decode_keypair_hex(input) {
+            Ed25519Key::from_keypair_bytes(&keypair)?
         } else {
-            decode_secret_hex(input).ok_or(KeyError::UnknownFormat)?
+            let seed = decode_secret_hex(input).ok_or(KeyError::UnknownFormat)?;
+            Ed25519Key::from_seed_bytes(&seed)
         };
-        Ok(ImportedKey {
-            material: Ed25519Key::from_seed_bytes(&seed).key_material(),
-            named_script: None,
-        })
+        Ok(ImportedKey { material: key.key_material(), named_script: None })
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

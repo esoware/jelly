@@ -1,5 +1,5 @@
-use jelly_core::{KeyError, KeyKind, KeyMaterial};
-use jelly_keypair::{Ed25519Key, HEX_KEY_FORMAT, decode_secret_hex};
+use jelly_core::{KeyError, KeyMaterial};
+use jelly_keypair::{Ed25519Key, HEX_KEY_FORMAT, decode_keypair_hex, decode_secret_hex};
 use zeroize::Zeroizing;
 
 const SEED_BYTES: usize = 32;
@@ -13,8 +13,15 @@ struct Decoded {
 }
 
 impl Decoded {
-    fn bytes(&self) -> &[u8] {
-        &self.raw[..self.count]
+    fn key(&self) -> Result<Ed25519Key, KeyError> {
+        match self.count {
+            SEED_BYTES => {
+                let (seed, _) = self.raw.split_first_chunk().expect("a keypair holds a seed");
+                Ok(Ed25519Key::from_seed_bytes(seed))
+            }
+            KEYPAIR_BYTES => Ed25519Key::from_keypair_bytes(&self.raw),
+            _ => Err(KeyError::UnknownFormat),
+        }
     }
 
     const fn has_key_length(&self) -> bool {
@@ -27,9 +34,7 @@ pub(crate) fn recognize(input: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn import(input: &str) -> Result<KeyMaterial, KeyError> {
-    let decoded = decode(input)?;
-    let seed = keypair_seed(decoded.bytes())?;
-    Ok(KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec())))
+    Ok(decode(input)?.key()?.key_material())
 }
 
 /// Phantom's export format.
@@ -58,10 +63,7 @@ fn decode(input: &str) -> Result<Decoded, KeyError> {
         raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
         return Ok(Decoded { format: HEX_KEY_FORMAT, raw, count: SEED_BYTES });
     }
-    let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
-    if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        hex::decode_to_slice(body, raw.as_mut_slice()).map_err(|_| KeyError::UnknownFormat)?;
+    if let Some(raw) = decode_keypair_hex(trimmed) {
         return Ok(Decoded { format: KEYPAIR_FORMAT, raw, count: KEYPAIR_BYTES });
     }
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
@@ -89,20 +91,6 @@ fn json(input: &str) -> Option<Decoded> {
         count += 1;
     }
     Some(Decoded { format: "Solana keypair file", raw, count })
-}
-
-/// A mismatched public half is an oracle that leaks the private scalar across two
-/// signatures, so it must match the secret.
-fn keypair_seed(raw: &[u8]) -> Result<Zeroizing<[u8; SEED_BYTES]>, KeyError> {
-    let (secret, public) = raw.split_first_chunk::<SEED_BYTES>().ok_or(KeyError::UnknownFormat)?;
-    let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
-    seed.copy_from_slice(secret);
-    match public.len() {
-        0 => Ok(seed),
-        SEED_BYTES if Ed25519Key::from_seed_bytes(&seed).public_bytes() == public => Ok(seed),
-        SEED_BYTES => Err(KeyError::InvalidSecretKey),
-        _ => Err(KeyError::UnknownFormat),
-    }
 }
 
 #[cfg(test)]

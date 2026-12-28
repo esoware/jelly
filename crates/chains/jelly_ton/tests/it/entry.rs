@@ -132,10 +132,26 @@ fn a_seed_phrase_fails_as_a_ton_seed() {
 
 #[test]
 fn text_in_no_accepted_encoding_is_an_unknown_format_and_is_not_claimed() {
-    for input in ["", BIP84_WIF, &"ab".repeat(31), &"ab".repeat(64)] {
+    for input in ["", BIP84_WIF, &"ab".repeat(31), &"ab".repeat(65)] {
         assert!(matches!(ENTRY.import_key(input, None), Err(KeyError::UnknownFormat)), "{input}");
         assert_eq!(ENTRY.recognize_key(input), None, "{input}");
     }
+}
+
+/// `MyTonWallet` copies a key this way, and this is its first vector.
+#[test]
+fn bug_a_key_with_its_public_half_imports_when_the_two_match() {
+    const SEED: &str = "e99b542a1216dc62d840855cdc0dd69b5bf86be836fe9426d7fae11f25bf0cf3";
+    const PUBLIC: &str = "b6b02c67c0b8daeec37a26fa6e6d653e35aef662545524f8dfacd2989ffb3d7a";
+    for input in [format!("{SEED}{PUBLIC}"), format!(" 0x{SEED}{PUBLIC} ").to_uppercase()] {
+        assert_eq!(ENTRY.recognize_key(&input), Some("TON keypair"));
+        let imported = ENTRY.import_key(&input, None).unwrap();
+        assert_eq!(ENTRY.export_key(&imported.material).unwrap().as_str(), SEED);
+    }
+
+    let mismatched = format!("{SEED}{SEED}");
+    let refused = ENTRY.import_key(&mismatched, None);
+    assert!(matches!(refused, Err(KeyError::InvalidSecretKey)), "a mistyped or foreign half");
 }
 
 #[test]

@@ -13,6 +13,13 @@ pub fn decode_secret_hex(input: &str) -> Option<Zeroizing<[u8; 32]>> {
     Some(bytes)
 }
 
+/// A secret and its public key side by side.
+pub fn decode_keypair_hex(input: &str) -> Option<Zeroizing<[u8; 64]>> {
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    hex::decode_to_slice(hex_body(input), bytes.as_mut_slice()).ok()?;
+    Some(bytes)
+}
+
 pub fn encode_secret_hex(bytes: &[u8; 32]) -> Zeroizing<String> {
     Zeroizing::new(hex::encode(bytes))
 }

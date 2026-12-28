@@ -4,8 +4,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use zeroize::Zeroizing;
 
-/// The public key is always recomputed from the seed, never taken from a caller, because
-/// signing with a mismatched pair can leak the private scalar.
+/// The public key is always recomputed from the seed, never taken from a caller, because two
+/// signatures with a mismatched pair leak the private scalar.
 pub struct Ed25519Key {
     seed: Zeroizing<[u8; 32]>,
     public: [u8; 32],
