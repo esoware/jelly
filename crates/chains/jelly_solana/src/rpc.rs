@@ -235,6 +235,12 @@ pub(crate) struct TransactionRow {
     pub(crate) meta: Option<TransactionMeta>,
 }
 
+impl TransactionRow {
+    pub(crate) fn has_failed(&self) -> bool {
+        self.meta.as_ref().is_some_and(|metadata| metadata.err.is_some())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedTransaction {
     pub(crate) message: ParsedMessage,

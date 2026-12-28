@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind};
+use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind, RetryPolicy};
 use jelly_net::{
     BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest,
     NetError, Pool, Standing,
@@ -47,13 +47,29 @@ pub struct RpcCall {
     least_expiry_height: u64,
     least_slot: u64,
     had_by: Vec<EndpointLabel>,
+    but: Option<EndpointLabel>,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params, least_expiry_height: 0, least_slot: 0, had_by: Vec::new() }
+        Self {
+            method,
+            params,
+            least_expiry_height: 0,
+            least_slot: 0,
+            had_by: Vec::new(),
+            but: None,
+        }
+    }
+
+    /// Asks an endpoint other than one that has given its word already, unless there is none or the
+    /// user pinned one. Goes on the first call of a batch.
+    #[must_use]
+    pub(crate) fn but(mut self, endpoint: &EndpointLabel) -> Self {
+        self.but = Some(endpoint.clone());
+        self
     }
 
     /// Asks these endpoints last. The user pinned one to keep the others from learning of a payment,
@@ -133,8 +149,12 @@ impl Answered {
     }
 }
 
-/// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
-/// one endpoint only, so a transport failure leaves the outcome unknown.
+/// `call` tries endpoints until one answers, and `batch` keeps call order.
+///
+/// `broadcast` stops at the first endpoint that takes the bytes or may have, so a transport failure
+/// leaves the outcome unknown. One that refuses them can still keep them and land them later, so
+/// they are refused only once every endpoint asked refuses them. A pin's word is enough, since it is
+/// there to keep other hosts from learning of the payment.
 ///
 /// An endpoint whose blockhash doesn't last 150 blocks from its own block height isn't believed. A
 /// batch that asks for a blockhash has to ask for the block height too.
@@ -212,27 +232,36 @@ impl PooledNode {
             .transpose()?;
         let behind = BestAnswer::default();
         let set_aside = &behind;
+        let left_out = self.left_out(call);
         let answered = self
             .pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
-                let (request, height_request) = (request.clone(), height_request.clone());
-                async move {
-                    let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
-                    let result = usable(endpoint.label(), call, answer)?;
-                    if let Some(height_request) = height_request {
-                        let block_height = endpoint.rpc(&height_request, REQUEST_TIMEOUT).await?;
-                        check_expiry(endpoint.label(), &result, block_height)?;
+            .call_ranked(
+                method.as_str(),
+                error::classify,
+                all_but(left_out),
+                move |endpoint: Arc<HttpEndpoint>| {
+                    let (request, height_request) = (request.clone(), height_request.clone());
+                    async move {
+                        let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
+                        let result = usable(endpoint.label(), call, answer)?;
+                        if let Some(height_request) = height_request {
+                            let block_height =
+                                endpoint.rpc(&height_request, REQUEST_TIMEOUT).await?;
+                            check_expiry(endpoint.label(), &result, block_height)?;
+                        }
+                        let slot = (method == Method::GetEpochInfo)
+                            .then(|| slot_of(endpoint.label(), &result))
+                            .transpose()?;
+                        let answered = Answered::new(endpoint.label().clone(), vec![result]);
+                        match slot.filter(|slot| *slot < call.least_slot) {
+                            Some(slot) => {
+                                Err(set_aside.set_aside(endpoint.label(), slot, answered))
+                            }
+                            None => Ok(answered),
+                        }
                     }
-                    let slot = (method == Method::GetEpochInfo)
-                        .then(|| slot_of(endpoint.label(), &result))
-                        .transpose()?;
-                    let answered = Answered::new(endpoint.label().clone(), vec![result]);
-                    match slot.filter(|slot| *slot < call.least_slot) {
-                        Some(slot) => Err(set_aside.set_aside(endpoint.label(), slot, answered)),
-                        None => Ok(answered),
-                    }
-                }
-            })
+                },
+            )
             .await;
         behind.settle(answered).map_err(|error| SolanaError::from_net(method, error))
     }
@@ -293,6 +322,14 @@ impl PooledNode {
         Ok(Answered::new(endpoint.label().clone(), results))
     }
 
+    /// The endpoint that `call` has to leave out.
+    fn left_out<'a>(&self, call: &'a RpcCall) -> Option<&'a EndpointLabel> {
+        let but = call.but.as_ref()?;
+        let mut endpoints = self.pool.endpoints().iter();
+        let has_another = endpoints.any(|endpoint| endpoint.label() != but);
+        (has_another && !self.is_pinned()).then_some(but)
+    }
+
     fn is_pinned(&self) -> bool {
         let mut endpoints = self.pool.endpoints().iter();
         endpoints.any(|endpoint| endpoint.origin() == EndpointOrigin::Pinned)
@@ -330,24 +367,32 @@ impl SolanaNode for PooledNode {
     }
 
     async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        let method = calls.first().expect("a batch carries at least one call").method();
+        let first = calls.first().expect("a batch carries at least one call");
+        let (method, left_out) = (first.method(), self.left_out(first));
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         self.pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
-                let items = items.clone();
-                async move { self.answer_on(&endpoint, calls, &items).await }
-            })
+            .call_ranked(
+                method.as_str(),
+                error::classify,
+                all_but(left_out),
+                move |endpoint: Arc<HttpEndpoint>| {
+                    let items = items.clone();
+                    async move { self.answer_on(&endpoint, calls, &items).await }
+                },
+            )
             .await
             .map_err(|error| SolanaError::from_net(method, error))
     }
 
     async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        let method = calls.first().expect("an archive read carries at least one call").method();
+        let first = calls.first().expect("an archive read carries at least one call");
+        let (method, left_out) = (first.method(), self.left_out(first));
         let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         let clock = self.clock.as_ref();
         let ledgers = &self.ledgers;
         let standing = |endpoint: &Endpoint| match ledgers.lock().get(endpoint.label()) {
+            _ if left_out == Some(endpoint.label()) => Standing::Excluded,
             Some(Ledger::Whole) => Standing::Preferred,
             Some(Ledger::Pruned { recheck_at }) if !recheck_at.is_expired(clock) => {
                 Standing::Excluded
@@ -386,7 +431,10 @@ impl SolanaNode for PooledNode {
                 Standing::Preferred
             }
         };
-        self.pool
+        let refusals = BestAnswer::default();
+        let refused = &refusals;
+        let sent = self
+            .pool
             .broadcast_once_ranked(
                 Method::SendTransaction.as_str(),
                 error::classify,
@@ -404,13 +452,29 @@ impl SolanaNode for PooledNode {
                             Err(SolanaError::Rpc { code: NODE_UNHEALTHY, .. }) => {
                                 Err(NetError::passed_over(label, "it is behind the network"))
                             }
+                            Ok(BroadcastReply::Refused(rejection))
+                                if !is_pinned && rejection.retry != RetryPolicy::AlreadyLanded =>
+                            {
+                                let reply = BroadcastReply::Refused(rejection);
+                                Err(refused.set_aside(label, 0, reply))
+                            }
                             reply => Ok(reply?),
                         }
                     }
                 },
             )
-            .await
-            .map_err(|error| SolanaError::from_net(Method::SendTransaction, error))
+            .await;
+        let reply = match sent {
+            Err(error) if error.is_unsent() => refusals.settle(Err(error)),
+            sent => sent,
+        };
+        reply.map_err(|error| SolanaError::from_net(Method::SendTransaction, error))
+    }
+}
+
+fn all_but(left_out: Option<&EndpointLabel>) -> impl Fn(&Endpoint) -> Standing {
+    move |endpoint| {
+        if left_out == Some(endpoint.label()) { Standing::Excluded } else { Standing::Preferred }
     }
 }
 
@@ -536,11 +600,15 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
-        EndpointAttempt, RejectionKind, ScanStream, SystemClock, Transport,
+        Amount, ChainAdapter as _, ChainError, ChainId, CursorBytes, CursorScope, CursorStore as _,
+        EndpointAttempt, KeyKind, RejectionKind, ScanStream, SystemClock, Transport, TxId,
+        TxOutcome,
         test_util::{
-            FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, endpoint,
+            FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+            balances, endpoint, key_material,
         },
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool, http_pool_over};
@@ -552,7 +620,8 @@ mod tests {
     use crate::client::{SolanaClient, Source, Tip};
     use crate::config::{NATIVE, SolanaConfig};
     use crate::cursor::{SignatureCursor, Walk};
-    use crate::fixtures::{OWNER, tracked};
+    use crate::error::PREFLIGHT_FAILED;
+    use crate::fixtures::{OWNER, PEER, tracked};
     use crate::route::Route;
 
     /// Building a pool opens no socket, so nothing is identified.
@@ -999,7 +1068,8 @@ mod tests {
         node.take_no_batches();
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
         let tip = Tip { slot: 1_000, block_height: 1_000 };
-        let listing = client.listing(&tracked("sig", 7), tip, 900, Source::Any).await.unwrap();
+        let listing =
+            client.listing(&tracked("sig", 7), tip, 900, Source::Any, &endpoint()).await.unwrap();
         assert_eq!(listing.first_slot, Some(500));
     }
 
@@ -1165,6 +1235,202 @@ mod tests {
         let pool =
             http_pool_over(ChainId::Solana, Transport::HttpJsonrpc, Arc::clone(&clock), endpoints);
         PooledNode::new(pool, clock)
+    }
+
+    /// The owner whose key is 32 bytes of 7.
+    const SENDER: &str = "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reply {
+        Taken,
+        Refused,
+        Garbled,
+    }
+
+    /// What one endpoint says about a payment.
+    #[derive(Debug, Clone)]
+    struct Word {
+        reply: Reply,
+        block_height: u64,
+        status: Value,
+        listed: Value,
+    }
+
+    impl Word {
+        const HEIGHT: u64 = 1_000;
+
+        const fn new(reply: Reply) -> Self {
+            Self { reply, block_height: Self::HEIGHT, status: Value::Null, listed: Value::Null }
+        }
+    }
+
+    async fn giving(word: &Arc<Mutex<Word>>) -> LoopbackHttp {
+        let word = Arc::clone(word);
+        answering(move |method, params| {
+            let word = word.lock().clone();
+            let slot = word.block_height * 10;
+            let value = |value: Value| json!({ "context": { "slot": slot }, "value": value });
+            Ok(match method {
+                "getEpochInfo" => {
+                    json!({ "absoluteSlot": slot, "blockHeight": word.block_height })
+                }
+                "getBlockHeight" => json!(word.block_height),
+                "getLatestBlockhash" => value(json!({
+                    "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
+                    "lastValidBlockHeight": word.block_height + 150,
+                })),
+                "getFirstAvailableBlock" => json!(0),
+                "getBalance" => value(json!(5_000_000_000_u64)),
+                "getAccountInfo" if params[0] == SENDER || params[0] == PEER.to_string() => {
+                    value(json!({
+                        "lamports": 5_000_000_000_u64,
+                        "owner": "11111111111111111111111111111111",
+                        "data": ["", "base64"],
+                    }))
+                }
+                "getAccountInfo" => value(Value::Null),
+                "getMinimumBalanceForRentExemption" => json!(890_880),
+                "simulateTransaction" => value(json!({ "err": null, "unitsConsumed": 450 })),
+                "getSignatureStatuses" => value(json!([word.status])),
+                "getSignaturesForAddress" if params[0] == SENDER && word.listed.is_array() => {
+                    word.listed
+                }
+                "getTransaction" => json!({
+                    "slot": 1,
+                    "transaction": { "message": { "accountKeys": [{ "pubkey": SENDER }] } },
+                    "meta": { "err": "AccountInUse", "fee": 5_000 },
+                }),
+                "sendTransaction" => match word.reply {
+                    Reply::Taken => {
+                        let wire = params[0].as_str().expect("the bytes are text");
+                        let wire = BASE64.decode(wire).expect("the bytes are base64");
+                        json!(bs58::encode(&wire[1..65]).into_string())
+                    }
+                    Reply::Refused => return Err(PREFLIGHT_FAILED),
+                    Reply::Garbled => json!({}),
+                },
+                _ => json!([]),
+            })
+        })
+        .await
+    }
+
+    struct Payment {
+        adapter: SolanaAdapter,
+        servers: Vec<LoopbackHttp>,
+        words: Vec<Arc<Mutex<Word>>>,
+        signature: String,
+        broadcast: Result<TxId, ChainError>,
+    }
+
+    impl Payment {
+        async fn make(replies: &[Reply], is_pinned: bool) -> Self {
+            let words: Vec<Arc<Mutex<Word>>> =
+                replies.iter().map(|reply| Arc::new(Mutex::new(Word::new(*reply)))).collect();
+            let mut servers = Vec::new();
+            for word in &words {
+                servers.push(giving(word).await);
+            }
+            let node = node_over(&servers.iter().collect::<Vec<_>>(), is_pinned);
+            let cursors = Arc::new(MemoryCursorStore::new());
+            let adapter =
+                SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
+            let owner = WatchedAddressBuilder::new(7, ChainId::Solana, SENDER).build();
+            adapter.set_watch_set(&[owner]).await.expect("the sender is watched");
+            let amount = Amount::from(1_000_000_u64);
+            let request = TxRequestBuilder::new(7, &PEER.to_string(), NATIVE, amount).build();
+            let unsigned = adapter.build_tx(&request).await.expect("the payment builds");
+            let key = key_material(KeyKind::Ed25519Seed, 7);
+            let signed = adapter.sign_tx(&unsigned, &[key]).expect("the sender signs");
+            let broadcast = adapter.broadcast(&signed).await;
+            Self { adapter, servers, words, signature: signed.txid.value().to_owned(), broadcast }
+        }
+
+        fn sends_to(&self, index: usize) -> usize {
+            let requests = self.servers[index].requests();
+            requests.iter().filter(|request| request.body.contains("sendTransaction")).count()
+        }
+
+        fn change(&self, index: usize, change: impl FnOnce(&mut Word)) {
+            change(&mut self.words[index].lock());
+        }
+
+        /// The outcomes a pass records for the payment.
+        async fn outcomes(&self) -> Vec<TxOutcome> {
+            let events = FakeEventSink::new();
+            self.adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
+            events.records().iter().map(|record| record.outcome).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_is_refused_only_once_every_endpoint_asked_refuses_it() {
+        use Reply::{Garbled, Refused, Taken};
+        for (replies, is_pinned, asked) in [
+            (&[Refused, Taken][..], false, &[1, 1][..]),
+            (&[Refused, Refused], false, &[1, 1]),
+            (&[Refused], false, &[1]),
+            (&[Refused, Garbled], false, &[1, 1]),
+            (&[Garbled, Refused], false, &[1, 0]),
+            (&[Refused, Taken], true, &[1, 0]),
+        ] {
+            let payment = Payment::make(replies, is_pinned).await;
+            let case = format!("{replies:?}, pinned: {is_pinned}");
+            let sends: Vec<usize> = (0..replies.len()).map(|at| payment.sends_to(at)).collect();
+            assert_eq!(sends, asked, "{case}");
+            let is_followed = payment.adapter.in_flight() == 1;
+            match payment.broadcast {
+                Ok(_) => assert!(replies.contains(&Taken) && !is_pinned && is_followed, "{case}"),
+                Err(ChainError::Rejected(_)) => {
+                    assert!(!replies.contains(&Garbled) && !is_followed, "{case}");
+                }
+                Err(ChainError::Unresolved(_)) => {
+                    assert!(replies.contains(&Garbled) && is_followed, "{case}");
+                }
+                Err(error) => panic!("{case}: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_fails_only_once_a_second_endpoint_says_so() {
+        let failed = json!({ "slot": 5, "err": "AccountInUse", "confirmationStatus": "finalized" });
+        let landed = json!({ "slot": 5, "err": null, "confirmationStatus": "finalized" });
+        for (second, expected) in
+            [(failed.clone(), TxOutcome::Failed), (landed, TxOutcome::Success)]
+        {
+            let payment = Payment::make(&[Reply::Taken, Reply::Taken], false).await;
+            let listed = json!([{ "signature": payment.signature, "slot": 5 }]);
+            payment.change(0, |word| {
+                word.status = failed.clone();
+                word.listed = listed;
+            });
+            assert_eq!(payment.outcomes().await, [], "nobody else has it");
+            assert_eq!(payment.adapter.in_flight(), 1);
+
+            payment.change(1, |word| word.status = second);
+            assert_eq!(payment.outcomes().await.first(), Some(&expected));
+            assert_eq!(payment.adapter.in_flight(), 0);
+        }
+
+        for (replies, is_pinned) in [(&[Reply::Taken][..], false), (&[Reply::Taken; 2], true)] {
+            let payment = Payment::make(replies, is_pinned).await;
+            payment.change(0, |word| word.status = failed.clone());
+            assert_eq!(payment.outcomes().await, [TxOutcome::Failed], "pinned: {is_pinned}");
+            assert_eq!(payment.adapter.in_flight(), 0, "there is no other to ask");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_expires_only_once_a_second_endpoint_is_past_its_window() {
+        let payment = Payment::make(&[Reply::Taken, Reply::Taken], false).await;
+        payment.change(0, |word| word.block_height = Word::HEIGHT + 151);
+        assert_eq!(payment.outcomes().await, [], "the other is still inside the window");
+        assert_eq!(payment.adapter.in_flight(), 1);
+
+        payment.change(1, |word| word.block_height = Word::HEIGHT + 151);
+        assert_eq!(payment.outcomes().await, [TxOutcome::Failed]);
+        assert_eq!(payment.adapter.in_flight(), 0);
     }
 
     async fn taking_everything() -> LoopbackHttp {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{StatusReading, Tip};
 use crate::config::{NATIVE, SolanaConfig};
-use crate::rpc::ListedSend;
+use crate::rpc::{ListedSend, SignatureStatus};
 use crate::sign;
 
 /// Agave's `MAX_PROCESSING_AGE`.
@@ -134,13 +134,17 @@ pub(crate) enum Verdict {
     Expired,
 }
 
+pub(crate) fn landed(status: &SignatureStatus) -> Verdict {
+    Verdict::Landed {
+        slot: status.slot,
+        is_failed: status.err.is_some(),
+        is_settled: status.is_settled(),
+    }
+}
+
 pub(crate) fn verdict(reading: &StatusReading, tip: Tip, expiry_height: u64) -> Verdict {
     match reading.status {
-        Some(ref status) => Verdict::Landed {
-            slot: status.slot,
-            is_failed: status.err.is_some(),
-            is_settled: status.is_settled(),
-        },
+        Some(ref status) => landed(status),
         None if tip.slot_past(expiry_height).is_some_and(|past| past <= reading.slot) => {
             Verdict::Expired
         }
@@ -178,11 +182,11 @@ impl Listing {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{TokenId, TxDetection};
+    use jelly_core::{TokenId, TxDetection, test_util::endpoint};
 
     use super::*;
     use crate::fixtures;
-    use crate::rpc::{Commitment, SignatureStatus, TransactionFailure};
+    use crate::rpc::{Commitment, TransactionFailure};
 
     fn tracked() -> Tracked {
         fixtures::tracked("sig", 7)
@@ -196,7 +200,7 @@ mod tests {
             err: is_failed.then(|| TransactionFailure::new("InstructionError")),
             confirmation_status: Some(level),
         };
-        StatusReading { status: Some(status), slot: 100 }
+        StatusReading { status: Some(status), slot: 100, endpoint: endpoint() }
     }
 
     #[test]
@@ -220,7 +224,7 @@ mod tests {
 
     #[test]
     fn no_status_is_in_flight_until_the_answers_own_slot_is_past_the_window() {
-        let silent_at = |slot| StatusReading { status: None, slot };
+        let silent_at = |slot| StatusReading { status: None, slot, endpoint: endpoint() };
         for (block_height, slot, expected) in [
             (1, 1_000, Verdict::InFlight),
             (330, 1_000, Verdict::InFlight),

@@ -518,6 +518,12 @@ impl States {
             .collect()
     }
 
+    pub(crate) fn is_followed(&self, signature: &str) -> bool {
+        let addresses = self.addresses.lock();
+        let mut pending = addresses.values().flat_map(|state| &state.pending);
+        pending.any(|held| held.signature == signature && held.is_sent)
+    }
+
     pub(crate) fn pending_count(&self) -> usize {
         self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }

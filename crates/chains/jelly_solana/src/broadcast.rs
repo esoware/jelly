@@ -125,8 +125,6 @@ pub(crate) fn refusal_of(failure: Option<&TransactionFailure>) -> BroadcastRefus
     failure.map_or(BroadcastRefusal::Unclassified, |error| BroadcastRefusal::classify(error.name()))
 }
 
-/// A refusal is a value, not an error, so the pool doesn't try another endpoint that would
-/// say the same.
 #[derive(Debug, Clone)]
 pub enum BroadcastReply {
     Accepted { endpoint: EndpointLabel, signature: String },

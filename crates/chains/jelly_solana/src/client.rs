@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::{AssetId, FailureKind};
+use jelly_core::{AssetId, EndpointLabel, FailureKind};
 use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -71,6 +71,7 @@ impl Tip {
 pub(crate) struct StatusReading {
     pub(crate) status: Option<SignatureStatus>,
     pub(crate) slot: u64,
+    pub(crate) endpoint: EndpointLabel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,16 +148,15 @@ impl SolanaClient {
     }
 
     pub(crate) async fn tip(&self, least_slot: u64) -> Result<Tip, SolanaError> {
-        self.tip_at(READ_COMMITMENT, least_slot).await
+        self.tip_from(&RpcCall::epoch_info(READ_COMMITMENT, least_slot)).await
     }
 
-    pub(crate) async fn finalized_tip(&self) -> Result<Tip, SolanaError> {
-        self.tip_at(HISTORY_COMMITMENT, 0).await
+    pub(crate) async fn finalized_tip(&self, but: &EndpointLabel) -> Result<Tip, SolanaError> {
+        self.tip_from(&RpcCall::epoch_info(HISTORY_COMMITMENT, 0).but(but)).await
     }
 
-    async fn tip_at(&self, commitment: Commitment, least_slot: u64) -> Result<Tip, SolanaError> {
-        let call = RpcCall::epoch_info(commitment, least_slot);
-        let info: EpochInfo = self.node.call(&call).await?.decode(Method::GetEpochInfo)?;
+    async fn tip_from(&self, call: &RpcCall) -> Result<Tip, SolanaError> {
+        let info: EpochInfo = self.node.call(call).await?.decode(Method::GetEpochInfo)?;
         Ok(Tip { slot: info.absolute_slot, block_height: info.block_height })
     }
 
@@ -436,10 +436,11 @@ impl SolanaClient {
         tip: Tip,
         through_slot: u64,
         source: Source,
+        but: &EndpointLabel,
     ) -> Result<Listing, SolanaError> {
         let limit = SolanaConfig::MAX_SIGNATURE_PAGE;
         let calls = [
-            first_block_call(),
+            first_block_call().but(but),
             signatures_call(&entry.payer, limit, None, through_slot),
             first_block_call(),
         ];
@@ -467,9 +468,25 @@ impl SolanaClient {
             let answered = self.node.call(&statuses_call(group, Some(least_slot))).await?;
             let read = statuses_at(&answered, 0, group.len())?;
             let slot = read.context.slot;
-            found.extend(read.value.into_iter().map(|status| StatusReading { status, slot }));
+            let endpoint = answered.endpoint();
+            found.extend(read.value.into_iter().map(|status| StatusReading {
+                status,
+                slot,
+                endpoint: endpoint.clone(),
+            }));
         }
         Ok(found)
+    }
+
+    pub(crate) async fn status_from_another(
+        &self,
+        signature: &str,
+        least_slot: u64,
+        but: &EndpointLabel,
+    ) -> Result<Option<SignatureStatus>, SolanaError> {
+        let call = statuses_call(&[signature], Some(least_slot)).but(but);
+        let read = statuses_at(&self.node.call(&call).await?, 0, 1)?;
+        Ok(read.value.into_iter().next().flatten())
     }
 
     pub(crate) async fn send_transaction(

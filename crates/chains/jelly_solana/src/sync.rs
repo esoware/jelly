@@ -2,9 +2,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRetraction,
-    WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink, TxId,
+    TxRetraction, WalletEvent,
 };
+use jelly_net::NetError;
 use solana_pubkey::Pubkey;
 use tokio::time::timeout;
 
@@ -163,10 +164,12 @@ async fn follow_up(
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
         let verdict = pending::verdict(&reading, tip, entry.expiry_height);
-        let verdict = if verdict == Verdict::Expired {
-            judge_expired(inputs, entry).await
-        } else {
-            Some(verdict)
+        let verdict = match verdict {
+            Verdict::Expired => judge_expired(inputs, entry, &reading.endpoint).await,
+            Verdict::Landed { is_failed: true, is_settled: true, .. } => {
+                confirm_failure(inputs, entry, least_slot, &reading.endpoint).await
+            }
+            Verdict::Landed { .. } | Verdict::InFlight => Some(verdict),
         };
         if let Some(verdict) = verdict
             && let Some(address_id) = settle(inputs, entry, verdict, tip, events).await
@@ -191,8 +194,34 @@ async fn follow_up(
     Ok(())
 }
 
-/// `None` keeps the send followed, since a user told that a landed payment failed pays again.
-async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdict> {
+/// `None` keeps the send followed. A user told that a payment failed pays again, so it takes a second
+/// endpoint to say so.
+async fn confirm_failure(
+    inputs: &PassInputs<'_>,
+    entry: &Tracked,
+    least_slot: u64,
+    first: &EndpointLabel,
+) -> Option<Verdict> {
+    let second = inputs.client.status_from_another(&entry.signature, least_slot, first).await;
+    let status = second
+        .inspect_err(|error| {
+            tracing::debug!(
+                target: TARGET,
+                signature = %entry.signature,
+                %error,
+                "no second endpoint said whether a payment failed"
+            );
+        })
+        .ok()??;
+    Some(pending::landed(&status))
+}
+
+/// Like [`confirm_failure`], for a send without a status past its window.
+async fn judge_expired(
+    inputs: &PassInputs<'_>,
+    entry: &Tracked,
+    first: &EndpointLabel,
+) -> Option<Verdict> {
     let log = |error: &SolanaError| {
         tracing::debug!(
             target: TARGET,
@@ -201,18 +230,23 @@ async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdi
             "no endpoint listed the payer's signatures for a send past its window"
         );
     };
-    let tip = inputs.client.finalized_tip().await.inspect_err(log).ok()?;
+    let tip = inputs.client.finalized_tip(first).await.inspect_err(log).ok()?;
     let through_slot = tip.slot_past(entry.expiry_height)?;
-    let listing = inputs.client.listing(entry, tip, through_slot, Source::Any).await;
+    let listing = inputs.client.listing(entry, tip, through_slot, Source::Any, first).await;
     let verdict = listing.inspect_err(log).ok().and_then(|listing| listing.verdict(entry));
     if verdict.is_some() || !inputs.states.can_ask_archive(inputs.clock) {
         return verdict;
     }
     inputs
         .client
-        .listing(entry, tip, through_slot, Source::Archive)
+        .listing(entry, tip, through_slot, Source::Archive, first)
         .await
-        .inspect_err(|error| pause_archive(inputs, error))
+        .inspect_err(|error| {
+            // The only archive may be the endpoint left out here, and the walks can still ask it.
+            if !matches!(error, SolanaError::Net(NetError::NoEndpoints { .. })) {
+                pause_archive(inputs, error);
+            }
+        })
         .ok()?
         .verdict(entry)
 }
@@ -616,6 +650,9 @@ async fn emit_records<'a>(
         // One that outlasts the pass's grace would cost the progress of the rows before it.
         let Ok(served) = timeout(deadline.remaining(inputs.clock), read).await else { break };
         match served {
+            // The follow-up says so once a second endpoint does.
+            Ok(Served::Transaction(transaction))
+                if transaction.has_failed() && inputs.states.is_followed(signature) => {}
             Ok(Served::Transaction(transaction)) => {
                 emit(inputs, watched, signature, &transaction, tip, events).await;
                 emitted.named.extend(named_accounts(inputs, watched, &transaction));
