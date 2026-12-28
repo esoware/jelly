@@ -63,7 +63,7 @@ interface ContactPickerProps {
     chain: ChainId
     value: string
     anchor: RefObject<HTMLElement | null>
-    onPick: (address: string) => void
+    onPick: (contact: ContactRecord) => void
 }
 
 export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerProps) {
@@ -104,7 +104,7 @@ export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerPro
                                 key={row.id}
                                 className="py-1"
                                 onClick={() => {
-                                    onPick(row.address)
+                                    onPick(row)
                                 }}
                             >
                                 <ContactAvatar name={row.name} chain={row.chain} size="sm" />
@@ -213,11 +213,18 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
 
     const deferredAddress = useDeferredValue(trimmedAddress)
     const validation = useQuery(addressQueries.validate(chain, deferredAddress))
-    const canonical = deferredAddress === trimmedAddress ? (validation.data ?? null) : null
+    const request = deferredAddress === trimmedAddress ? (validation.data ?? null) : null
+    const canonical = request?.address ?? null
+    const reference =
+        request?.destinationTag?.toString() ?? request?.comment ?? contact?.reference ?? null
     const isDuplicate =
         canonical !== null &&
         (contacts.data ?? []).some(
-            (row) => row.id !== contact?.id && row.chain === chain && row.address === canonical,
+            (row) =>
+                row.id !== contact?.id &&
+                row.chain === chain &&
+                row.address === canonical &&
+                row.reference === reference,
         )
 
     let addressError: string | null = null
@@ -229,6 +236,7 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
 
     const isUnchanged =
         canonical === contact?.address &&
+        reference === contact.reference &&
         trimmedName === contact.name &&
         trimmedNote === contact.note
     const canSave = trimmedName !== "" && canonical !== null && !isDuplicate && !isUnchanged
@@ -236,8 +244,14 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
     const save = useIpcMutation<null>({
         mutationFn: () =>
             contact === null
-                ? ipc.addContact(chain, trimmedAddress, trimmedName, trimmedNote)
-                : ipc.updateContact(contact.id, trimmedAddress, trimmedName, trimmedNote),
+                ? ipc.addContact(chain, trimmedAddress, reference, trimmedName, trimmedNote)
+                : ipc.updateContact(
+                      contact.id,
+                      trimmedAddress,
+                      reference,
+                      trimmedName,
+                      trimmedNote,
+                  ),
         errorTitle: null,
         invalidates: [contactKeys.root],
         successToast: contact === null ? "Contact saved" : "Contact updated",

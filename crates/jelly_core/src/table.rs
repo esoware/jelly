@@ -93,7 +93,6 @@ impl ChainTable {
             | AddressError::NoTokens { .. }
             | AddressError::UnsupportedRequest { .. }
             | AddressError::RequestedAmount { .. }
-            | AddressError::HasComment
             | AddressError::Shielded => return KeyError::Address(error),
         }
         if value.contains('.') && !value.contains([':', '/', '?']) {

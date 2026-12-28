@@ -38,7 +38,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
-import { assetLabel } from "@/lib/chain.ts"
+import { assetLabel, chainMeta } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { addressBalance, holdsAsset } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -153,7 +153,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const trimmedTo = to.trim()
     const deferredTo = useDeferredValue(trimmedTo)
     const validation = useQuery(addressQueries.validate(chain, deferredTo))
-    const canonicalTo = validation.data ?? null
+    const canonicalTo = validation.data?.address ?? null
     const recipientError = validation.isError ? describeFailure(validation.error) : null
     const isRecipientChecked = canonicalTo !== null && deferredTo === trimmedTo
 
@@ -272,6 +272,15 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                     setTo(next)
                                     setDestinationTag("")
                                     setComment("")
+                                    setFee(withEstimatedGas(fee))
+                                }}
+                                onContactPick={(contact) => {
+                                    const reference = contact.reference ?? ""
+                                    setTo(contact.address)
+                                    setDestinationTag(
+                                        chainMeta(chain).hasDestinationTags ? reference : "",
+                                    )
+                                    setComment(chainMeta(chain).hasComments ? reference : "")
                                     setFee(withEstimatedGas(fee))
                                 }}
                                 isChecked={isRecipientChecked}

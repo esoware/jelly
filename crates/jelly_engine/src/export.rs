@@ -23,6 +23,7 @@ struct ExportedContacts {
 struct ExportedContact {
     chain: ChainId,
     address: String,
+    reference: Option<String>,
     name: String,
     note: Option<String>,
 }
@@ -125,6 +126,7 @@ impl WalletEngine {
         let contacts = self.list_contacts().await?.into_iter().map(|contact| ExportedContact {
             chain: contact.chain,
             address: contact.address,
+            reference: contact.reference,
             name: contact.name,
             note: contact.note,
         });

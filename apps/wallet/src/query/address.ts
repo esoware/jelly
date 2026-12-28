@@ -47,7 +47,6 @@ export const addressQueries = {
             queryKey: ["address-validation", chain, address] as const,
             queryFn:
                 address.trim() === "" ? skipToken : () => ipc.readPaymentRequest(chain, address),
-            select: (request) => request.address,
             retry: false,
             gcTime: VALIDATION_GC_MS,
         }),

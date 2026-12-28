@@ -15,17 +15,21 @@ pub(crate) async fn list_contacts(
     with_engine(&state, async move |engine| engine.list_contacts().await).await
 }
 
+/// `reference` is the destination tag or comment that the contact needs, which a payment link in
+/// `address` can carry too.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_contact(
     state: State<'_, AppState>,
     chain: ChainId,
     address: String,
+    reference: Option<String>,
     name: String,
     note: Option<String>,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| {
-        engine.add_contact(chain, &address, &name, note.as_deref()).await.map(|_| ())
+        let (reference, note) = (reference.as_deref(), note.as_deref());
+        engine.add_contact(chain, &address, reference, &name, note).await.map(|_| ())
     })
     .await
 }
@@ -37,11 +41,13 @@ pub(crate) async fn update_contact(
     state: State<'_, AppState>,
     contact_id: i64,
     address: String,
+    reference: Option<String>,
     name: String,
     note: Option<String>,
 ) -> Result<(), IpcError> {
     with_engine(&state, async move |engine| {
-        engine.update_contact(contact_id, &address, &name, note.as_deref()).await.map(|_| ())
+        let (reference, note) = (reference.as_deref(), note.as_deref());
+        engine.update_contact(contact_id, &address, reference, &name, note).await.map(|_| ())
     })
     .await
 }

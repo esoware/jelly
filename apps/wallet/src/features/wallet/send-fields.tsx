@@ -9,6 +9,7 @@ import type {
     AmountEntry,
     AssetId,
     ChainId,
+    ContactRecord,
     SendAmount,
 } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, amountToBigInt, formatAmount, isZeroAmount } from "@/lib/amount.ts"
@@ -207,6 +208,7 @@ interface RecipientFieldProps {
     chain: ChainId
     value: string
     onValueChange: (value: string) => void
+    onContactPick: (contact: ContactRecord) => void
     isChecked: boolean
     error: string | undefined
 }
@@ -215,6 +217,7 @@ export function RecipientField({
     chain,
     value,
     onValueChange,
+    onContactPick,
     isChecked,
     error,
 }: RecipientFieldProps) {
@@ -235,7 +238,7 @@ export function RecipientField({
                                 chain={chain}
                                 value={value}
                                 anchor={anchorRef}
-                                onPick={onValueChange}
+                                onPick={onContactPick}
                             />
                         </>
                     }

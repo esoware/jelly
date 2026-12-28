@@ -60,9 +60,13 @@ export const commands = {
 	signMessage: (addressId: number, text: string, password: string) => typedError<string, IpcError>(__TAURI_INVOKE("sign_message", { addressId, text, password })),
 	/**  Sorted by chain, then address. */
 	listContacts: () => typedError<ContactRecord[], IpcError>(__TAURI_INVOKE("list_contacts")),
-	addContact: (chain: ChainId, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_contact", { chain, address, name, note })),
+	/**
+	 *  `reference` is the destination tag or comment that the contact needs, which a payment link in
+	 *  `address` can carry too.
+	 */
+	addContact: (chain: ChainId, address: string, reference: string | null, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_contact", { chain, address, reference, name, note })),
 	/**  The contact keeps its chain. */
-	updateContact: (contactId: number, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_contact", { contactId, address, name, note })),
+	updateContact: (contactId: number, address: string, reference: string | null, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_contact", { contactId, address, reference, name, note })),
 	deleteContact: (contactId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_contact", { contactId })),
 	/**
 	 *  Writes the contacts and address labels to the downloads folder, shows the file in the file
@@ -390,8 +394,10 @@ export type CoinMeta = {
 export type ContactRecord = {
 	id: number,
 	chain: ChainId,
-	/**  The chain's canonical spelling. */
+	/**  The chain's canonical spelling, without the tag that an XRP X-address carries. */
 	address: string,
+	/**  The destination tag or comment that its owner needs with every payment. */
+	reference: string | null,
 	name: string,
 	note: string | null,
 };

@@ -75,11 +75,6 @@ pub enum AddressError {
     )]
     RequestedAmount { chain: ChainId },
     #[error(
-        "This payment request has a comment, and a contact holds only an address. Enter the \
-         address alone and keep the comment in the note."
-    )]
-    HasComment,
-    #[error(
         "Jelly sends only to transparent Zcash addresses. Ask the recipient for one that starts \
          with t1, t3, or tex1."
     )]
