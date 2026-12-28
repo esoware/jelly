@@ -3,7 +3,7 @@ use jelly_engine::AddressRecord;
 use secrecy::SecretString;
 use tauri::State;
 
-use crate::command::{open_explorer, with_engine};
+use crate::command::{open_in_browser, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -27,7 +27,7 @@ pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Re
         .explorer_address_url
         .ok_or_else(|| IpcError::invalid_input("This chain does not have an address explorer."))?;
     let address = chains.validate_address(chain, &address).map_err(CoreError::from)?;
-    open_explorer(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
+    open_in_browser(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
 }
 
 /// Derives the lowest free index on the script's path.

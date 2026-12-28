@@ -3,9 +3,12 @@ use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 
+use crate::command::open_in_browser;
 use crate::error::IpcError;
 use crate::state::{AppState, StartupStatus};
 use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
+
+const DOWNLOAD_PAGE_URL: &str = "https://jelly.cash/download/";
 
 /// Templates take `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Serialize, Type)]
@@ -68,6 +71,12 @@ pub(crate) async fn get_app_version(handle: AppHandle) -> Result<String, IpcErro
 #[specta::specta]
 pub(crate) async fn get_data_dir(state: State<'_, AppState>) -> Result<String, IpcError> {
     Ok(state.data_dir().display().to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn open_download_page() -> Result<(), IpcError> {
+    open_in_browser(String::from(DOWNLOAD_PAGE_URL)).await
 }
 
 /// Answers at once, unlike the commands that wait for startup.

@@ -164,6 +164,7 @@ export const ipc = {
     setShownAsset: unwrapped(commands.setShownAsset),
     getAppVersion: unwrapped(commands.getAppVersion),
     getDataDir: unwrapped(commands.getDataDir),
+    openDownloadPage: unwrapped(commands.openDownloadPage),
     getStartupStatus: unwrapped(commands.getStartupStatus),
     repairProxy: unwrapped(commands.repairProxy),
     getWindowBackdrop: unwrapped(commands.getWindowBackdrop),

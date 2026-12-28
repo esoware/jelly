@@ -94,6 +94,7 @@
         "allow-set-shown-asset",
         "allow-get-app-version",
         "allow-get-data-dir",
+        "allow-open-download-page",
         "allow-get-startup-status",
         "allow-repair-proxy",
         "allow-get-window-backdrop",

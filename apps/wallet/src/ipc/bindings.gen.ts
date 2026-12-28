@@ -159,6 +159,7 @@ export const commands = {
 	setShownAsset: (asset: AssetId) => typedError<null, IpcError>(__TAURI_INVOKE("set_shown_asset", { asset })),
 	getAppVersion: () => typedError<string, IpcError>(__TAURI_INVOKE("get_app_version")),
 	getDataDir: () => typedError<string, IpcError>(__TAURI_INVOKE("get_data_dir")),
+	openDownloadPage: () => typedError<null, IpcError>(__TAURI_INVOKE("open_download_page")),
 	/**  Answers at once, unlike the commands that wait for startup. */
 	getStartupStatus: () => typedError<StartupStatus, IpcError>(__TAURI_INVOKE("get_startup_status")),
 	/**  Takes effect once Jelly is reopened. */
