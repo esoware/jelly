@@ -353,8 +353,8 @@ pub struct LoopbackHttp {
 }
 
 impl LoopbackHttp {
-    pub async fn start(
-        reply: impl Fn(&ServedRequest) -> (&'static str, String) + Send + 'static,
+    pub async fn start<B: Into<Vec<u8>>>(
+        reply: impl Fn(&ServedRequest) -> (&'static str, B) + Send + 'static,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -376,13 +376,16 @@ impl LoopbackHttp {
                 };
                 let Ok(request) = read.await else { continue };
                 let (status, body) = reply(&request);
+                let body: Vec<u8> = body.into();
                 kept.lock().push(request);
-                let answer = format!(
+                let mut answer = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                     connection: close\r\n\r\n{body}",
+                     connection: close\r\n\r\n",
                     body.len()
-                );
-                if stream.write_all(answer.as_bytes()).await.is_ok() {
+                )
+                .into_bytes();
+                answer.extend_from_slice(&body);
+                if stream.write_all(&answer).await.is_ok() {
                     let _ = stream.shutdown().await;
                 }
             }
