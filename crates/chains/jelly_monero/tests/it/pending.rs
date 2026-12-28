@@ -18,9 +18,9 @@ use monero_address::SubaddressIndex;
 use tokio::time::timeout;
 
 use crate::common::{
-    ENDPOINT, FakeNode, Harness, OTHER_ENDPOINT, PRIMARY_ID, base_chain, bytes32, config, owned_in,
-    payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends, stranger,
-    synced_height, watched,
+    ENDPOINT, FakeNode, Harness, OTHER_ENDPOINT, PRIMARY_ID, base_chain, bytes32, check_tx_key,
+    config, owned_in, payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends,
+    stranger, synced_height, watched,
 };
 
 #[tokio::test]
@@ -748,6 +748,38 @@ fn last_outcome(events: &[WalletEvent], signed: &SignedTx) -> Option<TxOutcome> 
         .into_iter()
         .rfind(|record| record.txid == signed.txid)
         .map(|record| record.outcome)
+}
+
+#[tokio::test]
+async fn the_key_of_a_payment_outlives_the_send_a_rescan_and_a_restart() {
+    let (harness, signed, landed) = landed_payment().await;
+    let to = stranger().address(0, 0);
+    let key_from = |adapter: &MoneroAdapter| {
+        let key = adapter.tx_key(&signed.txid).expect("the wallet sent it");
+        assert_eq!(check_tx_key(&signed, &key, &to), 1_000, "it proves the payment");
+        key
+    };
+    let key = key_from(&harness.adapter);
+
+    let chain = base_chain(harness.height).landed(landed, 1, &signed);
+    harness.node.serve(chain.run(landed + 1, REORG_WINDOW, 1).finish());
+    harness.node.set_tip(landed + REORG_WINDOW);
+    harness.sync().await;
+    assert_eq!(in_flight(&harness.adapter), 0, "its block is final");
+    assert_eq!(key_from(&harness.adapter), key);
+    harness.sync().await;
+    harness.sync().await;
+    assert_eq!(key_from(&harness.adapter), key, "the terminal metadata is gone");
+
+    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
+    subaddresses.register_window(9, 9).await.unwrap();
+    harness.sync().await;
+    assert_eq!(key_from(&harness.adapter), key, "the blocks were read again");
+
+    let garbage = CursorBytes::copied(b"not a scan");
+    replace_scan(harness.cursors.as_ref(), garbage).await.unwrap();
+    let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
+    assert_eq!(key_from(&reopened), key, "the scan starts over");
 }
 
 #[tokio::test]

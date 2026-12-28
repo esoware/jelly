@@ -29,6 +29,7 @@ use tokio::sync::{
     watch,
 };
 use tokio::time::sleep;
+use zeroize::Zeroizing;
 
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 pub(crate) const OTHER_PASSWORD: &str = "trombone marmalade ninety";
@@ -179,6 +180,7 @@ pub(crate) struct FakeState {
     /// How a probe ends once it has handed out what it found.
     pub(crate) probe_ending: Mutex<ProbeEnding>,
     pub(crate) token_facts: Mutex<Option<TokenFacts>>,
+    pub(crate) tx_key: Mutex<Option<(TxId, &'static str)>>,
     /// Every address a search asked about, by lookup.
     pub(crate) searched: Mutex<Vec<Vec<String>>>,
     /// The next lookups of a search that no server answers.
@@ -514,6 +516,12 @@ impl ChainAdapter for FakeAdapter {
             clock.set_broken(true);
         }
         Ok(())
+    }
+
+    fn tx_key(&self, txid: &TxId) -> Option<Zeroizing<String>> {
+        let held = self.state.tx_key.lock();
+        let (sent, key) = held.as_ref()?;
+        (sent == txid).then(|| Zeroizing::new((*key).to_owned()))
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {

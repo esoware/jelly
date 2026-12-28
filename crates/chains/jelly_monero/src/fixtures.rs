@@ -26,6 +26,7 @@ pub(crate) fn in_flight(txid: [u8; 32], key_images: Vec<[u8; 32]>) -> InFlight {
         amount_piconero: 500,
         recipient: "4AAA".to_owned(),
         subaddress: Subaddress::PRIMARY,
+        tx_key: None,
         endpoint: "https://user:secret@node.invalid:18081".to_owned(),
         offered_at_height: None,
     }
