@@ -85,13 +85,14 @@ impl UtxoEntry {
     }
 }
 
-/// BIP-21 voids a request with a `req-` parameter the client doesn't understand.
+/// BIP-321 voids a request with a `req-` parameter the client doesn't understand, and ignores the
+/// case of parameter names, since a QR code often holds the whole request in upper case.
 fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, AddressError> {
     let Some(uri) = payment_uri(spec.uri_scheme, value) else {
         return Ok(value);
     };
     let chain = spec.chain;
-    if uri.params().any(|(name, _)| name.starts_with("req-")) {
+    if uri.params().any(|(name, _)| name.to_ascii_lowercase().starts_with("req-")) {
         return Err(AddressError::UnsupportedRequest { chain });
     }
     // A request with only a lightning invoice has no address at all.

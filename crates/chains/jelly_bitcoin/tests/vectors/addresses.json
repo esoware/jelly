@@ -214,6 +214,10 @@
                 "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
             },
             {
+                "uri": "BITCOIN:BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4?BC=BC1P5CYXNUXMEUWUVKWFEM96LQZSZD02N6XDCJRS20CAC6YQJJWUDPXQKEDRCR",
+                "address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+            },
+            {
                 "uri": "bitcoin://bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
                 "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr"
             },
@@ -230,6 +234,10 @@
             {
                 "uri": "bitcoin:bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr?req-pop=1",
                 "why": "a required parameter Jelly does not know"
+            },
+            {
+                "uri": "BITCOIN:BC1P5CYXNUXMEUWUVKWFEM96LQZSZD02N6XDCJRS20CAC6YQJJWUDPXQKEDRCR?REQ-POP=1",
+                "why": "the same in the upper case of a QR code"
             },
             {
                 "uri": "bitcoin:?lightning=lnbc1",

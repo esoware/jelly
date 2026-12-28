@@ -67,6 +67,10 @@
     ],
     "invalid": [
         {
+            "address": "bitcoincash:ppm2qsznhks23z7629mmS6s4cwef74vcwvn0h829pq",
+            "why": "a mix of cases, from Electron Cash's test_cashaddrenc.py"
+        },
+        {
             "address": "bchtest:qr7fzmep8g7h7ymfxy74lgc0v950j3r295pdnvy3hr",
             "why": "testnet"
         },
@@ -115,6 +119,14 @@
             },
             {
                 "uri": "BITCOINCASH:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6",
+                "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+            },
+            {
+                "uri": "BitCoinCash:QRPLWYX7KUEQKRH6DMD3FCLTA6U32HAFP5TNPKCHX2",
+                "address": "bitcoincash:qrplwyx7kueqkrh6dmd3fclta6u32hafp5tnpkchx2"
+            },
+            {
+                "uri": "bitcoincash:QQYX49MU0KKN9FTFJ6HJE6G2WFER34YFNQ5TAHQ3Q6?amount=0.5",
                 "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
             },
             {
