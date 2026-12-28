@@ -15,6 +15,7 @@ import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
+import { ConnectionDialog } from "@/widgets/connection.tsx"
 import { DeleteWalletDialog } from "@/widgets/dialogs.tsx"
 import { WalletAvatar, walletBadges } from "@/widgets/logos.tsx"
 import { Splash } from "@/widgets/splash.tsx"
@@ -43,6 +44,7 @@ export function UnlockView() {
     const [password, setPassword] = useState("")
     const [passphrase, setPassphrase] = useState("")
     const deleteDialog = useDialogPayload<WalletRecord>()
+    const [isConnectionOpen, setIsConnectionOpen] = useState(false)
 
     const unlock = useIpcMutation<null, UnlockWallet>({
         mutationFn: (variables) =>
@@ -214,7 +216,21 @@ export function UnlockView() {
                         Add wallet
                     </Button>
                 </div>
+
+                <div className="flex justify-center">
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                            setIsConnectionOpen(true)
+                        }}
+                    >
+                        <Icon name="settings" />
+                        Network settings
+                    </Button>
+                </div>
             </form>
+            <ConnectionDialog open={isConnectionOpen} onOpenChange={setIsConnectionOpen} />
             {deleteDialog.payload === null ? null : (
                 <DeleteWalletDialog
                     key={deleteDialog.key}

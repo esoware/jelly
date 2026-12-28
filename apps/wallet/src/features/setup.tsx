@@ -27,6 +27,7 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
+import { ConnectionDialog } from "@/widgets/connection.tsx"
 import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
@@ -405,6 +406,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
+    const [isConnectionOpen, setIsConnectionOpen] = useState(false)
 
     const submit = useIpcMutation<null, SetupFlow>({
         mutationFn: async (submittedFlow) => {
@@ -469,11 +471,23 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     }))}
                 />
 
+                <Button
+                    variant="ghost"
+                    size="sm"
+                    className="mt-auto justify-start"
+                    onClick={() => {
+                        setIsConnectionOpen(true)
+                    }}
+                >
+                    <Icon name="settings" />
+                    Network settings
+                </Button>
+
                 {hasWallets ? (
                     <Button
                         variant="ghost"
                         size="sm"
-                        className="mt-auto justify-start"
+                        className="justify-start"
                         disabled={isBusy}
                         onClick={() => {
                             void navigate({ to: "/unlock" })
@@ -483,10 +497,12 @@ function SetupForm({ onCreated }: SetupFormProps) {
                         {isUnlocked ? "Back to the wallet" : "Back to unlock"}
                     </Button>
                 ) : (
-                    <p className="mt-auto px-1 pb-1 text-caption text-fg-faint">
+                    <p className="px-1 pb-1 text-caption text-fg-faint">
                         Jelly stores your keys on this device.
                     </p>
                 )}
+
+                <ConnectionDialog open={isConnectionOpen} onOpenChange={setIsConnectionOpen} />
             </aside>
 
             <main className="min-w-0 flex-1">

@@ -1,4 +1,4 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { Fragment, useState } from "react"
 
 import type {
@@ -7,14 +7,12 @@ import type {
     EndpointRecord,
     ProbeFailure,
     ProbeReport,
-    ProxySetting,
     Transport,
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { allChains, chainName } from "@/lib/chain.ts"
 import { endpointQueries } from "@/query/endpoint.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { settingKeys, settingQueries } from "@/query/setting.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
@@ -27,8 +25,8 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
+import { ConnectionForm } from "@/widgets/connection.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
-import { ProxyEditor } from "@/widgets/proxy-editor.tsx"
 
 const ORIGIN_LABELS: Record<EndpointOrigin, string> = {
     pinned: "Pinned",
@@ -113,27 +111,6 @@ function describeProbe(report: ProbeReport): ProbeOutcome {
             return PROBE_FAILURE_OUTCOMES[report.failure]
         }
     }
-}
-
-function ProxyForm() {
-    const settings = useSuspenseQuery(settingQueries.all())
-    const save = useIpcMutation<null, ProxySetting | null>({
-        mutationFn: ipc.setProxy,
-        invalidates: [settingKeys.root],
-        successToast: "Proxy settings saved",
-        errorTitle: "Could not save the proxy settings",
-    })
-
-    return (
-        <ProxyEditor
-            key={JSON.stringify(settings.data.proxy)}
-            proxy={settings.data.proxy}
-            onSave={(proxy) => {
-                save.mutate(proxy)
-            }}
-            isPending={save.isPending}
-        />
-    )
 }
 
 interface EndpointTarget {
@@ -455,7 +432,7 @@ export function NetworkView() {
                 description="Choose how Jelly connects and which endpoints it uses for each chain."
             />
 
-            <ProxyForm />
+            <ConnectionForm />
             <ChainEndpoints />
         </>
     )
