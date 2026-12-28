@@ -193,7 +193,7 @@ impl WalletEngine {
             label,
         };
         let added = self.insert_address(new).await?;
-        self.adopt_used_scripts(&session, &added).await;
+        self.adopt_used_scripts(&session, chain, added.id).await;
         Ok(added)
     }
 
@@ -268,7 +268,7 @@ impl WalletEngine {
                 // Another call took the index, or the wallet holds its address as an imported key.
                 Err(CoreError::AlreadyExists { .. }) => refused.push(held),
                 Ok(added) => {
-                    self.adopt_used_scripts(&session, &added).await;
+                    self.adopt_used_scripts(&session, chain, added.id).await;
                     return Ok(added);
                 }
                 other => return other,
@@ -291,7 +291,7 @@ impl WalletEngine {
         }
         let bip32_path = parse_path(path.as_str())?;
         let added = self.insert_derived(&session, chain, bip32_path, script, label).await?;
-        self.adopt_used_scripts(&session, &added).await;
+        self.adopt_used_scripts(&session, chain, added.id).await;
         Ok(added)
     }
 
@@ -366,7 +366,7 @@ impl WalletEngine {
             })
             .await?;
         let added = self.store_imported(&session, chain, key, label).await?;
-        self.adopt_used_scripts(&session, &added).await;
+        self.adopt_used_scripts(&session, chain, added.id).await;
         Ok(added)
     }
 
@@ -457,34 +457,58 @@ impl WalletEngine {
 
     /// Adds the key's other script flavors that the chain shows in use, so funds another
     /// wallet put there show up.
-    async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
-        match session.until_locked(self.try_adopt_used_scripts(session, added)).await {
+    async fn adopt_used_scripts(&self, session: &Arc<Session>, chain: ChainId, address_id: i64) {
+        match session.until_locked(self.try_adopt_used_scripts(session, chain, address_id)).await {
             Ok(()) | Err(CoreError::Locked) => {}
             Err(error) => tracing::warn!(
                 target: TARGET,
-                chain = added.chain.as_str(),
+                chain = chain.as_str(),
                 %error,
-                "could not check the other script flavors of a new key"
+                "could not check a key's other script flavors; the next unlock tries again"
             ),
         }
+    }
+
+    /// Goes on with the checks that a failure, a slow server, or a lock cut short.
+    pub(crate) fn resume_script_checks(&self, session: &Arc<Session>) {
+        let engine = self.clone();
+        let opened = Arc::clone(session);
+        session.tasks.spawn(async move {
+            let rows = match engine.inner.store.list_addresses(opened.wallet_id(), None).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        %error,
+                        "the addresses with an unfinished check could not be listed"
+                    );
+                    return;
+                }
+            };
+            for row in rows.into_iter().filter(|row| row.has_unchecked_scripts) {
+                engine.adopt_used_scripts(&opened, row.chain, row.id).await;
+            }
+        });
     }
 
     async fn try_adopt_used_scripts(
         &self,
         session: &Arc<Session>,
-        added: &AddressRecord,
+        chain: ChainId,
+        address_id: i64,
     ) -> Result<(), CoreError> {
-        let Ok(adapter) = self.adapter(added.chain) else {
+        let Ok(adapter) = self.adapter(chain) else {
             return Ok(());
         };
-        let is_derived = matches!(added.source, KeySource::Derived { .. });
+        let row = self.require_row(session.wallet_id(), address_id).await?;
+        let is_derived = matches!(row.source, KeySource::Derived { .. });
         let Some(probe) =
             adapter.script_probe().filter(|probe| !is_derived || probe.should_check_derived_keys())
         else {
             return Ok(());
         };
-        let chain = added.chain;
-        let row = self.require_row(session.wallet_id(), added.id).await?;
+        // Before anything can cut the check short.
+        self.inner.store.set_unchecked_scripts(address_id, true).await?;
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let (source, derivation_index) = (row.source.clone(), row.derivation_index);
         let unheld = session
@@ -505,7 +529,7 @@ impl WalletEngine {
             })
             .await?;
         if unheld.is_empty() {
-            return Ok(());
+            return Ok(self.inner.store.set_unchecked_scripts(address_id, false).await?);
         }
         let addresses: Vec<Address> = unheld.iter().map(|(_, address)| address.clone()).collect();
         let (sender, mut receiver) = unbounded_channel();
@@ -542,11 +566,13 @@ impl WalletEngine {
             tracing::warn!(
                 target: TARGET,
                 chain = chain.as_str(),
-                "the check of a new key's other script flavors ran out of time"
+                "the check of a key's other script flavors ran out of time; the next unlock tries \
+                 again"
             );
             return Ok(());
         };
-        Ok(outcome?)
+        outcome?;
+        Ok(self.inner.store.set_unchecked_scripts(address_id, false).await?)
     }
 
     pub(crate) async fn require_row(

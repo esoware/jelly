@@ -131,8 +131,10 @@ impl ChainLoop {
             return Ok(false);
         }
         inner.chains.status.expect_first_pass(chain);
+        // Nothing an adapter watches.
         for row in &mut rows {
             row.label = None;
+            row.has_unchecked_scripts = false;
         }
         if accepted.as_ref() != Some(&rows) {
             // One the adapter refuses, or takes only in part, is handed over again.

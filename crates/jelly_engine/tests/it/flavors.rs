@@ -237,3 +237,40 @@ async fn bug_a_version_is_added_as_it_is_found_and_not_once_the_check_ends() {
     .expect("the check goes on for 30 seconds");
     adding.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_check_that_failed_or_hung_runs_again_at_the_next_unlock() {
+    for ending in [ProbeEnding::Failed, ProbeEnding::Hung] {
+        let harness = harness().await;
+        ton_wallet(&harness).await;
+        let state = harness.builder.state(ChainId::Ton);
+        *state.probe_ending.lock() = ending;
+        harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
+        let wallet_id = harness.engine.list_wallets().await.unwrap()[0].id;
+        let reopen = async || {
+            harness.engine.lock_wallet().await;
+            harness.engine.unlock_wallet(wallet_id, secret(PASSWORD), None).await.unwrap();
+        };
+
+        state.used_addresses.lock().push(TRUST_V4R2.to_owned());
+        *state.probe_ending.lock() = ProbeEnding::Finished;
+        reopen().await;
+        let is_listed = async || {
+            let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
+            rows.iter().any(|row| row.address == TRUST_V4R2)
+        };
+        timeout(Duration::from_secs(5), async {
+            while !is_listed().await {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{ending:?}: the version was never looked for again"));
+
+        sleep(Duration::from_secs(1)).await;
+        let checks = state.probes.lock().len();
+        reopen().await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(state.probes.lock().len(), checks, "{ending:?}: a finished check asks no more");
+    }
+}

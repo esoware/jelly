@@ -259,9 +259,10 @@ impl WalletEngine {
             );
         }
 
-        self.install_session(session, row.name);
+        self.install_session(Arc::clone(&session), row.name);
         self.remember_opened(wallet_id).await;
         self.publish_adapters().await;
+        self.resume_script_checks(&session);
         Ok(())
     }
 
