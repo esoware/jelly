@@ -7,14 +7,12 @@ use jelly_core::{
     PendingTxId, SecretText, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord,
     TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
 };
-use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
+use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use tokio::sync::OwnedMutexGuard;
-use tokio::time::sleep;
 
 use crate::address::own_spelling;
 use crate::chains::PassPause;
 use crate::digest::PreviewDigest;
-use crate::engine::Inner;
 use crate::error::task_error;
 use crate::events::announcement;
 use crate::pending::{PendingTx, PreparedTx};
@@ -180,22 +178,18 @@ impl WalletEngine {
         let to = spent.preview().to.clone();
         let to = own_spelling(&self.inner, session.wallet_id(), spent.chain(), to).await;
         let record = sent_record(&spent, to, &txid, seen_unix_secs);
-        // Persist before announcing, so a record the database refused is announced only by
-        // the retry that lands it.
-        match record_sent(&self.inner, record.clone()).await {
-            Ok(write) => {
-                if let Some(event) = announcement(record, write) {
+        let batch = SyncBatch { txs: vec![record.clone()], ..SyncBatch::default() };
+        match self.inner.store.apply_sync_batch(batch).await {
+            Ok(writes) => {
+                if let Some(event) = announcement(record, writes.txs[0]) {
                     self.inner.events.publish(event);
                 }
             }
-            Err(error) => {
-                tracing::warn!(
-                    target: TARGET,
-                    %error,
-                    "a broadcast transaction's local record failed"
-                );
-                self.retry_record(record);
-            }
+            Err(error) => tracing::warn!(
+                target: TARGET,
+                %error,
+                "a broadcast transaction could not be recorded; the next sync pass reports it"
+            ),
         }
         self.wake_chain(spent.chain());
         if let Some(error) = unresolved {
@@ -370,44 +364,6 @@ impl WalletEngine {
         }
     }
 
-    /// Runs on the engine's tracker so shutdown waits for it. The attempt that lands is the
-    /// only announcement until a sync pass finds the transaction.
-    fn retry_record(&self, record: TxRecord) {
-        let weak = Arc::downgrade(&self.inner);
-        let cancel = self.inner.cancel.clone();
-        let delay = self.inner.config.retry_delay;
-        let attempts = self.inner.config.write_attempts.get() - 1;
-        self.inner.tasks.spawn(async move {
-            for _ in 0..attempts {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    () = sleep(delay) => {}
-                }
-                let Some(inner) = weak.upgrade() else {
-                    return;
-                };
-                match record_sent(&inner, record.clone()).await {
-                    Ok(write) => {
-                        if let Some(event) = announcement(record, write) {
-                            inner.events.publish(event);
-                        }
-                        return;
-                    }
-                    Err(error) => tracing::warn!(
-                        target: TARGET,
-                        %error,
-                        "a broadcast transaction is still not recorded locally"
-                    ),
-                }
-            }
-            tracing::error!(
-                target: TARGET,
-                "a broadcast transaction could not be recorded; the next sync pass has to find it"
-            );
-        });
-    }
-
     /// Verifies each sending address, so a command can't smuggle in a foreign address or a
     /// different key.
     ///
@@ -552,12 +508,6 @@ fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64
         record = record.rent(rent);
     }
     record.build()
-}
-
-async fn record_sent(inner: &Inner, record: TxRecord) -> Result<TxWrite, StoreError> {
-    let batch = SyncBatch { txs: vec![record], ..SyncBatch::default() };
-    let writes = inner.store.apply_sync_batch(batch).await?;
-    Ok(writes.txs[0])
 }
 
 /// Resolves key material inside the blocking task, so it never exists on a runtime worker
