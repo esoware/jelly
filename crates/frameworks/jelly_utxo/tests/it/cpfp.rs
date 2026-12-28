@@ -295,6 +295,7 @@ async fn a_child_pays_for_ancestors_a_stranger_funded() {
     let txid = TxId::new(LITECOIN.chain, send.compute_txid().to_string());
     let bump = harness.adapter.fee_bump().expect("litecoin bumps");
     let child = bump.build_bump(&txid, &at(HIGHER)).await.unwrap();
+    assert_eq!(child.replaces, None, "a child leaves its parent pending");
     let members = [priced(&send, 509_000), priced(&incoming, 61_000), priced(&shared, 550_000)];
     assert_eq!(payload(&child).fee, package_fee(&members, priced_vsize(&child)));
 }

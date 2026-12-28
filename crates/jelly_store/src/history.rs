@@ -31,6 +31,17 @@ macro_rules! is_pending_send {
     };
 }
 
+/// Only one of a payment and its replacement confirms, so until one has, the newest stands for
+/// both. A payment that confirms after all has a height and shows again.
+macro_rules! is_superseded {
+    () => {
+        "(t.height IS NULL AND t.outcome IN ('success','unknown') \
+           AND EXISTS (SELECT 1 FROM txs r INDEXED BY idx_txs_replaced \
+             WHERE r.wallet_id = t.wallet_id AND r.chain = t.chain AND r.replaced_txid = t.txid \
+               AND r.outcome <> 'replaced'))"
+    };
+}
+
 /// The planner would otherwise read `idx_txs_wallet_time` here, which walks the whole wallet once
 /// for every row.
 macro_rules! group_direction {
@@ -71,6 +82,9 @@ statements! {
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.address_id = ?4) \
                AND (?5 IS NULL OR t.txid = ?5) \
+               AND (?5 IS NOT NULL OR NOT ",
+            is_superseded!(),
+            ") \
                AND (?6 IS NULL OR t.direction = ?6) \
                AND (?7 IS NULL OR instr(lower(t.txid), ?7) > 0 \
                  OR instr(lower(t.counterparty), ?7) > 0) \
@@ -97,6 +111,9 @@ statements! {
             " OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.txid = ?4) \
+               AND (?4 IS NOT NULL OR NOT ",
+            is_superseded!(),
+            ") \
                AND NOT EXISTS (SELECT 1 FROM txs e INDEXED BY idx_txs_chain_txid \
                  WHERE e.chain = t.chain AND e.txid = t.txid AND e.wallet_id = t.wallet_id \
                    AND e.asset = t.asset AND (e.sort_time, e.id) < (t.sort_time, t.id)) \
@@ -172,6 +189,7 @@ pub struct TxFilter {
     /// With `None` here and in `txid`, tokens the user hid are left out, but for pending sends.
     pub asset: Option<AssetId>,
     pub address_id: Option<i64>,
+    /// `None` leaves out a pending payment that another one took the place of.
     pub txid: Option<String>,
     pub direction: Option<TxDirection>,
     /// Any part of the txid or the counterparty, in either case.
@@ -201,6 +219,7 @@ pub struct TxGroupFilter {
     pub chain: Option<ChainId>,
     /// With `None` here and in `txid`, tokens the user hid are left out, but for pending sends.
     pub asset: Option<AssetId>,
+    /// `None` leaves out a pending payment that another one took the place of.
     pub txid: Option<String>,
     /// Matches the group's direction, not a row's.
     pub direction: Option<TxDirection>,

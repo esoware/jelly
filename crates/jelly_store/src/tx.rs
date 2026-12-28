@@ -85,6 +85,12 @@ statements! {
 
     DELETE_NOTE = "DELETE FROM tx_notes WHERE wallet_id = ?1 AND chain = ?2 AND txid = ?3";
 
+    COPY_NOTE =
+        "INSERT INTO tx_notes (wallet_id, chain, txid, note) \
+         SELECT wallet_id, chain, ?4, note FROM tx_notes \
+         WHERE wallet_id = ?1 AND chain = ?2 AND txid = ?3 \
+         ON CONFLICT (wallet_id, chain, txid) DO NOTHING";
+
     /// The primary key supplies this order.
     LIST_NOTES =
         "SELECT chain, txid, note FROM tx_notes WHERE wallet_id = ?1 ORDER BY chain ASC, txid ASC";
@@ -188,6 +194,15 @@ impl Writer<'_> {
                 self.write_facts(INSERT, record, &Facts::of(record), place)?;
                 (is_known, true)
             };
+        // Either of the two can still confirm, so the note stays on both.
+        if let Some(original) = &record.replaced {
+            let notes = [original.value(), record.txid.value()];
+            sql::run(
+                self.connection,
+                COPY_NOTE,
+                params![owner.wallet_id, owner.chain.as_str(), notes[0], notes[1]],
+            )?;
+        }
         let replaced = match &record.replaces {
             Some(placeholder) => sql::run(
                 self.connection,

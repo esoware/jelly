@@ -1379,3 +1379,68 @@ async fn a_note_shows_on_every_row_of_its_transaction_and_outlives_its_address()
     assert_eq!(notes(wallet.id).await, [None]);
     assert!(store.list_tx_notes(wallet.id).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_pending_payment_and_its_replacements_are_listed_as_the_newest_until_one_confirms() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "bumps").await;
+    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let at = |txid: &str, original: Option<&str>, height| {
+        let mut record = record(address.id, txid, None);
+        record.direction = TxDirection::Outgoing;
+        record.replaced = original.map(|txid| TxId::new(ChainId::Bitcoin, txid));
+        record.height = height;
+        record
+    };
+    let listed = async || -> Vec<String> {
+        let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let groups = store.list_tx_groups(group_filter(wallet.id)).await.unwrap().groups;
+        let leads: Vec<String> =
+            groups.iter().map(|group| group.members[0].row.txid.clone()).collect();
+        let mut listed = txids(&rows);
+        assert_eq!(listed, leads);
+        listed.sort();
+        listed
+    };
+    let pending = TxHeight::Unknown;
+    write(store, vec![at("first", None, pending)]).await.unwrap();
+    assert_eq!(listed().await, ["first"]);
+    write(store, vec![at("second", Some("first"), pending)]).await.unwrap();
+    write(store, vec![at("third", Some("second"), pending)]).await.unwrap();
+    assert_eq!(listed().await, ["third"]);
+    let by_txid = TxFilter { txid: Some(String::from("first")), ..TxFilter::new(wallet.id) };
+    assert_eq!(txids(&store.list_txs(by_txid).await.unwrap().rows), ["first"]);
+
+    write(store, vec![at("first", None, TxHeight::Block(1))]).await.unwrap();
+    assert_eq!(listed().await, ["first", "third"]);
+    let lost = ["second", "third"].map(|txid| {
+        let mut record = at(txid, None, pending);
+        record.outcome = TxOutcome::Replaced;
+        record
+    });
+    write(store, lost.to_vec()).await.unwrap();
+    assert_eq!(listed().await, ["first", "second", "third"]);
+}
+
+#[tokio::test]
+async fn a_replacement_takes_a_copy_of_the_note_and_keeps_its_own() {
+    let harness = common::harness().await;
+    let store = &harness.store;
+    let wallet = common::wallet(store, "bumps").await;
+    let address = common::address(store, wallet.id, ChainId::Bitcoin, "bc1qowner").await;
+    let [first, second] = ["first", "second"].map(|txid| TxId::new(ChainId::Bitcoin, txid));
+    let rent = || Some(String::from("rent"));
+    write(store, vec![record(address.id, "first", None)]).await.unwrap();
+    store.set_tx_note(wallet.id, first.clone(), rent()).await.unwrap();
+    let mut replacement = record(address.id, "second", None);
+    replacement.replaced = Some(first);
+    write(store, vec![replacement.clone()]).await.unwrap();
+    let notes = async || -> Vec<String> {
+        store.list_tx_notes(wallet.id).await.unwrap().into_iter().map(|row| row.note).collect()
+    };
+    assert_eq!(notes().await, ["rent", "rent"]);
+    store.set_tx_note(wallet.id, second, Some(String::from("May rent"))).await.unwrap();
+    write(store, vec![replacement]).await.unwrap();
+    assert_eq!(notes().await, ["rent", "May rent"]);
+}

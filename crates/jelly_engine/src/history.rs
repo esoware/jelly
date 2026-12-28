@@ -50,6 +50,9 @@ pub struct TxEntry {
     pub counterparty: Option<String>,
     /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
+    /// The txid of the pending transaction it was sent to take the place of. While neither has
+    /// confirmed, a list shows only this one.
+    pub replaced_txid: Option<String>,
     pub height: Option<u64>,
     /// The block's time, or the first sighting's while unmined.
     pub timestamp_unix_secs: Option<i64>,
@@ -187,6 +190,7 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
         rent: row.rent.filter(|rent| !rent.is_zero()),
         counterparty: row.counterparty,
         pays_for: row.pays_for,
+        replaced_txid: row.replaced_txid,
         height: row.height,
         timestamp_unix_secs: row.timestamp_unix_secs,
         confirmations,
@@ -265,6 +269,7 @@ pub(crate) fn entry_of_group(
         .ok_or_else(overflow)?;
     let rent = (!rent.is_zero()).then_some(rent);
     let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
+    let replaced_txid = members.iter().find_map(|member| member.row.replaced_txid.clone());
     Ok(TxEntry {
         txid: lead.txid.clone(),
         asset: lead.asset,
@@ -279,6 +284,7 @@ pub(crate) fn entry_of_group(
         rent,
         counterparty,
         pays_for,
+        replaced_txid,
         height,
         timestamp_unix_secs,
         confirmations: depth(lead.chain, height, tips),

@@ -231,7 +231,7 @@ mod tests {
     }
 
     fn unsigned() -> UnsignedTx {
-        UnsignedTx { preview: preview(), payload: TxPayload::new(1) }
+        UnsignedTx { preview: preview(), payload: TxPayload::new(1), replaces: None }
     }
 
     const REVIEW: Duration = Duration::from_secs(12);

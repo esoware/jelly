@@ -171,7 +171,7 @@ pub(crate) fn build(
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
-    Ok((UnsignedTx { preview, payload: TxPayload::new(built.clone()) }, built))
+    Ok((UnsignedTx { preview, payload: TxPayload::new(built.clone()), replaces: None }, built))
 }
 
 fn check_funding(plan: &Plan) -> Result<(), EvmError> {

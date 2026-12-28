@@ -538,6 +538,7 @@ fn sent_record(pending: &PendingTx, to: String, txid: &TxId, seen_unix_secs: i64
     .counterparty(to)
     .outcome(TxOutcome::Unknown)
     .source(TxSource::Broadcast)
+    .replaced(pending.unsigned.replaces.clone())
     .seen_at(seen_unix_secs);
     if let Some(rent) = preview.rent {
         record = record.rent(rent);

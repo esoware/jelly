@@ -800,6 +800,11 @@ export type TxEntry = {
 	counterparty: string | null,
 	/**  The parent txid of a child-pays-for-parent bump. */
 	paysFor: string | null,
+	/**
+	 *  The txid of the pending transaction it was sent to take the place of. While neither has
+	 *  confirmed, a list shows only this one.
+	 */
+	replacedTxid: string | null,
 	height: number | null,
 	/**  The block's time, or the first sighting's while unmined. */
 	timestampUnixSecs: number | null,

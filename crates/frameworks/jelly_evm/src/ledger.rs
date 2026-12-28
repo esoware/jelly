@@ -169,6 +169,11 @@ impl Ledger {
         self.entries.iter().any(|entry| entry.holds(from, nonce))
     }
 
+    pub(crate) fn has_landed(&self, from: Address, nonce: u64) -> bool {
+        let mut holders = self.entries.iter().filter(|entry| entry.holds(from, nonce));
+        holders.any(|entry| entry.landing.is_some())
+    }
+
     pub(crate) fn settled_to(&self, from: Address) -> u64 {
         self.settled_to.get(&from).copied().unwrap_or(0)
     }

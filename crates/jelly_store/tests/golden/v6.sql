@@ -140,6 +140,9 @@ CREATE TABLE txs (
 
 CREATE INDEX idx_txs_chain_txid ON txs (chain, txid);
 
+CREATE INDEX idx_txs_replaced ON txs (wallet_id, chain, replaced_txid)
+  WHERE replaced_txid IS NOT NULL;
+
 CREATE INDEX idx_txs_wallet_time ON txs (wallet_id, sort_time DESC, id DESC);
 
 CREATE TABLE wallet_chain_state (

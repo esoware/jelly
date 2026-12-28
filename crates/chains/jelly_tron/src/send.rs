@@ -46,6 +46,7 @@ impl Plan {
         Ok(UnsignedTx {
             preview: preview::of(self, &facts, tokens),
             payload: TxPayload::new(self.payload.clone()),
+            replaces: None,
         })
     }
 

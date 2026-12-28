@@ -93,7 +93,7 @@ mod tests {
             details: Vec::new(),
             warnings: Vec::new(),
         };
-        UnsignedTx { preview, payload: TxPayload::new(payload) }
+        UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None }
     }
 
     #[test]

@@ -17,9 +17,12 @@ pub(crate) struct Facts {
     pub(crate) reference: Option<String>,
 }
 
+fn value(txid: &TxId) -> String {
+    txid.value().to_owned()
+}
+
 impl Facts {
     pub(crate) fn of(record: &TxRecord) -> Self {
-        let value = |txid: &Option<TxId>| txid.as_ref().map(|txid| txid.value().to_owned());
         Self {
             direction: record.direction,
             outcome: record.outcome,
@@ -28,16 +31,24 @@ impl Facts {
             fee: record.fee,
             rent: record.rent,
             counterparty: record.counterparty.clone(),
-            pays_for: value(&record.pays_for),
+            pays_for: record.pays_for.as_ref().map(value),
             height: record.height,
             timestamp_unix_secs: record.timestamp,
-            replaced_txid: value(&record.replaced),
+            replaced_txid: record.replaced.as_ref().map(value),
             reference: record.reference.clone(),
         }
     }
 
     pub(crate) fn merged(&self, record: &TxRecord) -> Self {
-        let stored = self.clone();
+        // Only the send itself knows these, and it can be filed after a pass saw it.
+        let stored = Self {
+            replaced_txid: self
+                .replaced_txid
+                .clone()
+                .or_else(|| record.replaced.as_ref().map(value)),
+            reference: record.reference.clone().or_else(|| self.reference.clone()),
+            ..self.clone()
+        };
         let is_stored_full = stored.detection == TxDetection::Full;
         let was_read = stored.outcome != TxOutcome::Unknown || stored.height != TxHeight::Unknown;
         if record.source == TxSource::Broadcast && is_stored_full && was_read {
@@ -79,8 +90,8 @@ impl Facts {
             } else {
                 seen.timestamp_unix_secs.or(stored.timestamp_unix_secs)
             },
-            replaced_txid: seen.replaced_txid.or(stored.replaced_txid),
-            reference: seen.reference.or(stored.reference),
+            replaced_txid: stored.replaced_txid,
+            reference: stored.reference,
         }
     }
 }
@@ -161,6 +172,20 @@ mod tests {
             let stored = Facts::of(&at(ChainId::Bitcoin, height).outcome(outcome).build());
             let merged = stored.merged(&sent);
             assert_eq!(merged != stored, is_changed, "{outcome:?} at {height:?}");
+        }
+    }
+
+    /// A pass can see a replacement before the send that made it is filed.
+    #[test]
+    fn a_broadcast_says_what_it_replaced_and_carries_whenever_it_is_filed() {
+        let original = TxId::new(ChainId::Ethereum, "stuck");
+        let sent = record(ChainId::Ethereum).source(TxSource::Broadcast);
+        let mut sent = sent.replaced(Some(original)).build();
+        sent.reference = Some(String::from("rent"));
+        for height in [TxHeight::Unknown, TxHeight::Block(1)] {
+            let merged = Facts::of(&at(ChainId::Ethereum, height).build()).merged(&sent);
+            assert_eq!(merged.replaced_txid.as_deref(), Some("stuck"), "{height:?}");
+            assert_eq!(merged.reference.as_deref(), Some("rent"), "{height:?}");
         }
     }
 }

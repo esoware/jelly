@@ -207,11 +207,36 @@ async fn a_transaction_a_pass_has_seen_in_a_block_cannot_be_replaced() {
     assert!(refused.to_string().contains("already confirmed"), "{refused}");
 }
 
+/// The node asked for the count trails the one that gave the receipt.
+#[tokio::test]
+async fn a_payment_whose_replacement_a_pass_has_seen_in_a_block_cannot_be_replaced_again() {
+    let sent = sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
+    let harness = &sent.harness;
+    let bump = harness.send_built(&sent.bump(&FeeSelection::NORMAL).await.unwrap()).await;
+
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
+    harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness
+        .node
+        .on(Method::GetTransactionReceipt, Answer::ok(&receipt_for(bump.txid.value(), 18_000_001)));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 2, "both are still watched");
+
+    for refused in [
+        sent.quote(&FeeSelection::NORMAL).await.expect_err("its nonce is used"),
+        sent.quote_cancel(&FeeSelection::NORMAL).await.expect_err("its nonce is used"),
+    ] {
+        assert!(refused.to_string().contains("Nonce 7 has already been used"), "{refused}");
+    }
+}
+
 #[tokio::test]
 async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     let sent = sent().await;
     sent.harness.node.forget_calls();
     let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(cancel.replaces.as_ref(), Some(&sent.signed.txid));
     let preview = &cancel.preview;
     assert_eq!(preview.from, [SIGNER]);
     assert_eq!(preview.to, SIGNER, "a cancel pays the sender itself");
@@ -244,6 +269,9 @@ async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
     let params = estimate.params.to_ascii_lowercase();
     assert!(params.contains(&format!(r#""to":"{}""#, SIGNER.to_ascii_lowercase())), "{params}");
     assert!(!params.contains("value") && !params.contains("input"), "{params}");
+
+    let bump = sent.bump(&FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(bump.replaces.as_ref(), Some(&sent.signed.txid));
 }
 
 #[tokio::test]

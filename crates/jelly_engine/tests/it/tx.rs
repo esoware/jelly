@@ -530,9 +530,10 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
         .unwrap();
     let canceled = harness.engine.submit_tx(cancel.id, secret(PASSWORD)).await.unwrap();
 
-    let query = TxQuery { txid: Some(canceled.value().to_owned()), ..Default::default() };
-    let rows = harness.engine.list_txs(query).await.unwrap().rows;
-    let row = rows.first().expect("the cancel is recorded");
+    let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+    let [row] = rows.as_slice() else { panic!("only one of the two can confirm: {rows:?}") };
+    assert_eq!(row.txid, canceled.value());
+    assert_eq!(row.replaced_txid.as_deref(), Some(sent.value()));
     assert_eq!(row.direction, TxDirection::SelfTransfer, "the cancel is a send to itself");
     assert_eq!(row.amount, Amount::ZERO);
     assert_eq!(row.sender_ids, vec![from]);

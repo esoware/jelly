@@ -449,6 +449,7 @@ impl ChainAdapter for FakeAdapter {
         Ok(UnsignedTx {
             preview: self.preview(&request.to, from, amount),
             payload: TxPayload::new("a fake plan"),
+            replaces: None,
         })
     }
 
@@ -653,7 +654,7 @@ impl TxCancel for FakeAdapter {
 
     async fn build_cancel(
         &self,
-        _txid: &TxId,
+        txid: &TxId,
         _fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
         let from = self.state.last_from.lock().clone();
@@ -661,6 +662,7 @@ impl TxCancel for FakeAdapter {
         Ok(UnsignedTx {
             preview: self.preview(&to, from, Amount::ZERO),
             payload: TxPayload::new("a fake plan"),
+            replaces: Some(txid.clone()),
         })
     }
 }
@@ -685,6 +687,7 @@ impl FeeBump for FakeAdapter {
                 Amount::from_base_units(10_000),
             ),
             payload: TxPayload::new("a fake plan"),
+            replaces: Some(txid.clone()),
         })
     }
 }

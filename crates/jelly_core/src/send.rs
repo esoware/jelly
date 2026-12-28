@@ -177,6 +177,8 @@ impl fmt::Debug for RawTx {
 pub struct UnsignedTx {
     pub preview: TxPreview,
     pub payload: TxPayload,
+    /// The pending transaction whose place it takes. Only one of the two can confirm.
+    pub replaces: Option<TxId>,
 }
 
 impl UnsignedTx {

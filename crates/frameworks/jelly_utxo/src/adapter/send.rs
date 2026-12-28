@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, TxPayload, TxRequest, TxWarning,
+    FeeLevel, FeeRate, KeyMaterial, RetryPolicy, SendAmount, TxId, TxPayload, TxRequest, TxWarning,
     UnsignedTx,
 };
 use tokio::time::timeout;
@@ -150,7 +150,12 @@ pub(super) fn unsigned(
         left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;
-    Ok(UnsignedTx { preview, payload: TxPayload::new(built.payload.clone()) })
+    let replaces = built.payload.intent().replaces;
+    Ok(UnsignedTx {
+        preview,
+        payload: TxPayload::new(built.payload.clone()),
+        replaces: replaces.map(|original| TxId::new(params.chain, original.txid.to_string())),
+    })
 }
 
 pub(super) fn payload_of<'a>(

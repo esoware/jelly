@@ -145,7 +145,7 @@ async fn signing_refuses_a_payload_for_a_chain_id_this_build_does_not_serve() {
     let other = Harness::signer(Setup::on(BSC), 0).await;
     let request = TxRequest { asset: BSC.native(), ..payment(PEER, 7) };
     let foreign = other.adapter.build_tx(&request).await.expect("the payment builds");
-    let forged = UnsignedTx { preview: unsigned.preview, payload: foreign.payload };
+    let forged = UnsignedTx { preview: unsigned.preview, payload: foreign.payload, replaces: None };
     let error =
         harness.adapter.sign_tx(&forged, &[key_material(TEST_KEY)]).expect_err("another network");
     assert!(
@@ -160,7 +160,7 @@ async fn signing_refuses_a_transaction_built_for_another_chain() {
     let unsigned = native_build(&harness).await;
     let mut preview = unsigned.preview.clone();
     preview.chain = ChainId::Bsc;
-    let foreign = UnsignedTx { preview, payload: unsigned.payload };
+    let foreign = UnsignedTx { preview, payload: unsigned.payload, replaces: None };
     let error =
         harness.adapter.sign_tx(&foreign, &[key_material(TEST_KEY)]).expect_err("the wrong chain");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");

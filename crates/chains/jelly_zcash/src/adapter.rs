@@ -163,8 +163,11 @@ impl ChainAdapter for ZcashAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, .. } = self.resolve(request).await?;
-        let tx =
-            UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
+        let tx = UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment.clone()),
+            replaces: None,
+        };
         self.states.hold(&payment);
         Ok(tx)
     }

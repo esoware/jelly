@@ -110,8 +110,11 @@ impl ChainAdapter for XrpAdapter {
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx =
-            UnsignedTx { preview: preview::of(&payment), payload: TxPayload::new(payment.clone()) };
+        let tx = UnsignedTx {
+            preview: preview::of(&payment),
+            payload: TxPayload::new(payment.clone()),
+            replaces: None,
+        };
         if !self.states.sends.hold_alone(source_id, payment) {
             return Err(XrpError::Busy.into());
         }

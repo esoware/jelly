@@ -374,7 +374,7 @@ pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, Solan
         payload = plan.payload();
     }
     let preview = preview::of(&plan, &payload, remainder)?;
-    Ok(UnsignedTx { preview, payload: TxPayload::new(payload) })
+    Ok(UnsignedTx { preview, payload: TxPayload::new(payload), replaces: None })
 }
 
 #[cfg(test)]

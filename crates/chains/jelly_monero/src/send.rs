@@ -95,7 +95,7 @@ pub(crate) async fn build(
         subaddress: plan.subaddress,
         endpoint: distribution.endpoint().to_owned(),
     });
-    Ok(UnsignedTx { preview, payload })
+    Ok(UnsignedTx { preview, payload, replaces: None })
 }
 
 async fn assemble(

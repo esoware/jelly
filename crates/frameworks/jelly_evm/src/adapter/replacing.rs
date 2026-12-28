@@ -23,15 +23,16 @@ impl EvmAdapter {
     fn replacing(&self, txid: &TxId) -> Result<Replacing, EvmError> {
         let id = txid_of(txid)?;
         let not_ours = || EvmError::NotOurs { txid: txid.value().to_owned() };
-        let original = self
-            .ledger
-            .lock()
-            .entry(id)
-            .filter(|entry| entry.is_sent())
-            .cloned()
-            .ok_or_else(not_ours)?;
+        let ledger = self.ledger.lock();
+        let original =
+            ledger.entry(id).filter(|entry| entry.is_sent()).cloned().ok_or_else(not_ours)?;
+        let is_nonce_used = ledger.has_landed(original.intent().from, original.nonce());
+        drop(ledger);
         if original.landing.is_some() {
             return Err(EvmError::AlreadyConfirmed { txid: txid.value().to_owned() });
+        }
+        if is_nonce_used {
+            return Err(EvmError::NonceUsed { nonce: original.nonce() });
         }
         let from_address_id =
             watched::address_of(&self.watch_set(), original.intent().from).ok_or_else(not_ours)?;
@@ -93,7 +94,7 @@ impl FeeBump for EvmAdapter {
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
-        Ok(self.prepare(&draft).await?)
+        Ok(UnsignedTx { replaces: Some(txid.clone()), ..self.prepare(&draft).await? })
     }
 }
 
@@ -110,6 +111,6 @@ impl TxCancel for EvmAdapter {
         fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
         let draft = self.replacing(txid)?.cancel(self.params.native(), fee)?;
-        Ok(self.prepare(&draft).await?)
+        Ok(UnsignedTx { replaces: Some(txid.clone()), ..self.prepare(&draft).await? })
     }
 }

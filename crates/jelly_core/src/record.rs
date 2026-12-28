@@ -199,6 +199,11 @@ impl TxRecordBuilder {
         self
     }
 
+    pub fn replaced(mut self, txid: Option<TxId>) -> Self {
+        self.record.replaced = txid;
+        self
+    }
+
     pub const fn outcome(mut self, outcome: TxOutcome) -> Self {
         self.record.outcome = outcome;
         self
