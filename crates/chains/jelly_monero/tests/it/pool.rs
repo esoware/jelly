@@ -176,3 +176,30 @@ async fn every_transaction_in_the_pool_is_asked_for_once() {
     harness.sync().await;
     assert_eq!(harness.node.pool_requests().split_off(before).concat().len(), 101);
 }
+
+#[tokio::test]
+async fn bug_a_send_of_another_device_keeps_its_row_for_as_long_as_it_holds_its_coins() {
+    // monerod's `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`, a week.
+    const WEEK: u64 = 5_040;
+    let harness = Harness::new().await;
+    let copy = wallet_of(&harness, harness.account.clone()).await;
+    sync(&harness, &copy).await;
+    let (_, signed) = paid_to_stranger(&harness, 1_000).await;
+    let mined = harness.tip + 1;
+    let base = || base_chain(harness.height);
+    serve(&harness, base().landed(mined, 1, &signed).run(mined + 1, 1, 1));
+    sync(&harness, &copy).await;
+
+    // The other branch lacks it, and so does every pool the wallet reads.
+    harness.node.forget(&pruned(&signed).0);
+    serve(&harness, base().run(mined, 3, 2));
+    sync(&harness, &copy).await;
+    // The last block is `mined - 1` and the count, and the week starts at `mined`.
+    for (blocks, is_held) in [(20, true), (WEEK, true), (WEEK + 1, false)] {
+        serve(&harness, base().run(mined, blocks, 2));
+        let gone = retracted(&sync(&harness, &copy).await);
+        let reserved = account_balance(&copy, 0).reserved();
+        assert_eq!(reserved > Amount::ZERO, is_held, "after {blocks} blocks");
+        assert_eq!(gone.is_empty(), is_held, "after {blocks} blocks, the row says why");
+    }
+}

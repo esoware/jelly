@@ -522,6 +522,11 @@ impl ScanState {
         let tip = self.tip_height();
         let mut gone = Vec::new();
         for (txid, mut unmined) in mem::take(&mut self.unmined) {
+            // Its coins stay held for as long as a pool may keep it, and the row says why.
+            if self.has_orphaned_spend(&txid) && !self.has_mined(&txid) {
+                self.unmined.insert(txid, unmined);
+                continue;
+            }
             let is_displaced = unmined
                 .spends
                 .iter()
