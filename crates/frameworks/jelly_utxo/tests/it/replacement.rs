@@ -7,8 +7,9 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, TxOut, WScriptHash, Witness};
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, FeeQuote, FeeRate, FeeSelection, ScriptKind,
-    SignedTx, TxDirection, TxId, TxOutcome, TxWarning, TxWarningKind, UnsignedTx, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeQuote, FeeRate, FeeSelection,
+    ScriptKind, SignedTx, TxDirection, TxId, TxOutcome, TxWarning, TxWarningKind, UnsignedTx,
+    WalletEvent,
     test_util::{balances, records},
 };
 use jelly_electrum::{
@@ -1105,6 +1106,42 @@ async fn bug_a_bump_also_pays_for_the_slower_transaction_it_waits_on() {
     );
     let warnings = &replacement.preview.warnings;
     assert!(warnings.iter().any(|warning| warning.message == note), "{warnings:?}");
+}
+
+/// The wallet's later payment paid a large fee, and the bump has to outbid it. That says nothing about
+/// what the earlier transaction should pay.
+#[tokio::test]
+async fn bug_a_dear_descendant_never_sets_the_rate_an_ancestor_is_lifted_to() {
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2wpkh, &[FUNDING_SAT]);
+    let pay = |change| {
+        [(wallet.theirs.script_pubkey(), PAYMENT_SAT), (wallet.ours.script_pubkey(), change)]
+    };
+    let ancestor = wallet.spending(&wallet.payment, 0, &pay(399_700));
+    let send = wallet.spending(&ancestor, CHANGE_VOUT, &pay(299_100));
+    let later = wallet.spending(&send, CHANGE_VOUT, &pay(169_100));
+    let txid = TxId::new(BITCOIN.chain, send.compute_txid().to_string());
+    let fee = FeeSelection::Level { level: FeeLevel::Normal };
+    let mined = || Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    let waiting = || mined().mempool(&ancestor).mempool(&send);
+    let mut lifts = Vec::new();
+    for (ledger, evicted) in [
+        (waiting().unconfirmed(&send, CHANGE_VOUT, 299_100), 600),
+        (waiting().mempool(&later).unconfirmed(&later, CHANGE_VOUT, 169_100), 30_600),
+    ] {
+        let harness = Harness::new(Setup::on(&BITCOIN));
+        harness.watch(&[wallet.address()]).await.unwrap();
+        ledger.serve(&harness);
+        harness.sync().await.unwrap();
+        let bump = harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+        let quoted = bump.quote_bump(&txid, &fee).await.unwrap().fee;
+        let review = bump.build_bump(&txid, &fee).await.unwrap().preview;
+        assert_eq!(review.fee, quoted);
+        assert!(units(evicted) < quoted && quoted < units(evicted + 1_000), "{quoted}");
+        let warnings = review.warnings.into_iter().map(|warning| warning.message);
+        lifts.extend(warnings.filter(|message| message.contains("earlier unconfirmed")));
+    }
+    assert_eq!(lifts.len(), 2);
+    assert_eq!(lifts[0], lifts[1]);
 }
 
 /// What a server can list on top of a send without the recipient's key.

@@ -76,21 +76,6 @@ impl FeeContext {
             }
         }
     }
-
-    pub(super) fn bump_rate_of(
-        &self,
-        params: &UtxoParams,
-        selection: &FeeSelection,
-        floor: FeeRate,
-    ) -> Result<FeeRate, UtxoError> {
-        match *selection {
-            FeeSelection::Level { level } => Ok(self.level(level).max(floor)),
-            FeeSelection::Rate { .. }
-            | FeeSelection::Evm { .. }
-            | FeeSelection::Solana { .. }
-            | FeeSelection::Total { .. } => self.rate_of(params, selection),
-        }
-    }
 }
 
 async fn stated_floors(params: &UtxoParams, client: &UtxoClient) -> Option<MempoolInfo> {

@@ -40,19 +40,46 @@ struct ResolvedBump {
     coins: Vec<Utxo>,
     fee_context: FeeContext,
     tip_height: u32,
-    /// The least a fee level pays. A custom rate can be as low as the node takes.
-    level_floor: FeeRate,
+    /// The least that outbids all it evicts. A custom rate can be as low as the node takes.
+    floor: FeeRate,
+    /// The original's rate and a useful step more, for a child zero.
+    stepped: FeeRate,
     evicted: usize,
     unsettled: Unsettled,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BumpRate {
+    paid: FeeRate,
+    /// What the user chose. `paid` can be far more, to outbid what the bump evicts.
+    chosen: FeeRate,
+}
+
 impl ResolvedBump {
-    fn build(&self, params: &UtxoParams, rate: FeeRate) -> Result<(BuiltTx, Waiting), UtxoError> {
+    fn at_level(&self, level_rate: FeeRate) -> BumpRate {
+        let chosen = level_rate.max(self.stepped);
+        BumpRate { paid: chosen.max(self.floor), chosen }
+    }
+
+    fn rate_of(&self, params: &UtxoParams, fee: &FeeSelection) -> Result<BumpRate, UtxoError> {
+        let rate = self.fee_context.rate_of(params, fee)?;
+        if matches!(fee, FeeSelection::Level { .. }) {
+            Ok(self.at_level(rate))
+        } else {
+            Ok(BumpRate { paid: rate, chosen: rate })
+        }
+    }
+
+    fn build(
+        &self,
+        params: &UtxoParams,
+        BumpRate { paid: rate, chosen }: BumpRate,
+    ) -> Result<(BuiltTx, Waiting), UtxoError> {
         let Self { ref fee_context, ref coins, tip_height, .. } = *self;
         match self.bumping {
             Bumping::Replace(ref replacing) => {
                 let ancestors = self.ancestors.as_deref();
-                let lift = ancestors.map_or(Amount::ZERO, |known| shortfall(known, rate));
+                let lift = ancestors.map_or(Amount::ZERO, |known| shortfall(known, chosen));
                 let build =
                     |lift| replacing.build(params, fee_context, coins, tip_height, rate, lift);
                 let (built, lift) = match build(lift) {
@@ -62,7 +89,7 @@ impl ResolvedBump {
                     }
                     built => (built?, lift),
                 };
-                let waiting = Waiting::of(&built.payload, ancestors, rate, lift);
+                let waiting = Waiting::of(&built.payload, ancestors, chosen, lift);
                 Ok((built, waiting))
             }
             Bumping::Child(ref child) => {
@@ -156,7 +183,8 @@ impl UtxoAdapter {
             coins,
             fee_context,
             tip_height,
-            level_floor: floor.max(stepped),
+            floor,
+            stepped,
             evicted,
             unsettled,
         })
@@ -164,15 +192,15 @@ impl UtxoAdapter {
 
     async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
-        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
+        let rate = resolved.rate_of(&self.params, fee)?;
         let (built, _) = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            let (built, _) = resolved.build(&self.params, level_rate.max(resolved.level_floor))?;
+            let (built, _) = resolved.build(&self.params, resolved.at_level(level_rate))?;
             Ok(built.payload.fee())
         });
         Ok(FeeQuote {
             fee: built.payload.fee(),
-            custom: Some(quote::custom(rate)),
+            custom: Some(quote::custom(rate.paid)),
             max_amount: None,
             levels,
         })
@@ -182,7 +210,7 @@ impl UtxoAdapter {
         let mut resolved = self.resolve_bump(txid).await?;
         resolved.tip_height =
             send::lock_height(&self.params, &self.client, resolved.tip_height).await;
-        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.level_floor)?;
+        let rate = resolved.rate_of(&self.params, fee)?;
         let (built, waiting) = resolved.build(&self.params, rate)?;
         let payload = &built.payload;
         let mut unsigned =
