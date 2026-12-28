@@ -18,9 +18,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::Txid;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxId, TxRequest,
-    UnsignedTx, WatchedAddress,
+    Address, Amount, AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore,
+    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, ScriptProbe,
+    SignedTx, TxId, TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::Pool;
@@ -310,6 +310,35 @@ impl ChainAdapter for UtxoAdapter {
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+
+    fn script_probe(&self) -> Option<&dyn ScriptProbe> {
+        (self.params.script_kinds.len() > 1).then_some::<&dyn ScriptProbe>(self)
+    }
+}
+
+/// A bare WIF names no address type, and older wallets mean P2PKH by one.
+#[async_trait]
+impl ScriptProbe for UtxoAdapter {
+    async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {
+        let used = async {
+            let scripts = addresses
+                .iter()
+                .map(|address| self.params.script_pubkey(address.value()))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.client.used(&scripts).await
+        };
+        let used = used.await.map_err(|error| error.into_chain_error(self.params.chain))?;
+        Ok(addresses
+            .iter()
+            .zip(used)
+            .filter(|(_, used)| *used)
+            .map(|(found, _)| found.clone())
+            .collect())
+    }
+
+    fn should_check_derived_keys(&self) -> bool {
+        false
     }
 }
 
