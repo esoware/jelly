@@ -9,7 +9,7 @@ use crate::config::MoneroConfig;
 use crate::daemon::MoneroConnector;
 use crate::entry::SPEC;
 use crate::node::PooledNode;
-use crate::params::{CHAIN, FIRST_DERIVED_BLOCK};
+use crate::params::{CHAIN, FIRST_DERIVED_BLOCK, FIRST_RINGCT_BLOCK};
 
 pub async fn build(
     network: &Network,
@@ -21,6 +21,11 @@ pub async fn build(
 
     let pool = network.primary_pool(&SPEC, daemon_rpc(network))?;
     let node = PooledNode::new(pool);
+    let first_block = if request.imported_accounts.contains(&CHAIN) {
+        FIRST_RINGCT_BLOCK
+    } else {
+        FIRST_DERIVED_BLOCK
+    };
 
     let adapter = MoneroAdapter::new(
         Arc::new(node),
@@ -28,7 +33,7 @@ pub async fn build(
         MoneroConfig::default(),
         Arc::clone(&request.cursors),
         Arc::clone(network.clock()),
-        request.restore_height(CHAIN).max(FIRST_DERIVED_BLOCK),
+        request.restore_height(CHAIN).max(first_block),
     )
     .await?;
     Ok(Arc::new(adapter))
