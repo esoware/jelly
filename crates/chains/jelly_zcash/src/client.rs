@@ -223,7 +223,7 @@ impl Unspent {
 #[derive(Debug)]
 pub(crate) enum Paid {
     KeyHash(u64),
-    PubKey,
+    PubKey(u64),
     Reward(u64),
 }
 
@@ -494,7 +494,7 @@ impl ZcashClient {
         } else if is_key_hash {
             Paid::KeyHash(value_zat)
         } else {
-            Paid::PubKey
+            Paid::PubKey(value_zat)
         }))
     }
 

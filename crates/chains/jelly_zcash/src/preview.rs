@@ -3,7 +3,7 @@ use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind}
 use crate::address::unified_receiver;
 use crate::config::CHAIN;
 use crate::fee::conventional_fee;
-use crate::payload::{LeftOut, Payment};
+use crate::payload::{HeldCoins, LeftOut, Payment};
 
 pub(crate) fn zec(zat: u64) -> String {
     CHAIN.format_amount(Amount::from(zat))
@@ -26,24 +26,34 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             "Change below the minimum output amount is added to the network fee.",
         ));
     }
-    let LeftOut { unconfirmed_zat, rewards_zat, overflow_count, overflow_zat } = payment.left_out;
-    if unconfirmed_zat > 0 {
+    let LeftOut { held, overflow_count, overflow_zat } = payment.left_out;
+    let HeldCoins { unconfirmed, rewards, in_pubkey_outputs } = held;
+    if !unconfirmed.is_zero() {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
                 "This leaves out {} from payments that are not confirmed yet. Send it once they \
                  confirm.",
-                zec(unconfirmed_zat)
+                CHAIN.format_amount(unconfirmed)
             ),
         ));
     }
-    if rewards_zat > 0 {
+    if !rewards.is_zero() {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
                 "This leaves out {} of mining rewards, which Jelly cannot send. To move them, \
                  restore this wallet in one that can shield coins.",
-                zec(rewards_zat)
+                CHAIN.format_amount(rewards)
+            ),
+        ));
+    }
+    if !in_pubkey_outputs.is_zero() {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Other,
+            format!(
+                "This leaves out {} in pay-to-pubkey outputs, an old type that Jelly cannot spend.",
+                CHAIN.format_amount(in_pubkey_outputs)
             ),
         ));
     }

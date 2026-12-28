@@ -154,8 +154,7 @@ fn is_answer(error: &ZcashError) -> bool {
         | ZcashError::Dust { .. }
         | ZcashError::FeeBelowMinimum { .. }
         | ZcashError::FeeAboveMaximum { .. }
-        | ZcashError::Unconfirmed { .. }
-        | ZcashError::MiningRewards { .. }
+        | ZcashError::Held(_)
         | ZcashError::Key(_)
         | ZcashError::Storage(_)
         | ZcashError::Clock(_)

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use jelly_core::TxPayload;
+use jelly_core::{Amount, TxPayload};
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
@@ -64,11 +64,33 @@ pub(crate) struct Payment {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LeftOut {
-    pub(crate) unconfirmed_zat: u64,
-    pub(crate) rewards_zat: u64,
+    pub(crate) held: HeldCoins,
     /// The coins past the most one payment can hold.
     pub(crate) overflow_count: usize,
     pub(crate) overflow_zat: u64,
+}
+
+/// Coins in the balance that a payment can't spend, each under one reason. Stored inside
+/// `Payment`, so field names are a disk format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldCoins {
+    /// Paid by someone else and still in the mempool, where the payment can expire.
+    pub unconfirmed: Amount,
+    /// Zcash forbids transparent outputs in a transaction that spends a coinbase, and every payment
+    /// built here has one.
+    pub rewards: Amount,
+    /// These need an unlocking script this adapter never signs.
+    pub in_pubkey_outputs: Amount,
+}
+
+impl HeldCoins {
+    pub(crate) fn covers(&self, missing_zat: u64) -> bool {
+        [self.unconfirmed, self.rewards, self.in_pubkey_outputs]
+            .into_iter()
+            .try_fold(Amount::ZERO, Amount::checked_add)
+            .is_some_and(|total| !total.is_zero() && total >= Amount::from(missing_zat))
+    }
 }
 
 impl LeftOut {

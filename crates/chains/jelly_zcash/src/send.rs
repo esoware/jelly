@@ -11,7 +11,7 @@ use crate::config::{CHAIN, DUST_ZAT, MAX_INPUTS, expiry_at};
 use crate::entry::ENTRY;
 use crate::error::ZcashError;
 use crate::fee::{conventional_fee, paid_fee};
-use crate::payload::{LeftOut, Payment, Source, Utxo};
+use crate::payload::{HeldCoins, LeftOut, Payment, Source, Utxo};
 use crate::state::States;
 use crate::watched::Watched;
 use crate::zat::add;
@@ -87,8 +87,7 @@ pub(crate) async fn resolve(
     let left_out = match request.amount {
         SendAmount::Exact { .. } => LeftOut::default(),
         SendAmount::Max => LeftOut {
-            unconfirmed_zat: coins.unconfirmed_zat,
-            rewards_zat: coins.rewards_zat,
+            held: coins.held,
             overflow_count: selection.overflow_count,
             overflow_zat: selection.overflow_zat,
         },
@@ -143,14 +142,16 @@ fn wanted(amount: SendAmount) -> Result<Option<u64>, ZcashError> {
     Ok(Some(wanted_zat))
 }
 
-/// Names the coins that would have made up a shortfall.
+/// Names the coins that would have made up a shortfall, or all of them when no other is left.
 fn explained(error: ZcashError, coins: &Coins<'_>) -> ZcashError {
     let ZcashError::Funds { needed_zat, available_zat } = error else { return error };
-    let Coins { unconfirmed_zat, rewards_zat, .. } = *coins;
-    if unconfirmed_zat > 0 && available_zat + unconfirmed_zat >= needed_zat {
-        ZcashError::Unconfirmed { amount_zat: unconfirmed_zat }
-    } else if rewards_zat > 0 && available_zat + unconfirmed_zat + rewards_zat >= needed_zat {
-        ZcashError::MiningRewards { amount_zat: rewards_zat }
+    let held = coins.held;
+    let waiting = HeldCoins { unconfirmed: held.unconfirmed, ..HeldCoins::default() };
+    let missing_zat = needed_zat - available_zat;
+    if waiting.covers(missing_zat) {
+        ZcashError::Held(waiting)
+    } else if held.covers(missing_zat) || (available_zat == 0 && held != HeldCoins::default()) {
+        ZcashError::Held(held)
     } else {
         error
     }

@@ -2,6 +2,7 @@ use jelly_core::{AddressError, Amount, AssetId, ChainError, ClockError, CoreErro
 use jelly_net::NetError;
 
 use crate::config::{CHAIN, DUST_ZAT};
+use crate::payload::HeldCoins;
 use crate::preview::zec;
 
 /// zcashd's `RPC_DESERIALIZATION_ERROR`, which Zebra answers with too.
@@ -36,18 +37,8 @@ pub enum ZcashError {
         zec(*maximum_zat)
     )]
     FeeAboveMaximum { maximum_zat: u64 },
-    #[error(
-        "{} of the balance comes from payments that are not confirmed yet. Send it once they \
-         confirm.",
-        zec(*amount_zat)
-    )]
-    Unconfirmed { amount_zat: u64 },
-    #[error(
-        "{} of the balance is mining rewards, which Jelly cannot send. To move them, restore this \
-         wallet in one that can shield coins.",
-        zec(*amount_zat)
-    )]
-    MiningRewards { amount_zat: u64 },
+    #[error("{}", reasons(.0))]
+    Held(HeldCoins),
     #[error("Zcash key operation failed")]
     Key(#[from] KeyError),
     #[error("Zcash state storage failed")]
@@ -67,6 +58,26 @@ impl ZcashError {
     }
 }
 
+fn reasons(held: &HeldCoins) -> String {
+    let HeldCoins { unconfirmed, rewards, in_pubkey_outputs } = *held;
+    [
+        (
+            unconfirmed,
+            "comes from payments that are not confirmed yet. Send it once they confirm.",
+        ),
+        (
+            rewards,
+            "is mining rewards, which Jelly cannot send. To move them, restore this wallet in one that can shield coins.",
+        ),
+        (in_pubkey_outputs, "is in pay-to-pubkey outputs, an old type that Jelly cannot spend."),
+    ]
+    .into_iter()
+    .filter(|(amount, _)| !amount.is_zero())
+    .map(|(amount, reason)| format!("{} of the balance {reason}", CHAIN.format_amount(amount)))
+    .collect::<Vec<String>>()
+    .join(" ")
+}
+
 impl From<ZcashError> for ChainError {
     fn from(error: ZcashError) -> Self {
         match error {
@@ -76,8 +87,7 @@ impl From<ZcashError> for ChainError {
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
             | ZcashError::FeeAboveMaximum { .. }
-            | ZcashError::Unconfirmed { .. }
-            | ZcashError::MiningRewards { .. }) => Self::invalid_input(error),
+            | ZcashError::Held(_)) => Self::invalid_input(error),
             error @ ZcashError::Protocol => Self::rpc(error),
             ZcashError::Funds { needed_zat, available_zat } => Self::InsufficientFunds {
                 asset: AssetId::Native(CHAIN),

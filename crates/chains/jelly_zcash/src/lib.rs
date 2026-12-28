@@ -30,5 +30,6 @@ pub use crate::adapter::ZcashAdapter;
 pub use crate::entry::{ENTRY, SPEC};
 pub use crate::error::ZcashError;
 pub use crate::node::ZcashNode;
+pub use crate::payload::HeldCoins;
 pub use crate::route::Route;
 pub use crate::wiring::{build, probe};

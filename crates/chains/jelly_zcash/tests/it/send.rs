@@ -194,6 +194,59 @@ async fn a_pay_to_pubkey_output_listed_for_the_address_is_not_spent_and_does_not
     );
 }
 
+/// Mines `tx`, or leaves it in the mempool, and lists its first output for the owner.
+fn listed(node: &Node, tx: &Transaction, value_zat: u64, confirmations: u32) -> Value {
+    let txid = tx.txid().to_string();
+    let height = (confirmations > 0).then(|| HEIGHT + 1 - confirmations);
+    node.state.lock().transactions.insert(txid.clone(), document(tx, height));
+    json!({"txid":txid,"vout":0,"value":value_zat.to_string(),"confirmations":confirmations})
+}
+
+#[tokio::test]
+async fn bug_a_payment_names_every_kind_of_coin_it_cannot_spend() {
+    let node = Node::new();
+    let gift = pay_to_owner_pubkey(OutPoint::new([46; 32], 0), 10_000);
+    let gift = listed(&node, &gift, 10_000, 1);
+    node.state.lock().coins.as_array_mut().unwrap().push(gift.clone());
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+    let warning = "This leaves out 0.0001 ZEC in pay-to-pubkey outputs, an old type that Jelly \
+                   cannot spend.";
+    let warnings = &unsigned.preview.warnings;
+    assert!(warnings.iter().any(|entry| entry.message == warning), "{warnings:?}");
+    adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    let named = "0.0001 ZEC of the balance is in pay-to-pubkey outputs, an old type that Jelly \
+                 cannot spend.";
+    let refused = adapter.build_tx(&paying(exactly(1_000_000))).await.unwrap_err();
+    assert_refused(&refused, named);
+
+    // With nothing else to spend, the wallet is not told that it holds nothing.
+    node.state.lock().coins = json!([gift.clone()]);
+    for amount in [SendAmount::Max, exactly(50_000_000)] {
+        assert_refused(&adapter.build_tx(&paying(amount)).await.unwrap_err(), named);
+    }
+
+    let reward = transaction(OutPoint::NULL, OWNER, 30_000);
+    let reward = listed(&node, &reward, 30_000, 201);
+    let incoming = transaction(OutPoint::new([45; 32], 0), OWNER, 20_000);
+    let incoming = listed(&node, &incoming, 20_000, 0);
+    node.state.lock().coins = json!([gift, reward, incoming]);
+    let refused = adapter.build_tx(&paying(exactly(10_000))).await.unwrap_err();
+    let waiting = "0.0002 ZEC of the balance comes from payments that are not confirmed yet. Send \
+                   it once they confirm.";
+    assert_refused(&refused, waiting);
+    let refused = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap_err();
+    assert_refused(&refused, waiting);
+    let refused = adapter.build_tx(&paying(exactly(40_000))).await.unwrap_err();
+    assert_refused(
+        &refused,
+        &format!(
+            "{waiting} 0.0003 ZEC of the balance is mining rewards, which Jelly cannot send. To \
+             move them, restore this wallet in one that can shield coins. {named}"
+        ),
+    );
+}
+
 #[tokio::test]
 async fn bug_a_coin_listed_without_its_confirmations_is_not_spent() {
     let node = Node::new();

@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use jelly_core::Amount;
+
 use crate::client::{Paid, ZcashClient};
 use crate::entry::SPEC;
 use crate::error::ZcashError;
-use crate::payload::{Source, Utxo};
+use crate::payload::{HeldCoins, Source, Utxo};
 use crate::state::States;
-use crate::zat::add;
 
 const SINGLE_READS: usize = 2;
 const MAX_FUNDING_PAGES: usize = 10;
@@ -36,11 +37,11 @@ pub(crate) struct Coins<'a> {
     listed: Vec<Coin>,
     pages_read: BTreeMap<String, usize>,
     has_judged: bool,
-    /// Paid by someone else and still in the mempool, where the payment can expire.
-    pub(crate) unconfirmed_zat: u64,
-    /// Zcash forbids transparent outputs in a transaction that spends a coinbase, and every payment
-    /// built here has one.
-    pub(crate) rewards_zat: u64,
+    pub(crate) held: HeldCoins,
+}
+
+fn plus(total: Amount, value_zat: u64) -> Result<Amount, ZcashError> {
+    total.checked_add(Amount::from(value_zat)).ok_or(ZcashError::Protocol)
 }
 
 impl<'a> Coins<'a> {
@@ -54,8 +55,7 @@ impl<'a> Coins<'a> {
             listed: Vec::new(),
             pages_read: BTreeMap::new(),
             has_judged: false,
-            unconfirmed_zat: 0,
-            rewards_zat: 0,
+            held: HeldCoins::default(),
         };
         for Source { address_id, address } in sources {
             let mut points = BTreeSet::new();
@@ -64,7 +64,7 @@ impl<'a> Coins<'a> {
                 let depth = match row.confirmations {
                     0 if states.is_own_send(&row.txid) => Depth::Unconfirmed,
                     0 => {
-                        coins.unconfirmed_zat = add(coins.unconfirmed_zat, value_zat)?;
+                        coins.held.unconfirmed = plus(coins.held.unconfirmed, value_zat)?;
                         continue;
                     }
                     depth if depth >= SPEC.settled_confirmations => Depth::Settled,
@@ -77,7 +77,7 @@ impl<'a> Coins<'a> {
                     continue;
                 }
                 if states.is_reward(*address_id, &row.txid) {
-                    coins.rewards_zat = add(coins.rewards_zat, value_zat)?;
+                    coins.held.rewards = plus(coins.held.rewards, value_zat)?;
                 } else if !states.is_reserved(&row.txid, row.vout) {
                     let address = address.clone();
                     let utxo = Utxo { txid: row.txid, index: row.vout, value_zat, address };
@@ -96,12 +96,16 @@ impl<'a> Coins<'a> {
             match self.client.paid(&coin.utxo)? {
                 None => {}
                 Some(Paid::Reward(value_zat)) => {
-                    self.rewards_zat = add(self.rewards_zat, value_zat)?;
+                    self.held.rewards = plus(self.held.rewards, value_zat)?;
                     self.has_judged = true;
                     continue;
                 }
-                // A pay-to-pubkey output needs an unlocking script this adapter never signs.
-                Some(Paid::PubKey | Paid::KeyHash(0)) => {
+                Some(Paid::PubKey(value_zat)) => {
+                    self.held.in_pubkey_outputs = plus(self.held.in_pubkey_outputs, value_zat)?;
+                    self.has_judged = true;
+                    continue;
+                }
+                Some(Paid::KeyHash(0)) => {
                     self.has_judged = true;
                     continue;
                 }
