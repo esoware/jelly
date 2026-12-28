@@ -10,9 +10,10 @@ use monero_wallet::transaction::Timelock;
 use crate::balance::MoneroBalance;
 use crate::decoys::OutputPlace;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS, UNMINED_GRACE_BLOCKS};
-use crate::pending::{InFlight, TerminalSend};
+use crate::pending::{InFlight, Sender, TerminalSend};
 use crate::pool::Unmined;
 use crate::subaddress::Subaddress;
+use crate::tx_key::TxKey;
 use crate::watched::Watched;
 use crate::window::{Lookahead, Window};
 
@@ -181,8 +182,9 @@ pub(crate) struct DoubtedOutput {
 pub(crate) struct Sends {
     in_flight: BTreeMap<[u8; 32], InFlight>,
     terminal: Vec<TerminalSend>,
-    /// Outlives each [`TerminalSend`], since a rescan has to file the send there again.
-    senders: BTreeMap<[u8; 32], Subaddress>,
+    /// Outlives each [`TerminalSend`], since a rescan has to file the send there again and a
+    /// recipient can ask for a proof at any time.
+    senders: BTreeMap<[u8; 32], Sender>,
     /// Member positions in ascending order, by the spent output's key image.
     rings: BTreeMap<[u8; 32], Vec<u64>>,
     /// Never persisted.
@@ -197,7 +199,7 @@ impl Sends {
     pub(crate) fn new(
         in_flight: Vec<InFlight>,
         terminal: Vec<TerminalSend>,
-        senders: BTreeMap<[u8; 32], Subaddress>,
+        senders: BTreeMap<[u8; 32], Sender>,
         rings: BTreeMap<[u8; 32], Vec<u64>>,
     ) -> Self {
         let mut sends = Self { terminal, senders, rings, ..Self::default() };
@@ -219,7 +221,7 @@ impl Sends {
         &self.terminal
     }
 
-    pub(crate) const fn senders(&self) -> &BTreeMap<[u8; 32], Subaddress> {
+    pub(crate) const fn senders(&self) -> &BTreeMap<[u8; 32], Sender> {
         &self.senders
     }
 
@@ -289,7 +291,15 @@ impl Sends {
             .or_else(|| {
                 self.terminal.iter().find(|send| send.txid == *txid).map(|send| send.subaddress)
             })
-            .or_else(|| self.senders.get(txid).copied())
+            .or_else(|| self.senders.get(txid).map(|sender| sender.subaddress))
+    }
+
+    pub(crate) fn tx_key(&self, txid: &[u8; 32]) -> Option<&TxKey> {
+        let in_flight = self.in_flight.get(txid).and_then(|send| send.tx_key.as_ref());
+        let terminal = self.terminal.iter().find(|send| send.txid == *txid);
+        in_flight
+            .or_else(|| terminal?.tx_key.as_ref())
+            .or_else(|| self.senders.get(txid)?.tx_key.as_ref())
     }
 
     fn reserved_key_images(&self) -> impl Iterator<Item = &[u8; 32]> {
@@ -610,7 +620,8 @@ impl ScanState {
             let is_kept = send.checkpoint > committed.settled_through
                 || (!send.is_failed && !has_spend(&committed.outputs, send.txid));
             if !is_kept {
-                senders.insert(send.txid, send.subaddress);
+                let sender = Sender { subaddress: send.subaddress, tx_key: send.tx_key.clone() };
+                senders.insert(send.txid, sender);
             }
             is_kept
         });
@@ -914,6 +925,7 @@ impl ScanState {
                 subaddress: send.subaddress,
                 amount_piconero: send.amount_piconero,
                 recipient: send.recipient.clone(),
+                tx_key: send.tx_key.clone(),
                 checkpoint,
                 is_failed,
             });

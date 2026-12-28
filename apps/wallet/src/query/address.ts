@@ -1,4 +1,4 @@
-import { queryOptions, skipToken } from "@tanstack/react-query"
+import { queryOptions, skipToken, useQueries } from "@tanstack/react-query"
 
 import type { ChainId, DerivationPath } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
@@ -49,4 +49,16 @@ export const addressQueries = {
             retry: false,
             gcTime: VALIDATION_GC_MS,
         }),
+}
+
+export function useAddressCounts(
+    chains: readonly ChainId[],
+): Partial<Readonly<Record<ChainId, number>>> {
+    const lists = useQueries({ queries: chains.map((chain) => addressQueries.list(chain)) })
+    return Object.fromEntries(
+        chains.flatMap((chain, i) => {
+            const rows = lists[i]?.data
+            return rows === undefined ? [] : [[chain, rows.length]]
+        }),
+    )
 }

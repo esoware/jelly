@@ -24,16 +24,20 @@ const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 const LATER_SAT: u64 = 50_000;
 
-async fn build(harness: &Harness, wallet: &Wallet, amount: u64) -> Result<UnsignedTx, ChainError> {
+pub(crate) async fn build(
+    harness: &Harness,
+    wallet: &Wallet,
+    amount: u64,
+) -> Result<UnsignedTx, ChainError> {
     harness.adapter.build_tx(&harness.request(wallet.theirs.address(), amount, "2")).await
 }
 
-fn sign(harness: &Harness, wallet: &Wallet, unsigned: &UnsignedTx) -> SignedTx {
+pub(crate) fn sign(harness: &Harness, wallet: &Wallet, unsigned: &UnsignedTx) -> SignedTx {
     harness.adapter.sign_tx(unsigned, &[wallet.ours.material()]).expect("ours signs")
 }
 
 /// Sends a payment that the server takes, and returns it.
-async fn send(harness: &Harness, wallet: &Wallet, amount: u64) -> SignedTx {
+pub(crate) async fn send(harness: &Harness, wallet: &Wallet, amount: u64) -> SignedTx {
     let unsigned = build(harness, wallet, amount).await.expect("the payment builds");
     let signed = sign(harness, wallet, &unsigned);
     harness.serve(Method::Broadcast, &quoted(signed.txid.value()));
@@ -41,19 +45,19 @@ async fn send(harness: &Harness, wallet: &Wallet, amount: u64) -> SignedTx {
     signed
 }
 
-async fn restarted(harness: &Harness, wallet: &Wallet) -> Harness {
+pub(crate) async fn restarted(harness: &Harness, wallet: &Wallet) -> Harness {
     let next = Harness::over(Setup::on(&harness.params), Arc::clone(&harness.cursors));
     wallet.ledger().serve(&next);
     next.watch(&[wallet.address()]).await.expect("the address is watchable");
     next
 }
 
-fn has_warned_of(unsigned: &UnsignedTx, txid: &TxId) -> bool {
+pub(crate) fn has_warned_of(unsigned: &UnsignedTx, txid: &TxId) -> bool {
     unsigned.preview.warnings.iter().any(|warning| warning.message.contains(txid.value()))
 }
 
 /// What a server lists that has `tx` beside the wallet's own payment, at `height` or in the mempool.
-fn listing(wallet: &Wallet, tx: &Transaction, height: u32) -> Ledger {
+pub(crate) fn listing(wallet: &Wallet, tx: &Transaction, height: u32) -> Ledger {
     let ours = wallet.ours.script_pubkey();
     let known = Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
     let known = if height == 0 { known.mempool(tx) } else { known.confirmed(tx, height) };
@@ -382,7 +386,8 @@ async fn bug_a_speed_up_of_a_payment_no_server_has_never_blames_the_servers() {
         assert_eq!(
             *detail,
             format!(
-                "No server has transaction {} any more, so Jelly cannot speed it up.",
+                "No server has transaction {} any more, and Jelly has no copy of it, so it cannot \
+                 be sped up or canceled.",
                 txid.value()
             )
         );

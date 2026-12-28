@@ -839,6 +839,28 @@ mod tests {
     }
 
     #[test]
+    fn a_real_telegram_wallets_payments_and_key_change_are_read() {
+        // Newest first: a receipt, a jetton's notice, a relayed send, the key change, a relayed
+        // send that deployed the wallet, and the receipt before it.
+        let owner = address("UQD4d2pzr-W4jzh1wOd52HrsH7rRagzkSUPC3_jCgMxmKz_L");
+        let rows = rows(include_str!("../tests/fixtures/telegram_wallet.json"));
+        let records = walk(&reader(&owner, &[]), &mut Returns::default(), &rows);
+        // Each relayed send costs what it paid out, less the Gram its relayer attached.
+        assert_eq!(
+            moved(&records, NATIVE),
+            [
+                (TxDirection::Incoming, 60_000_000),
+                (TxDirection::Incoming, 1),
+                (TxDirection::Outgoing, 109_361_330 - 322_605),
+                (TxDirection::Outgoing, 0),
+                (TxDirection::Outgoing, 100_000_000 - 322_603),
+                (TxDirection::Incoming, 210_000_000),
+            ]
+        );
+        assert!(records.iter().all(|record| record.outcome == TxOutcome::Success));
+    }
+
+    #[test]
     fn a_bounced_incoming_transfer_reads_as_a_failed_receipt_of_nothing() {
         // On mainnet, a bounceable 86492 nanogram reached an undeployed account, which skipped
         // compute and bounced 19825 back, keeping nothing.

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,10 +28,6 @@ impl PacerPolicy {
         backoff_floor: Duration::from_millis(500),
         backoff_ceiling: Duration::from_secs(60),
     };
-
-    /// Keyless Routescan allows two requests a second, and a free Etherscan key three.
-    const HISTORY: Self =
-        Self { min_interval: Duration::from_millis(500), burst: 1, ..Self::DEFAULT };
 
     #[cfg(any(test, feature = "test-util"))]
     pub const UNTHROTTLED: Self = Self {
@@ -79,12 +75,22 @@ impl Lane {
         // A caller that read the clock before another took the lock can be behind the lane.
         let elapsed_millis = now_millis.saturating_sub(self.last_refill_millis);
         let earned = elapsed_millis / interval_millis;
-        if earned == 0 {
-            return;
-        }
         let gained = u32::try_from(earned).unwrap_or(u32::MAX);
-        self.tokens = self.tokens.saturating_add(gained).min(policy.burst);
+        self.tokens = self.tokens.saturating_add(gained);
         self.last_refill_millis += earned * interval_millis;
+        if self.tokens >= policy.burst {
+            // The interval runs from the request that takes the first token, not from before it.
+            self.tokens = policy.burst;
+            self.last_refill_millis = self.last_refill_millis.max(now_millis);
+        }
+    }
+
+    fn take(&mut self, policy: &PacerPolicy) {
+        if self.tokens > 0 {
+            self.tokens -= 1;
+        } else {
+            self.last_refill_millis += duration_millis(policy.min_interval);
+        }
     }
 
     fn wait(&self, policy: &PacerPolicy, now_millis: u64) -> Duration {
@@ -92,12 +98,15 @@ impl Lane {
         if cooldown_millis > 0 {
             return Duration::from_millis(cooldown_millis);
         }
+        self.token_wait(policy, now_millis)
+    }
+
+    fn token_wait(&self, policy: &PacerPolicy, now_millis: u64) -> Duration {
         if self.tokens > 0 {
             return Duration::ZERO;
         }
-        let interval_millis = duration_millis(policy.min_interval);
-        let since_millis = now_millis.saturating_sub(self.last_refill_millis);
-        Duration::from_millis(interval_millis - since_millis % interval_millis)
+        let next_millis = self.last_refill_millis + duration_millis(policy.min_interval);
+        Duration::from_millis(next_millis.saturating_sub(now_millis))
     }
 }
 
@@ -112,22 +121,30 @@ pub(crate) struct Refusal {
 #[derive(Debug)]
 pub(crate) struct Pacer {
     policy: PacerPolicy,
-    history_urls: Mutex<HashSet<String>>,
+    min_intervals: Mutex<HashMap<String, Duration>>,
     clock: Arc<dyn Clock>,
     lanes: Mutex<HashMap<String, Lane>>,
 }
 
 impl Pacer {
     pub(crate) fn new(policy: PacerPolicy, clock: Arc<dyn Clock>) -> Self {
-        Self { policy, history_urls: Mutex::default(), clock, lanes: Mutex::default() }
+        Self { policy, min_intervals: Mutex::default(), clock, lanes: Mutex::default() }
     }
 
-    pub(crate) fn note_history_service(&self, url: &str) {
-        self.history_urls.lock().insert(url.to_owned());
+    pub(crate) fn set_min_interval(&self, url: &str, min_interval: Duration) {
+        self.min_intervals.lock().insert(url.to_owned(), min_interval);
+    }
+
+    pub(crate) fn lift_min_interval(&self, url: &str) {
+        self.min_intervals.lock().remove(url);
     }
 
     fn policy_of(&self, url: &str) -> PacerPolicy {
-        if self.history_urls.lock().contains(url) { PacerPolicy::HISTORY } else { self.policy }
+        self.min_intervals.lock().get(url).map_or(self.policy, |&min_interval| PacerPolicy {
+            min_interval,
+            burst: 1,
+            ..self.policy
+        })
     }
 
     #[cfg(test)]
@@ -155,8 +172,24 @@ impl Pacer {
         let slot = Arc::clone(&lane.slots)
             .try_acquire_owned()
             .map_err(|_| Refusal { wait: policy.min_interval, is_short_of_tokens: false })?;
-        lane.tokens -= 1;
+        lane.take(&policy);
         Ok(slot)
+    }
+
+    /// The turn of another request under a permit already held, and how long it is off. Only an
+    /// endpoint with an interval of its own counts it.
+    pub(crate) fn take_turn(&self, url: &str) -> Duration {
+        if !self.min_intervals.lock().contains_key(url) {
+            return Duration::ZERO;
+        }
+        let policy = self.policy_of(url);
+        let now_millis = self.clock.elapsed_millis();
+        let mut lanes = self.lanes.lock();
+        let lane = Self::lane(&mut lanes, url, &policy, now_millis);
+        lane.refill(&policy, now_millis);
+        let wait = lane.token_wait(&policy, now_millis);
+        lane.take(&policy);
+        wait
     }
 
     /// Leaves a cooldown running, since the request went out before it began.
@@ -285,6 +318,30 @@ mod tests {
                 clock.advance(Duration::from_millis(500));
             }
         }
+    }
+
+    #[test]
+    fn an_endpoint_with_an_interval_is_never_asked_twice_within_it() {
+        const INTERVAL: Duration = Duration::from_millis(1_100);
+        let clock = Arc::new(FakeClock::default());
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::<FakeClock>::clone(&clock));
+        drop(pacer.try_acquire(URL).expect("a lane with a burst to spare"));
+        pacer.set_min_interval(URL, INTERVAL);
+        for idle_millis in [0, 1_099, 1_100, 60_050] {
+            clock.advance(Duration::from_millis(idle_millis) + INTERVAL);
+            drop(pacer.try_acquire(URL).expect("the lane is idle"));
+            assert_eq!(pacer.ready_in(URL), INTERVAL, "after {idle_millis} idle milliseconds");
+        }
+
+        clock.advance(Duration::from_millis(100));
+        assert_eq!(pacer.take_turn(URL), Duration::from_millis(1_000), "the next turn is taken");
+        assert_eq!(pacer.ready_in(URL), Duration::from_millis(2_100), "and the one after it left");
+
+        pacer.lift_min_interval(URL);
+        assert_eq!(pacer.take_turn(URL), Duration::ZERO);
+        clock.advance(Duration::from_millis(2_100));
+        drop(pacer.try_acquire(URL).expect("the policy of every other endpoint"));
+        assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
     #[test]

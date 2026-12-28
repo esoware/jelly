@@ -10,7 +10,9 @@ wire_enum! {
         P2pkh => "p2pkh",
         TonV5r1 => "ton_v5r1",
         TonV4r2 => "ton_v4r2",
+        TonTelegram => "ton_telegram",
         TonV3r2 => "ton_v3r2",
+        TonV3r1 => "ton_v3r1",
     }
 }
 
@@ -22,7 +24,9 @@ impl ScriptKind {
             Self::P2wpkh => Some(84),
             Self::P2shP2wpkh => Some(49),
             Self::P2pkh => Some(44),
-            Self::TonV5r1 | Self::TonV4r2 | Self::TonV3r2 => None,
+            Self::TonV5r1 | Self::TonV4r2 | Self::TonTelegram | Self::TonV3r2 | Self::TonV3r1 => {
+                None
+            }
         }
     }
 }

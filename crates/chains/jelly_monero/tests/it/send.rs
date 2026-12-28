@@ -3,18 +3,20 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, ErrorCode, FeeLevel,
-    FeeSelection, SendAmount, TokenId, TxPreview, TxRequest, TxWarning, TxWarningKind,
+    FeeSelection, SendAmount, TokenId, TxId, TxPreview, TxRequest, TxWarning, TxWarningKind,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder},
 };
 use jelly_monero::{
     MoneroConfig,
-    test_util::{account_balance, estimated_fee},
+    test_util::{account_balance, estimated_fee, refusal},
 };
 use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_interface::{FeeRate, ScannableBlock};
+use monero_wallet::extra::Extra;
+use monero_wallet::transaction::{NotPruned, Transaction};
 
 use crate::common::{
-    ChainBuilder, FakeNode, Harness, PRIMARY_ID, RATES, account, base_chain, config,
+    ChainBuilder, FakeNode, Harness, PRIMARY_ID, RATES, account, base_chain, check_tx_key, config,
     fixture_adapter, owned_in, payment, recorded, recorded_block, recorded_height, row,
     stored_sends, stranger, watched,
 };
@@ -414,4 +416,62 @@ async fn bug_a_maximum_that_leaves_coins_behind_says_how_many_and_how_much() {
     let swept = exact.adapter.build_tx(&exact.request(None)).await.unwrap().preview;
     let warnings: Vec<_> = swept.warnings.iter().map(|warning| warning.kind).collect();
     assert_eq!(warnings, [TxWarningKind::RemoteDecoys], "nothing is left: {:?}", swept.warnings);
+}
+
+/// What monero's `tests/functional_tests/proofs.py` checks of `get_tx_key`.
+#[tokio::test]
+async fn the_key_of_a_payment_proves_its_amount_to_the_address_it_paid() {
+    let (primary, subaddress) = (stranger().address(0, 0), stranger().address(0, 1));
+    let integrated = MoneroAddress::from_str(Network::Mainnet, &primary)
+        .unwrap()
+        .with_payment_id([0x11; 8])
+        .unwrap()
+        .to_string();
+    let mut another_key = "01".to_owned() + &"00".repeat(31);
+    for (to, is_sweep) in
+        [(&primary, false), (&subaddress, false), (&integrated, false), (&subaddress, true)]
+    {
+        let harness = Harness::new().await;
+        let mut request = payment(to, 1_000);
+        if is_sweep {
+            request.amount = SendAmount::Max;
+        }
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+        assert_eq!(harness.adapter.tx_key(&signed.txid), None, "nothing was paid yet");
+        harness.adapter.broadcast(&signed).await.unwrap();
+        let key = harness.adapter.tx_key(&signed.txid).expect("the wallet sent it");
+
+        let paid = Amount::from(check_tx_key(&signed, &key, to));
+        assert_eq!(paid, unsigned.preview.amount, "{to}");
+        let elsewhere = stranger().address(1, 1);
+        assert_eq!(check_tx_key(&signed, &key, &elsewhere), 0, "{to}");
+        assert_eq!(check_tx_key(&signed, &another_key, to), 0, "{to}");
+        // As in wallet2. A payment to a subaddress hides the change even from who has the key.
+        let is_change_open = check_tx_key(&signed, &key, &harness.primary) > 0;
+        assert_eq!(is_change_open, *to != subaddress, "{to}");
+        another_key = key.to_string();
+
+        let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes()).unwrap();
+        let extra = Extra::read(&mut transaction.prefix().extra.as_slice()).unwrap();
+        let (_, additional_keys) = extra.keys().expect("the public key of the transaction");
+        assert!(additional_keys.is_none(), "one key opens every output: {to}");
+    }
+}
+
+#[tokio::test]
+async fn a_payment_that_was_refused_or_sent_elsewhere_has_no_key() {
+    let harness = Harness::new().await;
+    harness.node.refuse_with(Some(refusal("fee_too_low")));
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    harness.adapter.broadcast(&signed).await.expect_err("the node refuses it");
+    assert_eq!(harness.adapter.tx_key(&signed.txid), None);
+    for (chain, value) in [
+        (ChainId::Monero, harness.recorded.tx_hash.as_str()),
+        (ChainId::Monero, "not a transaction id"),
+        (ChainId::Bitcoin, signed.txid.value()),
+    ] {
+        assert_eq!(harness.adapter.tx_key(&TxId::new(chain, value)), None, "{value}");
+    }
 }

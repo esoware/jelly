@@ -75,6 +75,8 @@ pub struct TokenInspection {
     pub symbol: Option<String>,
     /// The coin Jelly ships that this contract is named like, though it is not one of that coin's.
     pub resembles: Option<Coin>,
+    /// The issuer can move or burn the token in any account.
+    pub has_permanent_delegate: bool,
 }
 
 impl WalletEngine {
@@ -115,7 +117,8 @@ impl WalletEngine {
         } else {
             [&symbol, &name].into_iter().flatten().find_map(|label| twin(label))
         };
-        Ok(TokenInspection { token, name, symbol, resembles })
+        let has_permanent_delegate = facts.has_permanent_delegate;
+        Ok(TokenInspection { token, name, symbol, resembles, has_permanent_delegate })
     }
 
     /// Asks the chain again, so the scale every amount is read at never comes from the caller.

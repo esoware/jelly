@@ -1,5 +1,5 @@
 use jelly_core::{ChainId, PhraseLength, SecretText, WalletColor};
-use jelly_engine::{LockState, PassphraseInput, WalletRecord};
+use jelly_engine::{AccountInput, AccountPreview, LockState, PassphraseInput, WalletRecord};
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
@@ -38,10 +38,11 @@ pub(crate) async fn create_seed_wallet(
     password: SecretText,
     words: PhraseLength,
     passphrase: PassphraseInput,
+    account: Option<AccountInput>,
 ) -> Result<CreatedWallet, IpcError> {
     with_engine(&state, async move |engine| {
         engine
-            .create_seed_wallet(&name, color, password, words, passphrase, None)
+            .create_seed_wallet(&name, color, password, words, passphrase, account)
             .await
             .map(CreatedWallet::from)
     })
@@ -58,13 +59,36 @@ pub(crate) async fn import_seed_wallet(
     password: SecretText,
     phrase: SecretText,
     passphrase: PassphraseInput,
+    account: Option<AccountInput>,
 ) -> Result<Option<ChainId>, IpcError> {
     with_engine(&state, async move |engine| {
         let second_reading = engine.second_reading(phrase.clone()).await?;
-        engine.import_seed_wallet(&name, color, password, phrase, passphrase, None).await?;
+        engine.import_seed_wallet(&name, color, password, phrase, passphrase, account).await?;
         Ok(second_reading)
     })
     .await
+}
+
+/// Opens an account from the words of the chain's own wallets, and saves nothing.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn preview_account(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    words: SecretText,
+    passphrase: Option<SecretText>,
+) -> Result<AccountPreview, IpcError> {
+    with_engine(&state, async move |engine| engine.preview_account(chain, words, passphrase).await)
+        .await
+}
+
+/// The chains whose account the seed phrase doesn't restore.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_imported_accounts(
+    state: State<'_, AppState>,
+) -> Result<Vec<ChainId>, IpcError> {
+    with_engine(&state, async move |engine| engine.list_imported_accounts().await).await
 }
 
 /// Locks any wallet already open first, since the engine holds one session.

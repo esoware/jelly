@@ -1,3 +1,4 @@
+use std::array;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use curve25519_dalek::{EdwardsPoint, Scalar as DalekScalar, edwards::CompressedEdwardsY};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock, CoreError, CursorBytes,
     CursorScope, CursorStore, FailureKind, FeeSelection, KeyKind, KeyMaterial, Rejection,
@@ -25,11 +27,12 @@ use jelly_monero::{
     MoneroError, MoneroNode, NodeChoice, OutputPlace, SPEC,
 };
 use jelly_net::NetError;
-use monero_address::SubaddressIndex;
+use monero_address::{MoneroAddress, Network, SubaddressIndex};
 use monero_interface::ScannableBlock;
 use monero_wallet::block::{Block, BlockHeader};
-use monero_wallet::ed25519::{CompressedPoint, Point, Scalar};
-use monero_wallet::ringct::{PrunedRctProofs, RctBase, RctType};
+use monero_wallet::ed25519::{Commitment, CompressedPoint, Point, Scalar};
+use monero_wallet::primitives::keccak256;
+use monero_wallet::ringct::{EncryptedAmount, PrunedRctProofs, RctBase, RctType};
 use monero_wallet::transaction::{
     Input, NotPruned, Pruned, Timelock, Transaction, TransactionPrefix,
 };
@@ -963,4 +966,48 @@ pub(crate) fn rings_in(signed: &SignedTx) -> Vec<Vec<u64>> {
             Input::Gen(_) => None,
         })
         .collect()
+}
+
+/// wallet2's `check_tx_key`, which every explorer that proves a payment follows: what the outputs
+/// of `signed` that `tx_key` opens pay `address`.
+pub(crate) fn check_tx_key(signed: &SignedTx, tx_key: &str, address: &str) -> u64 {
+    let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes())
+        .expect("the signed bytes decode");
+    let Transaction::V2 { prefix, proofs: Some(proofs) } = transaction else {
+        panic!("a signed transaction carries RingCT proofs");
+    };
+    let address = MoneroAddress::from_str(Network::Mainnet, address).expect("an address");
+    let point = |point: Point| {
+        let compressed = CompressedEdwardsY(point.compress().to_bytes());
+        compressed.decompress().expect("a curve point")
+    };
+    let key = DalekScalar::from_canonical_bytes(bytes32(tx_key)).expect("a reduced key");
+    let derivation = (point(address.view()) * key).mul_by_cofactor().compress().to_bytes();
+    let hash_to_scalar =
+        |parts: &[&[u8]]| DalekScalar::from_bytes_mod_order(keccak256(parts.concat()));
+
+    let mut received = 0;
+    for (place, output) in prefix.outputs.iter().enumerate() {
+        let place_byte = u8::try_from(place).expect("a varint of one byte");
+        let shared = hash_to_scalar(&[&derivation, &[place_byte]]);
+        let tag = keccak256([b"view_tag".as_slice(), &derivation, &[place_byte]].concat())[0];
+        let own_key = (EdwardsPoint::mul_base(&shared) + point(address.spend())).compress();
+        if output.view_tag != Some(tag) || output.key.to_bytes() != own_key.to_bytes() {
+            continue;
+        }
+        let EncryptedAmount::Compact { amount } = &proofs.base.encrypted_amounts[place] else {
+            panic!("every amount since 2019 is encrypted in eight bytes");
+        };
+        let pad = keccak256([b"amount".as_slice(), shared.as_bytes()].concat());
+        let amount = u64::from_le_bytes(array::from_fn(|at| amount[at] ^ pad[at]));
+        let mask = hash_to_scalar(&[b"commitment_mask", shared.as_bytes()]);
+        let mask = Scalar::read(&mut mask.as_bytes().as_slice()).expect("a reduced mask");
+        let commitment = Commitment::new(mask, amount).commit().compress();
+        assert_eq!(
+            commitment, proofs.base.commitments[place],
+            "the amount is the one committed to"
+        );
+        received += amount;
+    }
+    received
 }

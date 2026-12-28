@@ -87,7 +87,16 @@ pub(crate) struct BlockRef {
     pub(crate) timestamp_millis: i64,
 }
 
+/// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
+pub(crate) const BLOCK_MILLIS: i64 = 3_000;
+
 impl BlockRef {
+    /// About when a block of that time was mined, for a row that names none.
+    pub(crate) fn height_near(&self, mined_millis: i64) -> u64 {
+        let blocks = self.timestamp_millis.saturating_sub(mined_millis) / BLOCK_MILLIS;
+        self.number.saturating_sub(u64::try_from(blocks).unwrap_or_default()).max(1)
+    }
+
     pub(crate) fn has_settled(&self, height: u64) -> bool {
         confirmations(Some(height), self.number) >= SPEC.settled_confirmations
     }
@@ -434,19 +443,6 @@ pub(crate) struct TransactionInfo {
     result: Option<Value>,
     #[serde(default)]
     receipt: Receipt,
-    #[serde(rename = "log", default)]
-    logs: Vec<EventLog>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct EventLog {
-    /// Without the `41` that starts every other address a node writes in hex.
-    #[serde(default)]
-    pub(crate) address: String,
-    #[serde(default)]
-    pub(crate) topics: Vec<String>,
-    #[serde(default)]
-    pub(crate) data: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -455,7 +451,7 @@ struct Receipt {
 }
 
 impl TransactionInfo {
-    pub(crate) fn without_logs(block_number: Option<u64>) -> Self {
+    pub(crate) fn mined_at(block_number: Option<u64>) -> Self {
         Self { block_number, ..Self::default() }
     }
 
@@ -469,10 +465,6 @@ impl TransactionInfo {
 
     pub(crate) const fn fee_sun(&self) -> u64 {
         self.fee
-    }
-
-    pub(crate) fn logs(&self) -> &[EventLog] {
-        &self.logs
     }
 
     /// Only a contract call's receipt has a result.

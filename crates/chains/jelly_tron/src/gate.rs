@@ -39,7 +39,7 @@ pub(crate) struct Gate {
     pub(crate) lookups: HashMap<Stream, Lookups>,
 }
 
-/// Kept across passes, so a page whose lookups outlast one pass is finished by the next ones.
+/// Kept across passes, so a block whose lookups outlast one pass is finished by the next ones.
 #[derive(Debug, Default)]
 pub(crate) struct Lookups {
     /// Only of settled transactions.
@@ -54,7 +54,7 @@ impl Lookups {
     }
 }
 
-/// Forward rows a stream reported placed, which a walk skips when it reads them again.
+/// Rows a stream reported placed, which a walk skips when it reads them again.
 ///
 /// They hold only while the stored cursor is the one written after them. The engine refuses or
 /// forgets a cursor when it drops the rows before it, and those rows must be reported again.
@@ -85,8 +85,8 @@ impl Reported {
             return;
         }
         self.timestamps_by_txid.extend(fresh);
-        if let Some(frontier_millis) = written.newest_millis {
-            self.timestamps_by_txid.retain(|_, millis| *millis >= frontier_millis);
+        if let Some(from_millis) = written.from_millis {
+            self.timestamps_by_txid.retain(|_, millis| *millis >= from_millis);
         }
         self.written = Some(written);
     }
@@ -133,7 +133,7 @@ impl Gate {
             }
         };
         is_news
-            || !cursor.is_read_through()
+            || !cursor.is_complete
             || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 
@@ -172,7 +172,7 @@ impl Gate {
     }
 }
 
-/// Forward walks only. The backfill reads history older than the balances the last pass saw.
+/// Not by an old row, which a first sync can read long after its balance was seen.
 #[derive(Debug, Default)]
 pub(crate) struct Explained {
     moved: BTreeMap<AssetId, i128>,
@@ -368,15 +368,15 @@ mod tests {
 
     #[test]
     fn reported_rows_hold_only_while_the_store_keeps_the_cursor_written_after_them() {
-        let cursor_at = |frontier_millis: i64| StreamCursor {
-            newest_millis: Some(frontier_millis),
+        let cursor_at = |from_millis: i64| StreamCursor {
+            from_millis: Some(from_millis),
             ..StreamCursor::default()
         };
         let mut reported = Reported::default();
         reported
             .add(cursor_at(10), HashMap::from([(String::from("aa"), 10), (String::from("bb"), 9)]));
         assert!(reported.contains("aa"));
-        assert!(!reported.contains("bb"), "a row below the frontier is never read again");
+        assert!(!reported.contains("bb"), "a row below the cursor is never read again");
 
         reported.forget_unless_stored(&cursor_at(10));
         assert!(reported.contains("aa"));

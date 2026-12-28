@@ -1,6 +1,7 @@
 use jelly_core::{ChainId, CoreError, DerivationPath, ScriptKind, SecretText};
-use jelly_engine::{AddressRecord, UnlistedKey};
+use jelly_engine::{AddressRecord, SearchOutcome, SearchProgress, UnlistedKey};
 use tauri::State;
+use tauri::ipc::Channel;
 
 use crate::command::{open_in_browser, with_engine};
 use crate::error::IpcError;
@@ -253,4 +254,31 @@ pub(crate) async fn sign_message(
 ) -> Result<String, IpcError> {
     with_engine(&state, async move |engine| engine.sign_message(address_id, text, password).await)
         .await
+}
+
+/// Adds the addresses of the phrase that the chain shows in use, and runs until the search ends,
+/// which can take minutes. It shows servers which addresses belong together.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn find_used_addresses(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    progress: Channel<SearchProgress>,
+) -> Result<SearchOutcome, IpcError> {
+    with_engine(&state, async move |engine| {
+        // A page that is gone has nothing left to update.
+        let report = |step| drop(progress.send(step));
+        engine.find_used_addresses(chain, report).await
+    })
+    .await
+}
+
+/// What the search added stays.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn stop_address_search(
+    state: State<'_, AppState>,
+    chain: ChainId,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.stop_address_search(chain).await).await
 }

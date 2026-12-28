@@ -37,6 +37,7 @@ mod subaddress;
 mod sync;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+mod tx_key;
 mod watched;
 mod window;
 mod wiring;

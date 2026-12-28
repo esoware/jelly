@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { QRCodeSVG } from "qrcode.react"
 import { useState } from "react"
 
+import { CreateAddressButton } from "@/features/wallet/address-dialogs.tsx"
 import type { AssetId, ChainId, ScriptKind } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { assetLabel, assetSymbol, chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
@@ -73,7 +74,8 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
             isCompact
             errorTitle="Could not load the addresses"
             emptyTitle="No receiving address"
-            emptyDescription="Add an address in the addresses panel to see its QR code."
+            emptyDescription="Create one to see its QR code."
+            emptyAction={<CreateAddressButton chain={chain} />}
             skeletonRowCount={1}
             skeletonClassName="h-40 w-full"
         >

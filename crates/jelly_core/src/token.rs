@@ -350,6 +350,8 @@ pub struct TokenFacts {
     pub decimals: u8,
     pub name: Option<String>,
     pub symbol: Option<String>,
+    /// Token-2022's `PermanentDelegate`, who can move or burn the token in any account.
+    pub has_permanent_delegate: bool,
 }
 
 impl TokenFacts {
@@ -361,6 +363,7 @@ impl TokenFacts {
             decimals,
             name: name.and_then(|name| clean_label(name, Self::MAX_NAME_CHARS)),
             symbol: symbol.and_then(|symbol| clean_label(symbol, Self::MAX_SYMBOL_CHARS)),
+            has_permanent_delegate: false,
         }
     }
 }

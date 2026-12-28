@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use jelly_core::{ChainId, EndpointLabel, SpkiPin, Transport, wire_enum};
 use url::{Host, ParseError, Url};
@@ -69,6 +70,7 @@ pub struct Endpoint {
     label: EndpointLabel,
     port: u16,
     shipped_pin: Option<SpkiPin>,
+    min_interval: Option<Duration>,
 }
 
 impl Endpoint {
@@ -93,6 +95,7 @@ impl Endpoint {
             label: EndpointLabel::new(parts.scheme, &parts.host, parts.named_port),
             port: parts.port,
             shipped_pin: None,
+            min_interval: None,
         })
     }
 
@@ -106,6 +109,13 @@ impl Endpoint {
     #[must_use]
     pub const fn with_shipped_pin(mut self, pin: Option<SpkiPin>) -> Self {
         self.shipped_pin = pin;
+        self
+    }
+
+    /// How far apart its requests go out, one at a time.
+    #[must_use]
+    pub const fn with_min_interval(mut self, min_interval: Option<Duration>) -> Self {
+        self.min_interval = min_interval;
         self
     }
 
@@ -140,6 +150,10 @@ impl Endpoint {
 
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
+    }
+
+    pub(crate) const fn min_interval(&self) -> Option<Duration> {
+        self.min_interval
     }
 
     pub const fn is_plaintext(&self) -> bool {

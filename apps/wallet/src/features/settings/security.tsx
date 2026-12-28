@@ -2,12 +2,13 @@ import { useSuspenseQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import { hasCode, ipc } from "@/ipc/client.ts"
+import { MONERO_SEED_NOTE } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
 import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries, useSettingMutation } from "@/query/setting.ts"
-import { useActiveWallet } from "@/query/wallet.ts"
+import { useActiveWallet, useHasOwnMoneroSeed } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -272,6 +273,12 @@ const EXPORTS: readonly SecretExport[] = [
 
 const FIRST_MONERO_HEIGHT = 1_600_000
 
+const FIRST_RINGCT_HEIGHT = 1_220_516
+
+function restoresFromPhrase(secretExport: SecretExport): boolean {
+    return secretExport.id === "phrase" || secretExport.id === "entropy"
+}
+
 interface MoneroRestoreHeightProps {
     height: number
     note: string
@@ -288,6 +295,7 @@ function MoneroRestoreHeight({ height, note }: MoneroRestoreHeightProps) {
 
 function ExportSecrets() {
     const { wallet } = useActiveWallet()
+    const hasOwnMoneroSeed = useHasOwnMoneroSeed()
     const exportDialog = useDialogPayload<SecretExport>()
     const canHaveStoredPassphrase = wallet === null || wallet.passphrasePolicy === "stored"
     const offeredExports = EXPORTS.filter(
@@ -325,14 +333,21 @@ function ExportSecrets() {
                     {...exportDialog.props}
                     title={exportDialog.payload.title}
                     description={exportDialog.payload.description}
-                    warning={exportDialog.payload.warning}
+                    warning={
+                        hasOwnMoneroSeed && restoresFromPhrase(exportDialog.payload)
+                            ? `${exportDialog.payload.warning} ${MONERO_SEED_NOTE}`
+                            : exportDialog.payload.warning
+                    }
                     warningHeading={exportDialog.payload.warningHeading}
                     isWordGrid={exportDialog.payload.isWordGrid}
                     details={
                         exportDialog.payload.moneroNote === undefined ? null : (
                             <MoneroRestoreHeight
                                 note={exportDialog.payload.moneroNote}
-                                height={wallet?.restoreHeights.monero ?? FIRST_MONERO_HEIGHT}
+                                height={
+                                    wallet?.restoreHeights.monero ??
+                                    (hasOwnMoneroSeed ? FIRST_RINGCT_HEIGHT : FIRST_MONERO_HEIGHT)
+                                }
                             />
                         )
                     }

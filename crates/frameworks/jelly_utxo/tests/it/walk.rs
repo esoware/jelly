@@ -279,6 +279,43 @@ impl World {
         self.finish(dice, &unsigned, can_replace).await;
     }
 
+    /// Of a payment the server may never have had, or has dropped, or still has.
+    async fn resend(&mut self, dice: &mut Dice) {
+        let own: Vec<Txid> = self.lost.union(&self.sent).copied().collect();
+        let Some(txid) = dice.pick(&own) else { return };
+        let tx = self.known[&txid].clone();
+        let is_possible = spends(&tx).all(|coin| self.now.has(&coin.txid));
+        let is_taken = is_possible && self.rivals(&tx).is_empty();
+        let refusal = |message: &str| Answer::Error { code: 1, message: message.to_owned() };
+        let answer = if self.now.has(&txid) {
+            refusal("txn-already-in-mempool")
+        } else if is_taken {
+            Answer::Result(quoted(&txid.to_string()))
+        } else {
+            refusal("bad-txns-inputs-missingorspent")
+        };
+        self.harness.chain.server.always(Method::Broadcast, answer);
+        let resender = self.harness.adapter.resender().expect("the user can send one again");
+        let id = TxId::new(self.params.chain, txid.to_string());
+        match resender.resend(&id).await {
+            Ok(()) => {
+                assert!(is_taken || self.now.has(&txid), "{}: {txid}", self.name);
+                self.lost.remove(&txid);
+                self.sent.insert(txid);
+                if !self.now.has(&txid) {
+                    self.accept(tx);
+                }
+            }
+            Err(ChainError::Unresolved(_)) => {
+                assert!(!is_taken, "{}: {txid} was taken", self.name);
+                let kept = [is_kept(&self.harness, 7).await, is_kept(&self.harness, 8).await];
+                assert!(kept.contains(&true), "{}: {txid} is still followed", self.name);
+            }
+            Err(ChainError::InvalidInput { .. }) => {}
+            Err(error) => panic!("{}: {txid}: {error}", self.name),
+        }
+    }
+
     fn fee_of(&self, tx: &Transaction) -> u64 {
         let spent =
             spends(tx).map(|coin| self.known[&coin.txid].output[coin.vout as usize].value.to_sat());
@@ -524,7 +561,7 @@ impl World {
     }
 
     async fn step(&mut self, dice: &mut Dice) {
-        match dice.below(12) {
+        match dice.below(13) {
             0 | 1 => self.receive(dice),
             2 => self.take_back(dice),
             3 | 4 => self.pay(dice).await,
@@ -536,6 +573,7 @@ impl World {
             }
             9 if dice.is_lucky(40) => self.restart().await,
             10 | 11 => self.pass(dice).await,
+            12 => self.resend(dice).await,
             _ => {}
         }
     }

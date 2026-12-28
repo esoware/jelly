@@ -4,6 +4,8 @@ jelly_commands! {
         list_wallets,
         create_seed_wallet,
         import_seed_wallet,
+        preview_account,
+        list_imported_accounts,
         unlock_wallet,
         lock_wallet,
         change_password,
@@ -31,6 +33,8 @@ jelly_commands! {
         get_xpub,
         get_xpub_for_address,
         sign_message,
+        find_used_addresses,
+        stop_address_search,
     ],
     contact: [
         list_contacts,

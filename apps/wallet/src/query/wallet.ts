@@ -20,6 +20,12 @@ export const walletQueries = {
             queryKey: ["session", "lock"] as const,
             queryFn: () => ipc.getLockState(),
         }),
+
+    importedAccounts: () =>
+        queryOptions({
+            queryKey: ["imported-accounts"] as const,
+            queryFn: () => ipc.listImportedAccounts(),
+        }),
 }
 
 export async function ensureLockState(client: QueryClient): Promise<LockState | null> {
@@ -62,4 +68,8 @@ export function useActiveWallet(): ActiveWallet {
         walletId: unlocked.walletId,
         walletName: unlocked.walletName,
     }
+}
+
+export function useHasOwnMoneroSeed(): boolean {
+    return useQuery(walletQueries.importedAccounts()).data?.includes("monero") === true
 }
