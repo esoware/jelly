@@ -151,6 +151,8 @@ wire_enum! {
         ReplacementUnderpriced => "replacement_underpriced",
         GasTooLow => "gas_too_low",
         StaleReference => "stale_reference",
+        /// It names a block the node hasn't seen yet.
+        NotYetFinal => "not_yet_final",
         Reverted => "reverted",
         Unclassified => "unclassified",
     }
