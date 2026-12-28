@@ -474,10 +474,16 @@ impl Walk {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Reverse;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
+
     use super::*;
     use crate::fixtures::marker;
 
     const TIP: u64 = 10_000_000;
+    const PROPERTY_SEED: u64 = 20_261_021;
 
     impl SignatureCursor {
         fn newest_signature(&self) -> Option<&str> {
@@ -1075,5 +1081,165 @@ mod tests {
         grown.prepend(20);
         let (unchanged, _) = cut_short(&grown, settled.clone(), &config, 0);
         assert_eq!(unchanged, settled);
+    }
+
+    /// One pass over a history that grew, on nodes that fail in one of the ways real ones do.
+    #[derive(Debug, Clone)]
+    struct Step {
+        /// How far the tip moves before the pass, and how far below it the new rows are.
+        slots: u64,
+        new_rows: Vec<u64>,
+        node: Node,
+        /// How many of the rows it found the pass records, and whether that is because no node
+        /// serves the next one.
+        recorded: usize,
+        is_next_unserved: bool,
+        does_archive_answer: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Node {
+        kept_slots: u64,
+        lag_slots: u64,
+        is_first_slot_hidden: bool,
+        page_cap: usize,
+    }
+
+    impl Node {
+        const HONEST: Self =
+            Self { kept_slots: u64::MAX, lag_slots: 0, is_first_slot_hidden: false, page_cap: 4 };
+
+        /// `None` when the node refuses, as an archive does for an anchor it doesn't have.
+        fn page(
+            &self,
+            history: &[SignatureRow],
+            tip_slot: u64,
+            request: &PageRequest,
+        ) -> Option<SignaturePage> {
+            let last = tip_slot - self.lag_slots;
+            let first = match request.source {
+                Source::Any => tip_slot.saturating_sub(self.kept_slots),
+                Source::Archive => 0,
+            };
+            let held: Vec<&SignatureRow> =
+                history.iter().filter(|row| (first..=last).contains(&row.slot)).collect();
+            let start = match request.before.as_deref() {
+                None => 0,
+                Some(before) => match held.iter().position(|row| row.signature == before) {
+                    Some(at) => at + 1,
+                    None if request.source == Source::Archive => return None,
+                    None => return Some(SignaturePage::unanchored(request)),
+                },
+            };
+            let size = self.page_cap.min(request.limit as usize);
+            let rows = held[start..].iter().take(size).map(|row| (*row).clone()).collect();
+            let is_hidden = self.is_first_slot_hidden && request.source == Source::Any;
+            Some(SignaturePage::new(rows, request, (!is_hidden).then_some(first)))
+        }
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let node = (UNREPORTED_LEDGER_SLOTS..400_000, 0..=TIP_LAG_SLOTS, any::<bool>(), 1..=4usize)
+            .prop_map(|(kept_slots, lag_slots, is_first_slot_hidden, page_cap)| Node {
+                kept_slots,
+                lag_slots,
+                is_first_slot_hidden,
+                page_cap,
+            });
+        let slots = prop_oneof![1..2_000u64, 1..600_000u64];
+        let step = slots.prop_flat_map(move |slots| {
+            (
+                Just(slots),
+                prop::collection::vec(0..slots, 0..12),
+                prop_oneof![Just(Node::HONEST), node.clone()],
+                prop_oneof![Just(usize::MAX), 0..12usize],
+                any::<bool>(),
+                any::<bool>(),
+            )
+        });
+        let step = step.prop_map(
+            |(slots, new_rows, node, recorded, is_next_unserved, does_archive_answer)| Step {
+                slots,
+                new_rows,
+                node,
+                recorded,
+                is_next_unserved,
+                does_archive_answer,
+            },
+        );
+        prop::collection::vec(step, 1..10)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: RngSeed::Fixed(PROPERTY_SEED),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_walk_over_any_history_records_every_row(
+            steps in steps(),
+            budget in 1..4u32,
+            kept_slots in prop_oneof![Just(u64::MAX), UNREPORTED_LEDGER_SLOTS..400_000],
+        ) {
+            let config = SolanaConfig { page_budget: budget, ..config() };
+            let mut tip_slot = TIP;
+            let mut history: Vec<SignatureRow> = Vec::new();
+            let mut recorded = HashSet::new();
+            let mut cursor = SignatureCursor::default();
+            let mut pass = |cursor: SignatureCursor, history: &[SignatureRow], tip_slot, step: &Step| {
+                let mut walk = Walk::new(cursor, &config, tip_slot);
+                while let Some(request) = walk
+                    .next_page()
+                    .filter(|next| next.source == Source::Any || step.does_archive_answer)
+                {
+                    let Some(page) = step.node.page(history, tip_slot, &request) else { break };
+                    walk.accept(page);
+                }
+                let count = step.recorded.min(walk.rows().len());
+                // The pass waits for a recent one, since a node behind can't serve it yet.
+                let is_old =
+                    walk.rows().get(count).is_some_and(|row| tip_slot - row.slot > TIP_LAG_SLOTS);
+                recorded.extend(walk.rows()[..count].iter().map(|row| row.signature.clone()));
+                walk.finish(count, is_old && step.is_next_unserved)
+            };
+
+            for (index, step) in steps.iter().enumerate() {
+                tip_slot += step.slots;
+                let mut fresh: Vec<SignatureRow> = step
+                    .new_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row, below)| SignatureRow {
+                        signature: format!("{index}-{row}"),
+                        slot: tip_slot - below,
+                    })
+                    .collect();
+                fresh.sort_by_key(|row| Reverse(row.slot));
+                fresh.append(&mut history);
+                history = fresh;
+                cursor = pass(cursor, &history, tip_slot, step);
+            }
+
+            let honest = Step {
+                slots: 0,
+                new_rows: Vec::new(),
+                node: Node { kept_slots, ..Node::HONEST },
+                recorded: usize::MAX,
+                is_next_unserved: false,
+                does_archive_answer: true,
+            };
+            // The first of them finds what the last step's node hid.
+            let most_passes = 4 + 2 * history.len();
+            for _ in 0..most_passes {
+                cursor = pass(cursor, &history, tip_slot, &honest);
+            }
+            prop_assert!(cursor.is_complete(), "{:?}", cursor);
+            let lost: Vec<&SignatureRow> =
+                history.iter().filter(|row| !recorded.contains(&row.signature)).collect();
+            prop_assert!(lost.is_empty(), "{:?} of {:?}", lost, history);
+        }
     }
 }

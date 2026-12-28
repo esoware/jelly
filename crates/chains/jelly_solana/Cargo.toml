@@ -49,6 +49,7 @@ jelly_core         = { workspace = true, features = ["test-util"] }
 jelly_keypair      = { workspace = true, features = ["test-util"] }
 jelly_net          = { workspace = true, features = ["test-util"] }
 jelly_solana       = { workspace = true, features = ["test-util"] }
+proptest           = { workspace = true }
 tokio              = { workspace = true, features = ["test-util"] }
 
 # Reference signers the tests check ours against.
