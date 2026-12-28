@@ -15,6 +15,14 @@ export const appQueries = {
             queryFn: () => ipc.getDataDir(),
         }),
 
+    systemRoute: () =>
+        queryOptions({
+            queryKey: ["app", "system-route"] as const,
+            queryFn: () => ipc.getSystemRoute(),
+            staleTime: 0,
+            gcTime: 0,
+        }),
+
     windowBackdrop: () =>
         queryOptions({
             queryKey: ["app", "window-backdrop"] as const,

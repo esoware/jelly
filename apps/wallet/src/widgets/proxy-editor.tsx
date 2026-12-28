@@ -1,6 +1,8 @@
+import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
-import type { ProxySetting } from "@/ipc/bindings.gen.ts"
+import type { ProxySetting, SystemRoute } from "@/ipc/bindings.gen.ts"
+import { appQueries } from "@/query/app.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -36,6 +38,28 @@ const ROUTE_PLACEHOLDERS: Record<ProxyRoute, string> = {
     tor: "127.0.0.1:9050",
     socks5h: "socks5h://127.0.0.1:9050",
     http: "http://127.0.0.1:8080",
+}
+
+function describeSystemRoute({ tls, plaintext }: SystemRoute): string | null {
+    if (tls === "unreadable" || plaintext === "unreadable") {
+        return "Your system uses a proxy script or an address Jelly cannot read, so nothing connects. Enter the proxy here instead."
+    }
+    if (tls === "direct" && plaintext === "direct") {
+        return "Your system names no proxy that Jelly can read, so it connects directly."
+    }
+    if (tls === "direct") {
+        return "Your system names a proxy for unencrypted connections only. Everything else connects directly."
+    }
+    if (plaintext === "direct") {
+        return "Your system names a proxy for encrypted connections only. Unencrypted ones connect directly."
+    }
+    return null
+}
+
+function SystemRouteNote() {
+    const route = useQuery(appQueries.systemRoute())
+    const note = route.data === undefined ? null : describeSystemRoute(route.data)
+    return note === null ? null : <p className="text-caption text-warn">{note}</p>
 }
 
 interface ProxyDraft {
@@ -152,6 +176,8 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
                     </Button>
                 </div>
             </Field>
+
+            {draft.route === "system" ? <SystemRouteNote /> : null}
 
             <Callout tone="info" heading="Connection changes apply to every chain">
                 Jelly uses these settings the next time it connects.
