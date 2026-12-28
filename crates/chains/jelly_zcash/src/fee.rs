@@ -104,6 +104,27 @@ mod tests {
     }
 
     #[test]
+    fn a_marginal_fee_and_the_bytes_it_covers_change_with_the_height() {
+        let recipient = script(RECIPIENT);
+        // ZIP 2009 lowers the fee at 3590000, and NU8 raises the bytes at 3685000.
+        for (target_height, count, fee_zat) in [
+            (HEIGHT, 16, 80_000),
+            (3_589_999, 16, 80_000),
+            (3_590_000, 16, 16_000),
+            (3_684_999, 16, 16_000),
+            (3_685_000, 16, 15_000),
+            (3_684_999, 2, 2_000),
+            (3_685_000, 2, 2_000),
+        ] {
+            assert_eq!(
+                conventional_fee(target_height, &coins(count), &[&recipient]).unwrap(),
+                fee_zat,
+                "{count} inputs at height {target_height}"
+            );
+        }
+    }
+
+    #[test]
     fn a_custom_fee_of_exactly_the_zip_317_fee_or_four_times_it_is_accepted() {
         assert_eq!(paid_fee(HEIGHT, 10_000, None).unwrap(), 10_000);
         assert_eq!(paid_fee(HEIGHT, 10_000, Some(10_000)).unwrap(), 10_000);

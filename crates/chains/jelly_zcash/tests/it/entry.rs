@@ -3,16 +3,29 @@ use jelly_core::{
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{
-    PathTemplate, Secp256k1Key, parse_path,
+    PathTemplate, Secp256k1Key, Seed, parse_path,
     test_util::{BIP84_WIF, test_seed, uncompressed_wif},
     wif_encode,
 };
 use jelly_zcash::{ENTRY, SPEC};
+use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET};
 
 const P2PKH: Option<ScriptKind> = Some(ScriptKind::P2pkh);
+
+#[derive(Deserialize)]
+struct Vectors {
+    seed: String,
+    derived: Vec<Derived>,
+}
+
+#[derive(Deserialize)]
+struct Derived {
+    path: String,
+    address: String,
+}
 
 #[test]
 fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif() {
@@ -37,6 +50,21 @@ fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif
         PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string(),
         "44'/133'/0'/0/0"
     );
+}
+
+#[test]
+fn a_seed_phrase_derives_the_addresses_other_wallets_show() {
+    let suites: Vec<Vectors> =
+        serde_json::from_str(include_str!("../vectors/addresses.json")).unwrap();
+    for suite in &suites {
+        let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
+        for row in &suite.derived {
+            let material =
+                seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
+            assert_eq!(ENTRY.address(&material, P2PKH).unwrap(), row.address, "{}", row.path);
+        }
+        assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
+    }
 }
 
 #[test]

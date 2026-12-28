@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxPayload,
-    TxWarningKind, test_util::assert_refused,
+    TxRequest, TxWarningKind, test_util::assert_refused,
 };
 use jelly_keypair::Secp256k1Key;
 use serde_json::{Value, json};
@@ -370,4 +370,127 @@ async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_na
     request.amount = SendAmount::Max;
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.amount.base_units(), 480_000);
+}
+
+/// Coins of these values, each paid to the owner by a transaction of its own.
+fn seed_coins(node: &Node, values_zat: &[u64]) {
+    let mut state = node.state.lock();
+    let mut coins = Vec::new();
+    for (index, &value_zat) in (0..).zip(values_zat) {
+        let paid = transaction(OutPoint::new([44; 32], index), OWNER, value_zat);
+        let txid = paid.txid().to_string();
+        state.transactions.insert(txid.clone(), document(&paid, Some(HEIGHT - 20)));
+        coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string(),"confirmations":21}));
+    }
+    state.coins = Value::Array(coins);
+}
+
+fn paying(amount: SendAmount) -> TxRequest {
+    TxRequest { amount, ..request() }
+}
+
+const fn exactly(zat: u128) -> SendAmount {
+    SendAmount::Exact { value: Amount::from_base_units(zat) }
+}
+
+#[tokio::test]
+async fn a_payment_around_nu8_is_signed_for_the_upgrade_it_can_be_mined_in() {
+    for (height, branch, expiry_height) in
+        [(3_684_998, 0x7719_0ad9, 3_684_999), (3_684_999, 0x42e1_3092, 3_685_120)]
+    {
+        let node = Node::new();
+        node.state.lock().height = height;
+        let adapter = node.adapter().await;
+        let unsigned = adapter.build_tx(&request()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+        let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        assert_eq!(decoded.version(), TxVersion::V5);
+        assert_eq!(u32::from(decoded.consensus_branch_id()), branch, "{height}");
+        assert_eq!(u32::from(decoded.expiry_height()), expiry_height, "{height}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_never_upgraded_to_nu8_signs_nothing() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.height = 3_684_999;
+        state.branch = Some(String::from("77190ad9"));
+    }
+    let adapter = node.adapter().await;
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "This Zcash network upgrade is not supported. Update Jelly.",
+    );
+}
+
+#[tokio::test]
+async fn a_small_coin_becomes_worth_spending_in_the_block_the_fee_drops() {
+    let node = Node::new();
+    seed_coins(&node, &[100_000, 50_000, 3_000]);
+    let adapter = node.adapter().await;
+    // ZIP 2009 lowers the fee for blocks from 3590000 on.
+    for (height, inputs, max_zat) in [(3_589_998, 2, 140_000), (3_589_999, 3, 150_000)] {
+        node.state.lock().height = height;
+        let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+        assert_eq!(unsigned.preview.amount.base_units(), max_zat, "{height}");
+        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
+        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{height}");
+        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sixteen_mainnet_coins_send_the_maximum_the_network_mined() {
+    // Mainnet transaction 092379d65d9b33be1322b2833e20cb573f87e49f73a3537c172354453dcee3a4.
+    let node = Node::new();
+    seed_coins(
+        &node,
+        &[
+            7_000, 1_505_490, 7_100, 7_200, 7_300, 7_400, 7_500, 7_600, 7_700, 7_800, 7_900, 8_000,
+            8_001, 8_002, 8_003, 8_004,
+        ],
+    );
+    let adapter = node.adapter().await;
+    let quote = adapter.quote_fee(&paying(SendAmount::Max)).await.unwrap();
+    assert_eq!(quote.fee.base_units(), 80_000);
+    assert_eq!(quote.max_amount.unwrap().base_units(), 1_540_000);
+}
+
+#[tokio::test]
+async fn coins_worth_no_more_than_the_fee_they_add_are_left_alone() {
+    let node = Node::new();
+    seed_coins(&node, &[1_000_000, 600, 600, 600, 600, 600]);
+    let adapter = node.adapter().await;
+    // ZIP 317 charges for two actions at least, so a second coin costs nothing.
+    for (amount, amount_zat, inputs, fee_zat, change_zat) in [
+        (SendAmount::Max, 990_600, 2, 10_000, 0),
+        (exactly(980_000), 980_000, 1, 10_000, 10_000),
+        (exactly(990_000), 990_000, 1, 10_000, 0),
+        (exactly(990_001), 990_001, 2, 10_000, 599),
+    ] {
+        let unsigned = adapter.build_tx(&paying(amount)).await.unwrap();
+        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
+        assert_eq!(payload["amount_zat"], amount_zat, "{amount:?}");
+        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{amount:?}");
+        assert_eq!(payload["fee_zat"], fee_zat, "{amount:?}");
+        assert_eq!(payload["change_zat"], change_zat, "{amount:?}");
+        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    }
+    let refused = adapter.build_tx(&paying(exactly(993_000))).await.unwrap_err();
+    assert!(
+        matches!(&refused, ChainError::InsufficientFunds { needed, available, .. }
+            if needed.base_units() == 1_003_000 && available.base_units() == 1_000_600),
+        "{refused:?}"
+    );
+
+    // A third coin has to be worth more than the 5000 zatoshis it adds.
+    for (third_zat, inputs) in [(5_000, 2), (5_001, 3)] {
+        seed_coins(&node, &[1_000_000, 6_000, third_zat]);
+        let unsigned = adapter.build_tx(&paying(SendAmount::Max)).await.unwrap();
+        let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
+        assert_eq!(payload["inputs"].as_array().unwrap().len(), inputs, "{third_zat}");
+        adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    }
 }
