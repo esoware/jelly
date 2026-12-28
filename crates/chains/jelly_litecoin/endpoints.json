@@ -5,11 +5,13 @@
         {
             "url": "ssl://ltc-electrum.cakewallet.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "62f26dfc1bb488091262de7eaa23ccd77f9b63a3a0e534f8fb71686142edbb37",
             "note": "Fulcrum 2.1, CA-valid certificate, Cake Wallet infrastructure"
         },
         {
             "url": "ssl://electrum.jochen-hoenicke.de:50091",
             "transport": "electrum_ssl",
+            "spki_sha256": "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
@@ -25,21 +27,25 @@
         {
             "url": "ssl://fallacy.fiatfaucet.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "7b927ea9745203a1312c321cafea8726b3ffe6c68c091879063abb2d29550220",
             "note": "Fulcrum 2.0, CA-valid certificate"
         },
         {
             "url": "ssl://litecoin.stackwallet.com:20063",
             "transport": "electrum_ssl",
+            "spki_sha256": "7d81d0d1cfda4039180f3a02167cab77d99f740726bea1dbf775379a61c0a2d8",
             "note": "Fulcrum 1.9, CA-valid certificate, Stack Wallet infrastructure"
         },
         {
             "url": "ssl://electrum2.cipig.net:20063",
             "transport": "electrum_ssl",
+            "spki_sha256": "510660e6fbe4f4f8333eca2fad6f3b8d66f3f21dac11738d49937e8a801d0d1e",
             "note": "ElectrumX 2.0, CA-valid certificate"
         },
         {
             "url": "ssl://electrum1.cipig.net:20063",
             "transport": "electrum_ssl",
+            "spki_sha256": "510660e6fbe4f4f8333eca2fad6f3b8d66f3f21dac11738d49937e8a801d0d1e",
             "note": "ElectrumX 2.0, CA-valid certificate"
         },
         {
@@ -50,16 +56,19 @@
         {
             "url": "ssl://ltc.aftrek.org:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "ee2828999bbfc0240d4a2b6847f2a25567ada40a30aeca4ddf75cce9768a7e52",
             "note": "ElectrumX, self-signed certificate"
         },
         {
             "url": "ssl://electrum-ltc.bysh.me:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "d7b1a4d00531df89f79b21c322c8ba36c34ae09089ce495f0fac17d60a2d5512",
             "note": "ElectrumX, self-signed certificate"
         },
         {
             "url": "ssl://electrum.ltc.xurious.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "bb69a497aee203e7d8927baab107d989da832b8de8f0df91dd3712590b1b7cc9",
             "note": "ElectrumX, self-signed certificate"
         },
         {
