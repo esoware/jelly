@@ -26,7 +26,8 @@ impl Route<'_> {
         match self {
             Self::Status => (String::from("api/v2"), String::new()),
             Self::BlockHash(height) => (format!("api/v2/block-index/{height}"), String::new()),
-            Self::Block(height) => (format!("api/v2/block/{height}"), String::new()),
+            // A server that knows `pageSize` leaves out the other transactions of the block.
+            Self::Block(height) => (format!("api/v2/block/{height}"), String::from("pageSize=1")),
             Self::Tx(txid) => (format!("api/v2/tx/{txid}"), String::new()),
             Self::Unspent(address) => {
                 (format!("api/v2/utxo/{address}"), String::from("confirmed=false"))
@@ -54,7 +55,7 @@ mod tests {
         for (route, path, query) in [
             (Route::Status, String::from("api/v2"), ""),
             (Route::BlockHash(0), String::from("api/v2/block-index/0"), ""),
-            (Route::Block(3_514_158), String::from("api/v2/block/3514158"), ""),
+            (Route::Block(3_514_158), String::from("api/v2/block/3514158"), "pageSize=1"),
             (Route::Tx(&txid), format!("api/v2/tx/{txid}"), ""),
             (Route::Unspent(OWNER), format!("api/v2/utxo/{OWNER}"), "confirmed=false"),
             (

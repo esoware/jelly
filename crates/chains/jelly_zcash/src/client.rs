@@ -16,7 +16,7 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 use crate::address::{CODEC, is_pay_to_pubkey, script};
 use crate::config::branch_at;
 use crate::error::ZcashError;
-use crate::node::ZcashNode;
+use crate::node::{ZcashNode, block_hash_of};
 use crate::payload::{Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
@@ -65,9 +65,20 @@ impl Funding {
 pub(crate) struct Tip {
     pub(crate) height: u32,
     pub(crate) hash: String,
+    unix_secs: i64,
 }
 
 impl Tip {
+    fn age_secs(&self, clock: &dyn Clock) -> Result<i64, ZcashError> {
+        Ok(clock.now_secs()?.saturating_sub(self.unix_secs))
+    }
+
+    pub(crate) fn fresh_age_secs(&self, clock: &dyn Clock) -> Result<Option<i64>, ZcashError> {
+        let age_secs = self.age_secs(clock)?;
+        let is_fresh = (-MAX_NODE_LEAD_SECONDS..=MAX_NODE_LAG_SECONDS).contains(&age_secs);
+        Ok(is_fresh.then_some(age_secs))
+    }
+
     pub(crate) fn disproves(&self, seen_height: u32, fresh_age_secs: i64) -> bool {
         let next_height = BlockHeight::from_u32(self.height + 1);
         let spacing_secs = pow_target_spacing(&MAIN_NETWORK, next_height).as_secs();
@@ -283,40 +294,47 @@ impl ZcashClient {
     }
 
     async fn tip_at(&self, height: u32) -> Result<Tip, ZcashError> {
-        Ok(Tip { height, hash: self.block_hash(height).await? })
+        let block = self.node.get(Route::Block(height)).await?;
+        let hash = block_hash_of(&block).ok_or(ZcashError::Protocol)?;
+        hash_bytes(hash)?;
+        let unix_secs = block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
+        Ok(Tip { height, hash: hash.to_owned(), unix_secs })
+    }
+
+    /// Looks past an endpoint stuck on an old block, once for each endpoint. Settles for the newest
+    /// block found, since every endpoint can be behind, or the local clock ahead.
+    async fn newest(&self, clock: &dyn Clock) -> Result<(Status, Tip), ZcashError> {
+        let status = self.status().await?;
+        let tip = self.tip_at(status.height).await?;
+        let mut newest = (status, tip);
+        for _ in 0..self.node.endpoint_count() {
+            let (_, tip) = &newest;
+            if tip.age_secs(clock)? <= MAX_NODE_LAG_SECONDS {
+                break;
+            }
+            self.node.expect_height(tip.height + 1);
+            let status = self.status().await?;
+            if status.height <= tip.height {
+                break;
+            }
+            let Ok(tip) = self.tip_at(status.height).await else {
+                break;
+            };
+            newest = (status, tip);
+        }
+        self.node.expect_height(newest.1.height);
+        Ok(newest)
     }
 
     /// Reads stay available through a network upgrade this build can't sign for.
-    pub(crate) async fn tip(&self) -> Result<Tip, ZcashError> {
-        let height = self.status().await?.height;
-        self.tip_at(height).await
-    }
-
-    pub(crate) async fn fresh_age_secs(
-        &self,
-        tip: &Tip,
-        clock: &dyn Clock,
-    ) -> Result<Option<i64>, ZcashError> {
-        let block = self.node.get(Route::Block(tip.height)).await?;
-        let block_unix_secs =
-            block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        let age_secs = clock.now_secs()?.saturating_sub(block_unix_secs);
-        let is_tip = block.get("hash").and_then(Value::as_str) == Some(tip.hash.as_str());
-        let is_fresh = (-MAX_NODE_LEAD_SECONDS..=MAX_NODE_LAG_SECONDS).contains(&age_secs);
-        Ok((is_tip && is_fresh).then_some(age_secs))
+    pub(crate) async fn tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
+        self.newest(clock).await.map(|(_, tip)| tip)
     }
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
-        let mut status = self.status().await?;
-        let mut turns_left = self.node.endpoint_count();
-        while self.fresh_age_secs(&self.tip_at(status.height).await?, clock).await?.is_none() {
-            self.node.expect_height(status.height + 1);
-            let next = self.status().await?;
-            if next.height <= status.height || turns_left == 0 {
-                return Err(NOT_UP_TO_DATE);
-            }
-            turns_left -= 1;
-            status = next;
+        let (status, tip) = self.newest(clock).await?;
+        if tip.fresh_age_secs(clock)?.is_none() {
+            return Err(NOT_UP_TO_DATE);
         }
         let Status { height, backend_height, next_branch } = status;
         let branch = branch_at(height + 1);

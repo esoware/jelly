@@ -30,7 +30,7 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
     /// One attempt, never repeated.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
-    /// The next [`Route::Status`] prefers an endpoint that has this block.
+    /// Each [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
     fn endpoint_count(&self) -> usize {
         1
@@ -101,9 +101,7 @@ impl PooledNode {
             .await;
         let (height, label, document) = best.settle(answered)?;
         if let Some(height) = height {
-            let mut view = self.view.write();
-            view.expected_height = expected_height.max(height);
-            view.reported = Some((height, label));
+            self.view.write().reported = Some((height, label));
         }
         Ok(document)
     }
@@ -114,7 +112,7 @@ impl PooledNode {
             .read()
             .reported
             .clone()
-            .filter(|(height, _)| matches!(route, Route::BlockHash(asked) if asked == *height));
+            .filter(|(height, _)| matches!(route, Route::Block(asked) if asked == *height));
         let standing = |endpoint: &Endpoint| match &reported {
             Some((_, label)) if label == endpoint.label() => Standing::Preferred,
             Some(_) => Standing::Fallback,
@@ -123,13 +121,20 @@ impl PooledNode {
         let (label, value) = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                if reported.is_none() {
-                    self.require_view(&endpoint).await?;
+                match &reported {
+                    Some((height, label)) => {
+                        if label != endpoint.label() {
+                            require_block(&endpoint, *height).await?;
+                        }
+                    }
+                    None => self.require_view(&endpoint).await?,
                 }
                 let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
-                // Blockbook names no hash for a block it doesn't have.
-                if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
+                if matches!(route, Route::BlockHash(_)) && is_missing(&value) {
                     return Err(behind(&endpoint));
+                }
+                if matches!(route, Route::Block(_)) && block_hash_of(&value).is_none() {
+                    return Err(NetError::protocol(endpoint.label(), "a Zcash block has no hash"));
                 }
                 Ok((endpoint.label().clone(), value))
             })
@@ -137,10 +142,10 @@ impl PooledNode {
         if let Some((height, _)) = reported {
             let mut view = self.view.write();
             *view = View {
-                expected_height: view.expected_height,
+                expected_height: view.expected_height.max(height),
                 reported: None,
                 height,
-                hash: hash_of(&value).map(str::to_owned),
+                hash: block_hash_of(&value).map(str::to_owned),
                 endpoints: BTreeSet::from([label]),
             };
         }
@@ -168,6 +173,20 @@ impl PooledNode {
 
 fn hash_of(answer: &Value) -> Option<&str> {
     answer.get("blockHash").and_then(Value::as_str)
+}
+
+pub(crate) fn block_hash_of(block: &Value) -> Option<&str> {
+    block.get("hash").and_then(Value::as_str)
+}
+
+/// Blockbook names no hash for a block it doesn't have.
+fn is_missing(answer: &Value) -> bool {
+    hash_of(answer) == Some("")
+}
+
+async fn require_block(endpoint: &HttpEndpoint, height: u32) -> Result<(), NetError> {
+    let answer = read(endpoint, Route::BlockHash(height), REQUEST_TIMEOUT).await?;
+    if is_missing(&answer) { Err(behind(endpoint)) } else { Ok(()) }
 }
 
 pub(crate) async fn read(
@@ -239,7 +258,7 @@ mod tests {
     use jelly_core::{
         Amount, AssetId, ChainAdapter as _, Clock as _, FailureKind, SystemClock, Transport,
         test_util::{
-            FakeEventSink, MemoryCursorStore, MemoryPinStore, TxRequestBuilder,
+            FakeClock, FakeEventSink, MemoryCursorStore, MemoryPinStore, TxRequestBuilder,
             WatchedAddressBuilder,
         },
     };
@@ -341,13 +360,58 @@ mod tests {
     async fn bug_a_server_still_synchronizing_is_passed_over_for_a_synchronized_one() {
         let synchronizing = blockbook(HEIGHT - 5_000, HEIGHT).await;
         let synchronized = blockbook(HEIGHT, HEIGHT).await;
-        let tip = ZcashClient::new(node_over(&[&synchronizing, &synchronized])).tip().await;
+        let tip =
+            ZcashClient::new(node_over(&[&synchronizing, &synchronized])).tip(&SystemClock).await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT),
             "expected the synchronized server to report the tip, but it was asked {} time(s): \
              {tip:?}",
             synchronized.requests().len()
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_sync_reads_at_the_newest_block_when_a_server_is_stuck_on_an_old_one() {
+        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let older = blockbook(HEIGHT - 3_000, HEIGHT - 3_000).await;
+        let current = blockbook(HEIGHT, HEIGHT).await;
+        // With no current server, or a clock that calls every block old, the newest one serves.
+        for (servers, late_secs, expected) in [
+            (&[&stuck, &current][..], 0, HEIGHT),
+            (&[&older, &stuck], 0, HEIGHT - 96),
+            (&[&stuck], 0, HEIGHT - 96),
+            (&[&stuck, &current], 86_400, HEIGHT),
+        ] {
+            let now_unix_secs = SystemClock.now_secs().unwrap() + late_secs;
+            let clock = FakeClock::new(u64::try_from(now_unix_secs).unwrap() * 1_000);
+            let client = ZcashClient::new(node_over(servers));
+            for _ in 0..2 {
+                let tip = client.tip(&clock).await;
+                assert!(tip.as_ref().is_ok_and(|tip| tip.height == expected), "{tip:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_height_no_server_has_a_block_for_leaves_a_sync_at_the_block_it_found() {
+        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let boastful = LoopbackHttp::start(|request| {
+            let answer = if request.path() == "/api/v2" {
+                json!({"blockbook":{"coin":"Zcash","bestHeight":4_000_000_000u32,"inSync":true,
+                    "initialSync":false,"inSyncMempool":true},
+                    "backend":{"chain":"main","blocks":4_000_000_000u32}})
+            } else {
+                json!({"blockHash":""})
+            };
+            ("200 OK", answer.to_string())
+        })
+        .await
+        .unwrap();
+        let client = ZcashClient::new(node_over(&[&stuck, &boastful]));
+        for _ in 0..2 {
+            let tip = client.tip(&SystemClock).await;
+            assert!(tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT - 96), "{tip:?}");
+        }
     }
 
     #[tokio::test]
@@ -401,7 +465,7 @@ mod tests {
         let behind = blockbook(HEIGHT - 1, HEIGHT - 1).await;
         let node = node_over(&[&current, &behind]);
         let client = ZcashClient::new(Arc::<PooledNode>::clone(&node));
-        assert_eq!(client.tip().await.unwrap().height, HEIGHT);
+        assert_eq!(client.tip(&SystemClock).await.unwrap().height, HEIGHT);
         // A quote looks for a newer tip while a pass is reading at this one.
         node.get(Route::Status).await.unwrap();
         drop(current);
