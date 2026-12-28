@@ -6,7 +6,6 @@ use tonlib_core::cell::{ArcCell, Cell, CellBuilder};
 use tonlib_core::tlb_types::block::message::Message;
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
-use tonlib_core::wallet::version_helper::VersionHelper;
 
 use crate::boc;
 use crate::config::CHAIN;
@@ -50,9 +49,9 @@ pub(crate) fn sign(
     let body = message::body(payment)?;
     let signature = signer.sign(body.cell_hash().as_slice());
     let wallet = ton_wallet(&payment.pubkey, payment.version);
-    let signed = VersionHelper::sign_msg(wallet.version, &body, &signature)?.to_arc();
+    let signed = with_signature(payment.version, &body, &signature)?.to_arc();
     let txid = normalized_hash(&wallet.address, &signed)?;
-    let external = wallet.wrap_signed_body(Arc::unwrap_or_clone(signed), payment.is_deploy)?;
+    let external = wallet.external(signed, payment.is_deploy)?;
     Ok(SignedTx { txid: TxId::new(CHAIN, txid), raw: RawTx::from_bytes(external.to_boc(true)?) })
 }
 
@@ -73,14 +72,29 @@ fn verify_body(payment: &Payment, signed: &SignedTx, unsigned: &Cell) -> Result<
     let external = Message::from_cell(&cell)?;
     let body = &external.body.value;
     let signature = signature_of(payment.version, body).ok_or(MISMATCH)?;
-    let expected = VersionHelper::sign_msg(wallet.version, unsigned, &signature)?;
+    let expected = with_signature(payment.version, unsigned, &signature)?;
     if *body.as_ref() != expected
         || signed.txid.value() != normalized_hash(&wallet.address, body)?
-        || wallet.wrap_signed_body(expected, payment.is_deploy)? != *cell
+        || wallet.external(expected.to_arc(), payment.is_deploy)? != *cell
     {
         return Err(MISMATCH);
     }
     Ok(())
+}
+
+pub(crate) fn with_signature(
+    version: Version,
+    body: &Cell,
+    signature: &[u8],
+) -> Result<Cell, TonError> {
+    let mut signed = CellBuilder::new();
+    match version {
+        Version::V5r1 => signed.store_cell(body)?.store_slice(signature)?,
+        Version::V4r2 | Version::Telegram | Version::V3r2 => {
+            signed.store_slice(signature)?.store_cell(body)?
+        }
+    };
+    Ok(signed.build()?)
 }
 
 fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
@@ -89,7 +103,7 @@ fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
         Version::V5r1 => {
             parser.load_bits(signed.bit_len().checked_sub(512)?).ok()?;
         }
-        Version::V4r2 | Version::V3r2 => {}
+        Version::V4r2 | Version::Telegram | Version::V3r2 => {}
     }
     parser.load_bytes(64).ok()
 }
@@ -197,9 +211,9 @@ mod tests {
             let body = message::body(&payment).unwrap();
             let signature = signer.sign(body.cell_hash().as_slice());
             let wallet = ton_wallet(&pubkey, payment.version);
-            let signed = VersionHelper::sign_msg(wallet.version, &body, &signature).unwrap();
+            let signed = with_signature(payment.version, &body, &signature).unwrap().to_arc();
             assert_eq!(signature_of(payment.version, &signed).unwrap(), signature);
-            let external = wallet.wrap_signed_body(signed.clone(), payment.is_deploy).unwrap();
+            let external = wallet.external(Arc::clone(&signed), payment.is_deploy).unwrap();
             let actual = Message::from_cell(&external).unwrap();
             let expected = Message::from_cell(
                 &Cell::from_boc(&STANDARD.decode(&vector.expected_boc).unwrap()).unwrap(),
@@ -213,7 +227,7 @@ mod tests {
                 vector.name
             );
             assert_eq!(
-                normalized_hash(&wallet.address, &signed.to_arc()).unwrap(),
+                normalized_hash(&wallet.address, &signed).unwrap(),
                 vector.normalized_hash,
                 "{}",
                 vector.name
@@ -233,7 +247,7 @@ mod tests {
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
-        assert_eq!(signed_count, 30, "the vectors that pay from the wallet of their key");
+        assert_eq!(signed_count, 35, "the vectors that pay from the wallet of their key");
     }
 
     #[test]

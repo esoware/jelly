@@ -71,7 +71,9 @@ mod scripts {
 
     #[test]
     fn a_ton_wallet_version_derives_under_no_purpose_of_its_own() {
-        for kind in [ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonV3r2] {
+        for kind in
+            [ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonTelegram, ScriptKind::TonV3r2]
+        {
             assert_eq!(kind.purpose(), None, "{kind}");
         }
     }

@@ -23,9 +23,15 @@ pub const SPEC: ChainSpec = ChainSpec {
     search_paths: &[
         SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV5r1)),
         SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV4r2)),
+        SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonTelegram)),
         SearchPath::new("m/44'/607'/{index}'", Some(ScriptKind::TonV3r2)),
     ],
-    script_kinds: &[ScriptKind::TonV5r1, ScriptKind::TonV4r2, ScriptKind::TonV3r2],
+    script_kinds: &[
+        ScriptKind::TonV5r1,
+        ScriptKind::TonV4r2,
+        ScriptKind::TonTelegram,
+        ScriptKind::TonV3r2,
+    ],
     default_script: Some(ScriptKind::TonV5r1),
     settled_confirmations: 1,
     poll_secs: 4,

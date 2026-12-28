@@ -7,10 +7,9 @@ use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use tonlib_core::TonHash;
-use tonlib_core::cell::{ArcCell, CellBuilder};
+use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
-use tonlib_core::wallet::version_helper::VersionHelper;
 use tonlib_core::wallet::versioned::v3::WalletDataV3;
 use tonlib_core::wallet::versioned::v4::WalletDataV4;
 use tonlib_core::wallet::versioned::v5::WalletDataV5;
@@ -24,6 +23,7 @@ use crate::message;
 use crate::method::Method;
 use crate::node::{TonNode, block_of, newest_block};
 use crate::payload::Payment;
+use crate::sign::with_signature;
 use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
 
@@ -35,6 +35,11 @@ const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
 const UNREADABLE_TOKEN: TonError = TonError::Invalid(
     "This token keeps its details where Jelly cannot read them, so it cannot be added.",
+);
+/// Its owner can change a Telegram wallet's key, and its address stays the same.
+const CHANGED_KEY: TonError = TonError::Invalid(
+    "This Telegram wallet has a new signing key, so Jelly cannot send from it with the key it \
+     holds. Send from Telegram instead.",
 );
 pub(crate) const UNREASONABLE_FEE: TonError =
     TonError::Invalid("The TON fee estimate is not reasonable. Try again later.");
@@ -166,6 +171,14 @@ impl Account {
                 .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno)
     }
 
+    fn has_changed_key(&self, address: &TonAddress) -> bool {
+        let cell = |text: &str| boc::root(&base64_bytes(text)?);
+        let (Ok(code), Ok(data)) = (cell(&self.code), cell(&self.data)) else { return false };
+        let Ok((_, _, public_key)) = telegram_data(&data) else { return false };
+        let of_key = ton_wallet(&public_key.into(), Version::Telegram);
+        code.as_ref().cell_hash() == of_key.code.as_ref().cell_hash() && of_key.address != *address
+    }
+
     /// The next seqno, and whether the payment deploys the wallet.
     pub(crate) fn sequence(
         &self,
@@ -178,13 +191,12 @@ impl Account {
                 let mismatch = TonError::Invalid(match version {
                     Version::V5r1 => "This TON account does not match an enabled V5R1 wallet.",
                     Version::V4r2 => "This TON account does not match a V4R2 wallet.",
+                    Version::Telegram => "This TON account does not match a Telegram wallet.",
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
                 });
                 let wallet = ton_wallet(pubkey, version);
                 let code = boc::root(&base64_bytes(&self.code)?)?;
-                if code.as_ref().cell_hash()
-                    != VersionHelper::get_code(version.wallet_version())?.as_ref().cell_hash()
-                {
+                if code.as_ref().cell_hash() != wallet.code.as_ref().cell_hash() {
                     return Err(mismatch);
                 }
                 let data = boc::root(&base64_bytes(&self.data)?)?;
@@ -194,13 +206,19 @@ impl Account {
                     }),
                     Version::V4r2 => WalletDataV4::from_cell(&data)
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
+                    Version::Telegram => telegram_data(&data)
+                        .map(|(seqno, wallet_id, public_key)| (seqno, wallet_id, public_key, true)),
                     Version::V3r2 => WalletDataV3::from_cell(&data)
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
                 };
                 let Ok((seqno, wallet_id, public_key, is_enabled)) = read else {
                     return Err(mismatch);
                 };
-                if public_key.as_slice() != pubkey || wallet_id != wallet.wallet_id || !is_enabled {
+                let is_same_key = public_key.as_slice() == pubkey;
+                if version == Version::Telegram && wallet_id == wallet.id && !is_same_key {
+                    return Err(CHANGED_KEY);
+                }
+                if !is_same_key || wallet_id != wallet.id || !is_enabled {
                     return Err(mismatch);
                 }
                 Ok((seqno, false))
@@ -210,6 +228,14 @@ impl Account {
             }
         }
     }
+}
+
+/// The sequence number, the wallet's id, and the key it takes. A later revision of the contract may
+/// only add fields after these, as its `MIGRATION.md` says.
+fn telegram_data(data: &Cell) -> Result<(u32, i32, TonHash), TonCellError> {
+    let mut data = data.parser();
+    data.load_u8(8)?;
+    Ok((data.load_u32(32)?, data.load_i32(32)?, data.load_tonhash()?))
 }
 
 /// tonlib's `fees`, for the account that sends the message.
@@ -341,13 +367,19 @@ impl TonClient {
         account_at(self.node.call(Method::GetAddressInformation, params).await?, tip)
     }
 
-    pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<bool, TonError> {
+    /// `None` for a Telegram wallet whose key was changed, which the key its address comes from
+    /// can't spend from.
+    pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<Option<bool>, TonError> {
         let params = json!({"address": non_bounceable(address)});
         let account: Account =
             decode(self.node.call(Method::GetAddressInformation, params).await?)?;
-        Ok(account.balance_nanogram() > 0
+        if account.has_changed_key(address) {
+            return Ok(None);
+        }
+        let is_used = account.balance_nanogram() > 0
             || account.state != AccountState::Uninitialized
-            || account.last_transaction_id.lt > 0)
+            || account.last_transaction_id.lt > 0;
+        Ok(Some(is_used))
     }
 
     async fn run_get_method(
@@ -478,16 +510,9 @@ impl TonClient {
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
         let wallet = ton_wallet(&payment.pubkey, payment.version);
-        let version = payment.version.wallet_version();
-        let signed = VersionHelper::sign_msg(version, &message::body(payment)?, &[0; 64])?;
+        let signed = with_signature(payment.version, &message::body(payment)?, &[0; 64])?;
         let (init_code, init_data) = if payment.is_deploy {
-            (
-                STANDARD.encode(VersionHelper::get_code(version)?.to_boc(true)?),
-                STANDARD.encode(
-                    VersionHelper::get_data(version, &wallet.key_pair, wallet.wallet_id)?
-                        .to_boc(true)?,
-                ),
-            )
+            (STANDARD.encode(wallet.code.to_boc(true)?), STANDARD.encode(wallet.data.to_boc(true)?))
         } else {
             (String::new(), String::new())
         };
@@ -555,7 +580,6 @@ mod tests {
         HttpClient,
         test_util::{LoopbackHttp, http_pool},
     };
-    use tonlib_core::cell::Cell;
 
     use super::*;
     use crate::config::CHAIN;
@@ -586,6 +610,50 @@ mod tests {
         assert_eq!(stack_number(data.first()).unwrap(), 0);
         assert_eq!(stack_address(data.get(1)).unwrap(), owner);
         assert_eq!(stack_address(data.get(2)).unwrap(), master);
+    }
+
+    /// TON Center's answer for the Telegram wallet of BIP-39's test phrase, whose key was changed.
+    fn telegram_account() -> Account {
+        serde_json::from_str(include_str!("../tests/fixtures/telegram_wallet_account.json"))
+            .unwrap()
+    }
+
+    fn key_bytes(text: &str) -> [u8; 32] {
+        hex::decode(text).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn a_real_telegram_wallet_gives_its_sequence_to_its_present_key_alone() {
+        let present = key_bytes("661108dcf3ef873b05d89c0d1193e5cd89e95326519b783f5f45b16a66e6647a");
+        let of_phrase =
+            key_bytes("7952e94118f34607c75e23258dd9220d66ccac5a3ee074125c25068e8107bfbf");
+        let account = telegram_account();
+        let address = ton_wallet(&of_phrase, Version::Telegram).address;
+        assert!(account.has_changed_key(&address));
+        assert_eq!(account.sequence(&present, Version::Telegram).unwrap(), (3, false));
+        let error = account.sequence(&of_phrase, Version::Telegram).unwrap_err();
+        assert!(
+            matches!(error, TonError::Invalid(message) if message.contains("new signing key")),
+            "{error:?}"
+        );
+        let error = account.sequence(&present, Version::V3r2).unwrap_err();
+        assert!(matches!(error, TonError::Invalid(message) if message.contains("V3R2")));
+    }
+
+    #[test]
+    fn a_later_revision_of_the_telegram_wallet_still_gives_its_sequence() {
+        let account = |wallet_id: i32| {
+            let mut data = CellBuilder::new();
+            data.store_u8(8, 1).unwrap().store_u32(32, 9).unwrap();
+            data.store_i32(32, wallet_id).unwrap().store_slice(&[7; 32]).unwrap();
+            data.store_bit(true).unwrap();
+            let data = STANDARD.encode(data.build().unwrap().to_boc(true).unwrap());
+            Account { data, ..telegram_account() }
+        };
+        let sequence = account(0x7fff_7f11).sequence(&[7; 32], Version::Telegram);
+        assert_eq!(sequence.unwrap(), (9, false));
+        let error = account(0x7fff_7ffd).sequence(&[7; 32], Version::Telegram).unwrap_err();
+        assert!(matches!(error, TonError::Invalid(message) if message.contains("does not match")));
     }
 
     #[test]

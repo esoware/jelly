@@ -51,6 +51,15 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
     }
 }
 
+#[test]
+fn both_searches_look_for_v5r1_and_v4r2_first_and_then_for_every_other_version() {
+    let searched: Vec<ScriptKind> =
+        SPEC.search_paths.iter().map(|path| path.script.unwrap()).collect();
+    assert_eq!(searched, SPEC.script_kinds);
+    assert_eq!(searched[..2], [ScriptKind::TonV5r1, ScriptKind::TonV4r2]);
+    assert!(SPEC.search_paths.iter().all(|path| path.template == SPEC.default_path));
+}
+
 /// `MyTonWallet`'s first vector in `tests/fixtures/tonMnemonic.ts`.
 #[test]
 fn a_ton_phrase_gives_the_key_address_and_signature_another_wallet_publishes() {
