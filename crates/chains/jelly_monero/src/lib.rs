@@ -28,6 +28,7 @@ mod pool;
 mod preview;
 mod record;
 mod rpc;
+mod seed;
 mod select;
 mod send;
 mod sign;

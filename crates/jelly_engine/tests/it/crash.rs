@@ -97,7 +97,7 @@ async fn bug_a_payment_sent_just_before_a_crash_is_listed_and_holds_its_coins() 
     let password = || secret(PASSWORD);
     let (color, length) = (WalletColor::default(), PhraseLength::Twelve);
     let created = engine
-        .create_seed_wallet("crashing", color, password(), length, PassphraseInput::None)
+        .create_seed_wallet("crashing", color, password(), length, PassphraseInput::None, None)
         .await
         .unwrap();
     let mut events = engine.subscribe();

@@ -30,6 +30,7 @@ async fn ton_wallet(harness: &Harness) {
             secret(PASSWORD),
             SecretText::new(TRUST_PHRASE.to_owned()),
             PassphraseInput::None,
+            None,
         )
         .await
         .expect("the wallet imports");

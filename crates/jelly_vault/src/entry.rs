@@ -52,6 +52,8 @@ wire_enum! {
         /// Checks that an unlock supplied the creation passphrase.
         PassphraseVerifier => "passphrase_verifier",
         PrivateKey => "private_key",
+        /// Of an account that came with the wallet, in place of the one its seed derives.
+        AccountKey => "account_key",
         MoneroScanState => "monero_scan_state",
     }
 }
@@ -65,7 +67,8 @@ impl BlobKind {
             Self::SeedEntropy
             | Self::SeedPassphrase
             | Self::PassphraseVerifier
-            | Self::PrivateKey => false,
+            | Self::PrivateKey
+            | Self::AccountKey => false,
         }
     }
 }
@@ -76,6 +79,7 @@ pub enum BlobContent {
     SeedPassphrase,
     PassphraseVerifier,
     PrivateKey(KeyKind),
+    AccountKey(KeyKind),
     MoneroScanState,
 }
 
@@ -86,13 +90,14 @@ impl BlobContent {
             Self::SeedPassphrase => BlobKind::SeedPassphrase,
             Self::PassphraseVerifier => BlobKind::PassphraseVerifier,
             Self::PrivateKey(_) => BlobKind::PrivateKey,
+            Self::AccountKey(_) => BlobKind::AccountKey,
             Self::MoneroScanState => BlobKind::MoneroScanState,
         }
     }
 
     const fn key_kind(self) -> Option<KeyKind> {
         match self {
-            Self::PrivateKey(kind) => Some(kind),
+            Self::PrivateKey(kind) | Self::AccountKey(kind) => Some(kind),
             Self::SeedEntropy
             | Self::SeedPassphrase
             | Self::PassphraseVerifier
@@ -107,6 +112,7 @@ impl BlobContent {
             (BlobKind::PassphraseVerifier, None) => Some(Self::PassphraseVerifier),
             (BlobKind::MoneroScanState, None) => Some(Self::MoneroScanState),
             (BlobKind::PrivateKey, Some(key_kind)) => Some(Self::PrivateKey(key_kind)),
+            (BlobKind::AccountKey, Some(key_kind)) => Some(Self::AccountKey(key_kind)),
             (
                 BlobKind::SeedEntropy
                 | BlobKind::SeedPassphrase
@@ -114,7 +120,7 @@ impl BlobContent {
                 | BlobKind::MoneroScanState,
                 Some(_),
             )
-            | (BlobKind::PrivateKey, None) => None,
+            | (BlobKind::PrivateKey | BlobKind::AccountKey, None) => None,
         }
     }
 }
@@ -201,11 +207,13 @@ mod tests {
             BlobContent::MoneroScanState,
         ]
         .into_iter()
-        .chain(KeyKind::ALL.map(BlobContent::PrivateKey));
+        .chain(KeyKind::ALL.map(BlobContent::PrivateKey))
+        .chain(KeyKind::ALL.map(BlobContent::AccountKey));
         for content in all {
             assert_eq!(BlobContent::from_parts(content.kind(), content.key_kind()), Some(content));
         }
         assert_eq!(BlobContent::from_parts(BlobKind::PrivateKey, None), None);
+        assert_eq!(BlobContent::from_parts(BlobKind::AccountKey, None), None);
         assert_eq!(BlobContent::from_parts(BlobKind::SeedEntropy, Some(KeyKind::Secp256k1)), None);
     }
 

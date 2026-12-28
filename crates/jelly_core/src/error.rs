@@ -343,6 +343,14 @@ pub enum KeyError {
     InvalidWordCount { got: usize },
     #[error("Enter 24 TON seed words. You entered {got}.")]
     TonSeedWordCount { got: usize },
+    #[error("Enter 25 words, or 16 for a Polyseed. You entered {got}.")]
+    MoneroSeedWordCount { got: usize },
+    #[error("These words fit more than one language. Enter every word in full.")]
+    AmbiguousSeedWords,
+    #[error("This seed is encrypted. Enter its passphrase.")]
+    SeedPassphraseRequired,
+    #[error("This Polyseed uses features that Jelly does not support.")]
+    UnsupportedPolyseed,
     #[error("Word {} is not in the word list.", index + 1)]
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
@@ -354,6 +362,11 @@ pub enum KeyError {
         chain.display_name()
     )]
     ChainSeedPhrase { chain: ChainId },
+    #[error(
+        "These words restore only a {0} account. Create a wallet and enter them as its {0} seed.",
+        chain.display_name()
+    )]
+    AccountSeedPhrase { chain: ChainId },
     /// One mistyped phrase in 215 matches too.
     #[error(
         "This looks like an Electrum seed, which Jelly cannot restore. Send its coins from \
@@ -466,9 +479,14 @@ impl From<KeyError> for CoreError {
             | KeyError::ChildIndexOutOfRange { .. }
             | KeyError::InvalidWordCount { .. }
             | KeyError::TonSeedWordCount { .. }
+            | KeyError::MoneroSeedWordCount { .. }
+            | KeyError::AmbiguousSeedWords
+            | KeyError::SeedPassphraseRequired
+            | KeyError::UnsupportedPolyseed
             | KeyError::UnknownWord { .. }
             | KeyError::PhraseChecksum
             | KeyError::ChainSeedPhrase { .. }
+            | KeyError::AccountSeedPhrase { .. }
             | KeyError::ElectrumSeed
             | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation

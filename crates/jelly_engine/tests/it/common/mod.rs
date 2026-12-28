@@ -96,6 +96,7 @@ impl<K: MasterKeyStore> Harness<K> {
                 secret(PASSWORD),
                 PhraseLength::Twelve,
                 passphrase,
+                None,
             )
             .await
             .expect("the wallet is created")

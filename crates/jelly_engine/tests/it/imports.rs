@@ -89,7 +89,7 @@ async fn restore(harness: &Harness, phrase: &str) -> Result<WalletRecord, CoreEr
     let (color, password) = (WalletColor::default(), secret(PASSWORD));
     harness
         .engine
-        .import_seed_wallet("restored", color, password, phrase, PassphraseInput::None)
+        .import_seed_wallet("restored", color, password, phrase, PassphraseInput::None, None)
         .await
 }
 
@@ -121,6 +121,30 @@ async fn bug_a_ton_phrase_is_named_when_restored_as_a_wallet() {
         "{refused:?}"
     );
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_monero_seed_is_named_when_restored_as_a_wallet() {
+    let harness = harness().await;
+    let polyseed = "pulse tone truth head invite orphan sock wet crumble oven price corn pilot \
+                    antenna luxury strategy";
+    let encrypted = "engage galaxy outside brand worry swear lounge day kitten need trade odor \
+                     section abandon battle bench";
+    for words in [MONERO_SEED, polyseed, encrypted] {
+        let refused = restore(&harness, words).await;
+        assert!(
+            matches!(&refused, Err(CoreError::InvalidInput { detail })
+                if detail == "These words restore only a Monero account. Create a wallet and \
+                              enter them as its Monero seed."),
+            "{refused:?}"
+        );
+    }
+    let refused = restore(&harness, &["zoo"; 16].join(" ")).await;
+    assert!(
+        matches!(&refused, Err(CoreError::InvalidInput { detail })
+            if detail == "Enter 12, 15, 18, 21 or 24 words. You entered 16."),
+        "{refused:?}"
+    );
 }
 
 /// Both found by search.

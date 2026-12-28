@@ -1,14 +1,15 @@
 use std::ops::RangeInclusive;
 
 use jelly_core::{
-    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, KeyError, KeyKind,
-    KeyMaterial, ScriptKind, Transport,
+    Address, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel, ImportedAccount,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport,
 };
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
 use crate::address::{self, request_target};
 use crate::params::{self, CHAIN, FEE_RATE_UNIT};
+use crate::seed;
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
@@ -76,6 +77,14 @@ impl ChainEntry for MoneroEntry {
         minor: u32,
     ) -> Result<String, KeyError> {
         Ok(MoneroAccount::try_from(account)?.address(major, minor))
+    }
+
+    fn import_account(
+        &self,
+        words: &str,
+        passphrase: Option<&SecretText>,
+    ) -> Result<ImportedAccount, KeyError> {
+        seed::import(words, passphrase)
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
