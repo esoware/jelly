@@ -47,6 +47,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,
+    max_rescan_blocks: None,
     // Every shipped endpoint that serves logs accepts this width.
     log_window_blocks: 10_000,
     // Bor logs native transfers from genesis.

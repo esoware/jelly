@@ -25,10 +25,6 @@ const UNMINED_STEP_SECS: u64 = 900;
 /// 45 seconds behind, so a node that counts a payment can sit beside others that don't have it yet.
 const REPLACED_AFTER: Duration = Duration::from_mins(5);
 
-const fn blocks_in(secs: u64, params: &EvmParams) -> u64 {
-    secs * 1_000 / params.block_millis
-}
-
 /// A send whose nonce was read as taken by a transaction no answer shows to be the send itself.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TakenNonce {
@@ -246,7 +242,7 @@ pub(super) async fn poll_sends(
             ledger.land(txid, landing);
         }
         if let Some(found) = recheck {
-            let step_blocks = blocks_in(UNMINED_STEP_SECS, inputs.params);
+            let step_blocks = inputs.params.blocks_in(UNMINED_STEP_SECS);
             for txid in unmined {
                 let marked = ledger.mark_unmined(txid, found.at_block, step_blocks);
                 let Some((owner, was_marked)) = marked else { continue };
@@ -426,7 +422,7 @@ fn would_be_found(
         .and_then(|(now, signed)| u64::try_from(now.checked_sub(signed)?).ok());
     let since_unmined = tracked.unmined_height.and_then(|height| tip.checked_sub(height));
     since_signed.is_some_and(|secs| secs <= FOUND_FOR_SECS)
-        || since_unmined.is_some_and(|blocks| blocks <= blocks_in(FOUND_FOR_SECS, params))
+        || since_unmined.is_some_and(|blocks| blocks <= params.blocks_in(FOUND_FOR_SECS))
 }
 
 fn judge(

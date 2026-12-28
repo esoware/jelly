@@ -591,11 +591,41 @@ fn quoted_height(params: &str, bound: &str) -> u64 {
     u64::from_str_radix(text, 16).expect("a block height")
 }
 
+/// A gateway that gives each call of a batch to a node of its own pairs the height of one with the
+/// logs of another.
+#[tokio::test]
+async fn bug_a_transfer_missing_from_a_node_behind_the_reported_height_is_read_again() {
+    const PAID_AT: u64 = TIP - 20;
+    let tip = Arc::new(AtomicU64::new(TIP));
+    let newest = Arc::clone(&tip);
+    let split = rpc_service(move |method, params| {
+        let head = newest.load(Ordering::SeqCst);
+        if method != "eth_getLogs" {
+            return synced(BASE, head, method, params);
+        }
+        let served = if head == TIP { TIP - 30 } else { head };
+        let window =
+            quoted_height(params, "fromBlock")..=quoted_height(params, "toBlock").min(served);
+        let paid = token_payment(TokenId::UsdcBase, PAID_AT);
+        Ok(if window.contains(&PAID_AT) { format!("[{paid}]") } else { String::from("[]") })
+    })
+    .await;
+    let adapter = following(BASE, &[&split]).await;
+    assert!(pass(&adapter).await.records().is_empty(), "the node behind the logs lacks the block");
+    tip.store(TIP + 30, Ordering::SeqCst);
+    let recorded = pass(&adapter).await.records();
+    assert!(
+        recorded.iter().any(|record| record.height == Some(PAID_AT)),
+        "nothing asks for block {PAID_AT} again: {recorded:?}"
+    );
+}
+
 /// A few nodes behind Pocket Network's gateway, which Jelly ships, answer a window that ends past
 /// their head with the logs they have, not an error.
 #[tokio::test]
 async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorded() {
-    const PAID_AT: u64 = TIP - 12;
+    const PAID_AT: u64 = TIP - 400;
+    assert!(TIP - PAID_AT > BASE.rescan_overlap_blocks(), "the overlap alone would find it");
     let paid = token_payment(TokenId::UsdcBase, PAID_AT);
 
     let tip = Arc::new(AtomicU64::new(TIP));
@@ -607,7 +637,7 @@ async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorde
     .await;
     let trailing = rpc_service(move |method, params| {
         let head = match reached.load(Ordering::SeqCst) {
-            TIP => TIP - 16,
+            TIP => PAID_AT - 4,
             caught_up => caught_up,
         };
         if method != "eth_getLogs" {

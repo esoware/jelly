@@ -24,6 +24,9 @@ pub struct EvmParams {
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,
+    /// The most blocks a new read of the logs goes back over, where a shipped endpoint serves only
+    /// the newest ones.
+    pub max_rescan_blocks: Option<u64>,
     /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
     /// Where the log walk stops. A history service is read from genesis.
@@ -49,12 +52,19 @@ impl EvmParams {
         self.chain.coin().symbol()
     }
 
+    pub(crate) const fn blocks_in(&self, secs: u64) -> u64 {
+        (secs * 1_000).div_ceil(self.block_millis)
+    }
+
+    /// The newest blocks a pass reads again, for a reorganization, and because a gateway can pair the
+    /// height of one node with the logs of another that trails it.
     pub fn rescan_overlap_blocks(&self) -> u64 {
-        u64::from(self.confirmations_target)
+        let wanted = self.blocks_in(RESCAN_SECS).max(self.confirmations_target.into());
+        self.max_rescan_blocks.map_or(wanted, |most| wanted.min(most))
     }
 
     pub const fn indexer_lag_blocks(&self) -> u64 {
-        (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
+        self.blocks_in(INDEXER_LAG_SECS)
     }
 
     pub(crate) const fn made_at(&self, height: u64, tip: u64, now_unix_secs: i64) -> i64 {
@@ -62,6 +72,8 @@ impl EvmParams {
         now_unix_secs.saturating_sub_unsigned(age_millis / 1_000)
     }
 }
+
+const RESCAN_SECS: u64 = 60;
 
 /// Routescan has listed a transfer more than two minutes late. A block counted as read before
 /// the service lists it is never asked for again, so this errs far on the long side.
@@ -71,6 +83,25 @@ const INDEXER_LAG_SECS: u64 = 3_600;
 mod tests {
     use super::*;
     use crate::fixtures::NETWORKS;
+
+    /// Nodes that trail one another do so by seconds, whatever a network's blocks take.
+    #[test]
+    fn the_newest_blocks_are_read_again_for_at_least_a_minute_or_as_long_as_the_network_allows() {
+        for params in NETWORKS {
+            let reread = params.rescan_overlap_blocks() * params.block_millis / 1_000;
+            let least = if params.max_rescan_blocks.is_some() { 15 } else { 60 };
+            assert!(reread >= least, "{:?}: {reread} seconds", params.chain);
+            assert!(params.rescan_overlap_blocks() < params.log_window_blocks);
+        }
+    }
+
+    #[test]
+    fn a_settled_send_is_as_deep_as_a_trailing_node_is_behind() {
+        for params in NETWORKS {
+            let depth = u64::from(params.confirmations_target) * params.block_millis;
+            assert!(depth >= 5_000, "{:?}: {depth} ms", params.chain);
+        }
+    }
 
     #[test]
     fn the_indexer_lag_is_the_same_wall_clock_on_every_network() {

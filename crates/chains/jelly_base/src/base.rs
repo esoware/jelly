@@ -36,13 +36,15 @@ pub const PARAMS: EvmParams = EvmParams {
     // Since the Denim upgrade of 5 November 2026.
     block_millis: 200,
     watch_floor: Duration::from_secs(6),
-    fee_history_blocks: 30,
+    fee_history_blocks: 300,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
     max_tx_gas: Some(16_777_216),
-    // Covers a public node lagging the one that reported the tip.
-    confirmations_target: 10,
+    // Covers a public node lagging the one that reported the tip. Base's nodes run reth, which
+    // keeps the state a nonce read this deep needs.
+    confirmations_target: 100,
+    max_rescan_blocks: None,
     // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
     // The WETH predeploy is in genesis.

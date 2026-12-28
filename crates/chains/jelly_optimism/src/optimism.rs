@@ -45,6 +45,7 @@ pub const PARAMS: EvmParams = EvmParams {
     max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
+    max_rescan_blocks: None,
     // The OP Labs endpoint caps `eth_getLogs` at this width.
     log_window_blocks: 10_000,
     // WETH's first transfers are in block 2179, and OP and LINK moved long before Bedrock

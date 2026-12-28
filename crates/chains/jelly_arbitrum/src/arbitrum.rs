@@ -49,6 +49,9 @@ pub const PARAMS: EvmParams = EvmParams {
     max_tx_gas: None,
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 20,
+    // PublicNode calls a log window that starts about 100 blocks back an archive request, and the
+    // blocks since the last pass are part of it.
+    max_rescan_blocks: Some(64),
     // The shipped endpoints that serve old logs accept this width.
     log_window_blocks: 50_000,
     // WETH's first transfers are in block 56.
