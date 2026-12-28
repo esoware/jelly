@@ -5,6 +5,8 @@ use serde_json::Value;
 use crate::error::XrpError;
 
 const SCAN_VERSION: u8 = 1;
+/// About a quarter of an hour.
+const SAVED_LEDGERS: u32 = 256;
 // Earlier mainnet ledgers were lost, so no server has them.
 const FIRST_MAINNET_LEDGER: u32 = 32_570;
 
@@ -48,6 +50,23 @@ impl Cursor {
 
     pub(crate) const fn marker(&self) -> Option<&Value> {
         self.marker.as_ref()
+    }
+
+    /// Skips the ledgers up to `tip` that the account's own last change rules out. A half-read walk
+    /// waits at a ledger that changed the account, so none of its rows are lost. Says whether the
+    /// cursor has moved far enough to be worth a write.
+    pub(crate) fn skip_unchanged(&mut self, previous_ledger: Option<u32>, tip: u32) -> bool {
+        let is_unchanged = self.marker.is_none()
+            && self
+                .next_ledger
+                .zip(previous_ledger)
+                .is_some_and(|(next, previous)| previous < next && next <= tip);
+        if !is_unchanged {
+            return false;
+        }
+        let skipped_ledgers = self.next_ledger.map_or(0, |next| tip - next);
+        *self = Self::from_ledger(tip.saturating_add(1));
+        skipped_ledgers >= SAVED_LEDGERS
     }
 
     pub(crate) fn is_past(&self, tip: u32) -> bool {

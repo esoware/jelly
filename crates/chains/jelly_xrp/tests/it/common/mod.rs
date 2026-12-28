@@ -40,6 +40,8 @@ pub(crate) struct Sender {
     pub(crate) sequence: u32,
     pub(crate) is_funded: bool,
     pub(crate) minted_nftokens: Option<u32>,
+    /// The last ledger that changed the account.
+    pub(crate) previous_ledger: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -73,7 +75,13 @@ impl Default for State {
             reserve_base: 1_000_000,
             reserve_inc: 200_000,
             owner_count: 2,
-            sender: Sender { flags: 0, sequence: 7, is_funded: true, minted_nftokens: None },
+            sender: Sender {
+                flags: 0,
+                sequence: 7,
+                is_funded: true,
+                minted_nftokens: None,
+                previous_ledger: None,
+            },
             object_pages: VecDeque::new(),
             recipient: Recipient {
                 flags: 0,
@@ -171,6 +179,7 @@ impl XrpNode for Node {
                         "Account":params["account"],"Balance":balance_drops.to_string(),"Sequence":sequence,
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
+                        "PreviousTxnLgrSeq":if is_sender {state.sender.previous_ledger} else {None},
                         "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
                         "AMMID":if is_sender {None} else {state.recipient.amm_id.as_deref()},
                     }}),

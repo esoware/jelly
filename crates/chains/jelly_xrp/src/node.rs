@@ -13,9 +13,10 @@ use crate::config::RIPPLE_EPOCH_UNIX_SECONDS;
 use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
 
+const TARGET: &str = "jelly::xrp::node";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
-const MAX_REFUSAL_CHARS: usize = 100;
+const MAX_CODE_BYTES: usize = 64;
 const MAX_NODE_LAG_SECONDS: i64 = 120;
 const MAX_NODE_LEAD_SECONDS: i64 = 60;
 /// Clio names the newest ledger of the server behind it, which its own database gets a moment later.
@@ -175,6 +176,10 @@ pub(crate) async fn request(
     let response: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid XRP response"))?;
     if method == Method::Submit && is_turned_away(&response["result"]) {
+        let result = &response["result"];
+        let code = result["engine_result"].as_str().or_else(|| result["error"].as_str());
+        let code = printable_code(code.unwrap_or_default());
+        tracing::info!(target: TARGET, code, "the server turned the XRP submission away");
         return Err(NetError::rate_limited(endpoint.label()));
     }
     let result = answer(endpoint.label(), method, response)?;
@@ -182,6 +187,13 @@ pub(crate) async fn request(
         return Err(NetError::passed_over(endpoint.label(), "incomplete XRP ledger history"));
     }
     Ok(result)
+}
+
+/// The text comes from the server, and a result code is one short word.
+pub(crate) fn printable_code(code: &str) -> &str {
+    let is_code = code.len() <= MAX_CODE_BYTES
+        && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if is_code { code } else { "unreadable" }
 }
 
 /// rippled sends these errors before it reads the transaction. A tel code is a local refusal.
@@ -218,7 +230,7 @@ fn answer(label: &EndpointLabel, method: Method, mut response: Value) -> Result<
             return Err(NetError::Rpc {
                 endpoint: label.clone(),
                 code: result["error_code"].as_i64().unwrap_or(0),
-                message: error.chars().take(MAX_REFUSAL_CHARS).collect(),
+                message: printable_code(error).to_owned(),
             });
         }
     }

@@ -127,6 +127,30 @@ async fn recent_ledgers_too_full_for_one_page_are_read_from_where_the_last_pass_
 }
 
 #[tokio::test]
+async fn bug_an_account_nothing_changed_is_asked_for_no_history() {
+    let node = Node::new();
+    node.state.lock().sender.previous_ledger = Some(80_000_000);
+    let adapter = node.adapter().await;
+    let pass = async |ledger: u32| {
+        node.state.lock().ledger = ledger;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert!(progress.is_history_complete);
+        (node.calls_to(Method::AccountTx).len(), node.cursors.advance_count())
+    };
+    assert_eq!(pass(90_000_000).await, (1, 1), "the first pass reads what there is");
+    assert_eq!(pass(90_000_001).await, (1, 1));
+    assert_eq!(pass(90_000_200).await, (1, 1));
+    assert_eq!(pass(90_000_300).await, (1, 2), "now and then the store catches up");
+
+    node.state.lock().sender.previous_ledger = Some(90_000_301);
+    assert_eq!(pass(90_000_301).await, (2, 3), "a payment arrived");
+    let history = node.calls_to(Method::AccountTx);
+    assert_eq!(history[1]["ledger_index_min"], 90_000_301);
+    node.state.lock().sender.previous_ledger = None;
+    assert_eq!(pass(90_000_302).await, (3, 4), "a server that leaves it out proves nothing");
+}
+
+#[tokio::test]
 async fn unvalidated_history_never_advances_the_cursor() {
     let node = Node::new();
     let mut tx = transaction(&"AB".repeat(32), "tesSUCCESS", 10_000_000, 7_999_990);

@@ -10,10 +10,11 @@ use serde_json::{Value, json};
 use crate::config::MAX_DROPS;
 use crate::error::{XrpError, is_missing_everywhere};
 use crate::method::Method;
-use crate::node::{NewestLedger, XrpNode};
+use crate::node::{NewestLedger, XrpNode, printable_code};
 use crate::payload::{Payment, SendKind};
 use crate::record::{ledger_index, transaction_hash};
 
+const TARGET: &str = "jelly::xrp::client";
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
@@ -61,6 +62,9 @@ pub(crate) struct AccountRoot {
     pub(crate) sequence: u32,
     owner_count: u32,
     flags: u32,
+    /// The last ledger in which a transaction changed the account.
+    #[serde(rename = "PreviousTxnLgrSeq")]
+    pub(crate) previous_ledger: Option<u32>,
     #[serde(rename = "FirstNFTokenSequence")]
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
@@ -392,7 +396,13 @@ impl XrpClient {
         let blob = hex::encode_upper(raw.as_bytes());
         let result = self.node.broadcast(&blob, should_fail_hard).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
-        Ok(Submission::classify(engine_result, kind))
+        let submission = Submission::classify(engine_result, kind);
+        if submission == Submission::Unresolved {
+            // Often no failure. A payment sent again has `tefPAST_SEQ` once it applied.
+            let engine_result = printable_code(engine_result);
+            tracing::info!(target: TARGET, engine_result, "the XRP submission is unresolved");
+        }
+        Ok(submission)
     }
 }
 

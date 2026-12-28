@@ -236,7 +236,7 @@ impl States {
         self.pending.write().retain(|_, entry| entry.is_sent() || entry.payment != *payment);
     }
 
-    pub(crate) async fn persist_sent(
+    async fn persist_sent(
         &self,
         address_id: i64,
         payment: &Payment,

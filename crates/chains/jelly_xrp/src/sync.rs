@@ -81,6 +81,10 @@ impl Pass<'_> {
         }
         let mut cursor = states.cursor(entry.address_id).await?;
         let followed_up = self.follow_up(entry, account.as_ref()).await;
+        let previous_ledger = account.and_then(|account| account.previous_ledger);
+        if cursor.skip_unchanged(previous_ledger, ledger.seq) {
+            states.advance(entry.address_id, &cursor).await?;
+        }
         if let Some(page) = self.walk(entry, &mut cursor, true).await? {
             self.walk_recent(entry, &page).await?;
         }
@@ -191,7 +195,6 @@ impl Pass<'_> {
             match client.tx(hash).await? {
                 TxLookup::Validated(row) => Verdict::Applied(row),
                 TxLookup::NotFound => {
-                    states.persist_sent(entry.address_id, &payment, &signed).await?;
                     let _ = client.submit(&signed.raw, payment.kind).await;
                     return Ok(());
                 }
