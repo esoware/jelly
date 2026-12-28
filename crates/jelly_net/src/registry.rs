@@ -128,7 +128,8 @@ impl EndpointRegistry {
             let origin = if is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::Default };
             let endpoint = Endpoint::parse(chain, entry.transport, &entry.url)?
                 .with_origin(origin)
-                .with_note(entry.note.clone());
+                .with_note(entry.note.clone())
+                .with_shipped_pin(entry.spki_sha256);
             ordered.push((
                 origin,
                 rows.len() + index,

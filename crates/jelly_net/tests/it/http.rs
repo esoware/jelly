@@ -1,5 +1,7 @@
+use std::future::pending;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use jelly_core::{ChainId, FailureKind, ProxySetting, Transport, test_util::FakeClock};
@@ -95,6 +97,52 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
 
     assert_eq!(refused.kind(), FailureKind::Unavailable);
     assert_eq!(refused.retry_after(), Some(RetryAfter::After(Duration::from_secs(120))));
+}
+
+#[tokio::test]
+async fn a_connection_the_server_gave_up_on_is_replaced() {
+    let connections = Arc::new(AtomicU32::new(0));
+    let (address, server) = loopback_server({
+        let connections = Arc::clone(&connections);
+        move |mut stream| {
+            connections.fetch_add(1, Ordering::SeqCst);
+            async move {
+                read_head(&mut stream).await?;
+                stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok").await?;
+                read_head(&mut stream).await?;
+                pending::<io::Result<()>>().await
+            }
+        }
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+    let ask = async |budget: Duration| http.send(&endpoint, "", HttpRequest::get(budget)).await;
+
+    ask(Duration::from_secs(5)).await.expect("the first answer");
+    let ignored = ask(Duration::from_millis(200)).await.expect_err("the server went silent");
+    assert_eq!(ignored.kind(), FailureKind::Timeout);
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "the connection was reused");
+    ask(Duration::from_secs(5)).await.expect("a new connection answers");
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bug_a_connection_cut_in_the_middle_of_an_answer_is_dropped_and_not_unreadable() {
+    let (address, server) = loopback_server(async |mut stream| {
+        read_head(&mut stream).await?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nten bytes.").await
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+
+    let cut = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    server.abort();
+    assert_eq!(cut.expect_err("half an answer").kind(), FailureKind::Transport);
 }
 
 #[tokio::test]

@@ -63,6 +63,15 @@ pub enum AddressError {
     WrongLength { chain: ChainId },
     #[error("This address is not on the {} network.", chain.display_name())]
     WrongNetwork { chain: ChainId },
+    #[error(
+        "This address belongs to {}{}. Enter an address for {}.",
+        found.display_name(),
+        if *is_shared { " or another chain with the same format" } else { "" },
+        chain.display_name()
+    )]
+    OtherChain { found: ChainId, is_shared: bool, chain: ChainId },
+    #[error("Jelly does not read names. Enter the address itself.")]
+    Name,
     /// Reads as a form of address that Jelly doesn't pay. The copy says which and what to ask for.
     #[error("{message}")]
     Refused { message: &'static str },

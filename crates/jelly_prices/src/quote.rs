@@ -2,52 +2,75 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::FiatCurrency;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::error::PriceError;
+use crate::fetch::{PriceRequest, Provider};
 use crate::kraken::{self, Listed, Pair, RatePair};
 use crate::price::{Price, QuoteRejection};
 use crate::ticker::Ticker;
 
 #[derive(Debug)]
-pub struct QuoteRequest {
-    url: String,
+pub(crate) struct QuoteRequest {
     tickers: Vec<Ticker>,
+    rates: Vec<RatePair>,
+    request: PriceRequest,
 }
 
 impl QuoteRequest {
     /// Kraken's entry for one pair is a few hundred bytes.
-    pub(crate) const MAX_BYTES: usize = 65_536;
+    const MAX_BYTES: usize = 65_536;
+
+    /// All of Kraken's 1,500 pairs came to 412 kB in December 2026.
+    const MAX_BYTES_OF_EVERY_PAIR: usize = 4_194_304;
 
     /// Asks every rate, not just the shown currency's, so the request reveals nothing
     /// about the user.
     pub(crate) fn for_tickers(tickers: &BTreeSet<Ticker>) -> Self {
+        Self::for_pairs(tickers.iter().copied().collect(), RatePair::all().collect())
+    }
+
+    fn for_pairs(tickers: Vec<Ticker>, rates: Vec<RatePair>) -> Self {
         let coins = tickers.iter().map(|&ticker| Pair::asset(ticker).canonical);
-        let rates = RatePair::all().map(|rate| rate.pair.canonical);
-        let pairs: Vec<&str> = coins.chain(rates).collect();
-        let url = format!("https://{}/0/public/Ticker?pair={}", kraken::HOST, pairs.join(","));
-        Self { url, tickers: tickers.iter().copied().collect() }
+        let pairs: Vec<&str> = coins.chain(rates.iter().map(|rate| rate.pair.canonical)).collect();
+        let path = format!("/0/public/Ticker?pair={}", pairs.join(","));
+        let request = PriceRequest::new(Provider::Kraken, &path, Self::MAX_BYTES);
+        Self { tickers, rates, request }
     }
 
-    #[cfg(test)]
-    pub(crate) fn tickers(&self) -> &[Ticker] {
-        &self.tickers
+    /// Names no pair, so Kraken can't refuse it over one.
+    pub(crate) fn every_pair() -> PriceRequest {
+        PriceRequest::new(Provider::Kraken, "/0/public/Ticker", Self::MAX_BYTES_OF_EVERY_PAIR)
     }
 
-    pub(crate) fn url(&self) -> &str {
-        &self.url
+    /// The same request without the pairs that the answer to [`Self::every_pair`] doesn't hold.
+    /// `None` when it holds all of them, or no coin at all.
+    pub(crate) fn listed_in(&self, body: &str) -> Result<Option<Self>, PriceError> {
+        let listed = kraken::result::<IgnoredAny>(body)?;
+        let is_listed = |pair: Pair| pair.find(&listed).is_some();
+        let tickers: Vec<Ticker> =
+            self.tickers.iter().copied().filter(|&ticker| is_listed(Pair::asset(ticker))).collect();
+        let rates: Vec<RatePair> =
+            self.rates.iter().copied().filter(|rate| is_listed(rate.pair)).collect();
+        let is_whole = tickers.len() == self.tickers.len() && rates.len() == self.rates.len();
+        Ok((!is_whole && !tickers.is_empty()).then(|| Self::for_pairs(tickers, rates)))
+    }
+
+    pub(crate) const fn request(&self) -> &PriceRequest {
+        &self.request
     }
 
     pub(crate) fn decode(&self, body: &str) -> Result<Quotes, PriceError> {
         let result = kraken::result::<Entry>(body)?;
         let mut quotes = Quotes::default();
         for &ticker in &self.tickers {
-            match last_trade(&result, Pair::asset(ticker)) {
+            match price(&result, Pair::asset(ticker)) {
                 Ok(usd) => quotes.accepted.push(Quote { ticker, usd }),
                 Err(reason) => quotes.rejected.push(RejectedQuote { ticker, reason }),
             }
         }
-        for RatePair { currency, pair } in RatePair::all() {
-            match last_trade(&result, pair) {
+        for &RatePair { currency, pair } in &self.rates {
+            match price(&result, pair) {
                 Ok(per_dollar) => quotes.rates.push(Rate { currency, per_dollar }),
                 Err(reason) => quotes.unrated.push(RejectedRate { currency, reason }),
             }
@@ -56,16 +79,38 @@ impl QuoteRequest {
     }
 }
 
+/// Every field but `t` starts with a price. Kraken's names.
 #[derive(Debug, Deserialize)]
 struct Entry {
-    /// The last trade, as price then lot volume.
+    /// The last trade.
     #[serde(default)]
     c: Vec<String>,
+    /// The best bid.
+    #[serde(default)]
+    b: Vec<String>,
+    /// The best ask.
+    #[serde(default)]
+    a: Vec<String>,
+    /// How many trades there were today and in the last 24 hours.
+    #[serde(default)]
+    t: Vec<u64>,
 }
 
-fn last_trade(result: &BTreeMap<String, Entry>, pair: Pair) -> Result<Price, QuoteRejection> {
-    let last = pair.find(result).and_then(|entry| entry.c.first()).ok_or(QuoteRejection::Absent)?;
-    let quoted = Price::quote(last)?;
+/// The last trade, moved between the bid and the ask, since a thin market can trade far from both.
+///
+/// A market with no trade in a day, or without both sides of its book, has no price of today. As
+/// absent, the last one it had keeps its age.
+fn price(result: &BTreeMap<String, Entry>, pair: Pair) -> Result<Price, QuoteRejection> {
+    let entry = pair.find(result).ok_or(QuoteRejection::Absent)?;
+    let first = |prices: &[String]| Price::quote(prices.first().ok_or(QuoteRejection::Absent)?);
+    let last = first(&entry.c)?;
+    let (Ok(bid), Ok(ask), Some(1..)) = (first(&entry.b), first(&entry.a), entry.t.get(1)) else {
+        return Err(QuoteRejection::Absent);
+    };
+    if bid > ask {
+        return Err(QuoteRejection::Absent);
+    }
+    let quoted = last.clamp(bid, ask);
     match pair.listed {
         Listed::AsQuoted => Ok(quoted),
         Listed::Inverted => quoted.inverse().ok_or(QuoteRejection::Zero),
@@ -253,14 +298,42 @@ mod tests {
     fn one_request_asks_for_every_ticker_and_every_rate() {
         let all: Vec<Ticker> = Ticker::all().collect();
         let request = planned(&all);
-        assert_eq!(request.tickers(), all);
 
         let coins = all.iter().map(|&ticker| kraken_key(ticker));
         let rates = rated_currencies().into_iter().filter_map(kraken_rate_key);
         let pairs: Vec<&str> = coins.chain(rates).collect();
         assert_eq!(
-            request.url(),
+            request.request().url(),
             format!("https://api.kraken.com/0/public/Ticker?pair={}", pairs.join(","))
         );
+    }
+
+    #[test]
+    fn a_market_that_stands_still_has_no_price_and_a_thin_one_stays_in_its_book() {
+        let decoded = |bid: &str, ask: &str, trades: &str| {
+            let body = format!(
+                r#"{{"error":[],"result":{{"XXBTZUSD":{{"c":["100","1"],"b":{bid},"a":{ask},"t":{trades}}}}}}}"#
+            );
+            let quotes = planned(&tickers(&["BTC".to_owned()])).decode(&body).expect("a result");
+            match (quotes.accepted.first(), quotes.rejected.first()) {
+                (Some(quote), None) => Ok(quote.usd.to_string()),
+                (None, Some(rejected)) => Err(rejected.reason),
+                other => panic!("one ticker has one outcome: {other:?}"),
+            }
+        };
+        let priced = |units: u64| Ok(format!("{units}000000000000"));
+        for (bid, ask, trades, expected) in [
+            (r#"["99"]"#, r#"["101"]"#, "[0,4]", priced(100)),
+            (r#"["103"]"#, r#"["104"]"#, "[0,4]", priced(103)),
+            (r#"["97"]"#, r#"["98"]"#, "[0,4]", priced(98)),
+            (r#"["99"]"#, r#"["101"]"#, "[0,0]", Err(QuoteRejection::Absent)),
+            (r#"["99"]"#, r#"["101"]"#, "[]", Err(QuoteRejection::Absent)),
+            (r#"["101"]"#, r#"["99"]"#, "[1,1]", Err(QuoteRejection::Absent)),
+            (r#"["0.00000"]"#, r#"["101"]"#, "[1,1]", Err(QuoteRejection::Absent)),
+            ("[]", r#"["101"]"#, "[1,1]", Err(QuoteRejection::Absent)),
+            (r#"["99"]"#, "[]", "[1,1]", Err(QuoteRejection::Absent)),
+        ] {
+            assert_eq!(decoded(bid, ask, trades), expected, "{bid} {ask} {trades}");
+        }
     }
 }

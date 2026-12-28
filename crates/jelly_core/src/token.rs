@@ -769,7 +769,7 @@ pub trait TokenReader: Send + Sync + fmt::Debug {
 
 /// Characters that draw nothing or reorder their neighbors, which let one ticker pass for
 /// another. `char::is_control` covers the rest.
-const fn is_invisible(c: char) -> bool {
+pub(crate) const fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'

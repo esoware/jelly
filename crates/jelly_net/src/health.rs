@@ -16,15 +16,12 @@ pub enum HealthClass {
     Healthy,
     Unknown,
     Degraded,
-    Quarantined,
 }
 
 const FULL_PERMILLE: u16 = 1000;
 
 const ALPHA_PERMILLE: u16 = 300;
 const HEALTHY_MIN_PERMILLE: u16 = 600;
-const QUARANTINE_AFTER_FAILURES: u32 = 3;
-const QUARANTINE_FOR: Duration = Duration::from_secs(20);
 const DECAY_HALF_LIFE_SECS: i64 = 3600;
 const MAX_HALVINGS: i64 = 16;
 
@@ -68,7 +65,6 @@ pub struct HealthEntry {
 #[derive(Debug, Default)]
 struct Record {
     health: EndpointHealth,
-    quarantine_until_millis: Option<u64>,
     is_touched: bool,
 }
 
@@ -98,13 +94,11 @@ impl HealthTracker {
                     .latency_ms
                     .map_or(observed_millis, |previous| ewma(previous, observed_millis)),
             );
-            record.quarantine_until_millis = None;
         });
     }
 
     pub fn record_failure(&self, endpoint: &Endpoint, error: &NetError) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        let now_millis = self.clock.elapsed_millis();
         tracing::debug!(
             target: TARGET,
             chain = endpoint.chain().as_str(),
@@ -120,9 +114,6 @@ impl HealthTracker {
             record.health.consecutive_failures =
                 record.health.consecutive_failures.saturating_add(1);
             record.health.last_failure_unix_secs = Some(now_unix_secs);
-            if record.health.consecutive_failures >= QUARANTINE_AFTER_FAILURES {
-                record.quarantine_until_millis = Some(now_millis + duration_millis(QUARANTINE_FOR));
-            }
         });
     }
 
@@ -150,11 +141,15 @@ impl HealthTracker {
         }
     }
 
-    pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
-        self.records.lock().entry(chain).or_default().insert(
-            url.into(),
-            Record { health, quarantine_until_millis: None, is_touched: false },
-        );
+    /// A time ahead of the clock would never age, so it counts as now.
+    pub fn restore(&self, chain: ChainId, url: impl Into<String>, mut health: EndpointHealth) {
+        if let Ok(now_unix_secs) = self.clock.now_secs() {
+            for seen in [&mut health.last_success_unix_secs, &mut health.last_failure_unix_secs] {
+                *seen = seen.map(|at_unix_secs| at_unix_secs.min(now_unix_secs));
+            }
+        }
+        let record = Record { health, is_touched: false };
+        self.records.lock().entry(chain).or_default().insert(url.into(), record);
     }
 
     pub fn touched(&self) -> Vec<EndpointHealthRecord> {
@@ -188,9 +183,6 @@ impl HealthTracker {
     }
 
     fn class_of(&self, record: &Record) -> HealthClass {
-        if record.quarantine_until_millis.is_some_and(|until| self.clock.elapsed_millis() < until) {
-            return HealthClass::Quarantined;
-        }
         if record.health.successes == 0 && record.health.failures == 0 {
             return HealthClass::Unknown;
         }

@@ -66,6 +66,10 @@ wire_enum! {
     pub enum FailureKind {
         Connect => "connect",
         Tls => "tls",
+        /// A self-signed server presented another key than the one it was known by.
+        KeyChanged => "key_changed",
+        /// The certificate has expired or isn't valid yet, by this computer's clock.
+        CertificateDates => "certificate_dates",
         Timeout => "timeout",
         Transport => "transport",
         Protocol => "protocol",
@@ -80,7 +84,12 @@ wire_enum! {
 impl FailureKind {
     pub const fn is_unreachable(self) -> bool {
         match self {
-            Self::Connect | Self::Tls | Self::Timeout | Self::Transport => true,
+            Self::Connect
+            | Self::Tls
+            | Self::KeyChanged
+            | Self::CertificateDates
+            | Self::Timeout
+            | Self::Transport => true,
             Self::Protocol
             | Self::MissingData
             | Self::RateLimited

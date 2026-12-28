@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import { writeText } from "@tauri-apps/plugin-clipboard-manager"
+import { writeSecret, writeText } from "@tauri-apps/plugin-clipboard-manager"
 
 import { commands } from "@/ipc/bindings.gen.ts"
 import type {
@@ -89,9 +89,14 @@ export const ipc = {
     changePassword: unwrapped(commands.changePassword),
     updateWallet: unwrapped(commands.updateWallet),
     deleteWallet: unwrapped(commands.deleteWallet),
+    forgetWallet: unwrapped(commands.forgetWallet),
     getLockState: unwrapped(commands.getLockState),
     touchSession: unwrapped(commands.touchSession),
     listAddresses: unwrapped(commands.listAddresses),
+    listMismatchedAddresses: unwrapped(commands.listMismatchedAddresses),
+    listUnlistedKeys: unwrapped(commands.listUnlistedKeys),
+    adoptKey: unwrapped(commands.adoptKey),
+    deleteUnlistedKey: unwrapped(commands.deleteUnlistedKey),
     openAddressExplorer: unwrapped(commands.openAddressExplorer),
     addAddress: unwrapped(commands.addAddress),
     addAddressAt: unwrapped(commands.addAddressAt),
@@ -107,6 +112,7 @@ export const ipc = {
     addContact: unwrapped(commands.addContact),
     updateContact: unwrapped(commands.updateContact),
     deleteContact: unwrapped(commands.deleteContact),
+    saveContactsFile: unwrapped(commands.saveContactsFile),
     listTokens: unwrapped(commands.listTokens),
     searchTokens: unwrapped(commands.searchTokens),
     getTokenLogo: unwrapped(commands.getTokenLogo),
@@ -141,6 +147,7 @@ export const ipc = {
     syncNow: unwrapped(commands.syncNow),
     listEnabledChains: unwrapped(commands.listEnabledChains),
     listLoadingChains: unwrapped(commands.listLoadingChains),
+    listStaleChains: unwrapped(commands.listStaleChains),
     setChainEnabled: unwrapped(commands.setChainEnabled),
     setPollInterval: unwrapped(commands.setPollInterval),
     setRestoreHeight: unwrapped(commands.setRestoreHeight),
@@ -164,6 +171,7 @@ export const ipc = {
     setShownAsset: unwrapped(commands.setShownAsset),
     getAppVersion: unwrapped(commands.getAppVersion),
     getDataDir: unwrapped(commands.getDataDir),
+    openDownloadPage: unwrapped(commands.openDownloadPage),
     getStartupStatus: unwrapped(commands.getStartupStatus),
     repairProxy: unwrapped(commands.repairProxy),
     getWindowBackdrop: unwrapped(commands.getWindowBackdrop),
@@ -173,17 +181,18 @@ export const ipc = {
     listAssetMetadata: unwrapped(commands.listAssetMetadata),
 } satisfies Record<keyof typeof commands, unknown>
 
-export function attempt(action: string, call: () => Promise<unknown>): void {
-    async function run(): Promise<void> {
-        try {
-            await call()
-        } catch (error) {
-            if (import.meta.env.DEV) {
-                reportError(new Error(`${action} was refused`, { cause: error }))
-            }
+export async function attemptAndWait(action: string, call: () => Promise<unknown>): Promise<void> {
+    try {
+        await call()
+    } catch (error) {
+        if (import.meta.env.DEV) {
+            reportError(new Error(`${action} was refused`, { cause: error }))
         }
     }
-    void run()
+}
+
+export function attempt(action: string, call: () => Promise<unknown>): void {
+    void attemptAndWait(action, call)
 }
 
 interface EventChannel<T> {
@@ -198,9 +207,15 @@ export function subscribe<T>(channel: EventChannel<T>, listener: (payload: T) =>
     )
 }
 
+const IS_LINUX = navigator.userAgent.includes("Linux")
+
+function writeSensitive(value: string): Promise<void> {
+    return IS_LINUX ? writeSecret(value) : navigator.clipboard.writeText(value)
+}
+
 export async function copyToClipboard(value: string, isSensitive = false): Promise<boolean> {
     try {
-        await (isSensitive ? navigator.clipboard.writeText(value) : writeText(value))
+        await (isSensitive ? writeSensitive(value) : writeText(value))
         return true
     } catch {
         return false

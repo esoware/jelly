@@ -1,11 +1,17 @@
-use jelly_core::{AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, Token};
+use jelly_core::{
+    AssetId, ChainId, Coin, CustomFee, FeeLevel, KeyKind, ProxySetting, ScriptKind, Token,
+};
+use jelly_net::SystemRoute;
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
 
+use crate::command::open_in_browser;
 use crate::error::IpcError;
 use crate::state::{AppState, StartupStatus};
 use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
+
+const DOWNLOAD_PAGE_URL: &str = "https://jelly.cash/download/";
 
 /// Templates take `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Serialize, Type)]
@@ -36,6 +42,9 @@ pub(crate) struct ChainMeta {
     token_index: Option<&'static str>,
     can_hold_standalone_keys: bool,
     can_pool_sources: bool,
+    /// One address's private key and the account's public key together give every private key
+    /// of the account.
+    has_account_key: bool,
 }
 
 #[derive(Debug, Serialize, Type)]
@@ -70,6 +79,12 @@ pub(crate) async fn get_data_dir(state: State<'_, AppState>) -> Result<String, I
     Ok(state.data_dir().display().to_string())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn open_download_page() -> Result<(), IpcError> {
+    open_in_browser(String::from(DOWNLOAD_PAGE_URL)).await
+}
+
 /// Answers at once, unlike the commands that wait for startup.
 #[tauri::command]
 #[specta::specta]
@@ -87,6 +102,13 @@ pub(crate) async fn repair_proxy(
     proxy: Option<ProxySetting>,
 ) -> Result<(), IpcError> {
     state.repair_proxy(proxy).await
+}
+
+/// Answers during a proxy repair too.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn get_system_route() -> Result<SystemRoute, IpcError> {
+    Ok(SystemRoute::read())
 }
 
 #[tauri::command]
@@ -132,6 +154,7 @@ pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
             token_index: jelly_tokens::index_name(spec.chain),
             can_hold_standalone_keys: spec.can_hold_standalone_keys(),
             can_pool_sources: spec.chain.is_utxo(),
+            has_account_key: spec.key_kind == KeyKind::Secp256k1,
         }
     });
     Ok(metadata.collect())
@@ -204,6 +227,12 @@ mod tests {
             assert_eq!(metadata.can_hold_standalone_keys, spec.can_hold_standalone_keys());
             assert_eq!(metadata.can_pool_sources, chain.is_utxo(), "{}", chain.as_str());
         }
+        let without_account_key: Vec<ChainId> = all
+            .iter()
+            .filter(|metadata| !metadata.has_account_key)
+            .map(|metadata| metadata.chain)
+            .collect();
+        assert_eq!(without_account_key, [ChainId::Solana, ChainId::Ton, ChainId::Monero]);
     }
 
     #[tokio::test]

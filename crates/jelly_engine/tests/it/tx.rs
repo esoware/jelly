@@ -821,7 +821,9 @@ async fn a_payment_that_repeats_a_pending_one_is_warned_about() {
     assert!(!is_warned(EVM_RECIPIENT, 10_001).await);
     assert!(!is_warned("0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F", 10_000).await);
     let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
-    assert!(bump.preview.warnings.is_empty(), "a replacement repeats what it replaces");
+    let kinds: Vec<TxWarningKind> =
+        bump.preview.warnings.iter().map(|warning| warning.kind).collect();
+    assert_eq!(kinds, [TxWarningKind::HighFee], "a replacement repeats what it replaces");
 
     let mined = TxRecord::builder(
         AssetId::Native(ETHEREUM),

@@ -38,11 +38,18 @@ function refuseSelectAll(event: KeyboardEvent): void {
     }
 }
 
+function refuseContextMenu(event: MouseEvent): void {
+    event.preventDefault()
+}
+
 function refuseBrowserInput(): void {
     const options = { capture: true } as const
     window.addEventListener("dragover", refuseDrop, options)
     window.addEventListener("drop", refuseDrop, options)
     window.addEventListener("keydown", refuseSelectAll, options)
+    if (!import.meta.env.DEV) {
+        window.addEventListener("contextmenu", refuseContextMenu, options)
+    }
 }
 
 declare module "@tanstack/react-query" {

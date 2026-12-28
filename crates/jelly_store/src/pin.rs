@@ -19,6 +19,10 @@ statements! {
          ON CONFLICT (chain, host, port) DO UPDATE SET \
            spki_sha256 = excluded.spki_sha256, first_seen = excluded.first_seen";
 
+    /// Takes the pin stored without a port along, since it would answer in the other's place.
+    DELETE =
+        "DELETE FROM tls_pins WHERE chain = ?1 AND host = ?2 AND port IN (?3, 0)";
+
     LIST =
         "SELECT chain, host, port, spki_sha256 FROM tls_pins \
          ORDER BY chain ASC, host ASC, port ASC";
@@ -66,6 +70,17 @@ impl Writer<'_> {
                 self.now_unix_secs,
             ],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_pin(
+        &self,
+        chain: ChainId,
+        host: &str,
+        port: u16,
+    ) -> Result<(), StoreError> {
+        let host = host.trim().to_ascii_lowercase();
+        sql::run(self.connection, DELETE, params![chain.as_str(), host, port])?;
         Ok(())
     }
 }

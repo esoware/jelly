@@ -104,13 +104,17 @@ mod tests {
         ("1000000000", "1000000000000000000000"),
     ];
 
-    const REFUSALS: [(&str, QuoteRejection); 16] = [
+    const REFUSALS: [(&str, QuoteRejection); 20] = [
         ("0", QuoteRejection::Zero),
         ("0.00", QuoteRejection::Zero),
         ("0.0000000000001", QuoteRejection::Zero),
         ("", QuoteRejection::NotADecimal),
         ("-1.5", QuoteRejection::NotADecimal),
         ("n/a", QuoteRejection::NotADecimal),
+        ("   ", QuoteRejection::NotADecimal),
+        ("NaN", QuoteRejection::NotADecimal),
+        ("Infinity", QuoteRejection::NotADecimal),
+        ("0x10", QuoteRejection::NotADecimal),
         ("1.2.3", QuoteRejection::NotADecimal),
         ("1e9", QuoteRejection::NotADecimal),
         ("1.", QuoteRejection::NotADecimal),

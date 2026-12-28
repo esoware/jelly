@@ -12,6 +12,7 @@ import type {
 import { ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords } from "@/lib/format.ts"
+import { weakPasswordHint } from "@/lib/password.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
@@ -26,9 +27,9 @@ import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
-import { CopyButton } from "@/widgets/copyable.tsx"
+import { ClearClipboardButton, CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
-import { WordGrid, useSecretScreen } from "@/widgets/secret-reveal.tsx"
+import { WordGrid, setSecretScreen, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
@@ -65,12 +66,13 @@ interface WalletFormState {
     confirm: string
     passphrasePolicy: PassphrasePolicy
     passphrase: string
+    confirmPassphrase: string
     words: PhraseLength
     phrase: string
 }
 
 type WalletFormErrors = Partial<
-    Record<"name" | "password" | "confirm" | "passphrase" | "phrase", string>
+    Record<"name" | "password" | "confirm" | "passphrase" | "confirmPassphrase" | "phrase", string>
 >
 
 const EMPTY_WALLET_FORM: WalletFormState = {
@@ -80,6 +82,7 @@ const EMPTY_WALLET_FORM: WalletFormState = {
     confirm: "",
     passphrasePolicy: "none",
     passphrase: "",
+    confirmPassphrase: "",
     words: "twelve",
     phrase: "",
 }
@@ -108,6 +111,9 @@ function validateWalletForm(form: WalletFormState, flow: SetupFlow): WalletFormE
     if (form.passphrasePolicy !== "none" && form.passphrase === "") {
         errors.passphrase = "Enter a passphrase or choose no passphrase."
     }
+    if (form.passphrasePolicy !== "none" && form.confirmPassphrase !== form.passphrase) {
+        errors.confirmPassphrase = "The passphrases do not match."
+    }
 
     if (flow === "restore") {
         const count = phraseWords(form.phrase).length
@@ -135,9 +141,38 @@ const PASSPHRASE_POLICY_LABELS: Record<PassphrasePolicy, string> = {
 }
 
 const PASSPHRASE_HINTS: Record<PassphrasePolicy, string> = {
-    none: "The seed phrase alone restores the wallet.",
-    stored: "Save the passphrase in this wallet. Back it up separately for recovery.",
-    prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds.",
+    none: "The seed phrase alone restores the wallet. A passphrase is an optional addition to it, not your password.",
+    stored: "Save the passphrase in this wallet. Back it up separately for recovery. Without it, the seed phrase opens a different wallet.",
+    prompt: "Enter it each time you unlock. Back it up or you will lose access to your funds. Without it, the seed phrase opens a different wallet.",
+}
+
+interface PhraseFieldProps {
+    phrase: string
+    error: string | undefined
+    onPhraseChange: (phrase: string) => void
+}
+
+function PhraseField({ phrase, error, onPhraseChange }: PhraseFieldProps) {
+    useSecretScreen()
+
+    return (
+        <Field
+            label="Seed phrase"
+            error={error}
+            hint="Separate the words with spaces. Close any screen sharing first."
+        >
+            <Textarea
+                rows={3}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="Enter your seed phrase."
+                value={phrase}
+                onChange={(e) => {
+                    onPhraseChange(e.target.value)
+                }}
+            />
+        </Field>
+    )
 }
 
 interface WalletFieldsProps {
@@ -148,6 +183,8 @@ interface WalletFieldsProps {
 }
 
 function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
+    const passwordWarning = weakPasswordHint(form.password)
+
     return (
         <>
             <div className="flex items-start gap-3">
@@ -184,28 +221,26 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             ) : null}
 
             {flow === "restore" ? (
-                <Field
-                    label="Seed phrase"
+                <PhraseField
+                    phrase={form.phrase}
                     error={errors.phrase}
-                    hint="Separate the words with spaces."
-                >
-                    <Textarea
-                        rows={3}
-                        autoComplete="off"
-                        placeholder="Enter your seed phrase."
-                        value={form.phrase}
-                        onChange={(e) => {
-                            onChange({ phrase: e.target.value })
-                        }}
-                    />
-                </Field>
+                    onPhraseChange={(phrase) => {
+                        onChange({ phrase })
+                    }}
+                />
             ) : null}
 
             <div className="grid grid-cols-2 items-start gap-3">
                 <Field
                     label="Password"
                     error={errors.password}
-                    hint="Use this password to unlock the wallet on this device."
+                    hint={
+                        passwordWarning === null ? (
+                            "Use this password to unlock the wallet on this device."
+                        ) : (
+                            <span className="text-warn">{passwordWarning}</span>
+                        )
+                    }
                 >
                     <PasswordInput
                         autoComplete="new-password"
@@ -226,32 +261,40 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                 </Field>
             </div>
 
-            <div className="grid grid-cols-2 items-start gap-3">
-                <Field label="Passphrase" hint={PASSPHRASE_HINTS[form.passphrasePolicy]}>
-                    <Select
-                        value={form.passphrasePolicy}
-                        onValueChange={(policy) => {
-                            onChange({
-                                passphrasePolicy: policy,
-                                passphrase: policy === "none" ? "" : form.passphrase,
-                            })
-                        }}
-                    >
-                        <SelectTrigger className="w-full">
-                            {PASSPHRASE_POLICY_LABELS[form.passphrasePolicy]}
-                        </SelectTrigger>
-                        <SelectPopup>
-                            {PASSPHRASE_POLICIES.map((policy) => (
-                                <SelectItem key={policy} value={policy}>
-                                    {PASSPHRASE_POLICY_LABELS[policy]}
-                                </SelectItem>
-                            ))}
-                        </SelectPopup>
-                    </Select>
-                </Field>
+            <Field label="Passphrase" hint={PASSPHRASE_HINTS[form.passphrasePolicy]}>
+                <Select
+                    value={form.passphrasePolicy}
+                    onValueChange={(policy) => {
+                        onChange({
+                            passphrasePolicy: policy,
+                            ...(policy === "none" ? { passphrase: "", confirmPassphrase: "" } : {}),
+                        })
+                    }}
+                >
+                    <SelectTrigger className="w-full">
+                        {PASSPHRASE_POLICY_LABELS[form.passphrasePolicy]}
+                    </SelectTrigger>
+                    <SelectPopup>
+                        {PASSPHRASE_POLICIES.map((policy) => (
+                            <SelectItem key={policy} value={policy}>
+                                {PASSPHRASE_POLICY_LABELS[policy]}
+                            </SelectItem>
+                        ))}
+                    </SelectPopup>
+                </Select>
+            </Field>
 
-                {form.passphrasePolicy === "none" ? null : (
-                    <Field label="Enter passphrase" error={errors.passphrase}>
+            {form.passphrasePolicy === "none" ? null : (
+                <div className="grid grid-cols-2 items-start gap-3">
+                    <Field
+                        label="Enter passphrase"
+                        error={errors.passphrase}
+                        hint={
+                            form.passphrase === form.passphrase.trim()
+                                ? undefined
+                                : "The space at the start or end is part of this passphrase."
+                        }
+                    >
                         <PasswordInput
                             autoComplete="off"
                             value={form.passphrase}
@@ -260,8 +303,17 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                             }}
                         />
                     </Field>
-                )}
-            </div>
+                    <Field label="Confirm passphrase" error={errors.confirmPassphrase}>
+                        <PasswordInput
+                            autoComplete="off"
+                            value={form.confirmPassphrase}
+                            onChange={(e) => {
+                                onChange({ confirmPassphrase: e.target.value })
+                            }}
+                        />
+                    </Field>
+                </div>
+            )}
         </>
     )
 }
@@ -274,6 +326,8 @@ interface PhraseBackupProps {
 
 function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     const [isAcknowledged, setIsAcknowledged] = useState(false)
+    const [isVisible, setIsVisible] = useState(false)
+    const [isOnClipboard, setIsOnClipboard] = useState(false)
     const words = phraseWords(phrase)
 
     useSecretScreen()
@@ -283,16 +337,47 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
             <SectionHeader
                 title={`Back up ${walletName}`}
                 description={`Write these ${String(words.length)} words on paper in this order.`}
-                actions={<CopyButton value={phrase} size="icon-sm" isSensitive />}
+                actions={
+                    <>
+                        {isOnClipboard ? (
+                            <ClearClipboardButton
+                                size="sm"
+                                onCleared={() => {
+                                    setIsOnClipboard(false)
+                                }}
+                            />
+                        ) : null}
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                                setIsVisible(!isVisible)
+                            }}
+                        >
+                            <Icon name={isVisible ? "hide" : "reveal"} />
+                            {isVisible ? "Hide" : "Show"}
+                        </Button>
+                        <CopyButton
+                            value={phrase}
+                            size="icon-sm"
+                            isSensitive
+                            onCopied={() => {
+                                setIsOnClipboard(true)
+                            }}
+                        />
+                    </>
+                }
             />
 
             <Callout tone="danger" heading="Keep your seed phrase private">
                 These words can restore your wallet. Back up your passphrase too, if you use one.
-                You can view the phrase again in Security settings with your password.
+                You can view the phrase again in Security settings with your password. Most other
+                wallets need the 25-word Monero seed from there to open your Monero. Close any
+                screen sharing before you show the words.
             </Callout>
 
             <div className="-mx-3 min-h-0 flex-1 scroll-y-3">
-                <WordGrid words={words} />
+                <WordGrid words={words} isBlurred={!isVisible} />
             </div>
 
             <div className="flex shrink-0 items-center justify-between">
@@ -308,10 +393,6 @@ function PhraseBackup({ phrase, walletName, onDone }: PhraseBackupProps) {
     )
 }
 
-type CreateAttempt = { kind: "idle" } | { kind: "creating" } | { kind: "failed"; message: string }
-
-const IDLE_ATTEMPT: CreateAttempt = { kind: "idle" }
-
 interface SetupFormProps {
     onCreated: (created: CreatedWallet) => void
 }
@@ -324,63 +405,39 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
-    const [createAttempt, setCreateAttempt] = useState<CreateAttempt>(IDLE_ATTEMPT)
 
-    const restoreWallet = useIpcMutation({
-        mutationFn: () =>
-            ipc.importSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                phraseWords(form.phrase).join(" "),
-                toPassphraseInput(form),
-            ),
-        errorTitle: FLOW_COPY.restore.failureTitle,
-        onDone: () => {
-            void navigate({ to: "/wallet", replace: true })
+    const submit = useIpcMutation<null, SetupFlow>({
+        mutationFn: async (submittedFlow) => {
+            const { color, password, words } = form
+            const name = form.name.trim()
+            const passphrase = toPassphraseInput(form)
+            if (submittedFlow === "restore") {
+                const phrase = phraseWords(form.phrase).join(" ")
+                await ipc.importSeedWallet(name, color, password, phrase, passphrase)
+                return null
+            }
+            const created = await ipc.createSeedWallet(name, color, password, words, passphrase)
+            await setSecretScreen(true)
+            onCreated(created)
+            return null
+        },
+        errorTitle: null,
+        onDone: (_outcome, submittedFlow) => {
+            if (submittedFlow === "restore") {
+                void navigate({ to: "/wallet", replace: true })
+            }
         },
     })
-
-    async function createWallet(): Promise<void> {
-        setCreateAttempt({ kind: "creating" })
-        try {
-            const created = await ipc.createSeedWallet(
-                form.name.trim(),
-                form.color,
-                form.password,
-                form.words,
-                toPassphraseInput(form),
-            )
-            onCreated(created)
-        } catch (error) {
-            setCreateAttempt({ kind: "failed", message: describeFailure(error) })
-        }
-    }
 
     const hasWallets = (wallets.data?.length ?? 0) > 0
     const validationErrors = validateWalletForm(form, flow)
     const errors = hasAttempted ? validationErrors : NO_ERRORS
-    const isBusy = createAttempt.kind === "creating" || restoreWallet.isPending
-    const createFailure = createAttempt.kind === "failed" ? createAttempt.message : null
-    const restoreFailure =
-        restoreWallet.error === null ? null : describeFailure(restoreWallet.error)
-    const failure = flow === "create" ? createFailure : restoreFailure
+    const isBusy = submit.isPending || submit.isSuccess
 
     function handleSubmit(): void {
         setHasAttempted(true)
-        if (isBusy || Object.keys(validationErrors).length > 0) {
-            return
-        }
-
-        switch (flow) {
-            case "create": {
-                void createWallet()
-                break
-            }
-            case "restore": {
-                restoreWallet.mutate()
-                break
-            }
+        if (!isBusy && Object.keys(validationErrors).length === 0) {
+            submit.mutate(flow)
         }
     }
 
@@ -391,9 +448,11 @@ function SetupForm({ onCreated }: SetupFormProps) {
                     value={flow}
                     variant="cards"
                     orientation="vertical"
+                    isDisabled={isBusy}
                     onValueChange={(next) => {
                         setFlow(next)
                         setHasAttempted(false)
+                        submit.reset()
                     }}
                     items={FLOWS.map((value) => ({
                         value,
@@ -449,9 +508,9 @@ function SetupForm({ onCreated }: SetupFormProps) {
                                 }}
                             />
 
-                            {failure === null ? null : (
+                            {submit.error === null ? null : (
                                 <Callout tone="danger" heading={FLOW_COPY[flow].failureTitle}>
-                                    {failure}
+                                    {describeFailure(submit.error)}
                                 </Callout>
                             )}
                         </div>

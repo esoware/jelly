@@ -158,6 +158,7 @@ const WARNING_CALLOUTS = {
     replacement: { tone: "warn", heading: "Transaction replacement" },
     child_pays: { tone: "warn", heading: "Speed-up transaction" },
     estimated: { tone: "warn", heading: "Estimated values" },
+    repeated_payment: { tone: "warn", heading: "Same payment still pending" },
     other: { tone: "warn", heading: "Review before sending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
 

@@ -5,61 +5,73 @@
         {
             "url": "ssl://electrum.jhoenicke.de:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9",
             "note": "Fulcrum, CA-valid certificate"
         },
         {
             "url": "ssl://btc.electroncash.dk:60002",
             "transport": "electrum_ssl",
+            "spki_sha256": "cf2b3cf3928cf012031ef4920c0adcaef1c52e9d6b40e803c5ea244d5c4e40e0",
             "note": "Fulcrum, self-signed certificate"
         },
         {
             "url": "ssl://fulcrum.sethforprivacy.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "17c554c72f0fdb357bd197c6b8725a19819b6b80d7d7549355a640776d45e1a6",
             "note": "Fulcrum, self-signed certificate"
         },
         {
             "url": "ssl://electrum.emzy.de:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "83636cf382d3c9ff566891e3704b4cfc34fcb90da0e16167a6c524c887e0d02c",
             "note": "ElectrumX, self-signed certificate, long-running community server"
         },
         {
             "url": "ssl://electrum.bitaroo.net:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "019e704aa5ec037d1b82a2931423e78e2dc295b1a7c4f67b233d29f479443bcc",
             "note": "Fulcrum 2.0, self-signed certificate"
         },
         {
             "url": "ssl://bitcoin.aranguren.org:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "fced661c6c29a0f2744506e1d61f90221dc9f6e043f77944bea04b950640c03c",
             "note": "Fulcrum, self-signed certificate"
         },
         {
             "url": "ssl://electrum1.bluewallet.io:443",
             "transport": "electrum_ssl",
+            "spki_sha256": "0064eebbe3c2f32ab2e935a86dace7a87de02db0f66c3c3e9495725afa5fc1c3",
             "note": "ElectrumX on 443, BlueWallet infrastructure"
         },
         {
             "url": "ssl://electrum.qtornado.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "d95937fa9cdd345858639997572ef656e9c02ac9e44f0f964e8a25e77df2d10a",
             "note": "ElectrumX, self-signed certificate"
         },
         {
             "url": "ssl://electrum.acinq.co:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "d7ef0b1a7d93d442e1a2d4319f19b77f6ea7e7029c761ac7a32c8a32b79e8fe6",
             "note": "ElectrumX, ACINQ infrastructure"
         },
         {
             "url": "ssl://b.1209k.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "8d9d894b432507a562e4166fbeb169f1ecdf4ba73e8d3e5fdca2b3b1eb308aff",
             "note": "Fulcrum, self-signed certificate"
         },
         {
             "url": "ssl://smmalis37.ddns.net:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "3b8ad8af61ba6a401dbfdb4c5240f6d02694e76521304a5738c7d9595ff24096",
             "note": "Fulcrum, self-signed certificate"
         },
         {
             "url": "ssl://electrum.blockstream.info:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "8b5b51f075f775be2704a7a540b69e539db561ebb13f00dbdedec752958b7649",
             "note": "Blockstream electrs, CA-valid certificate"
         },
         {
@@ -70,11 +82,13 @@
         {
             "url": "ssl://ecdsa.net:110",
             "transport": "electrum_ssl",
+            "spki_sha256": "3af58eaa44897847452f79a7dc2842b7b25d3ef5dfecf30423dc13a2c53edb89",
             "note": "ElectrumX 1.10, older build"
         },
         {
             "url": "ssl://electrum.hodlister.co:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "cd1c678f9964c5f04c317a7ef0c14981d5fbb41c1913754c7404b6271c891c62",
             "note": "ElectrumX 1.10, older build"
         },
         {

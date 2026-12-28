@@ -1,5 +1,5 @@
 use jelly_core::{ChainId, Transport};
-use jelly_net::{EndpointOrigin, EndpointStatus, PlaintextPolicy, ProbeReport};
+use jelly_net::{EndpointOrigin, EndpointStatus, ProbeReport};
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
@@ -46,8 +46,7 @@ pub(crate) async fn list_endpoints(
 
 /// Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 ///
-/// Plaintext outside loopback needs `should_allow_insecure`. Electrum refuses plaintext even
-/// then.
+/// Plaintext outside loopback needs `should_allow_insecure`, except to an onion host behind Tor.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_endpoint(
@@ -56,13 +55,10 @@ pub(crate) async fn add_endpoint(
     url: String,
     should_allow_insecure: bool,
 ) -> Result<(), IpcError> {
-    let plaintext = if should_allow_insecure {
-        PlaintextPolicy::Allowed
-    } else {
-        PlaintextPolicy::LoopbackOnly
-    };
-    with_services(&state, async move |services| services.add_endpoint(chain, &url, plaintext).await)
-        .await
+    with_services(&state, async move |services| {
+        services.add_endpoint(chain, &url, should_allow_insecure).await
+    })
+    .await
 }
 
 /// Removes a custom endpoint, or restores a shipped one's defaults.
@@ -93,7 +89,7 @@ pub(crate) async fn set_endpoint_enabled(
     .await
 }
 
-/// A pinned endpoint is listed first and tried first among equally healthy ones.
+/// A pinned endpoint is listed first, and a read tries it first unless it failed a moment ago.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_endpoint_pinned(
@@ -117,4 +113,19 @@ pub(crate) async fn probe_endpoint(
     url: String,
 ) -> Result<ProbeReport, IpcError> {
     with_services(&state, async move |services| services.probe_endpoint(chain, &url).await).await
+}
+
+/// Takes the key a [`ProbeReport::KeyChanged`] named, once the user confirmed it.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn trust_endpoint_key(
+    state: State<'_, AppState>,
+    chain: ChainId,
+    url: String,
+    spki_sha256: String,
+) -> Result<(), IpcError> {
+    with_services(&state, async move |services| {
+        services.trust_endpoint_key(chain, &url, &spki_sha256).await
+    })
+    .await
 }

@@ -2,7 +2,9 @@
     {
         "_source": "wallet-core android/app/src/androidTest/java/com/trustwallet/core/app/blockchains/CoinAddressDerivationTests.kt: Trust Wallet's address for the phrase shoot island position soft burden budget tooth cruel issue economy destroy above at Zcash's default path, whose BIP-39 seed with no passphrase is the seed below.",
         "seed": "577cd910aede2582668a741d476b45e7998e905a4286f701b87b25923501f9d4ea19513b460bcccbc069ebbe4327a59af3d6463045c4b6fa21a5e7004ccfcc3e",
-        "derived": [{ "path": "m/44'/133'/0'/0/0", "address": "t1YYnByMzdGhQv3W3rnjHMrJs6HH4Y231gy" }]
+        "derived": [
+            { "path": "m/44'/133'/0'/0/0", "address": "t1YYnByMzdGhQv3W3rnjHMrJs6HH4Y231gy" }
+        ]
     },
     {
         "_source": "No published vector. Computed over the standard test phrase, abandon eleven times then about, by a script that also reproduces the address above.",

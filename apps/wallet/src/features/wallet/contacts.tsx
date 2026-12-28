@@ -276,8 +276,7 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
             contact === null
                 ? ipc.addContact(chain, trimmedAddress, trimmedName, trimmedNote)
                 : ipc.updateContact(contact.id, trimmedAddress, trimmedName, trimmedNote),
-        errorTitle:
-            contact === null ? "Could not save the contact" : "Could not update the contact",
+        errorTitle: null,
         invalidates: [contactKeys.root],
         successToast: contact === null ? "Contact saved" : "Contact updated",
         onDone: () => {
@@ -300,7 +299,17 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
             submitLabel={contact === null ? "Add" : "Save"}
             isSubmitDisabled={!canSave}
             isBusy={save.isPending}
-            error={saveError}
+            failure={
+                saveError === null
+                    ? null
+                    : {
+                          title:
+                              contact === null
+                                  ? "Could not save the contact"
+                                  : "Could not update the contact",
+                          message: saveError,
+                      }
+            }
             onSubmit={() => {
                 save.mutate()
             }}

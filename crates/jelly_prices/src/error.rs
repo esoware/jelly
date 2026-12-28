@@ -25,6 +25,10 @@ impl From<serde_json::Error> for PriceError {
 }
 
 impl PriceError {
+    pub(crate) const fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Net(net) if net.kind().is_unreachable())
+    }
+
     pub(crate) fn retry_after(&self, now_unix_secs: i64) -> Option<Duration> {
         match *self {
             Self::Net(ref net) => net.retry_after().map(|after| after.resolve(now_unix_secs)),

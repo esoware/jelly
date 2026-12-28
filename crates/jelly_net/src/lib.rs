@@ -21,6 +21,8 @@ mod spki;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod tls;
+#[cfg(windows)]
+mod windows_proxy;
 mod ws;
 
 pub use crate::connect::{Connect, IDENTITY_TIMEOUT, Identity, IdentityCheck, NoIdentity};
@@ -40,6 +42,7 @@ pub use crate::network::{Network, PreparedProxy};
 pub use crate::pacer::PacerPolicy;
 pub use crate::pool::{BestAnswer, Outcome, Pool, Standing, TimeoutPolicy};
 pub use crate::probe::{ProbeFailure, ProbeReport, probe, probe_reachable};
+pub use crate::proxy::{RouteKind, SystemRoute};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;
 pub use crate::runtime::NetRuntime;

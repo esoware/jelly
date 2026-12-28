@@ -1,6 +1,4 @@
-use std::error::Error as StdError;
 use std::fmt;
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,12 +16,10 @@ use crate::error::NetError;
 use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch, json_rpc_refusal,
 };
-use crate::proxy::HttpRoute;
+use crate::proxy::{DIRECT_CONNECT_TIMEOUT, Purpose, Route};
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
-
-pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USER_AGENT: &str = "jelly";
 
@@ -34,7 +30,7 @@ pub struct HttpClient {
     inner: reqwest::Client,
     /// Connects directly, and only to a public address.
     public: reqwest::Client,
-    route: HttpRoute,
+    route: Route,
 }
 
 /// reqwest's own `Debug` prints the proxy host.
@@ -49,7 +45,10 @@ impl HttpClient {
         clippy::disallowed_methods,
         reason = "the one place the workspace builds a reqwest client"
     )]
-    fn builder() -> Result<reqwest::ClientBuilder, NetError> {
+    fn builder(
+        route: &Route,
+        user_agent: Option<&'static str>,
+    ) -> Result<reqwest::ClientBuilder, NetError> {
         let config = tls::ca_validated_client_config()?;
         // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
@@ -60,23 +59,49 @@ impl HttpClient {
                 .is_some_and(|first| first.origin() == attempt.url().origin());
             if is_same_origin { hop_limit.redirect(attempt) } else { attempt.stop() }
         });
-        Ok(reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
-            .user_agent(USER_AGENT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(redirect))
+            .connect_timeout(route.connect_timeout())
+            .redirect(redirect);
+        Ok(match user_agent {
+            Some(name) => builder.user_agent(name),
+            None => builder,
+        })
     }
 
     pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
-        Self::routed(HttpRoute::of(proxy)?)
+        Self::for_purpose(proxy, None)
     }
 
-    pub(crate) fn routed(route: HttpRoute) -> Result<Self, NetError> {
+    /// Behind Tor a request leaves its client unnamed, except to the token indexes, since
+    /// `CoinGecko` refuses one without a name.
+    pub(crate) fn for_purpose(
+        proxy: Option<&ProxySetting>,
+        purpose: Option<Purpose>,
+    ) -> Result<Self, NetError> {
+        let is_unnamed = matches!(proxy, Some(ProxySetting::Tor { .. }))
+            && purpose != Some(Purpose::TokenSearch);
+        Self::build(Route::of(proxy, purpose)?, (!is_unnamed).then_some(USER_AGENT))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn routed(route: Route) -> Result<Self, NetError> {
+        Self::build(route, Some(USER_AGENT))
+    }
+
+    fn build(route: Route, user_agent: Option<&'static str>) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = route.apply(Self::builder()?)?.build().map_err(unbuilt)?;
-        let public =
-            Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
+        let inner = route.apply(Self::builder(&route, user_agent)?).build().map_err(unbuilt)?;
+        let public = Route::Direct
+            .apply(Self::builder(&Route::Direct, user_agent)?)
+            .dns_resolver(PublicResolver)
+            .build()
+            .map_err(unbuilt)?;
         Ok(Self { inner, public, route })
+    }
+
+    pub(crate) const fn route(&self) -> &Route {
+        &self.route
     }
 
     pub async fn send(
@@ -97,7 +122,17 @@ impl HttpClient {
         url: &str,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
+        if let Ok(target) = Url::parse(url) {
+            self.route.refuse_lookup(label, &target)?;
+        }
+        // A request's timeout covers connecting, so a proxy adds the time it may take longer.
+        let extra = self.connect_timeout().saturating_sub(DIRECT_CONNECT_TIMEOUT);
+        let request = HttpRequest { timeout: request.timeout + extra, ..request };
         send_with(&self.inner, label, url, request).await
+    }
+
+    pub fn connect_timeout(&self) -> Duration {
+        self.route.connect_timeout()
     }
 
     /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
@@ -108,8 +143,10 @@ impl HttpClient {
         url: &Url,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
-        send_with(client, label, url.as_str(), request).await
+        if self.route.is_direct(url) {
+            return send_with(&self.public, label, url.as_str(), request).await;
+        }
+        self.send_to(label, url.as_str(), request).await
     }
 }
 
@@ -362,6 +399,10 @@ impl HttpConnector {
 
 #[async_trait]
 impl Connect<HttpEndpoint> for HttpConnector {
+    fn connect_timeout(&self) -> Duration {
+        self.client.connect_timeout()
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<HttpEndpoint>, NetError> {
         Ok(Arc::new(HttpEndpoint::new(self.client.clone(), endpoint.clone())))
     }
@@ -378,31 +419,12 @@ impl Connect<HttpEndpoint> for HttpConnector {
 /// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
 fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
     let kind = if source.is_connect() {
-        if is_tls_failure(&source) { FailureKind::Tls } else { FailureKind::Connect }
+        // reqwest reports a failed TLS handshake as a connect failure.
+        tls::failure_kind(&source).unwrap_or(FailureKind::Connect)
     } else if source.is_timeout() {
         return NetError::timed_out(label, timeout);
-    } else if source.is_decode() || source.is_body() {
-        FailureKind::Protocol
     } else {
         FailureKind::Transport
     };
     NetError::endpoint(label, kind, source.without_url())
-}
-
-/// reqwest reports a failed TLS handshake as a connect failure.
-///
-/// The rustls error sits inside `io::Error` wrappers whose `source` skips it, so each is
-/// opened with `get_ref`.
-fn is_tls_failure(error: &reqwest::Error) -> bool {
-    let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
-    while let Some(current) = cause {
-        if current.is::<rustls::Error>() {
-            return true;
-        }
-        cause = match current.downcast_ref::<io::Error>().and_then(io::Error::get_ref) {
-            Some(wrapped) => Some(wrapped),
-            None => current.source(),
-        };
-    }
-    false
 }

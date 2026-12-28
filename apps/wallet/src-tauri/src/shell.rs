@@ -1,9 +1,9 @@
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use jelly_core::SystemClock;
 use jelly_vault::KeyringStore;
 use tauri::{App, AppHandle, Manager as _, RunEvent, Theme, async_runtime};
-use tauri_plugin_prevent_default::Flags;
 
 use crate::error::AppError;
 use crate::services::{Services, ShellConfig, ShellDeps};
@@ -18,20 +18,6 @@ const DATA_DIR: &str = "Jelly";
 
 pub fn run() -> Result<(), AppError> {
     log::install_panic_hook();
-
-    // Shift+Tab stays with the page, which needs it to move focus backward.
-    let prevent_default = tauri_plugin_prevent_default::Builder::new()
-        .with_flags(Flags::debug().difference(Flags::FOCUS_MOVE));
-    #[cfg(all(windows, not(debug_assertions)))]
-    let prevent_default = prevent_default.platform(
-        tauri_plugin_prevent_default::PlatformOptions::new()
-            .browser_accelerator_keys(false)
-            .built_in_error_page(false)
-            .default_context_menus(false)
-            .default_script_dialogs(false)
-            .general_autofill(false)
-            .password_autosave(false),
-    );
 
     let ipc = surface::builder();
     #[expect(
@@ -51,7 +37,6 @@ pub fn run() -> Result<(), AppError> {
             }
         }))
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(prevent_default.build())
         .invoke_handler(ipc.invoke_handler())
         .setup(move |app| {
             ipc.mount_events(app);
@@ -68,6 +53,12 @@ pub fn run() -> Result<(), AppError> {
         }
     });
     Ok(())
+}
+
+/// The Windows webview reads these at startup, so another program could set them to open a
+/// remote debugging port or load another runtime.
+pub fn is_webview2_override(name: &OsStr) -> bool {
+    name.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_")
 }
 
 fn start_services(app: &App) -> Result<(), AppError> {
@@ -117,4 +108,25 @@ fn shutdown(handle: &AppHandle) {
         }
     });
     tracing::info!(target: TARGET, "jelly stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_webview2_override;
+
+    #[test]
+    fn only_webview2_variables_are_overrides() {
+        for name in [
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "webview2_browser_executable_folder",
+            "WebView2_User_Data_Folder",
+        ] {
+            assert!(is_webview2_override(OsStr::new(name)), "{name} would reach the webview");
+        }
+        for name in ["PATH", "MY_WEBVIEW2_NOTE", "WEBVIEW"] {
+            assert!(!is_webview2_override(OsStr::new(name)), "{name} would be lost");
+        }
+    }
 }

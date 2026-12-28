@@ -9,17 +9,44 @@ use crate::dialer::Dialer;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::health::HealthTracker;
-use crate::http::{CONNECT_TIMEOUT, HttpClient, HttpConnector, HttpEndpoint};
+use crate::http::{HttpClient, HttpConnector, HttpEndpoint};
 use crate::pool::Pool;
+use crate::proxy::Purpose;
 use crate::registry::{ChainEntries, EndpointRegistry};
 use crate::runtime::NetRuntime;
 use crate::ws::{WsClient, WsConnector};
 
 const TARGET: &str = "jelly::net::network";
 
+#[derive(Clone)]
 pub struct PreparedProxy {
     http: HttpClient,
+    prices: HttpClient,
+    token_search: HttpClient,
     proxy: Option<ProxySetting>,
+}
+
+impl PreparedProxy {
+    fn new(proxy: Option<ProxySetting>) -> Result<Self, NetError> {
+        let http = HttpClient::new(proxy.as_ref())?;
+        let isolated = |purpose| isolated_client(proxy.as_ref(), purpose, &http);
+        let prices = isolated(Purpose::Prices)?;
+        let token_search = isolated(Purpose::TokenSearch)?;
+        Ok(Self { http, prices, token_search, proxy })
+    }
+}
+
+/// Everything but Tor shares one client, and so its open connections.
+fn isolated_client(
+    proxy: Option<&ProxySetting>,
+    purpose: Purpose,
+    shared: &HttpClient,
+) -> Result<HttpClient, NetError> {
+    if is_tor(proxy) { HttpClient::for_purpose(proxy, Some(purpose)) } else { Ok(shared.clone()) }
+}
+
+const fn is_tor(proxy: Option<&ProxySetting>) -> bool {
+    matches!(proxy, Some(ProxySetting::Tor { .. }))
 }
 
 impl fmt::Debug for PreparedProxy {
@@ -35,6 +62,7 @@ pub struct Network {
     registry: Arc<EndpointRegistry>,
     pins: Arc<dyn PinStore>,
     egress: ArcSwap<PreparedProxy>,
+    chain: Option<ChainId>,
 }
 
 impl fmt::Debug for Network {
@@ -52,12 +80,13 @@ impl Network {
         proxy: Option<ProxySetting>,
         chains: ChainEntries,
     ) -> Result<Arc<Self>, NetError> {
-        let http = HttpClient::new(proxy.as_ref())?;
+        let egress = PreparedProxy::new(proxy)?;
         Ok(Arc::new(Self {
             runtime: NetRuntime::new(clock),
             registry: Arc::new(EndpointRegistry::new(chains)),
             pins,
-            egress: ArcSwap::from_pointee(PreparedProxy { http, proxy }),
+            egress: ArcSwap::from_pointee(egress),
+            chain: None,
         }))
     }
 
@@ -77,6 +106,18 @@ impl Network {
         self.egress.load().http.clone()
     }
 
+    pub fn prices_http(&self) -> HttpClient {
+        self.egress.load().prices.clone()
+    }
+
+    pub fn token_search_http(&self) -> HttpClient {
+        self.egress.load().token_search.clone()
+    }
+
+    pub fn is_tor(&self) -> bool {
+        is_tor(self.egress.load().proxy.as_ref())
+    }
+
     pub fn proxy(&self) -> Option<ProxySetting> {
         self.egress.load().proxy.clone()
     }
@@ -84,38 +125,66 @@ impl Network {
     /// Lets the caller persist the setting before any traffic uses it.
     pub fn prepare_proxy(&self, proxy: Option<ProxySetting>) -> Result<PreparedProxy, NetError> {
         let current = self.egress.load();
-        let http = if current.proxy == proxy {
-            current.http.clone()
-        } else {
-            HttpClient::new(proxy.as_ref())?
-        };
-        Ok(PreparedProxy { http, proxy })
+        // A client keeps the system proxy it was built with.
+        if current.proxy == proxy && proxy != Some(ProxySetting::System) {
+            return Ok(PreparedProxy::clone(&current));
+        }
+        PreparedProxy::new(proxy)
     }
 
     /// Pools built before this keep the old route until rebuilt.
     pub fn apply_proxy(&self, prepared: PreparedProxy) {
-        if self.egress.load().proxy == prepared.proxy {
-            return;
-        }
+        let has_changed = self.egress.load().proxy != prepared.proxy;
         self.egress.store(Arc::new(prepared));
-        self.runtime.pacer().reset();
+        if has_changed {
+            self.runtime.pacer().reset();
+        }
     }
 
+    /// Under the same setting this network takes the new client too, so prices follow a system
+    /// proxy that changed as soon as a chain does.
     pub fn with_proxy(&self, proxy: Option<ProxySetting>) -> Result<Self, NetError> {
-        Ok(Self {
+        let egress = self.prepare_proxy(proxy)?;
+        if self.egress.load().proxy == egress.proxy {
+            self.egress.store(Arc::new(egress.clone()));
+        }
+        Ok(self.sharing(egress, self.chain))
+    }
+
+    /// Behind Tor, the chain's connections leave on a circuit no other chain uses.
+    pub fn for_chain(&self, chain: ChainId) -> Result<Self, NetError> {
+        let current = self.egress.load();
+        let http = isolated_client(current.proxy.as_ref(), Purpose::Chain(chain), &current.http)?;
+        Ok(self.sharing(PreparedProxy { http, ..PreparedProxy::clone(&current) }, Some(chain)))
+    }
+
+    fn sharing(&self, egress: PreparedProxy, chain: Option<ChainId>) -> Self {
+        Self {
             runtime: Arc::clone(&self.runtime),
             registry: Arc::clone(&self.registry),
             pins: Arc::clone(&self.pins),
-            egress: ArcSwap::from_pointee(self.prepare_proxy(proxy)?),
-        })
+            egress: ArcSwap::from_pointee(egress),
+            chain,
+        }
     }
 
     pub fn ws_dialer(&self) -> Result<Dialer, NetError> {
-        Dialer::ca_validated(self.proxy(), CONNECT_TIMEOUT)
+        Dialer::ca_validated(
+            self.proxy(),
+            self.chain.map(Purpose::Chain),
+            self.http().connect_timeout(),
+        )
     }
 
     pub fn electrum_dialer(&self, chain: ChainId) -> Result<Dialer, NetError> {
-        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), CONNECT_TIMEOUT)
+        Dialer::pinned(Arc::clone(&self.pins), chain, self.proxy(), self.http().connect_timeout())
+    }
+
+    fn reachable(&self, chain: ChainId, transport: Transport) -> Result<Vec<Endpoint>, NetError> {
+        let http = self.http();
+        let mut endpoints = self.registry().enabled(chain, transport)?;
+        endpoints.retain(|endpoint| http.route().can_reach(endpoint));
+        Ok(endpoints)
     }
 
     pub fn primary_pool<C, K>(
@@ -128,7 +197,7 @@ impl Network {
         K: Connect<C> + 'static,
     {
         let transport = spec.primary_transport();
-        let endpoints = self.registry().enabled(spec.chain, transport)?;
+        let endpoints = self.reachable(spec.chain, transport)?;
         if endpoints.is_empty() {
             return Err(BuildError::NoEndpoints { chain: spec.chain, transport });
         }
@@ -163,7 +232,7 @@ impl Network {
         C: Send + Sync + 'static,
         K: Connect<C> + 'static,
     {
-        let endpoints: Vec<Endpoint> = self.registry().enabled(chain, transport)?;
+        let endpoints = self.reachable(chain, transport)?;
         if endpoints.is_empty() {
             tracing::debug!(
                 target: TARGET,
@@ -175,5 +244,45 @@ impl Network {
         }
         let connector = build_connector()?;
         Ok(Some(Arc::new(self.runtime.pool(chain, transport, Arc::new(connector), endpoints))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hyper_util::client::proxy::matcher::Matcher;
+    use jelly_core::ProxySetting;
+    use url::Url;
+
+    use super::PreparedProxy;
+    use crate::http::HttpClient;
+    use crate::proxy::Route;
+    use crate::test_util::direct_network;
+
+    #[test]
+    fn bug_the_system_proxy_is_read_again_for_every_rebuild_and_every_save() {
+        let network = direct_network(&[]);
+        let target = Url::parse("https://target.invalid").expect("a url");
+        let marker = Matcher::builder().all("http://marker.example").build();
+        let as_read_before = PreparedProxy {
+            http: HttpClient::routed(Route::System(Arc::new(marker))).expect("a client"),
+            ..PreparedProxy::new(Some(ProxySetting::System)).expect("a route")
+        };
+        let is_as_before = |http: HttpClient| {
+            let proxy = http.route().proxy_for(&target);
+            matches!(proxy, Ok(Some(proxy)) if proxy.host_str() == Some("marker.example"))
+        };
+        network.apply_proxy(as_read_before.clone());
+        assert!(is_as_before(network.http()));
+
+        let saved = network.prepare_proxy(Some(ProxySetting::System)).expect("a route");
+        network.apply_proxy(saved);
+        assert!(!is_as_before(network.http()), "a save kept the old proxy");
+
+        network.apply_proxy(as_read_before);
+        let rebuilt = network.with_proxy(Some(ProxySetting::System)).expect("a route");
+        assert!(!is_as_before(rebuilt.http()), "a rebuild kept the old proxy");
+        assert!(!is_as_before(network.http()), "the prices kept the old proxy");
     }
 }

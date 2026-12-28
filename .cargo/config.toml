@@ -1,2 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
+
+# As long as pnpm and Renovate wait. CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow takes a fix that is
+# younger.
+[registry]
+global-min-publish-age = "1 days"

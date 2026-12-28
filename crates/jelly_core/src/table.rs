@@ -6,6 +6,7 @@ use crate::entry::{ChainEntry, ImportedKey};
 use crate::error::KeyError;
 use crate::secret::SecretText;
 use crate::spec::ChainSpec;
+use crate::token::is_invisible;
 
 pub struct ChainTable {
     entries: [&'static dyn ChainEntry; ChainId::COUNT],
@@ -47,24 +48,73 @@ impl ChainTable {
     /// Refuses another chain's payment URI as the wrong network, not a malformed address.
     pub fn validate_address(&self, chain: ChainId, value: &str) -> Result<Address, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
-        Ok(self.entry(chain).validate_address(trimmed)?)
+        self.entry(chain)
+            .validate_address(trimmed)
+            .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
     pub fn payment_target(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
-        Ok(self.entry(chain).payment_target(trimmed)?)
+        self.entry(chain)
+            .payment_target(trimmed)
+            .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
     pub fn contact_address(&self, chain: ChainId, value: &str) -> Result<Address, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
-        Ok(self.entry(chain).contact_address(trimmed)?)
+        self.entry(chain)
+            .contact_address(trimmed)
+            .map_err(|error| self.explain_address(chain, trimmed, error))
     }
 
     pub fn token_contract(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
         if !self.spec(chain).has_tokens {
             return Err(KeyError::Address(AddressError::NoTokens { chain }));
         }
-        Ok(self.entry(chain).token_contract(value.trim())?)
+        let trimmed = trim_pasted(value);
+        self.entry(chain).token_contract(trimmed).map_err(|error| {
+            self.explain(chain, trimmed, error, |entry| {
+                entry.spec().has_tokens && entry.token_contract(trimmed).is_ok()
+            })
+        })
+    }
+
+    fn explain_address(&self, chain: ChainId, value: &str, error: AddressError) -> KeyError {
+        self.explain(chain, value, error, |entry| entry.validate_address(value).is_ok())
+    }
+
+    /// Asks the other chains only after `chain` refused the text, since some share a format.
+    fn explain(
+        &self,
+        chain: ChainId,
+        value: &str,
+        error: AddressError,
+        is_accepted_by: impl Fn(&dyn ChainEntry) -> bool,
+    ) -> KeyError {
+        match error {
+            AddressError::Malformed { .. }
+            | AddressError::Invalid { .. }
+            | AddressError::Checksum { .. }
+            | AddressError::WrongLength { .. }
+            | AddressError::WrongNetwork { .. } => {}
+            AddressError::Empty { .. }
+            | AddressError::OtherChain { .. }
+            | AddressError::Name
+            | AddressError::Refused { .. }
+            | AddressError::NoTokens { .. }
+            | AddressError::UnsupportedRequest { .. }
+            | AddressError::HasComment
+            | AddressError::Shielded => return KeyError::Address(error),
+        }
+        if value.contains('.') && !value.contains([':', '/', '?']) {
+            return KeyError::Address(AddressError::Name);
+        }
+        let mut accepting = self.entries.iter().filter(|entry| is_accepted_by(**entry));
+        KeyError::Address(accepting.next().map_or(error, |entry| AddressError::OtherChain {
+            found: entry.spec().chain,
+            is_shared: accepting.next().is_some(),
+            chain,
+        }))
     }
 
     fn refuse_foreign_scheme<'a>(
@@ -72,7 +122,7 @@ impl ChainTable {
         chain: ChainId,
         value: &'a str,
     ) -> Result<&'a str, KeyError> {
-        let trimmed = value.trim();
+        let trimmed = trim_pasted(value);
         if let Some((scheme, _)) = trimmed.split_once(':')
             && !self.entry(chain).reads_scheme(scheme)
             && self.entries.iter().any(|entry| entry.reads_scheme(scheme))
@@ -102,4 +152,9 @@ impl ChainTable {
             None => Err(KeyError::UnknownFormat),
         }
     }
+}
+
+/// Text copied from a chat or a right-to-left page can carry marks that draw nothing.
+fn trim_pasted(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || is_invisible(c))
 }

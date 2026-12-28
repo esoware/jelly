@@ -60,9 +60,12 @@ fn parse(value: &str) -> Result<Parsed, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    check_refusals(REFUSALS, trimmed)?;
     match decode_base58(CHAIN, trimmed) {
-        Ok(payload) => parse_legacy(trimmed, &payload),
+        Ok(payload) => {
+            // Not before the checksum, since another chain's address can start with a 3 too.
+            check_refusals(REFUSALS, trimmed)?;
+            parse_legacy(trimmed, &payload)
+        }
         Err(_) if trimmed.contains(':') || is_bare_cashaddr(trimmed) => parse_cashaddr(trimmed),
         Err(_) if segwit::decode(trimmed).is_ok() => {
             Err(AddressError::WrongNetwork { chain: CHAIN })

@@ -5,81 +5,97 @@
         {
             "url": "ssl://bch.imaginary.cash:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "0ec84438995766b5efd35168274ab64e6e6ee7daf3332473440e041529d7bc1b",
             "note": "Fulcrum 2.1, CA-valid certificate, run by Fulcrum's author"
         },
         {
             "url": "ssl://electrum.imaginary.cash:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "f1b65db3e1f82cba53a5b83ae3be7daf7d358e7135ac0c7318fd468892ff60e0",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://bch.loping.net:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "d39234039cd7b2ba2819d6609a83fd425eb74394d09847d0e1f8d3067daead51",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://bch.soul-dev.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "101557cfe0d5affe4ef4d95f1f7a5b96e3dba971c3aa4469cf73a1744e319ad1",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://blackie.c3-soft.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "b1eb9fe2a715183eb5d1e46210cae135dd34410c469d75efda770b79cfe80075",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://electron.jochen-hoenicke.de:51002",
             "transport": "electrum_ssl",
+            "spki_sha256": "2942cfc28196a6e2b5688567cadecbefda0dfc11eeafe2e5fa3fa1f6fee350b9",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://bch.cyberbits.eu:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "d35aa03a6bd05540ca303ec50f70fb3fbff5d662a02d7baf586784e3fbc1cf33",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://cashnode.bch.ninja:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "63cd0eb78a599d7c563b178f21c74db9e5a2b92e1e373606ad905775e212f43f",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://fulcrum.jettscythe.xyz:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "998c21eddc099eb9b44554c8191f65f948d05814c8208bd05d16d50c8f95713b",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://fulcrum.aglauck.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "2d7cdb30812b16ccac2a19544a87d92693807b77b7a152467ed13f0bb655a280",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://fulcrum.greyh.at:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "709873925aa49330fbd3e05f3469a7c48b051e0c8c9b2c9ae8763350154f564b",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://bch0.kister.net:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "93a991abd72a4696e4e5d9372d327b75e425eeb6c5d1b0cd288fb2cd32cb977f",
             "note": "Fulcrum 2.1, CA-valid certificate"
         },
         {
             "url": "ssl://electroncash.dk:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "46ad7af46361a0afc3f9dc254bcae1cb6ea1c61f694b774711cbbdd7611013ba",
             "note": "Fulcrum 2.1, self-signed certificate"
         },
         {
             "url": "ssl://bch.aftrek.org:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "f223c98af7d7ca43bff769361aa46d3edd9fb4f47888390d8a89893ecc202ce2",
             "note": "Fulcrum 2.1, self-signed certificate"
         },
         {
             "url": "ssl://bitcoincash.stackwallet.com:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "a46238ab88aa7d43939ac44e00bcd1f27ede2a2e6f6df1365af1e707423b7faa",
             "note": "Fulcrum 1.9, CA-valid certificate, Stack Wallet infrastructure"
         },
         {
             "url": "ssl://fulcrum.criptolayer.net:50002",
             "transport": "electrum_ssl",
+            "spki_sha256": "7f531acce85b79ee8cca313a13791f8e927e3ca72cc1a62b9b9c26e61e50a8a9",
             "note": "Fulcrum 1.11, self-signed certificate"
         }
     ]

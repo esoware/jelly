@@ -7,10 +7,11 @@ use crate::connect::{Connect, Identity};
 use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::{NetError, within};
 use crate::http::{HttpClient, HttpRequest};
+use crate::pool::TimeoutPolicy;
+use crate::tls;
 
 const TARGET: &str = "jelly::net::probe";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
 wire_enum! {
@@ -19,6 +20,8 @@ wire_enum! {
         TimedOut => "timed_out",
         NoConnection => "no_connection",
         Tls => "tls",
+        CertificateDates => "certificate_dates",
+        LoginRequired => "login_required",
         Dropped => "dropped",
         HttpStatus => "http_status",
         RateLimited => "rate_limited",
@@ -36,6 +39,11 @@ pub enum ProbeReport {
         latency_ms: u64,
     },
     WrongNetwork,
+    /// Only the user can say whether the new key is the operator's.
+    #[serde(rename_all = "camelCase")]
+    KeyChanged {
+        spki_sha256: String,
+    },
     #[serde(rename_all = "camelCase")]
     Unreachable {
         failure: ProbeFailure,
@@ -49,11 +57,15 @@ impl ProbeReport {
 
     pub fn from_failure(label: &EndpointLabel, error: &NetError) -> Self {
         tracing::info!(target: TARGET, endpoint = %label, %error, "the probe failed");
+        if let Some(presented) = tls::changed_key(error) {
+            return Self::KeyChanged { spki_sha256: presented.to_string() };
+        }
         let failure = match *error {
             NetError::WrongNetwork { .. } => return Self::WrongNetwork,
             NetError::Endpoint { kind, .. } => match kind {
                 FailureKind::Connect => ProbeFailure::NoConnection,
-                FailureKind::Tls => ProbeFailure::Tls,
+                FailureKind::Tls | FailureKind::KeyChanged => ProbeFailure::Tls,
+                FailureKind::CertificateDates => ProbeFailure::CertificateDates,
                 FailureKind::Timeout => ProbeFailure::TimedOut,
                 FailureKind::Transport => ProbeFailure::Dropped,
                 FailureKind::Protocol | FailureKind::MissingData => ProbeFailure::BadAnswer,
@@ -62,6 +74,7 @@ impl ProbeReport {
                 FailureKind::Client => ProbeFailure::NotProbed,
             },
             NetError::Timeout { .. } => ProbeFailure::TimedOut,
+            NetError::Status { status: 401, .. } => ProbeFailure::LoginRequired,
             NetError::Status { .. } => ProbeFailure::HttpStatus,
             NetError::RateLimited { .. } => ProbeFailure::RateLimited,
             NetError::Protocol { .. }
@@ -78,7 +91,7 @@ impl ProbeReport {
     }
 }
 
-/// `connector` must be the one the endpoint's pool uses.
+/// `connector` must be the one the endpoint's pool uses, whose budgets a probe shares.
 pub async fn probe<C, K>(connector: &K, clock: &dyn Clock, endpoint: &Endpoint) -> ProbeReport
 where
     C: Send + Sync,
@@ -86,10 +99,11 @@ where
 {
     let started_millis = clock.elapsed_millis();
     let run = async {
-        let connection = connector.connect(endpoint).await?;
+        let dial = connector.connect(endpoint);
+        let connection = within(endpoint.label(), connector.connect_timeout(), dial).await?;
         connector.identify(endpoint, &connection).await
     };
-    let outcome = within(endpoint.label(), PROBE_TIMEOUT, run).await;
+    let outcome = within(endpoint.label(), attempt_budget(endpoint), run).await;
     report(endpoint, outcome, clock.elapsed_millis() - started_millis)
 }
 
@@ -99,7 +113,7 @@ pub async fn probe_reachable(
     endpoint: &Endpoint,
 ) -> ProbeReport {
     let started_millis = clock.elapsed_millis();
-    let request = HttpRequest::get(PROBE_TIMEOUT).with_max_bytes(MAX_PROBE_BYTES);
+    let request = HttpRequest::get(attempt_budget(endpoint)).with_max_bytes(MAX_PROBE_BYTES);
     let outcome = match http.send(endpoint, "", request).await {
         Ok(response) if response.status() < 500 => Ok(Identity::Unchecked),
         Ok(response) => {
@@ -108,6 +122,10 @@ pub async fn probe_reachable(
         Err(error) => Err(error),
     };
     report(endpoint, outcome, clock.elapsed_millis() - started_millis)
+}
+
+const fn attempt_budget(endpoint: &Endpoint) -> Duration {
+    TimeoutPolicy::for_transport(endpoint.transport()).per_attempt
 }
 
 fn report(
