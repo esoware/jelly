@@ -2,6 +2,7 @@ import { useRef } from "react"
 import type { ReactNode } from "react"
 
 import { ContactPicker } from "@/features/wallet/contacts.tsx"
+import type { Payee } from "@/features/wallet/contacts.tsx"
 import type { AmountInput } from "@/features/wallet/send-state.ts"
 import type {
     AddressRecord,
@@ -9,7 +10,6 @@ import type {
     AmountEntry,
     AssetId,
     ChainId,
-    ContactRecord,
     SendAmount,
 } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, amountToBigInt, formatAmount, isZeroAmount } from "@/lib/amount.ts"
@@ -207,20 +207,20 @@ export function SourceFields({
 interface RecipientFieldProps {
     chain: ChainId
     value: string
-    reference: string
+    payee: Payee | null
+    ownAddresses: readonly AddressRecord[]
     onValueChange: (value: string) => void
-    onContactPick: (contact: ContactRecord) => void
-    isChecked: boolean
+    onPayeePick: (payee: Payee) => void
     error: string | undefined
 }
 
 export function RecipientField({
     chain,
     value,
-    reference,
+    payee,
+    ownAddresses,
     onValueChange,
-    onContactPick,
-    isChecked,
+    onPayeePick,
     error,
 }: RecipientFieldProps) {
     const anchorRef = useRef<HTMLDivElement>(null)
@@ -235,13 +235,13 @@ export function RecipientField({
                     value={value}
                     attachment={
                         <>
-                            {isChecked ? <Icon name="check" className="text-ok" /> : null}
+                            {payee === null ? null : <Icon name="check" className="text-ok" />}
                             <ContactPicker
                                 chain={chain}
-                                value={value}
-                                reference={reference}
+                                payee={payee}
+                                ownAddresses={ownAddresses}
                                 anchor={anchorRef}
-                                onPick={onContactPick}
+                                onPick={onPayeePick}
                             />
                         </>
                     }

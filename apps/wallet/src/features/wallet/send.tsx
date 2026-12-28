@@ -43,6 +43,7 @@ import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, formatAmount } from "@/lib/amount.ts"
 import { assetDecimals, assetLabel, chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
+import { trimmedOrNull } from "@/lib/format.ts"
 import { addressBalance, canSpendAsset, spendableAmount } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
@@ -259,6 +260,10 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const linkError = wantedAsset?.isOk === false ? wantedAsset.error : null
     const recipientError = validation.isError ? describeFailure(validation.error) : linkError
     const canonicalTo = openLink === null ? (request?.address ?? null) : null
+    const payee =
+        canonicalTo !== null && isRecipientChecked
+            ? { address: canonicalTo, reference: trimmedOrNull(`${destinationTag}${comment}`) }
+            : null
     const expiresAtUnixSecs = link?.expiresAtUnixSecs ?? null
 
     const quoteBuilt =
@@ -377,11 +382,16 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                             <RecipientField
                                 chain={chain}
                                 value={to}
-                                reference={destinationTag === "" ? comment : destinationTag}
+                                payee={payee}
+                                ownAddresses={
+                                    sources.length === 1
+                                        ? sourceAddresses.filter((row) => !fromIds.includes(row.id))
+                                        : sourceAddresses
+                                }
                                 onValueChange={(next) => {
                                     changeRecipient(next, "", "")
                                 }}
-                                onContactPick={({ address, reference }) => {
+                                onPayeePick={({ address, reference }) => {
                                     const { hasDestinationTags, hasComments } = chainMeta(chain)
                                     changeRecipient(
                                         address,
@@ -389,7 +399,6 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                         hasComments ? (reference ?? "") : "",
                                     )
                                 }}
-                                isChecked={isRecipientChecked && openLink === null}
                                 error={recipientError ?? formErrors.to}
                             />
 

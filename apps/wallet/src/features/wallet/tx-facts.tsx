@@ -1,6 +1,8 @@
 import { useState } from "react"
 import type { ReactNode } from "react"
 
+import { ContactDialog } from "@/features/wallet/contacts.tsx"
+import type { Payee } from "@/features/wallet/contacts.tsx"
 import { ConfirmationMark, pastDayOf, useTxFiat } from "@/features/wallet/tx-parts.tsx"
 import type { AddressRecord, Amount, ChainId, TxEntry, TxId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
@@ -302,6 +304,7 @@ export function TxFacts({
     onShowOther,
 }: TxFactsProps) {
     const resendDialog = useDialogPayload<TxId>()
+    const contactDialog = useDialogPayload<Payee>()
     const keyDialog = useDialogPayload<TxId>()
     const chain = assetChain(row.asset)
     const txid: TxId = { chain, value: row.txid }
@@ -329,6 +332,10 @@ export function TxFacts({
             ? partyName(row.party)
             : null
     }
+    const newPayee: Payee | null =
+        row.direction === "outgoing" && row.counterparty !== null && row.party === null
+            ? { address: row.counterparty, reference: trimmedOrNull(row.reference ?? "") }
+            : null
     const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
     const canBump = canBumpFee(row) && !isSuperseded
@@ -462,6 +469,18 @@ export function TxFacts({
                         {isSuperseded ? "Show the replacement" : "Show the original"}
                     </Button>
                 ) : null}
+                {newPayee === null ? null : (
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                            contactDialog.show(newPayee)
+                        }}
+                    >
+                        <Icon name="contacts" />
+                        Save contact...
+                    </Button>
+                )}
                 {canExportKey ? (
                     <Button
                         size="sm"
@@ -481,6 +500,15 @@ export function TxFacts({
                     key={resendDialog.key}
                     {...resendDialog.props}
                     txid={resendDialog.payload}
+                />
+            )}
+            {contactDialog.payload === null ? null : (
+                <ContactDialog
+                    key={contactDialog.key}
+                    {...contactDialog.props}
+                    contact={null}
+                    chains={[chain]}
+                    defaults={{ chain, ...contactDialog.payload }}
                 />
             )}
             {keyDialog.payload === null ? null : (

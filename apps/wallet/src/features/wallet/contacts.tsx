@@ -1,11 +1,10 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
-import { useNavigate } from "@tanstack/react-router"
 import { useDeferredValue, useState } from "react"
 import type { RefObject } from "react"
 
-import type { ChainId, ContactRecord } from "@/ipc/bindings.gen.ts"
+import type { AddressRecord, ChainId, ContactRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
-import { allChains, chainMeta, chainName } from "@/lib/chain.ts"
+import { allChains, chainMeta, chainName, unlabeledName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, firstGrapheme, parseOptionalWhole, trimmedOrNull } from "@/lib/format.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -28,6 +27,7 @@ import { Row, RowActions } from "@/ui/row.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { useSettled } from "@/ui/use-settled.ts"
+import { AddressOption } from "@/widgets/address.tsx"
 import { CopyButton, DetailList } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
@@ -90,49 +90,41 @@ function ContactPayee({ contact, hasTooltip = true }: ContactPayeeProps) {
     )
 }
 
+export type Payee = Pick<ContactRecord, "address" | "reference">
+
 interface ContactPickerProps {
     chain: ChainId
-    value: string
-    reference: string
+    payee: Payee | null
+    ownAddresses: readonly AddressRecord[]
     anchor: RefObject<HTMLElement | null>
-    onPick: (contact: ContactRecord) => void
+    onPick: (payee: Payee) => void
 }
 
-export function ContactPicker({ chain, value, reference, anchor, onPick }: ContactPickerProps) {
-    const navigate = useNavigate()
+export function ContactPicker({ chain, payee, ownAddresses, anchor, onPick }: ContactPickerProps) {
     const contacts = useQuery({
         ...contactQueries.all(),
         select: (rows) => rows.filter((row) => row.chain === chain),
     })
     const rows = contacts.data ?? []
-    const typed = value.trim()
-    const typedReference = trimmedOrNull(reference)
     const picked =
-        rows.find((row) => row.address === typed && row.reference === typedReference) ?? null
+        rows.find((row) => row.address === payee?.address && row.reference === payee.reference) ??
+        null
+    const ownPicked = ownAddresses.find((row) => row.address === payee?.address) ?? null
+    const ownName = ownPicked === null ? null : (ownPicked.label ?? unlabeledName(ownPicked))
 
     return (
         <Menu>
             <MenuTrigger render={<Button variant="subtle" size="xs" className="max-w-36" />}>
                 <Icon name="contacts" />
-                <span className="min-w-0 truncate">{picked?.name ?? "Contacts"}</span>
+                <span className="min-w-0 truncate">{picked?.name ?? ownName ?? "Contacts"}</span>
             </MenuTrigger>
             <MenuPopup align="end" anchor={anchor} shouldMatchAnchor>
                 {rows.length === 0 ? (
-                    <>
-                        <p className="px-2 pt-1.5 pb-1 text-caption text-fg-faint">
-                            {`No saved ${chainName(chain)} addresses yet.`}
-                        </p>
-                        <MenuItem
-                            onClick={() => {
-                                void navigate({ to: "/wallet/contacts" })
-                            }}
-                        >
-                            <Icon name="contacts" />
-                            Open address book
-                        </MenuItem>
-                    </>
+                    <p className="px-2 pt-1.5 pb-1 text-caption text-fg-faint">
+                        {`No saved ${chainName(chain)} addresses yet.`}
+                    </p>
                 ) : (
-                    <MenuGroup>
+                    <MenuGroup label="Contacts">
                         {rows.map((row) => (
                             <MenuItem
                                 key={row.id}
@@ -156,6 +148,21 @@ export function ContactPicker({ chain, value, reference, anchor, onPick }: Conta
                                     <ContactPayee contact={row} hasTooltip={false} />
                                 </span>
                                 {row.id === picked?.id ? <Icon name="check" /> : null}
+                            </MenuItem>
+                        ))}
+                    </MenuGroup>
+                )}
+                {ownAddresses.length === 0 ? null : (
+                    <MenuGroup label="Your addresses">
+                        {ownAddresses.map((row) => (
+                            <MenuItem
+                                key={row.id}
+                                onClick={() => {
+                                    onPick({ address: row.address, reference: null })
+                                }}
+                            >
+                                <AddressOption row={row} className="flex-1 text-caption" />
+                                {row.id === ownPicked?.id ? <Icon name="check" /> : null}
                             </MenuItem>
                         ))}
                     </MenuGroup>
@@ -233,17 +240,17 @@ interface EnteredReference {
 interface ContactDialogProps extends DialogStateProps {
     contact: ContactRecord | null
     chains: readonly ChainId[]
-    defaultChain: ChainId
+    defaults: Payee & Pick<ContactRecord, "chain">
 }
 
-function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDialogProps) {
+export function ContactDialog({ contact, chains, defaults, ...dialog }: ContactDialogProps) {
     const contacts = useQuery(contactQueries.all())
-    const [chain, setChain] = useState<ChainId>(contact?.chain ?? defaultChain)
+    const [chain, setChain] = useState<ChainId>(defaults.chain)
     const [name, setName] = useState(contact?.name ?? "")
-    const [address, setAddress] = useState(contact?.address ?? "")
+    const [address, setAddress] = useState(defaults.address)
     const [entered, setEntered] = useState<EnteredReference>({
-        address: contact?.address ?? "",
-        text: contact?.reference ?? "",
+        address: defaults.address,
+        text: defaults.reference ?? "",
     })
     const [note, setNote] = useState(contact?.note ?? "")
 
@@ -367,7 +374,7 @@ function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDial
                         }}
                     />
                 </Field>
-                {contact === null ? (
+                {contact === null && chains.length > 1 ? (
                     <Field label="Chain" className="w-36 shrink-0">
                         <Select<ChainId>
                             value={chain}
@@ -605,7 +612,13 @@ export function ContactsView() {
                     {...dialog.props}
                     contact={dialog.payload.contact}
                     chains={chains}
-                    defaultChain={defaultChain}
+                    defaults={
+                        dialog.payload.contact ?? {
+                            chain: defaultChain,
+                            address: "",
+                            reference: null,
+                        }
+                    }
                 />
             )}
             {removeDialog.payload === null ? null : (
