@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Script, Txid};
-use jelly_core::{
-    Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxDirection, TxId, UnsignedTx,
-};
+use jelly_core::{Amount, ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, UnsignedTx};
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
@@ -84,8 +82,7 @@ fn is_descendant_signed(
     taken: &[OutPoint],
 ) -> bool {
     let Some(Decoded { tx, prevouts }) = decoded else {
-        // A cursor holds no signature, but the pass that stored a send had checked the wallet's.
-        return remembered.direction != TxDirection::Incoming;
+        return remembered.is_checked && !remembered.is_from_strangers();
     };
     let scripts: Option<Vec<&Script>> = taken
         .iter()

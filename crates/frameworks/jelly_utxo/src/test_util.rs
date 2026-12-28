@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::{Hash as _, sha256};
@@ -9,7 +11,7 @@ use jelly_core::{
 };
 use jelly_electrum::{
     Method,
-    test_util::{Answer, FakeElectrum, script_hash},
+    test_util::{ANYTHING_ELSE, Answer, FakeElectrum, script_hash},
 };
 use jelly_keypair::{Secp256k1Key, parse_path, purpose_of, test_util::key_at};
 use serde::Deserialize;
@@ -373,8 +375,11 @@ impl FakeChain {
         self.server.always(Method::ListUnspent, Answer::Keyed(answers));
     }
 
+    /// Any other is one this server doesn't know.
     pub fn transactions(&self, txs: &[Transaction]) {
-        let by_txid = txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx))).collect();
+        let mut by_txid: BTreeMap<String, String> =
+            txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx))).collect();
+        by_txid.insert(ANYTHING_ELSE.to_owned(), UNKNOWN_TX.to_owned());
         self.server.always(Method::GetTransaction, Answer::Keyed(by_txid));
     }
 
@@ -383,6 +388,9 @@ impl FakeChain {
         self.server.on(Method::GetTransaction, Answer::Each(txs.iter().map(tx_json).collect()));
     }
 }
+
+/// The fake writes this in place of a result, so it ends that field and adds the error.
+pub const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
 
 fn history_json(entries: &[(Txid, i32)]) -> String {
     let items: Vec<String> = entries

@@ -47,6 +47,7 @@ const HAS_FEE: u8 = 0b100;
 const MINED: u8 = 0b1000;
 const UNLISTED: u8 = 0b1_0000;
 const HAS_BLOCK: u8 = 0b10_0000;
+const CHECKED: u8 = 0b100_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorUtxo {
@@ -70,6 +71,17 @@ pub(crate) struct CursorPending {
     pub(crate) block: Option<BlockHash>,
     /// `None` while a history of the wallet lists it.
     pub(crate) unlisted: Option<Unlisted>,
+    /// A pass found that the wallet signed for each of its coins this spends. Versions 6 and 7
+    /// never looked, and no version can on Bitcoin Cash.
+    pub(crate) is_checked: bool,
+}
+
+impl CursorPending {
+    /// Only for one from the wallet's `Unsettled`. An address that gets the change of a send sees a
+    /// payment come in.
+    pub(crate) fn is_from_strangers(&self) -> bool {
+        self.direction == TxDirection::Incoming
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +137,8 @@ enum Coverage {
 /// own transaction, and 4 for tokens. A history height of zero means the mempool, since
 /// no wallet's history holds the genesis block. The low two pending flag bits are the
 /// direction, 0 for incoming, 1 for outgoing, and 2 for a self-transfer. Bit 2 is for a fee, bit 3
-/// for a height, bit 4 for how long it is unlisted, and bit 5 for its block.
+/// for a height, bit 4 for how long it is unlisted, bit 5 for its block, and bit 6 for a checked
+/// signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncCursor {
     coverage: Coverage,
@@ -296,11 +309,19 @@ impl SyncCursor {
     }
 
     pub(crate) fn remember(&mut self, tx: &CursorPending) -> bool {
-        if self.pending.iter().any(|known| known.txid == tx.txid) {
-            return false;
+        let Some(known) = self.pending.iter_mut().find(|known| known.txid == tx.txid) else {
+            self.pending.push(tx.clone());
+            return true;
+        };
+        let is_news = tx.is_checked && !known.is_checked;
+        known.is_checked |= tx.is_checked;
+        is_news
+    }
+
+    pub(crate) fn trust(&mut self, checked: &BTreeSet<Txid>) {
+        for tx in &mut self.pending {
+            tx.is_checked |= checked.contains(&tx.txid);
         }
-        self.pending.push(tx.clone());
-        true
     }
 
     /// Whether every server that lists `history` agrees with all that is stored here. No digest of
@@ -373,7 +394,8 @@ impl SyncCursor {
             let mined_bit = if tx.height.is_some() { MINED } else { 0 };
             let unlisted_bit = if tx.unlisted.is_some() { UNLISTED } else { 0 };
             let block_bit = if tx.block.is_some() { HAS_BLOCK } else { 0 };
-            encoded.push(direction | fee_bit | mined_bit | unlisted_bit | block_bit);
+            let checked_bit = if tx.is_checked { CHECKED } else { 0 };
+            encoded.push(direction | fee_bit | mined_bit | unlisted_bit | block_bit | checked_bit);
             if let Some(fee) = fee {
                 encoded.extend_from_slice(&fee.to_le_bytes());
             }
@@ -461,7 +483,7 @@ impl SyncCursor {
         for _ in 0..pending_count {
             let txid = Txid::from_byte_array(reader.take::<32>()?);
             let [flags] = reader.take::<1>()?;
-            let direction = match flags & !(HAS_FEE | MINED | UNLISTED | HAS_BLOCK) {
+            let direction = match flags & !(HAS_FEE | MINED | UNLISTED | HAS_BLOCK | CHECKED) {
                 INCOMING => TxDirection::Incoming,
                 OUTGOING => TxDirection::Outgoing,
                 SELF_TRANSFER => TxDirection::SelfTransfer,
@@ -500,7 +522,16 @@ impl SyncCursor {
                 let vout = u32::from_le_bytes(reader.take::<4>()?);
                 spends.push(OutPoint { txid, vout });
             }
-            pending.push(CursorPending { txid, direction, spends, fee, height, block, unlisted });
+            pending.push(CursorPending {
+                txid,
+                direction,
+                spends,
+                fee,
+                height,
+                block,
+                unlisted,
+                is_checked: flags & CHECKED != 0,
+            });
         }
         let mut shared = BTreeSet::new();
         if version != UNSHARED_VERSION {
@@ -572,6 +603,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         }];
         let mut cursor = SyncCursor::new(&coins, &history, pending.clone());
         cursor.share(&BTreeSet::from([(fixture_txid(3), 8), (fixture_txid(9), 8)]));
@@ -632,6 +664,7 @@ mod tests {
         for fee in [None, Some(units(0)), Some(units(700))] {
             for height in [None, Some(TIP)] {
                 for unlisted in [None, Some(Unlisted { blocks: 3, tip_height: TIP })] {
+                    let is_checked = pending.len() % 3 == 0;
                     pending.push(CursorPending {
                         txid: fixture_txid(pending.len()),
                         direction: TxDirection::Outgoing,
@@ -640,6 +673,7 @@ mod tests {
                         height,
                         block: height.map(|_| BlockHash::from_byte_array([7; 32])),
                         unlisted,
+                        is_checked,
                     });
                 }
             }
@@ -658,6 +692,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         };
         let mut cursor = SyncCursor::new(&[], &[], vec![pending]);
         let listed = HashMap::from([(fixture_txid(1), None)]);
@@ -709,6 +744,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         };
         let bytes = hex::decode(UNSHARED_CURSOR).unwrap();
         let back = SyncCursor::decode(&bytes).expect("the version before still reads");
@@ -758,7 +794,8 @@ mod tests {
                 assert_eq!(seen, heights, "{version} {name}");
                 assert_eq!(cursor.matches(&history), !has_to_read(name), "{version} {name}");
                 assert_eq!(cursor.shared.is_empty(), version == "0.4.0" || name != "shared");
-                assert!(cursor.pending().iter().all(|tx| tx.unlisted.is_none()));
+                let mut pending = cursor.pending().iter();
+                assert!(pending.all(|tx| tx.unlisted.is_none() && !tx.is_checked));
                 let rewritten = SyncCursor { unchecked: BTreeSet::new(), ..cursor };
                 assert_eq!(SyncCursor::decode(&rewritten.encode()), Some(rewritten), "{name}");
             }
@@ -792,6 +829,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         });
         let seen = [mined(3), mined(4), mined(6)];
         let mut cursor = SyncCursor::new(&coins, &seen, pending.to_vec());
@@ -850,6 +888,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         }];
         let mut bytes = SyncCursor::new(&[], &[], pending).encode();
         let spend_count = bytes.len() - 2 * 4;

@@ -26,8 +26,8 @@ use jelly_electrum::{
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, claimed, cursor_summary, signed_by, test_key,
-        tx_paying, tx_spending, tx_spending_each, units,
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, UNKNOWN_TX, claimed, cursor_summary, signed_by,
+        test_key, tx_paying, tx_spending, tx_spending_each, units,
     },
 };
 use serde_json::Value;
@@ -35,8 +35,8 @@ use tokio::time::timeout;
 
 use crate::common::{
     BITCOIN, BITCOIN_CASH, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, REFUSED_HISTORY,
-    ScriptLedger, Setup, UNKNOWN_TX, Wallet, checkpoint_header, coinbase_paying, decode, drain,
-    genesis_header, kind_of, payload, quoted, serve_transactions, synced, watched,
+    ScriptLedger, Setup, Wallet, checkpoint_header, coinbase_paying, decode, drain, genesis_header,
+    kind_of, payload, quoted, serve_transactions, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -2251,6 +2251,99 @@ async fn bug_an_upgrade_forgets_the_forged_transaction_a_released_version_stored
             let unsigned = harness.adapter.build_tx(&request).await.unwrap();
             assert!(is_named(&unsigned, &send.compute_txid().to_string()), "{case}");
             assert!(!is_named(&unsigned, &forged.compute_txid().to_string()), "{case}");
+        }
+    }
+}
+
+impl Harness {
+    /// Whether the next payment says that `tx` needs a coin it spends.
+    async fn warns_of(&self, tx: &Transaction, to: &TestKey) -> bool {
+        let unsigned = self.adapter.build_tx(&self.request(to.address(), 50_000, "2")).await;
+        let unsigned = unsigned.expect("the wallet has a coin for it");
+        let tracker = self.adapter.pending_tracker().expect("the adapter tracks sends");
+        tracker.discard(&unsigned).await.expect("nothing was sent");
+        is_named(&unsigned, &tx.compute_txid().to_string())
+    }
+
+    async fn pass_at(&self, tip_height: u32) {
+        self.chain.tip(tip_height, BLOCK_UNIX_SECONDS);
+        self.sync().await.expect("a pass");
+        assert!(self.records().is_empty(), "nothing says how either one ended");
+    }
+}
+
+/// The send is real, and the other one spends the same coin without a signature.
+#[tokio::test]
+async fn bug_a_forged_spend_a_released_version_stored_stops_holding_its_coin() {
+    for version in RELEASES {
+        let (harness, wallet) = upgraded(version, "forged_pending").await;
+        let stranger = harness.key(ScriptKind::P2wpkh, 9);
+        let pay = |to: &TestKey, change| {
+            [(to.script_pubkey(), 100_000), (wallet.ours.script_pubkey(), change)]
+        };
+        let send = wallet.spending(&wallet.payment, 0, &pay(&wallet.theirs, 399_000));
+        let forged = tx_spending(&wallet.payment, 0, &pay(&stranger, 390_000));
+        // No server lists either, but one still has the send.
+        wallet.ledger().known(&send).serve(&harness);
+        for passed in 0..=5 {
+            harness.pass_at(TIP + passed).await;
+            for tx in [&send, &forged] {
+                assert!(harness.warns_of(tx, &wallet.theirs).await, "{version} {passed}");
+            }
+        }
+        for passed in [6, 7, 200] {
+            harness.pass_at(TIP + passed).await;
+            assert!(!harness.warns_of(&forged, &wallet.theirs).await, "{version} {passed}");
+            assert!(harness.warns_of(&send, &wallet.theirs).await, "{version} {passed}");
+        }
+        wallet.ledger().serve(&harness);
+        harness.forget_calls();
+        harness.pass_at(TIP + 300).await;
+        assert!(harness.warns_of(&send, &wallet.theirs).await, "{version}: it was checked");
+        assert_eq!(harness.calls(Method::GetTransaction), 0, "{version}: and only once");
+    }
+}
+
+#[tokio::test]
+async fn a_send_a_released_version_stored_is_forgotten_only_after_every_server_lacks_it() {
+    let (harness, wallet) = upgraded("0.5.0", "send_unlisted").await;
+    let outputs =
+        [(wallet.theirs.script_pubkey(), 100_000), (wallet.ours.script_pubkey(), 399_000)];
+    let send = wallet.spending(&wallet.payment, 0, &outputs);
+    let mined = || Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+    let relisted = mined().mempool(&send).unconfirmed(&send, 1, 399_000);
+    let stored = Arc::clone(&harness.cursors);
+    for (is_listed_once, is_known) in [(false, false), (false, true), (true, false)] {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let scope = CursorScope::Address(7);
+        let cursor = stored.load_scan(scope, BITCOIN.scan_stream).await.unwrap().unwrap();
+        cursors.advance(scope, BITCOIN.scan_stream, cursor).await.unwrap();
+        let harness = Harness::over(Setup { other_servers: 2, ..Setup::on(&BITCOIN) }, cursors);
+        harness.watch(&[wallet.address()]).await.unwrap();
+        for chain in harness.servers() {
+            wallet.ledger().serve_on(chain);
+        }
+        if is_known {
+            wallet.ledger().known(&send).serve_on(&harness.others[1]);
+        }
+        harness.pass_at(TIP + 1).await;
+        if is_listed_once {
+            relisted.serve(&harness);
+            harness.sync().await.unwrap();
+            harness.drain();
+            wallet.ledger().serve(&harness);
+        }
+        for passed in 2..=6 {
+            harness.pass_at(TIP + passed).await;
+            assert!(harness.warns_of(&send, &wallet.theirs).await, "{passed}");
+        }
+        for passed in [7, 13, 200] {
+            harness.pass_at(TIP + passed).await;
+            assert_eq!(
+                harness.warns_of(&send, &wallet.theirs).await,
+                is_listed_once || is_known,
+                "listed once: {is_listed_once}, known: {is_known}, {passed}"
+            );
         }
     }
 }

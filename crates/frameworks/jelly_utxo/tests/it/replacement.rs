@@ -1085,6 +1085,33 @@ async fn bug_a_descendant_nobody_signed_never_raises_or_blocks_a_replacement() {
     }
 }
 
+/// The child claims a large fee. An older version stored it, and no server lists it any more.
+#[tokio::test]
+async fn bug_a_forged_descendant_an_older_version_stored_never_raises_a_replacement() {
+    let sent = sent(&BITCOIN).await;
+    let ours = sent.wallet.ours.script_pubkey();
+    let forged = tx_spending(&sent.original, CHANGE_VOUT, &[(ours, 1_000)]);
+    let mut reviews = Vec::new();
+    for has_forged in [false, true] {
+        let older = Harness::new(Setup::on(&UNCHECKED));
+        older.watch(&[sent.wallet.address()]).await.unwrap();
+        let listed = sent.listing(&sent.original);
+        if has_forged { listed.mempool(&forged) } else { listed }.serve(&older);
+        older.sync().await.unwrap();
+
+        let upgraded = Harness::over(Setup::on(&BITCOIN), Arc::clone(&older.cursors));
+        upgraded.watch(&[sent.wallet.address()]).await.unwrap();
+        sent.listing(&sent.original).serve(&upgraded);
+        for moment in ["before the first pass", "after it"] {
+            let (quoted, unsigned) = sent.sped_up_on(&upgraded).await.expect(moment);
+            reviews.push((quoted, unsigned.preview.fee, unsigned.preview.warnings));
+            upgraded.sync().await.unwrap();
+        }
+    }
+    let (without, with) = reviews.split_at(2);
+    assert_eq!(with, without);
+}
+
 #[tokio::test]
 async fn a_replacement_pays_for_what_the_recipient_really_spent() {
     for kind in [ScriptKind::P2tr, ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh] {

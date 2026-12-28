@@ -44,9 +44,6 @@ pub(crate) const MINED_LATER: u32 = 799_950;
 /// The fake writes this in place of a result, so it ends that field and adds the error.
 pub(crate) const REFUSED_HISTORY: &str = r#"null,"error":{"code":1,"message":"history too large"}"#;
 
-/// Written the same way.
-pub(crate) const UNKNOWN_TX: &str = r#"null,"error":{"code":2,"message":"daemon error: No such mempool or blockchain transaction"}"#;
-
 const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
 const HEADERS: &str = include_str!("../../vectors/headers.json");

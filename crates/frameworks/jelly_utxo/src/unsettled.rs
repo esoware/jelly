@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bitcoin::{OutPoint, Txid};
 use jelly_core::{Amount, TxDirection};
 
-use crate::cursor::CursorPending;
+use crate::cursor::{CursorPending, Unlisted};
 use crate::utxo::sum;
 
 /// The wallet's pending and lately mined transactions, whichever servers list them.
@@ -29,6 +29,7 @@ impl Unsettled {
             known.fee = known.fee.or(tx.fee);
             let both = known.unlisted.zip(tx.unlisted);
             known.unlisted = both.map(|(a, b)| if a.blocks < b.blocks { a } else { b });
+            known.is_checked |= tx.is_checked;
             // An address that only gets the change records a send as incoming.
             if known.direction == TxDirection::Incoming {
                 known.direction = tx.direction;
@@ -49,15 +50,25 @@ impl Unsettled {
     pub(crate) fn strangers(&self) -> BTreeSet<Txid> {
         self.txs
             .values()
-            .filter(|tx| tx.direction == TxDirection::Incoming && tx.height.is_none())
+            .filter(|tx| tx.is_from_strangers() && tx.height.is_none())
             .map(|tx| tx.txid)
             .collect()
     }
 
+    fn unlisted_for(&self, blocks: u32) -> impl Iterator<Item = &CursorPending> {
+        let is_long = move |unlisted: Unlisted| unlisted.blocks >= blocks;
+        self.txs.values().filter(move |tx| tx.unlisted.is_some_and(is_long))
+    }
+
     pub(crate) fn strangers_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
-        self.strangers().into_iter().filter(move |txid| {
-            self.txs[txid].unlisted.is_some_and(|unlisted| unlisted.blocks >= blocks)
-        })
+        let strangers = self.strangers();
+        self.unlisted_for(blocks).map(|tx| tx.txid).filter(move |txid| strangers.contains(txid))
+    }
+
+    /// What spends the wallet's coins, though nothing says that the wallet signed it.
+    pub(crate) fn unchecked_unlisted_for(&self, blocks: u32) -> impl Iterator<Item = Txid> {
+        let unlisted = self.unlisted_for(blocks);
+        unlisted.filter(|tx| !tx.is_checked && !tx.is_from_strangers()).map(|tx| tx.txid)
     }
 
     pub(crate) fn spenders(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
@@ -175,6 +186,7 @@ mod tests {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: false,
         }
     }
 

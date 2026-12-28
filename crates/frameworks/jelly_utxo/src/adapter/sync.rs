@@ -72,7 +72,7 @@ impl UtxoAdapter {
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
-            let mut round = snapshot.next_round(&scripts, fetched, ROUND_TXS);
+            let mut round = snapshot.next_round(params, &scripts, fetched, ROUND_TXS);
             if !self.fetch_round(&mut snapshot, &mut scripts, &mut round, fetched, deadline).await?
             {
                 self.is_behind.store(!is_late, Ordering::Release);
@@ -80,11 +80,12 @@ impl UtxoAdapter {
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
             let unread = fetched.unread(&round);
-            if !unread.is_empty() {
+            let withheld = round.withheld(&unread);
+            if !withheld.is_empty() {
                 self.client.demote(&snapshot.server);
-                snapshot.refuse_listing(&unread, &mut scripts);
-                round.leave_out(&unread);
+                snapshot.refuse_listing(&withheld, &mut scripts);
             }
+            round.leave_out(&unread);
             let outcome = pass::reconcile(params, &scripts, &mut snapshot, &round, fetched, events);
             for txid in &outcome.unsigned {
                 tracing::warn!(

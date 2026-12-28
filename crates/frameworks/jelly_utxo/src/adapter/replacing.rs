@@ -103,6 +103,7 @@ impl Replacing {
             height: None,
             block: None,
             unlisted: None,
+            is_checked: true,
         }
     }
 

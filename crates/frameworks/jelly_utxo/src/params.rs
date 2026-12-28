@@ -142,6 +142,12 @@ impl UtxoParams {
         }
     }
 
+    /// Electron Cash signs with Schnorr, which `secp256k1` can't check, and a send that fails would
+    /// vanish.
+    pub(crate) const fn can_check_signatures(&self) -> bool {
+        !self.has_fork_id
+    }
+
     /// Whether `tx` is the block's MWEB integrating transaction, whose outputs after the first are
     /// peg-outs. Litecoin's consensus wants a witness version 8 program in the first.
     ///
