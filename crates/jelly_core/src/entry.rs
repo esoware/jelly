@@ -16,6 +16,13 @@ pub struct ImportedKey {
     pub named_script: Option<ScriptKind>,
 }
 
+#[derive(Debug)]
+pub struct ImportedAccount {
+    pub key: KeyMaterial,
+    /// Set when the words carry one.
+    pub birthday_unix_secs: Option<i64>,
+}
+
 /// How other wallets read the public key of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountKeyFormat {
@@ -112,6 +119,16 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         _minor: u32,
     ) -> Result<KeyMaterial, KeyError> {
         Err(KeyError::NoSubaddresses { chain: self.spec().chain })
+    }
+
+    /// Reads the seed words of the chain's own wallets. Every passphrase opens an account, so a
+    /// mistyped one opens another.
+    fn import_account(
+        &self,
+        _words: &str,
+        _passphrase: Option<&SecretText>,
+    ) -> Result<ImportedAccount, KeyError> {
+        Err(KeyError::NoSeedWords { chain: self.spec().chain })
     }
 
     fn account_seed_words(&self, _account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {

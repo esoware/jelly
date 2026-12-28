@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::mem::take;
@@ -496,6 +496,7 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
         api_keys: BTreeMap::new(),
         restore_heights: BTreeMap::new(),
         account_keys: BTreeMap::new(),
+        imported_accounts: BTreeSet::new(),
         tokens: Vec::new(),
     }
 }
