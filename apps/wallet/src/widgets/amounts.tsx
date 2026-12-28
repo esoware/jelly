@@ -92,7 +92,9 @@ export function CryptoAmount({
     const text =
         isCompact === true
             ? formatAmountCompact(value, decimals)
-            : formatAmount(value, decimals, { isSigned: direction !== undefined })
+            : formatAmount(value, decimals, {
+                  isSigned: direction !== undefined && direction !== "self",
+              })
 
     return (
         <span

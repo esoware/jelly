@@ -383,7 +383,7 @@ export function TxFacts({
                                 value={fiat.historicalValue}
                                 currency={fiat.currency}
                                 notice={HISTORICAL_PRICE_NOTICE}
-                                isSigned
+                                isSigned={fiat.isSigned}
                             />
                         )}
                     </TxFact>
@@ -395,7 +395,7 @@ export function TxFacts({
                                 value={fiat.currentValue}
                                 currency={fiat.currency}
                                 isStale={fiat.isCurrentStale}
-                                isSigned
+                                isSigned={fiat.isSigned}
                             />
                         )}
                     </TxFact>

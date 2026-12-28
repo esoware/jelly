@@ -1,5 +1,5 @@
 import type { Amount, ChainId, TxCall, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
-import { isZeroAmount } from "@/lib/amount.ts"
+import { amountToBigInt, isZeroAmount, pow10 } from "@/lib/amount.ts"
 import {
     assetChain,
     assetDecimals,
@@ -8,7 +8,14 @@ import {
     chainMeta,
     formatAssetAmount,
 } from "@/lib/chain.ts"
-import { fiatValue, formatFiat, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
+import {
+    CURRENCIES,
+    PRICE_DECIMALS,
+    fiatValue,
+    formatFiat,
+    isPriceStale,
+    priceForAsset,
+} from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
 
@@ -86,6 +93,8 @@ export function txProgress(chain: ChainId, confirmations: number): TxProgress {
     return confirmations < chainMeta(chain).settledConfirmations ? "confirming" : "confirmed"
 }
 
+const PENDING_GROUP = "pending"
+
 type TxListEntry =
     | { kind: "day"; key: string; label: string }
     | { kind: "tx"; key: string; row: TxEntry }
@@ -94,13 +103,14 @@ export function txListEntries(rows: readonly TxEntry[], now: Date): TxListEntry[
     const entries: TxListEntry[] = []
     let currentDay: string | null = null
     for (const row of rows) {
-        const day = dayKey(row.timestampUnixSecs)
+        const isPending = isPendingSend(row)
+        const day = isPending ? PENDING_GROUP : dayKey(row.timestampUnixSecs)
         if (day !== currentDay) {
             currentDay = day
             entries.push({
                 kind: "day",
                 key: `${day}:${txKey(row)}`,
-                label: formatDay(row.timestampUnixSecs, now),
+                label: isPending ? "Pending" : formatDay(row.timestampUnixSecs, now),
             })
         }
         entries.push({ kind: "tx", key: txKey(row), row })
@@ -173,9 +183,27 @@ export function canCancel(row: TxEntry, ownAddresses: readonly string[]): boolea
     )
 }
 
-export function describeIncomingTx(row: TxEntry, prices: Prices): string {
+function freshValue(row: TxEntry, prices: Prices): bigint | null {
     const price = isPriceStale(row.asset, prices) ? null : priceForAsset(row.asset, prices)
-    const value = fiatValue(row.amount, assetDecimals(row.asset), price)
+    return fiatValue(row.amount, assetDecimals(row.asset), price)
+}
+
+export function isWorthAnnouncing(row: TxEntry, prices: Prices): boolean {
+    if (row.direction !== "incoming" || hasNotRun(row) || row.lookalikeOf !== null) {
+        return false
+    }
+    const amount = BigInt(row.amount)
+    const isDust =
+        row.asset.kind === "native"
+            ? amount <= 1n || amount <= (amountToBigInt(row.fee) ?? 0n)
+            : amount === 0n
+    const value = freshValue(row, prices)
+    const smallestValue = pow10(PRICE_DECIMALS - CURRENCIES[prices.currency].fractionDigits)
+    return !isDust && (value === null || value >= smallestValue)
+}
+
+export function describeIncomingTx(row: TxEntry, prices: Prices): string {
+    const value = freshValue(row, prices)
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
     const amount = `${formatAssetAmount(row.amount, row.asset)}${fiat}`
     return isBalanceChange(row)

@@ -23,6 +23,7 @@ interface TxFiatValues {
     currentValue: bigint | null
     historicalValue: bigint | null
     isCurrentStale: boolean
+    isSigned: boolean
 }
 
 export function pastDayOf(row: TxEntry, prices: Prices): number | null {
@@ -46,6 +47,7 @@ export function useTxFiat(row: TxEntry): TxFiatValues {
         currentValue: fiatValue(signed, decimals, priceForAsset(row.asset, prices)),
         historicalValue: fiatValue(signed, decimals, historicalPrice),
         isCurrentStale: isPriceStale(row.asset, prices),
+        isSigned: shownDirection(row) !== "self",
     }
 }
 

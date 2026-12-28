@@ -16,12 +16,19 @@ import type {
 import { formatAmount } from "@/lib/amount.ts"
 import { assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
-import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
+import {
+    formatClock,
+    formatDay,
+    startOfDayMs,
+    truncateMiddle,
+    withoutPrefix,
+} from "@/lib/format.ts"
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
     TX_DIRECTIONS,
     UNSEEN_LABEL,
+    isPendingSend,
     isTxDirection,
     outcomeLabel,
     txListEntries,
@@ -102,7 +109,10 @@ const DIRECTION_CHOICES: readonly Choice[] = TX_DIRECTIONS.map((direction) => ({
 }))
 
 function addressName(row: AddressRecord): string {
-    return row.label ?? truncateMiddle(row.address, ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
+    return (
+        row.label ??
+        truncateMiddle(withoutPrefix(row.address), ADDRESS_HEAD_CHARS, ADDRESS_TAIL_CHARS)
+    )
 }
 
 interface ClearChipProps {
@@ -272,7 +282,7 @@ function TxFiat({ row, className }: TxFiatProps) {
             currency={fiat.currency}
             isStale={!isHistorical && fiat.isCurrentStale}
             notice={isHistorical ? HISTORICAL_PRICE_NOTICE : undefined}
-            isSigned
+            isSigned={fiat.isSigned}
             className={className}
         />
     )
@@ -293,6 +303,8 @@ interface TxRowProps {
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
     const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
+    const clock = formatClock(row.timestampUnixSecs)
+    const timeText = isPendingSend(row) ? `${formatDay(row.timestampUnixSecs)} at ${clock}` : clock
     return (
         <Row render={<button type="button" />} onClick={onOpen}>
             <span className="relative shrink-0">
@@ -330,7 +342,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                                 {outcomeText}
                             </span>
                         )}
-                        {row.timestampUnixSecs === null ? null : formatClock(row.timestampUnixSecs)}
+                        {row.timestampUnixSecs === null ? null : timeText}
                     </span>
                     {row.counterparty === null ? null : (
                         <span className="flex min-w-0 items-center gap-1">
