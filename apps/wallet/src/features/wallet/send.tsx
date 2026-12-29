@@ -94,21 +94,22 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
             ? fiatToBaseUnits(amountInput.text, currency, decimals, price)
             : toBaseUnits(amountInput.text, decimals)
 
+    const sourceAddresses = addresses.data ?? []
+    const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
+    const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
+
     const balanceRows = balances.data ?? []
     function balanceFor(addressId: number, wanted: AssetId): bigint | null {
         const balance = addressBalance(balanceRows, addressId, wanted)
         return balance === undefined ? null : spendableAmount(balance)
     }
 
-    const sourceAddresses = addresses.data ?? []
     const holder = sourceAddresses.find(
         (row) => (balanceFor(row.id, asset) ?? ZERO_AMOUNT) > ZERO_AMOUNT,
     )
     if (chosenFromIds === null && holder !== undefined) {
         setChosenFromIds([holder.id])
     }
-    const fromIds = chosenFromIds ?? sourceAddresses.slice(0, 1).map((row) => row.id)
-    const sources = fromIds.flatMap((id) => sourceAddresses.filter((row) => row.id === id))
 
     function totalFor(wanted: AssetId): bigint | null {
         let total: bigint | null = ZERO_AMOUNT
@@ -272,10 +273,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 ownAddresses={sourceAddresses.filter(
                                     (row) => sources.length > 1 || !sources.includes(row),
                                 )}
-                                onValueChange={(next) => {
-                                    changeRecipient({ address: next, reference: null })
-                                }}
-                                onPayeePick={changeRecipient}
+                                onPayeeChange={changeRecipient}
                                 error={recipientError ?? formErrors.to}
                             />
 

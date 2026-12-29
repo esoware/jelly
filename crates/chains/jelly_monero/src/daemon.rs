@@ -132,15 +132,14 @@ impl JellyTransport {
         answer: &mut [u8],
         limit: Option<usize>,
     ) -> Result<(), NetError> {
-        let mut txids: Vec<[u8; 32]> = Vec::new();
-        for at in ends_of(answer, b"\x05block\x0a") {
+        let txids_at = |at: usize| {
+            let rest = answer.get(at..)?;
             // The low two bits of an epee length say how many bytes it takes.
-            let blob = answer.get(at..).and_then(|rest| rest.get(1 << (rest.first()? & 3)..));
-            let Some(Ok(block)) = blob.map(|mut blob| Block::read(&mut blob)) else {
-                return Ok(());
-            };
-            txids.extend(&block.transactions);
-        }
+            let mut blob = rest.get(1 << (rest.first()? & 3)..)?;
+            Some(Block::read(&mut blob).ok()?.transactions)
+        };
+        let blocks = ends_of(answer, b"\x05block\x0a").into_iter();
+        let txids: Vec<[u8; 32]> = blocks.filter_map(txids_at).flatten().collect();
         let places = ends_of(answer, b"\x0dprunable_hash\x0a\x80");
         if places.len() != txids.len()
             || !places.iter().any(|&at| answer.get(at..at + 32) == Some(&[0; 32]))

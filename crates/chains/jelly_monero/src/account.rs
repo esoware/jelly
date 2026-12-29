@@ -82,7 +82,7 @@ impl MoneroAccount {
         let spend = Zeroizing::new(Scalar::read(&mut key.as_slice()).map_err(|_| {
             MoneroError::Key { what: "the spend key is not a reduced ed25519 scalar" }
         })?);
-        if public_key(&spend).compress().to_bytes() != self.public_spend() {
+        if *spend != *self.spend {
             return Err(MoneroError::KeyNotOwner);
         }
         Ok(spend)

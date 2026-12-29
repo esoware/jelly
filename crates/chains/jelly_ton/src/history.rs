@@ -714,11 +714,9 @@ impl Reader<'_> {
     }
 
     fn native(&self, tx: &Tx) -> Result<TxRecord, TonError> {
-        let (incoming_nanogram, payer, received) = match tx.inbound {
-            Inbound::Internal { ref from, value_nanogram, ref body, .. } => {
-                (value_nanogram, Some(from), Some(body))
-            }
-            Inbound::External | Inbound::None => (0, None, None),
+        let (incoming_nanogram, payer) = match tx.inbound {
+            Inbound::Internal { ref from, value_nanogram, .. } => (value_nanogram, Some(from)),
+            Inbound::External | Inbound::None => (0, None),
         };
         let mut outgoing_nanogram = 0;
         let mut fee_nanogram = tx.fee_nanogram;
@@ -735,15 +733,22 @@ impl Reader<'_> {
             record.outcome = TxOutcome::Failed;
             return Ok(record);
         }
-        let is_outgoing = outgoing_nanogram > incoming_nanogram;
-        let (direction, counterparty, body) = match tx.outbound.as_slice() {
-            [only] if is_outgoing => (TxDirection::Outgoing, Some(&only.to), Some(&only.body)),
-            _ if is_outgoing => (TxDirection::Outgoing, None, None),
-            _ => (TxDirection::Incoming, payer, received),
+        let (direction, amount_nanogram, counterparty) = if outgoing_nanogram > incoming_nanogram {
+            let payee = match tx.outbound.as_slice() {
+                [only] => Some(&only.to),
+                _ => None,
+            };
+            (TxDirection::Outgoing, outgoing_nanogram - incoming_nanogram, payee)
+        } else {
+            (TxDirection::Incoming, incoming_nanogram - outgoing_nanogram, payer)
         };
-        let amount_nanogram = u128::from(outgoing_nanogram.abs_diff(incoming_nanogram));
-        let mut record = self.gram(tx, direction, amount_nanogram, fee_nanogram, counterparty);
-        record.reference = body.and_then(|body| read_comment(body));
+        let mut record =
+            self.gram(tx, direction, u128::from(amount_nanogram), fee_nanogram, counterparty);
+        record.reference = match (direction, tx.outbound.as_slice(), &tx.inbound) {
+            (TxDirection::Outgoing, [only], _) => read_comment(&only.body),
+            (TxDirection::Incoming, _, Inbound::Internal { body, .. }) => read_comment(body),
+            _ => None,
+        };
         Ok(record)
     }
 

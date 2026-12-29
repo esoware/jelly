@@ -74,7 +74,7 @@ export function holdsFunds(
     return balances.some((row) => addressIds.includes(row.addressId) && !isZeroAmount(row.amount))
 }
 
-export interface AssetValue extends AssetTotal {
+export interface AssetValue extends Omit<AssetTotal, "held"> {
     value: bigint
     isPriced: boolean
     isStale: boolean
@@ -92,12 +92,11 @@ export function allocate(holdings: readonly Holdings[], prices: Prices): Allocat
     const assets = holdings
         .flatMap((entry) => [entry, ...entry.tokens])
         .filter((position) => !isZeroAmount(position.amount))
-        .map(({ asset, amount, held }): AssetValue => {
+        .map(({ asset, amount }): AssetValue => {
             const value = fiatValue(amount, assetDecimals(asset), priceForAsset(asset, prices))
             return {
                 asset,
                 amount,
-                held,
                 value: value ?? 0n,
                 isPriced: value !== null,
                 isStale: value !== null && isPriceStale(asset, prices),

@@ -67,6 +67,8 @@ pub(crate) struct Tip {
     pub(crate) height: u32,
     pub(crate) hash: String,
     unix_secs: i64,
+    backend_height: u32,
+    next_branch: Option<String>,
 }
 
 impl Tip {
@@ -141,38 +143,6 @@ pub(crate) struct History {
 }
 
 impl History {
-    fn read(answer: &Value, address: &str, page: u32) -> Result<Self, ZcashError> {
-        let wire: AddressPage = decode(answer)?;
-        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
-            return Err(ZcashError::Protocol);
-        }
-        let confirmed_zat = decimal_zat(&wire.balance)?;
-        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
-            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
-        } else {
-            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
-        };
-        for txid in &wire.txids {
-            hash_bytes(txid)?;
-        }
-        let history = Self {
-            snapshot: Snapshot {
-                balance: wire.balance,
-                unconfirmed_balance: wire.unconfirmed_balance,
-                txs: wire.txs,
-                unconfirmed_txs: wire.unconfirmed_txs,
-            },
-            total_pages: wire.total_pages,
-            pages_read: 1,
-            balance_zat,
-            txids: wire.txids,
-        };
-        if history.next_page().is_none() {
-            history.check_count()?;
-        }
-        Ok(history)
-    }
-
     pub(crate) fn is_continued_from(&self, newest: &Self) -> bool {
         self.snapshot == newest.snapshot
             && self.total_pages == newest.total_pages
@@ -211,6 +181,14 @@ struct Unspent {
     confirmations: u32,
 }
 
+#[derive(Debug)]
+pub(crate) struct Coins {
+    /// With their confirmations. `drop_unspendable` finds those no payment can spend.
+    pub(crate) listed: Vec<(u32, Utxo)>,
+    /// Paid by someone else and still in the mempool, where the payment can expire.
+    pub(crate) unconfirmed_zat: u64,
+}
+
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, ZcashError> {
     T::deserialize(value).map_err(|_| ZcashError::Protocol)
 }
@@ -223,7 +201,9 @@ pub(crate) fn is_answered(route: Route<'_>, answer: &Value) -> bool {
         Route::Block(_) => answer["hash"].is_string() && answer["time"].is_i64(),
         Route::Tx(_) => answer["hex"].is_string(),
         Route::Unspent(_) => decode::<Vec<Unspent>>(answer).is_ok(),
-        Route::History { address, page } => History::read(answer, address, page).is_ok(),
+        Route::History { address, page } => {
+            ZcashClient::read_history(answer, address, page).is_ok()
+        }
     }
 }
 
@@ -327,48 +307,43 @@ impl ZcashClient {
         Status::read(&self.node.get(Route::Status).await?)
     }
 
-    async fn tip_at(&self, height: u32) -> Result<Tip, ZcashError> {
+    async fn tip_of(&self, status: Status) -> Result<Tip, ZcashError> {
+        let Status { height, backend_height, next_branch } = status;
         let block = self.node.get(Route::Block(height)).await?;
         let hash = block.get("hash").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
         hash_bytes(hash)?;
         let unix_secs = block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        Ok(Tip { height, hash: hash.to_owned(), unix_secs })
+        Ok(Tip { height, hash: hash.to_owned(), unix_secs, backend_height, next_branch })
     }
 
     /// Looks past endpoints stuck on an old block, three at most. Settles for the newest one found,
-    /// since the chain can have stalled, or the local clock be wrong.
-    async fn newest(&self, clock: &dyn Clock) -> Result<(Status, Tip), ZcashError> {
-        let mut status = self.status().await?;
-        let mut tip = self.tip_at(status.height).await?;
+    /// since the chain can have stalled, or the local clock be wrong. Reads stay available through a
+    /// network upgrade this build can't sign for.
+    pub(crate) async fn tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
+        let mut tip = self.tip_of(self.status().await?).await?;
         for _ in 0..3 {
             if tip.fresh_age_secs(clock)?.is_some() {
                 break;
             }
-            self.node.expect_height(status.height + 1);
+            self.node.expect_height(tip.height + 1);
             let next = self.status().await?;
-            if next.height <= status.height {
+            if next.height <= tip.height {
                 break;
             }
-            tip = self.tip_at(next.height).await?;
-            status = next;
+            tip = self.tip_of(next).await?;
         }
-        Ok((status, tip))
-    }
-
-    /// Reads stay available through a network upgrade this build can't sign for.
-    pub(crate) async fn tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
-        Ok(self.newest(clock).await?.1)
+        Ok(tip)
     }
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
-        let (status, tip) = self.newest(clock).await?;
+        let tip = self.tip(clock).await?;
         if tip.fresh_age_secs(clock)?.is_none() {
             return Err(ZcashError::Invalid(
                 "The newest Zcash block does not match this computer's clock. Check the clock, or \
                  try another endpoint.",
             ));
         }
-        let Status { height, backend_height, next_branch } = status;
+        let Tip { height, backend_height, next_branch, .. } = tip;
         let branch = branch_at(height + 1);
         let backend_branch = branch_at(backend_height + 1);
         if next_branch != Some(format!("{:08x}", u32::from(backend_branch)))
@@ -417,19 +392,13 @@ impl ZcashClient {
         decoded.extend(txs.into_iter().map(|(txid, tx)| (txid.to_owned(), Funding::of(tx))));
     }
 
-    /// The coins of `address` with their confirmations, and the value of those that someone else
-    /// paid and that are still in the mempool, where the payment can expire.
-    pub(crate) async fn coins(
-        &self,
-        address: &str,
-        states: &States,
-    ) -> Result<(Vec<(u32, Utxo)>, u64), ZcashError> {
+    pub(crate) async fn coins(&self, address: &str, states: &States) -> Result<Coins, ZcashError> {
         let rows: Vec<Unspent> = decode(&self.node.get(Route::Unspent(address)).await?)?;
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
         let mut points = BTreeSet::new();
-        let mut coins = Vec::with_capacity(rows.len());
+        let mut listed = Vec::with_capacity(rows.len());
         let mut unconfirmed_zat = 0;
         for Unspent { txid, vout: index, value, confirmations } in rows {
             let value_zat = decimal_zat(&value)?;
@@ -440,10 +409,10 @@ impl ZcashClient {
                 unconfirmed_zat = add(unconfirmed_zat, value_zat)?;
             } else if value_zat > 0 && !states.is_reserved(&txid, index) {
                 let address = address.to_owned();
-                coins.push((confirmations, Utxo { txid, index, value_zat, address }));
+                listed.push((confirmations, Utxo { txid, index, value_zat, address }));
             }
         }
-        Ok((coins, unconfirmed_zat))
+        Ok(Coins { listed, unconfirmed_zat })
     }
 
     /// Drops the coins no payment can spend, and returns their value.
@@ -500,7 +469,39 @@ impl ZcashClient {
         address: &str,
         page: u32,
     ) -> Result<History, ZcashError> {
-        History::read(&self.node.get(Route::History { address, page }).await?, address, page)
+        Self::read_history(&self.node.get(Route::History { address, page }).await?, address, page)
+    }
+
+    fn read_history(answer: &Value, address: &str, page: u32) -> Result<History, ZcashError> {
+        let wire: AddressPage = decode(answer)?;
+        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
+            return Err(ZcashError::Protocol);
+        }
+        let confirmed_zat = decimal_zat(&wire.balance)?;
+        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
+            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
+        } else {
+            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
+        };
+        for txid in &wire.txids {
+            hash_bytes(txid)?;
+        }
+        let history = History {
+            snapshot: Snapshot {
+                balance: wire.balance,
+                unconfirmed_balance: wire.unconfirmed_balance,
+                txs: wire.txs,
+                unconfirmed_txs: wire.unconfirmed_txs,
+            },
+            total_pages: wire.total_pages,
+            pages_read: 1,
+            balance_zat,
+            txids: wire.txids,
+        };
+        if history.next_page().is_none() {
+            history.check_count()?;
+        }
+        Ok(history)
     }
 
     pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {

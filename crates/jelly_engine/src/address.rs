@@ -12,7 +12,7 @@ use jelly_keypair::{
     stored_path,
 };
 use jelly_mnemonic::Mnemonic;
-use jelly_store::{AddressRow, NewAddress, TxFilter};
+use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, EntryId, SecretBlob};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -21,7 +21,6 @@ use zeroize::Zeroizing;
 
 use crate::error::derivation_slot;
 use crate::session::Session;
-use crate::tx::is_pending_send;
 use crate::wallet::ACCOUNT_INDEX;
 use crate::{WalletEngine, derive};
 
@@ -259,17 +258,10 @@ impl WalletEngine {
         Ok(AddressRecord::from(row))
     }
 
-    /// Whether a payment from any of these addresses has not settled yet.
     pub async fn has_pending_sends(&self, address_ids: &[i64]) -> Result<bool, CoreError> {
         let session = self.require_session().await?;
-        for &address_id in address_ids {
-            let filter =
-                TxFilter { address_id: Some(address_id), ..TxFilter::new(session.wallet_id()) };
-            if self.inner.store.list_txs(filter).await?.rows.iter().any(is_pending_send) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let pending = self.inner.store.pending_sends(session.wallet_id()).await?;
+        Ok(pending.iter().any(|row| address_ids.contains(&row.address_id)))
     }
 
     /// Refuses the last address of a standalone key, so deleting an address never loses a

@@ -90,16 +90,17 @@ export function SourceFields({
 }: SourceFieldsProps) {
     const assets = useVisibleAssets(chain)
     const first = sources.at(0) ?? null
-    let sourceLabel = (
-        <AddressList
-            addresses={sources.map((row) => row.address)}
-            hasTooltip={false}
-            className="font-mono text-caption"
-        />
-    )
-    if (first === null) {
-        sourceLabel = <span className="truncate font-mono text-caption">Choose an address</span>
-    } else if (sources.length === 1) {
+    let sourceLabel =
+        first === null ? (
+            <span className="truncate font-mono text-caption">Choose an address</span>
+        ) : (
+            <AddressList
+                addresses={sources.map((row) => row.address)}
+                hasTooltip={false}
+                className="font-mono text-caption"
+            />
+        )
+    if (first !== null && sources.length === 1) {
         sourceLabel = <AddressOption row={first} className="font-mono text-caption" />
     }
 
@@ -181,8 +182,7 @@ interface RecipientFieldProps {
     value: string
     payee: Payee | null
     ownAddresses: readonly AddressRecord[]
-    onValueChange: (value: string) => void
-    onPayeePick: (payee: Payee) => void
+    onPayeeChange: (payee: Payee) => void
     error: string | undefined
 }
 
@@ -191,8 +191,7 @@ export function RecipientField({
     value,
     payee,
     ownAddresses,
-    onValueChange,
-    onPayeePick,
+    onPayeeChange,
     error,
 }: RecipientFieldProps) {
     const anchorRef = useRef<HTMLDivElement>(null)
@@ -213,12 +212,12 @@ export function RecipientField({
                                 payee={payee}
                                 ownAddresses={ownAddresses}
                                 anchor={anchorRef}
-                                onPick={onPayeePick}
+                                onPick={onPayeeChange}
                             />
                         </>
                     }
                     onChange={(e) => {
-                        onValueChange(e.target.value)
+                        onPayeeChange({ address: e.target.value, reference: null })
                     }}
                 />
             </div>
@@ -361,15 +360,15 @@ export function AmountField({
     const isWithinBalance =
         amount !== null && balance !== null && amount > ZERO_AMOUNT && amount <= balance
 
-    let problem = error
+    let typedError: string | null = null
     if (!shouldSendMax && !parsedAmount.isOk && input.text !== "") {
-        problem ??= parsedAmount.error
+        typedError = parsedAmount.error
     } else if (amount !== null && limit !== null && amount > limit) {
-        problem ??= "This is more than the source can spend now."
+        typedError = "This is more than the source can spend now."
     } else if (isUnderfunded && isWithinBalance) {
-        problem ??= "Use Max to send what is left after the fee."
+        typedError = "Use Max to send what is left after the fee."
     } else if (entry === "fiat" && isPriceStale) {
-        problem ??= "The price is out of date."
+        typedError = "The price is out of date."
     }
 
     let shown = input.text
@@ -386,7 +385,7 @@ export function AmountField({
     return (
         <Field
             label="Amount"
-            error={problem}
+            error={error ?? typedError}
             hint={
                 <span className="flex items-baseline justify-between gap-2">
                     <span>

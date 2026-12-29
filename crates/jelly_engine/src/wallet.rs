@@ -387,13 +387,7 @@ impl WalletEngine {
             }
         };
 
-        let recording = async {
-            if let Some(birthday) = birthday_unix_secs {
-                self.start_scans_at(wallet_id, birthday).await?;
-            }
-            self.wallet_record(row).await
-        };
-        let record = match recording.await {
+        let record = match self.first_record(row, birthday_unix_secs).await {
             Ok(record) => record,
             Err(error) => {
                 drop(vault);
@@ -409,15 +403,20 @@ impl WalletEngine {
         Ok(record)
     }
 
-    async fn start_scans_at(&self, wallet_id: i64, unix_secs: i64) -> Result<(), CoreError> {
+    /// Has the chains that are scanned from a height start at the birthday.
+    async fn first_record(
+        &self,
+        row: WalletRow,
+        birthday_unix_secs: Option<i64>,
+    ) -> Result<WalletRecord, CoreError> {
         for entry in self.inner.table.entries() {
-            if let Some(heights) = entry.height_range_at(unix_secs) {
+            if let Some(heights) = birthday_unix_secs.and_then(|at| entry.height_range_at(at)) {
                 let restore_height = Patch::Set(*heights.start());
                 let patch = ChainStatePatch { restore_height, ..ChainStatePatch::default() };
-                self.inner.store.set_chain_state(wallet_id, entry.spec().chain, patch).await?;
+                self.inner.store.set_chain_state(row.id, entry.spec().chain, patch).await?;
             }
         }
-        Ok(())
+        self.wallet_record(row).await
     }
 
     /// A failure leaves the wallet usable, so it's logged instead of reported as an unlock

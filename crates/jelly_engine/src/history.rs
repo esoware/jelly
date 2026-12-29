@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, Resender, TxCall, TxDetection, TxDirection, TxOutcome,
-    confirmations,
+    Amount, AssetId, ChainId, CoreError, TxCall, TxDetection, TxDirection, TxOutcome, confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
@@ -149,26 +148,23 @@ impl WalletEngine {
         for row in &mut rows {
             let chain = row.asset.chain();
             let is_incoming = row.direction == TxDirection::Incoming;
-            // The reference of an incoming payment is for the wallet.
-            let reference =
-                row.reference.as_deref().filter(|text| !is_incoming && !text.is_empty());
-            row.party = row
-                .counterparty
-                .as_ref()
-                .and_then(|address| parties.find(chain, address, reference));
-            if is_incoming && row.party.is_none() && row.reference.as_deref().is_some_and(has_link)
-            {
+            let reference = row.reference.as_deref();
+            if let Some(address) = &row.counterparty {
+                // The reference of an incoming payment is for the wallet.
+                row.party = parties.find(chain, address, reference.filter(|_| !is_incoming));
+            }
+            if is_incoming && row.party.is_none() && reference.is_some_and(has_link) {
                 row.reference = None;
             }
-            if is_incoming || row.height.is_some() {
-                continue;
+            if !is_incoming
+                && row.height.is_none()
+                && let Ok(adapter) = self.adapter(chain)
+                && let Some(resender) = adapter.resender()
+                && let Some(tx) = resender.unseen().iter().find(|tx| tx.txid.value() == row.txid)
+            {
+                row.is_unseen = true;
+                row.can_resend = tx.can_resend;
             }
-            let adapter = self.adapter(chain).ok();
-            let resender = adapter.as_ref().and_then(|adapter| adapter.resender());
-            let mut unseen = resender.map(Resender::unseen).into_iter().flatten();
-            let unseen = unseen.find(|tx| tx.txid.value() == row.txid);
-            row.is_unseen = unseen.is_some();
-            row.can_resend = unseen.is_some_and(|tx| tx.can_resend);
         }
         Ok(TxPage { rows, next_cursor: next_cursor.map(PageCursor::token) })
     }

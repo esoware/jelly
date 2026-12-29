@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -149,12 +150,13 @@ impl UtxoClient {
             let Err(error) = sent else { return Ok(()) };
             let is_unsent = error.is_unsent();
             let error = UtxoError::from_net(error);
-            let rejection = error.rejection().map(|refusal| (refusal.kind, refusal.retry));
-            match rejection {
-                Some((_, RetryPolicy::AlreadyLanded)) => return Ok(()),
+            match error.rejection() {
+                Some(refusal) if refusal.retry == RetryPolicy::AlreadyLanded => return Ok(()),
                 // It lacks the newest block, which the locktime names.
-                Some((RejectionKind::NotYetFinal, _)) => failure = failure.or(Some(error)),
-                Some((_, retry)) if retry.proves_absent() => {
+                Some(refusal) if refusal.kind == RejectionKind::NotYetFinal => {
+                    failure = failure.or(Some(error));
+                }
+                Some(refusal) if refusal.retry.proves_absent() => {
                     failure = Some(error);
                     break;
                 }
@@ -190,8 +192,18 @@ impl UtxoClient {
         horizon: Horizon,
     ) -> Result<Snapshot, UtxoError> {
         let is_only_server = self.pool.endpoints().len() == 1;
-        // Each with its server when that is outdated.
-        let doubted: Mutex<Vec<(Option<EndpointLabel>, Snapshot)>> = Mutex::default();
+        let is_outdated = |snapshot: &Snapshot| {
+            horizon.age_seconds(snapshot.tip) > OLD_TIP_SECONDS || snapshot.has_lost_history
+        };
+        let best_of = |doubted: Vec<Snapshot>| {
+            let is_alone = doubted.len() == 1;
+            let best = doubted.into_iter().min_by_key(|snapshot| {
+                let Snapshot { has_lost_history, ref refused, tip, .. } = *snapshot;
+                (is_outdated(snapshot), has_lost_history, refused.len(), Reverse(tip.height))
+            });
+            best.filter(|snapshot| !(is_alone && snapshot.has_lost_history))
+        };
+        let doubted: Mutex<Vec<Snapshot>> = Mutex::default();
         let whole = self
             .call("sync", async |client| {
                 let tip = client.tip().await?;
@@ -202,35 +214,23 @@ impl UtxoClient {
                 let snapshot = Snapshot::fetch(&client, watched, tip)
                     .await
                     .map_err(|error| UtxoError::from_server(client.label(), error))?;
-                let is_outdated =
-                    horizon.age_seconds(tip) > OLD_TIP_SECONDS || snapshot.has_lost_history;
+                let is_outdated = is_outdated(&snapshot);
                 if is_only_server || (!is_outdated && snapshot.refused.is_empty()) {
-                    return Ok(Some(snapshot));
+                    return Ok(snapshot);
+                }
+                if is_outdated {
+                    self.outdated.lock().insert(client.label().clone());
                 }
                 let mut doubted = doubted.lock();
-                doubted.push((is_outdated.then(|| client.label().clone()), snapshot));
-                if doubted.len() == MAX_REFUSALS {
-                    return Ok(None);
+                doubted.push(snapshot);
+                if doubted.len() < MAX_REFUSALS {
+                    let detail = "another server may list more";
+                    return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
                 }
-                let detail = "another server may list more";
-                Err(UtxoError::Net(NetError::set_aside(client.label(), detail)))
+                Ok(best_of(mem::take(&mut *doubted)).expect("three servers answered"))
             })
             .await;
-        let doubted = doubted.into_inner();
-        self.outdated.lock().extend(doubted.iter().filter_map(|(server, _)| server.clone()));
-        let failure = match whole {
-            Ok(Some(snapshot)) => return Ok(snapshot),
-            Ok(None) => None,
-            Err(error) => Some(error),
-        };
-        let is_alone = doubted.len() == 1;
-        let best = doubted.into_iter().min_by_key(|(outdated, snapshot)| {
-            let Snapshot { has_lost_history, ref refused, tip, .. } = *snapshot;
-            (outdated.is_some(), has_lost_history, refused.len(), Reverse(tip.height))
-        });
-        best.map(|(_, snapshot)| snapshot)
-            .filter(|snapshot| !(is_alone && snapshot.has_lost_history))
-            .ok_or_else(|| failure.expect("a walk without a snapshot failed"))
+        whole.or_else(|error| best_of(doubted.into_inner()).ok_or(error))
     }
 
     /// `fetched` fills two batches at a time, so a server too slow for all of it still brings the next

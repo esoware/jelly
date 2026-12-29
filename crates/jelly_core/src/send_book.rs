@@ -171,9 +171,10 @@ impl<P: BookedPayment> SendBook<P> {
 
     pub fn attach_signed(&self, payment: &P, signed: &SignedTx) -> Result<(), ChainError> {
         let mut entries = self.entries.lock();
-        let mut unsent = entries.iter_mut().filter(|entry| !entry.held.is_sent());
-        let entry =
-            unsent.find(|entry| entry.held.payment == *payment).ok_or(ChainError::Expired)?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| !entry.held.is_sent() && entry.held.payment == *payment)
+            .ok_or(ChainError::Expired)?;
         entry.held.stage = SendStage::Signed(signed.clone());
         Ok(())
     }
@@ -182,8 +183,8 @@ impl<P: BookedPayment> SendBook<P> {
     /// signed again can differ from the one that is sent and still have its txid.
     pub fn track(&self, address_ids: Vec<i64>, payment: P, signed: SignedTx) -> SignedTx {
         let mut entries = self.entries.lock();
-        let sent = entries.iter().find(|entry| entry.held.is_sent() && entry.is(&signed.txid));
-        if let Some(kept) = sent.and_then(|entry| entry.held.signed()) {
+        let known = entries.iter().find(|entry| entry.is(&signed.txid));
+        if let Some(SendStage::Sent(kept)) = known.map(|entry| &entry.held.stage) {
             return kept.clone();
         }
         entries.retain(|entry| !entry.is(&signed.txid));
@@ -199,10 +200,9 @@ impl<P: BookedPayment> SendBook<P> {
         signed: SignedTx,
     ) -> Result<(), CoreError> {
         let signed = self.track(address_ids, payment, signed);
-        self.mark_sent(&signed, &Weak::new()).await.map(|_| ())
+        self.mark_sent(&signed, None).await.map(|_| ())
     }
 
-    /// Never touches a send, whatever the caller thinks of it.
     pub fn release_unsent(&self, is_given_up: impl Fn(&HeldSend<P>) -> bool) {
         self.entries.lock().retain(|entry| entry.held.is_sent() || !is_given_up(&entry.held));
     }
@@ -219,9 +219,8 @@ impl<P: BookedPayment> SendBook<P> {
     {
         let txid = &tx.txid;
         let is_first = !self.offered.lock().contains(txid);
-        let running = Arc::new(());
-        let first_attempt = if is_first { Arc::downgrade(&running) } else { Weak::new() };
-        let payment = match self.mark_sent(tx, &first_attempt).await {
+        let running = is_first.then(Arc::default);
+        let payment = match self.mark_sent(tx, running.as_ref()).await {
             Ok(payment) => payment,
             Err(error) if is_first => {
                 self.release_unsent(|held| held.signed() == Some(tx));
@@ -232,44 +231,36 @@ impl<P: BookedPayment> SendBook<P> {
         let Err(Undelivered { error, is_absent }) = attempt(payment).await else {
             return Ok(txid.clone());
         };
-        if !is_first || !is_absent {
-            return Err(ChainError::unresolved(error));
+        if is_first && is_absent && matches!(self.settle(txid).await, Ok(true)) {
+            self.offered.lock().remove(txid);
+            return Err(error);
         }
-        match self.settle(txid).await {
-            Ok(true) => {
-                self.offered.lock().remove(txid);
-                Err(error)
-            }
-            Ok(false) => Err(ChainError::unresolved(error)),
-            Err(unwritten) => Err(ChainError::unresolved(unwritten)),
-        }
+        Err(ChainError::unresolved(error))
     }
 
-    async fn mark_sent(&self, tx: &SignedTx, first_attempt: &Weak<()>) -> Result<P, CoreError> {
+    /// `running` lives as long as the first attempt, and is `None` for any other.
+    async fn mark_sent(&self, tx: &SignedTx, running: Option<&Arc<()>>) -> Result<P, CoreError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let held = self.entries.lock().iter().find(|e| e.held.signed() == Some(tx)).cloned();
-        let Some(Entry { address_ids, held: HeldSend { payment, .. }, .. }) = held else {
-            return Err(ChainError::Expired.into());
-        };
+        let signed = self.entries.lock().iter().find(|e| e.held.signed() == Some(tx)).cloned();
+        let signed = signed.ok_or(ChainError::Expired)?;
         let mark = |entries: &mut Vec<Entry<P>>| {
-            let place = entries.iter().position(|entry| entry.is(&tx.txid)).unwrap_or_else(|| {
+            if !entries.iter().any(|entry| entry.is(&tx.txid)) {
                 // It was given up meanwhile, but it is stored now.
-                entries.push(Entry::new(address_ids.clone(), payment.clone(), SendStage::Built));
-                entries.len() - 1
-            });
-            entries[place].held.stage = SendStage::Sent(tx.clone());
-            entries[place].first_attempt = Weak::clone(first_attempt);
-        };
-        if let Err(error) = self.store(&address_ids, mark).await {
-            // The failed write may have landed, and must not send the payment at the next start.
-            if !self.offered.lock().contains(&tx.txid) {
-                let _ = self.store(&address_ids, |_| {}).await;
+                entries.push(signed.clone());
             }
+            for entry in entries.iter_mut().filter(|entry| entry.is(&tx.txid)) {
+                entry.held.stage = SendStage::Sent(tx.clone());
+                entry.first_attempt = running.map_or_default(Arc::downgrade);
+            }
+        };
+        if let Err(error) = self.store(&signed.address_ids, mark).await {
+            // The failed write may have landed, and must not send the payment at the next start.
+            let _ = self.store(&signed.address_ids, |_| {}).await;
             return Err(error);
         }
         self.offered.lock().insert(tx.txid.clone());
-        Ok(payment)
+        Ok(signed.held.payment)
     }
 
     /// False if it isn't followed. A refused write can mean that the last row of the send was lost,
@@ -279,9 +270,10 @@ impl<P: BookedPayment> SendBook<P> {
     }
 
     pub async fn update(&self, txid: &TxId, payment: P) -> Result<bool, CoreError> {
-        let update = |entry: &mut Entry<P>| entry.held.payment = payment.clone();
         self.change(txid, |entries| {
-            entries.iter_mut().filter(|entry| entry.is(txid)).for_each(update);
+            for entry in entries.iter_mut().filter(|entry| entry.is(txid)) {
+                entry.held.payment = payment.clone();
+            }
         })
         .await
     }
@@ -308,12 +300,9 @@ impl<P: BookedPayment> SendBook<P> {
         let mut changed = self.entries.lock().clone();
         change(&mut changed);
         let row = |&address_id: &i64| {
-            let entries = changed.iter().filter(|entry| entry.is_at(address_id));
-            let sent: Vec<(P, SignedTx)> = entries
-                .filter(|entry| entry.held.is_sent())
-                .filter_map(|entry| {
-                    Some((entry.held.payment.clone(), entry.held.signed()?.clone()))
-                })
+            let sent = changed.iter().filter(|e| e.is_at(address_id) && e.held.is_sent());
+            let sent: Vec<(P, SignedTx)> = sent
+                .filter_map(|e| Some((e.held.payment.clone(), e.held.signed()?.clone())))
                 .collect();
             let scope = CursorScope::Address(address_id);
             HeldReservation { scope, slot: P::SLOT, payload: P::encode(&sent) }

@@ -28,16 +28,9 @@ macro_rules! columns {
 /// Listed first, and even when its token is hidden, since it can hold up every later send from its
 /// address.
 macro_rules! is_pending_send {
-    ($row:literal) => {
-        concat!(
-            "(",
-            $row,
-            ".height IS NULL AND ",
-            $row,
-            ".direction IN ('outgoing','self') AND ",
-            $row,
-            ".outcome IN ('success','unknown'))",
-        )
+    () => {
+        "(height IS NULL AND direction IN ('outgoing','self') \
+           AND outcome IN ('success','unknown'))"
     };
 }
 
@@ -85,7 +78,7 @@ statements! {
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
                AND (?3 IS NOT NULL OR ?5 IS NOT NULL OR ",
-            is_pending_send!("t"),
+            is_pending_send!(),
             " OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.address_id = ?4) \
@@ -97,7 +90,7 @@ statements! {
                AND (?7 IS NULL OR instr(lower(t.txid), ?7) > 0 \
                  OR instr(lower(t.counterparty), ?7) > 0) \
                AND ",
-            is_pending_send!("t"),
+            is_pending_send!(),
             " = ?8 \
                AND (t.sort_time, t.id) < (?9, ?10) \
              ORDER BY t.sort_time DESC, t.id DESC \
@@ -118,7 +111,7 @@ statements! {
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
                AND (?3 IS NOT NULL OR ?4 IS NOT NULL OR ",
-            is_pending_send!("t"),
+            is_pending_send!(),
             " OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
                  WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.txid = ?4) \
@@ -138,7 +131,7 @@ statements! {
                AND EXISTS (SELECT 1 FROM txs p INDEXED BY idx_txs_chain_txid \
                  WHERE p.chain = t.chain AND p.txid = t.txid AND p.wallet_id = t.wallet_id \
                    AND p.asset = t.asset AND ",
-            is_pending_send!("p"),
+            is_pending_send!(),
             ") = ?7 \
                AND (t.sort_time, t.id) < (?8, ?9) \
              ORDER BY t.sort_time DESC, t.id DESC \
@@ -177,7 +170,6 @@ pub struct TxRow {
     pub pays_for: Option<String>,
     /// The transaction this one was sent to take the place of.
     pub replaced_txid: Option<String>,
-    /// It pays nobody in place of that one.
     pub is_cancel: bool,
     /// The comment or destination tag it carries. Empty for none, `None` when nobody looked.
     pub reference: Option<String>,
@@ -343,6 +335,13 @@ impl Reader<'_> {
         ];
         let (rows, next_cursor) = self.page(LIST, filters, cursor, map)?;
         Ok(TxPage { rows, next_cursor })
+    }
+
+    /// What a first page without a filter starts with.
+    pub(crate) fn pending_sends(&self, wallet_id: i64) -> Result<Vec<TxRow>, StoreError> {
+        let (any, start) = (None::<i64>, i64::MAX);
+        let filters = params![wallet_id, any, any, any, any, any, any, true, start, start, -1];
+        sql::all(self.connection, LIST, filters, map)
     }
 
     pub(crate) fn list_tx_groups(&self, filter: TxGroupFilter) -> Result<TxGroupPage, StoreError> {

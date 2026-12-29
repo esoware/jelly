@@ -269,7 +269,6 @@ impl WalletEngine {
         self.rebuild_chains(&[chain]).await
     }
 
-    /// For a user who knows when they first used a wallet, and not at which block.
     pub async fn set_restore_date(
         &self,
         chain: ChainId,
@@ -284,7 +283,6 @@ impl WalletEngine {
         self.set_restore_height(chain, Some(*range.start())).await
     }
 
-    /// Adds what earlier reads missed and deletes nothing.
     pub async fn read_history_again(&self, chain: ChainId) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         // The old adapter would store its scans again, so its loop ends first.

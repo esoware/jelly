@@ -321,16 +321,11 @@ pub(crate) fn reconcile(
         prevouts: &prevouts,
         own_scripts: watched.iter().map(|entry| entry.script.script_pubkey()).collect(),
     };
-    // A txid doesn't cover the witness, so a damaged copy takes nothing back.
-    let before: BTreeMap<Txid, Vec<OutPoint>> = watched
-        .iter()
-        .filter_map(|entry| entry.cursor.as_ref())
-        .flat_map(SyncCursor::pending)
-        .filter(|tx| !tx.spends.is_empty())
-        .map(|tx| (tx.txid, tx.spends.clone()))
-        .collect();
     let spends_of = |txid: &Txid| {
-        let proven = before.get(txid).cloned().or_else(|| funding.spends(&fetched.txs[txid]));
+        // A txid doesn't cover the witness, so a damaged copy takes nothing back.
+        let before = pending(watched).find(|tx| tx.txid == *txid && !tx.spends.is_empty());
+        let proven =
+            before.map(|tx| tx.spends.clone()).or_else(|| funding.spends(&fetched.txs[txid]));
         let height = heights.get(txid).copied().flatten().map(u64::from);
         // Old blocks hold signatures that no node relays today.
         let is_deep = confirmations(height, u64::from(tip.height)) >= CONFIRMATION_WATCH_DEPTH;
@@ -338,17 +333,8 @@ pub(crate) fn reconcile(
     };
     let spends: BTreeMap<Txid, Vec<OutPoint>> =
         round.txids.iter().filter_map(|txid| Some((*txid, spends_of(txid)?))).collect();
-    let mut settled = replaced_pending(watched, heights, &spends, &funding);
-    if snapshot.refused.is_empty() {
-        // Whoever sent one can replace it with a payment to somebody else, which no history of the
-        // wallet ever shows.
-        let gone = gone(watched, heights);
-        let incoming = gone.iter().filter(|tx| tx.direction == TxDirection::Incoming);
-        let taken_back = incoming
-            .filter(|tx| tx.blocks_unlisted(tip.height) >= CONFIRMATION_WATCH_DEPTH)
-            .map(|tx| tx.txid);
-        settled.extend(taken_back);
-    }
+    let whole_at = snapshot.refused.is_empty().then_some(tip.height);
+    let settled = settled_pending(watched, heights, whole_at, &spends, &funding);
     let read = Read {
         tip_height: tip.height,
         spends: &spends,
@@ -524,12 +510,8 @@ fn refreshed(
     }
 }
 
-/// What the cursors remember and no history lists.
-fn gone(watched: &[WatchedScript<'_>], heights: &HashMap<Txid, Option<u32>>) -> Unsettled {
-    let mut gone = Unsettled::default();
-    let known = watched.iter().filter_map(|entry| entry.cursor.as_ref());
-    gone.extend(known.flat_map(SyncCursor::pending).filter(|tx| !heights.contains_key(&tx.txid)));
-    gone
+fn pending<'a>(watched: &'a [WatchedScript<'_>]) -> impl Iterator<Item = &'a CursorPending> {
+    watched.iter().filter_map(|entry| entry.cursor.as_ref()).flat_map(SyncCursor::pending)
 }
 
 struct Rival<'a> {
@@ -550,29 +532,42 @@ impl Rival<'_> {
 
 /// Only a transaction gone from every history counts. A server that still lists one
 /// hasn't seen it replaced.
-fn replaced_pending(
+///
+/// `whole_at` is the tip, unless the server refused a history.
+fn settled_pending(
     watched: &[WatchedScript<'_>],
     heights: &HashMap<Txid, Option<u32>>,
+    whole_at: Option<u32>,
     read: &BTreeMap<Txid, Vec<OutPoint>>,
     funding: &Funding<'_>,
 ) -> BTreeSet<Txid> {
     let is_mined = |txid: &Txid| heights.get(txid).is_some_and(Option::is_some);
-    let gone = gone(watched, heights);
-    let known = watched.iter().filter_map(|entry| entry.cursor.as_ref());
-    let mut rivals: Vec<Rival<'_>> = known
-        .flat_map(SyncCursor::pending)
-        .filter(|tx| heights.contains_key(&tx.txid))
-        .map(|tx| Rival { spends: &tx.spends, is_mined: is_mined(&tx.txid), fee: tx.fee })
-        .collect();
+    let mut gone = Unsettled::default();
+    let mut rivals: Vec<Rival<'_>> = Vec::new();
+    for tx in pending(watched) {
+        if heights.contains_key(&tx.txid) {
+            rivals.push(Rival { spends: &tx.spends, is_mined: is_mined(&tx.txid), fee: tx.fee });
+        } else {
+            gone.extend([tx]);
+        }
+    }
     let read = read.iter().filter(|(txid, _)| !gone.contains(txid));
     rivals.extend(read.map(|(txid, spends)| Rival {
         spends,
         is_mined: is_mined(txid),
         fee: funding.prevouts.fee_of(&funding.txs[txid]),
     }));
+    let is_replaced =
+        |tx: &CursorPending| rivals.iter().any(|rival| rival.beats(funding.params, tx));
+    // Whoever sent one can replace it with a payment to somebody else, which no history of the
+    // wallet ever shows.
+    let is_taken_back = |tx: &CursorPending| {
+        tx.direction == TxDirection::Incoming
+            && whole_at.is_some_and(|tip| tx.blocks_unlisted(tip) >= CONFIRMATION_WATCH_DEPTH)
+    };
     let (received, sent): (Vec<_>, Vec<_>) = gone
         .iter()
-        .filter(|tx| rivals.iter().any(|rival| rival.beats(funding.params, tx)))
+        .filter(|tx| is_replaced(tx) || is_taken_back(tx))
         .partition(|tx| tx.direction == TxDirection::Incoming);
     // A server can make up the rival of a stranger's payment too, and only that stranger's signature
     // would tell. So it doesn't end what the wallet sent on from there.
@@ -765,11 +760,11 @@ mod tests {
             own_scripts: Vec::new(),
         };
         assert_eq!(
-            replaced_pending(&watched, &heights, &read, &funding),
+            settled_pending(&watched, &heights, None, &read, &funding),
             BTreeSet::from([original.compute_txid(), later.compute_txid()])
         );
         assert!(
-            replaced_pending(&watched, &heights, &BTreeMap::new(), &funding).is_empty(),
+            settled_pending(&watched, &heights, None, &BTreeMap::new(), &funding).is_empty(),
             "a transaction gone from the history with nothing seen to conflict with it may \
              still confirm"
         );

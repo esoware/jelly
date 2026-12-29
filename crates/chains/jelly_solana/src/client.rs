@@ -309,10 +309,11 @@ impl SolanaClient {
         }
     }
 
+    /// `None` if the run failed, and zero if the node doesn't say what it used.
     pub(crate) async fn simulate(
         &self,
         message: &VersionedMessage,
-    ) -> Result<Simulation, SolanaError> {
+    ) -> Result<Option<u64>, SolanaError> {
         let encoded = BASE64.encode(unsigned_wire(message));
         let call = RpcCall::new(
             Method::SimulateTransaction,
@@ -328,7 +329,14 @@ impl SolanaClient {
         );
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode()?;
-        Ok(result.value)
+        if let Some(failure) = result.value.err {
+            // Only for a fee payer the system program doesn't own, which no signature can change.
+            if failure.name() == "InvalidAccountForFee" {
+                return Err(SolanaError::PayerNotAWallet);
+            }
+            return Ok(None);
+        }
+        Ok(Some(result.value.units_consumed.unwrap_or(0)))
     }
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
@@ -420,20 +428,18 @@ impl SolanaClient {
             let ask = async |checked| {
                 let answered = self.node.call(&statuses_call(group).checking(checked)).await?;
                 let statuses = statuses_at(&answered, 0, group.len())?;
-                Ok::<_, SolanaError>((answered, statuses))
+                Ok::<_, SolanaError>((answered.endpoint().clone(), statuses))
             };
-            let (mut answered, mut statuses) = ask(checked).await?;
+            let (mut endpoint, mut statuses) = ask(checked).await?;
             if checked.is_none()
                 && statuses.context.slot < tip.slot
-                && let Ok(another) = ask(Some(answered.endpoint())).await
+                && let Ok(another) = ask(Some(&endpoint)).await
             {
-                (answered, statuses) = another;
+                (endpoint, statuses) = another;
             }
-            let has_come_as_far = statuses.context.slot >= tip.slot;
-            let block_height = if has_come_as_far { tip.block_height } else { 0 };
-            let statuses = statuses.value.into_iter();
-            found.extend(statuses.map(|status| StatusReading {
-                endpoint: answered.endpoint().clone(),
+            let block_height = if statuses.context.slot < tip.slot { 0 } else { tip.block_height };
+            found.extend(statuses.value.into_iter().map(|status| StatusReading {
+                endpoint: endpoint.clone(),
                 status,
                 block_height,
             }));

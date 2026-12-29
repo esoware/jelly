@@ -435,10 +435,10 @@ pub(crate) async fn run(
         if carry.is_empty() {
             let received = tokio::select! {
                 biased;
-                () = cancel.cancelled() => None,
-                received = receiver.recv_many(&mut buffer, capacity) => Some(received),
+                () = cancel.cancelled() => receiver.len(),
+                received = receiver.recv_many(&mut buffer, capacity) => received,
             };
-            if received == Some(0) {
+            if received == 0 {
                 break;
             }
             // A settle has a read waiting on it, so it ends the window early. The window still
@@ -473,9 +473,6 @@ pub(crate) async fn run(
             if buffer.len() >= capacity {
                 break;
             }
-        }
-        if cancel.is_cancelled() && buffer.is_empty() && carry.is_empty() {
-            break;
         }
 
         let Some(inner) = weak.upgrade() else {

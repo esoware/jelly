@@ -18,7 +18,7 @@ use crate::account::MoneroAccount;
 use crate::broadcast::BroadcastReply;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
-use crate::decoys::{Candidate, Distribution, RingMaker};
+use crate::decoys::{Distribution, RingMaker};
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::node::{Delivery, MoneroNode, broadcast_through_ring};
@@ -215,18 +215,10 @@ impl MoneroAdapter {
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
         let spendable = guard.spendable_outputs(major, ring_height, now);
-        let mut coins = parsed.coins(spendable, rate, self.config.max_inputs);
-        let left_out = coins.split_off(coins.len().min(self.config.max_inputs));
-        let left_out = left_out.into_iter().map(|coin| u128::from(coin.amount())).sum();
-        let candidates = coins
-            .into_iter()
-            .map(|owned| Candidate {
-                output: owned.output().clone(),
-                height: owned.height(),
-                key_image: owned.key_image(),
-                subaddress: owned.subaddress(),
-            })
-            .collect();
+        let coins = parsed.coins(spendable, rate, self.config.max_inputs);
+        let amounts = coins.iter().map(|owned| u128::from(owned.amount()));
+        let left_out = amounts.skip(self.config.max_inputs).sum();
+        let candidates = coins.into_iter().take(self.config.max_inputs).cloned().collect();
         Ok(send::Plan {
             recipient: parsed.recipient,
             from,

@@ -28,22 +28,6 @@ impl Route {
     pub const fn is_indexer(self) -> bool {
         matches!(self, Self::NativeHistory | Self::TokenHistory | Self::InternalHistory)
     }
-
-    /// The member of every answer but an empty one. An error in another shape must not pass for an
-    /// account without coins.
-    pub(crate) const fn answer_member(self) -> &'static str {
-        match self {
-            Self::NowBlock => "blockID",
-            Self::Account => "address",
-            Self::AccountResource => "freeNetLimit",
-            Self::ChainParameters => "chainParameter",
-            Self::ConstantContract | Self::BroadcastHex | Self::BroadcastTransaction => "result",
-            Self::Contract => "origin_address",
-            Self::TransactionById => "txID",
-            Self::TransactionInfoById => "id",
-            Self::NativeHistory | Self::TokenHistory | Self::InternalHistory => "data",
-        }
-    }
 }
 
 /// The most rows a `/v1` history page holds.
@@ -125,6 +109,40 @@ impl Request {
         let body =
             serde_json::to_string(body).expect("a body of strings and bools always serializes");
         Self::wallet(route, body)
+    }
+
+    /// The bound is inclusive. The fingerprint goes back verbatim, since `TronGrid` makes it
+    /// URL-safe, and only under the query that gave it out.
+    pub(crate) fn history(
+        stream: Stream,
+        address: &str,
+        order: Order,
+        rows: u32,
+        fingerprint: Option<&str>,
+    ) -> Self {
+        let list = match stream {
+            Stream::Native => "transactions",
+            Stream::Token => "transactions/trc20",
+            Stream::Internal => "internal-transactions",
+        };
+        let order = match order {
+            Order::OldestFirst { from_millis: Some(from) } => format!("asc&min_timestamp={from}"),
+            Order::OldestFirst { from_millis: None } => String::from("asc"),
+            Order::NewestFirst => String::from("desc"),
+        };
+        let mut query = format!("limit={rows}&order_by=block_timestamp,{order}");
+        if let Some(cursor) = fingerprint {
+            query.push_str("&fingerprint=");
+            query.push_str(cursor);
+        }
+        Self {
+            route: stream.route(),
+            path: format!("/v1/accounts/{address}/{list}"),
+            query,
+            body: None,
+            wanted: Wanted::Anything,
+            left_out: None,
+        }
     }
 
     /// `getnowblock` returns every transaction, about half a megabyte on mainnet. Without
@@ -212,43 +230,6 @@ impl Request {
 
     pub(crate) fn broadcast_json(body: String) -> Self {
         Self::wallet(Route::BroadcastTransaction, body)
-    }
-
-    /// The bound is inclusive. The fingerprint goes back verbatim, since `TronGrid` makes it
-    /// URL-safe, and only under the query that gave it out.
-    pub(crate) fn history(
-        stream: Stream,
-        address: &str,
-        order: Order,
-        rows: u32,
-        fingerprint: Option<&str>,
-    ) -> Self {
-        let list = match stream {
-            Stream::Native => "transactions",
-            Stream::Token => "transactions/trc20",
-            Stream::Internal => "internal-transactions",
-        };
-        let mut query = format!("limit={rows}&order_by=block_timestamp,");
-        query.push_str(match order {
-            Order::OldestFirst { .. } => "asc",
-            Order::NewestFirst => "desc",
-        });
-        if let Order::OldestFirst { from_millis: Some(from_millis) } = order {
-            query.push_str("&min_timestamp=");
-            query.push_str(&from_millis.to_string());
-        }
-        if let Some(cursor) = fingerprint {
-            query.push_str("&fingerprint=");
-            query.push_str(cursor);
-        }
-        Self {
-            route: stream.route(),
-            path: format!("/v1/accounts/{address}/{list}"),
-            query,
-            body: None,
-            wanted: Wanted::Anything,
-            left_out: None,
-        }
     }
 }
 

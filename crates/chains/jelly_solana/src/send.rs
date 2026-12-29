@@ -14,7 +14,6 @@ use crate::pending::BLOCKHASH_BLOCKS;
 use crate::preview::sol_text;
 use crate::rent::RentQuote;
 use crate::route::{Leg, Route};
-use crate::rpc::Simulation;
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::watched::Watched;
@@ -177,15 +176,14 @@ async fn compute_units(
     route: &Route,
     probe: u64,
 ) -> Result<(ComputeUnits, bool), SolanaError> {
+    let compiled = ComputeUnits::compiled(route.shape(), route.memo.as_deref());
     // The simulation replaces the blockhash, so the probe carries none.
     let message = route.compile(probe, ComputeUnits::MAX, 0, Hash::default());
-    let (consumed, has_failed) = match client.simulate(&message).await {
-        // Only for a fee payer the system program doesn't own, which no signature can change.
-        Ok(Simulation { err: Some(failure), .. }) if failure.name() == "InvalidAccountForFee" => {
-            return Err(SolanaError::PayerNotAWallet);
-        }
-        Ok(simulation) if simulation.err.is_some() => (None, true),
-        Ok(simulation) => (simulation.units_consumed, false),
+    match client.simulate(&message).await {
+        Ok(None) => Ok((compiled, true)),
+        Ok(Some(0)) => Ok((compiled, false)),
+        Ok(Some(consumed)) => Ok((ComputeUnits::measured(consumed).unwrap_or(compiled), false)),
+        Err(refused @ SolanaError::PayerNotAWallet) => Err(refused),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -193,12 +191,9 @@ async fn compute_units(
                 "a compute unit measurement failed; the compiled limit is used and the \
                  preview says so"
             );
-            (None, false)
+            Ok((compiled, false))
         }
-    };
-    let measured = consumed.filter(|units| *units > 0).map(ComputeUnits::measured);
-    let compiled = || ComputeUnits::compiled(route.shape(), route.memo.as_deref());
-    Ok((measured.and_then(Result::ok).unwrap_or_else(compiled), has_failed))
+    }
 }
 
 /// The amount of the payment, so that a failure is about the payment.
@@ -358,9 +353,7 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         }
     })?;
     match plan.rent_shortfall(remainder) {
-        Some(refusal) if !plan.account_rent.is_ceiling() => {
-            Err(SolanaError::Invalid(refusal.into()))
-        }
+        Some(refusal) if !plan.account_rent.is_ceiling() => Err(SolanaError::Invalid(refusal)),
         _ => Ok(remainder),
     }
 }

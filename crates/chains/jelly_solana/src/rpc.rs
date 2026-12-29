@@ -274,11 +274,8 @@ pub(crate) struct ParsedInfo {
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) token_amount: Option<UiTokenAmount>,
     /// With `mint` and `owner`, from the instruction that opens a token account.
-    #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) account: Option<String>,
-    #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) mint: Option<String>,
-    #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) owner: Option<String>,
     /// Those inside a token `batch`.
     #[serde(default)]
@@ -390,11 +387,13 @@ fn parsed_body<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Pars
     enum Parsed {
         Body(Box<ParsedBody>),
         Memo(String),
+        Other(IgnoredAny),
     }
-    Ok(readable_or_absent(deserializer)?.map(|parsed| match parsed {
-        Parsed::Body(body) => *body,
-        Parsed::Memo(memo) => ParsedBody { kind: memo, info: None },
-    }))
+    Ok(match Parsed::deserialize(deserializer)? {
+        Parsed::Body(body) => Some(*body),
+        Parsed::Memo(memo) => Some(ParsedBody { kind: memo, info: None }),
+        Parsed::Other(_) => None,
+    })
 }
 
 fn readable_or_absent<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>

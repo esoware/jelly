@@ -327,11 +327,8 @@ impl ContractResult {
         let Some(number) = value.as_u64() else {
             return Self::classify(value.as_str().unwrap_or_default());
         };
-        Self::ALL
-            .into_iter()
-            .zip(0..)
-            .find(|(_, at)| *at == number)
-            .map_or(Self::Unclassified, |(result, _)| result)
+        let named = usize::try_from(number).ok().and_then(|number| Self::ALL.get(number));
+        named.copied().unwrap_or(Self::Unclassified)
     }
 
     pub(crate) const fn is_success(self) -> bool {

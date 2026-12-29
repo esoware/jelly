@@ -37,13 +37,13 @@ mod wif;
 mod wiring;
 
 pub use crate::adapter::UtxoAdapter;
-pub use crate::address::{AddressCodec, AddressRefusal, UtxoCodec, check_refusals};
+pub use crate::address::{AddressCodec, UtxoCodec};
 pub use crate::entry::UtxoEntry;
 pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
 pub use crate::legacy::{Base58Versions, Legacy, decode_base58};
 pub use crate::params::{
-    AddressNote, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 pub use crate::select::HeldCoins;
 pub use crate::wif::WifFormat;

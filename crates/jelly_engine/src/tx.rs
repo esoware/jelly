@@ -8,7 +8,7 @@ use jelly_core::{
     TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx,
     clean_reference, random_bytes, wire_enum,
 };
-use jelly_store::{AddressRow, SyncBatch, TxFilter, TxRow};
+use jelly_store::{AddressRow, SyncBatch, TxFilter};
 use secrecy::SecretString;
 use tokio::sync::OwnedMutexGuard;
 
@@ -162,6 +162,8 @@ impl WalletEngine {
                 return Err(error);
             }
         };
+        // After a failure too, since a chain that lost rows takes no send until it reads again.
+        self.inner.chains.slot(chain).kick();
         let unresolved = match adapter.broadcast(&signed).await {
             Ok(_) => None,
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
@@ -187,7 +189,6 @@ impl WalletEngine {
                 "a broadcast transaction could not be recorded; the next sync pass reports it"
             ),
         }
-        self.inner.chains.slot(chain).kick();
         if let Some(source) = unresolved {
             tracing::warn!(
                 target: TARGET,
@@ -270,8 +271,8 @@ impl WalletEngine {
         // Before the rest can fail, so the next build releases it.
         self.inner.pending.insert(id, pending);
         let to = self.inner.table.entry(chain).listed_spelling(&view.preview.to);
-        let reference = Some(reference_of(&view.preview)).filter(|text| !text.is_empty());
-        let payee = self.parties(wallet_id).await?.find(chain, &to, reference.as_deref());
+        let reference = reference_of(&view.preview);
+        let payee = self.parties(wallet_id).await?.find(chain, &to, Some(&reference));
         Ok(PreparedTx { payee, ..view })
     }
 
@@ -296,10 +297,9 @@ impl WalletEngine {
     /// another payee at the same address.
     async fn repeat_warning(&self, wallet_id: i64, preview: &TxPreview) -> Option<TxWarning> {
         let to = self.inner.table.entry(preview.chain).listed_spelling(&preview.to);
-        let filter = TxFilter { asset: Some(preview.asset), ..TxFilter::new(wallet_id) };
-        let rows = self.inner.store.list_txs(filter).await.ok()?.rows;
-        let is_repeat = rows.iter().any(|row| {
-            is_pending_send(row)
+        let pending = self.inner.store.pending_sends(wallet_id).await.ok()?;
+        let is_repeat = pending.iter().any(|row| {
+            row.asset == preview.asset
                 && row.counterparty.as_ref() == Some(&to)
                 && row.amount == preview.amount
                 && row.reference.clone().unwrap_or_default() == reference_of(preview)
@@ -409,13 +409,6 @@ fn fill_from_link(request: &mut TxRequest, asked: PaymentRequest) -> Result<(), 
     request.comment = comment;
     request.expires_at_unix_secs = asked.expires_at_unix_secs.or(request.expires_at_unix_secs);
     Ok(())
-}
-
-/// Until it settles, it can fail and return its funds, or needs Jelly to follow it.
-pub(crate) fn is_pending_send(row: &TxRow) -> bool {
-    row.height.is_none()
-        && row.direction != TxDirection::Incoming
-        && matches!(row.outcome, TxOutcome::Success | TxOutcome::Unknown)
 }
 
 /// As a record keeps it.

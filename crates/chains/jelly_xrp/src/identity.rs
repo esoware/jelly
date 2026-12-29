@@ -26,10 +26,8 @@ impl IdentityCheck<HttpEndpoint> for XrpIdentity {
             // rippled leaves it out unless its config names the network, as few do.
             let params = json!({"index": OLD_LEDGER_HASHES, "ledger_index": "validated"});
             let entry = request(connection, Method::LedgerEntry, &params, IDENTITY_TIMEOUT).await?;
-            let hashes = entry.pointer("/node/Hashes").and_then(Value::as_array);
-            let is_mainnet =
-                hashes.and_then(|hashes| hashes.last()).is_some_and(|hash| hash == OLD_LEDGER_HASH);
-            network_id = is_mainnet.then_some(0);
+            let last_hash = entry["node"]["Hashes"].as_array().and_then(|hashes| hashes.last());
+            network_id = (last_hash == Some(&json!(OLD_LEDGER_HASH))).then_some(0);
         }
         let network_id = network_id.ok_or_else(|| {
             NetError::protocol(connection.label(), "missing XRP network identity")

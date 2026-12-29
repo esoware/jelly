@@ -69,7 +69,6 @@ pub fn payment_uri<'a>(scheme: &str, value: &'a str) -> Option<PaymentUri<'a>> {
     Some(PaymentUri { target: target.trim(), query })
 }
 
-/// What a payment link may ask for.
 pub fn check_requestable(
     chain: ChainId,
     amount: Amount,

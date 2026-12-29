@@ -35,7 +35,7 @@ pub(super) struct Indexing {
     news_until: Option<Deadline>,
     token_news: TokenNews,
     delta_at: Option<Deadline>,
-    reread: Backoff,
+    pub(super) reread: Backoff,
     has_read_all: bool,
     failed_millis: Option<u64>,
     /// What earlier reads emitted, which a read skips when it finds the same record again.
@@ -53,10 +53,6 @@ pub(super) struct Indexing {
 impl Indexing {
     pub(super) const fn has_read_all(&self) -> bool {
         self.has_read_all
-    }
-
-    pub(super) const fn hurry(&mut self) {
-        self.reread.hurry();
     }
 
     fn has_news(&self, clock: &dyn Clock) -> bool {
@@ -319,16 +315,18 @@ async fn records_of(
     receipt_fee_wei: &mut HashMap<B256, u128>,
     tip: u64,
 ) -> Result<Priced, EvmError> {
+    // On the OP Stack only a bridge deposit runs at a gas price of zero. One to oneself names its own
+    // sender on both layers, and the coin comes from the bridge.
+    let is_own_deposit = |row: &NativeRow| {
+        inputs.params.has_l1_data_fee && row.gas_price == Some(0) && row.to == Some(row.from)
+    };
     let mut native = native.to_vec();
+    for row in native.iter_mut().filter(|row| is_own_deposit(row)) {
+        row.from = Address::ZERO;
+    }
+    let native = native.as_slice();
     let mut unpriced_from = None;
     if inputs.params.has_l1_data_fee {
-        // Only a bridge deposit runs at a gas price of zero. One to oneself names its own sender on
-        // both layers, and the coin comes from the bridge.
-        for row in native.iter_mut().filter(|row| row.gas_price == Some(0)) {
-            if row.to == Some(row.from) {
-                row.from = Address::ZERO;
-            }
-        }
         let sent: BTreeMap<B256, u64> = native
             .iter()
             .filter(|row| row.from == entry.owner)
@@ -355,14 +353,14 @@ async fn records_of(
         }
     }
     let coin = inputs.params.native();
-    let mut records = record::of_native(coin, entry, &native, internal, receipt_fee_wei, tip);
-    let mut transfers = record::weth9_rows(inputs.tokens, entry, &native, internal);
+    let mut records = record::of_native(coin, entry, native, internal, receipt_fee_wei, tip);
+    let mut transfers = record::weth9_rows(inputs.tokens, entry, native, internal);
     transfers.extend_from_slice(tokens);
     records.extend(record::of_tokens(
         inputs.tokens,
         entry,
         &transfers,
-        &native,
+        native,
         receipt_fee_wei,
         tip,
     ));

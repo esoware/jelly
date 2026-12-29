@@ -438,7 +438,7 @@ pub struct DecodedPayload {
 }
 
 pub fn decode_payload(tx: &UnsignedTx) -> DecodedPayload {
-    let payload = UtxoPayload::of(tx).expect("a payment this crate built");
+    let payload: &UtxoPayload = tx.payload.read().expect("a payment this crate built");
     let intent = payload.intent();
     DecodedPayload {
         tx: payload.unsigned_tx().clone(),

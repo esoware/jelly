@@ -124,7 +124,6 @@ pub(crate) fn decode_token_call(calldata: &[u8]) -> Option<TokenCall> {
     TokenCall::abi_decode_validate(calldata).ok()
 }
 
-/// What `calldata` lets another address do with tokens, or no longer do.
 pub(crate) fn permission_call(calldata: &[u8]) -> Option<TxCall> {
     let is_granted = match decode_token_call(calldata)? {
         TokenCall::transfer(_) | TokenCall::transferFrom(_) => return None,

@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend,
-    SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    SendStage, Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
 };
 
 use crate::client::{Account, AccountState, Position, TonClient};
@@ -35,9 +35,8 @@ pub(crate) async fn run(
     states.sends.ensure_readable()?;
     let half = clock.deadline_in(deadline.remaining(clock) / 2);
     let mut order: Vec<&Watched> = watched.iter().collect();
-    let turns = states.turns.lock().clone();
     order.sort_by_key(|entry| {
-        let turn = turns.get(&entry.address_id).copied().unwrap_or(0);
+        let turn = states.turns.lock().get(&entry.address_id).copied().unwrap_or(0);
         (states.sends.at(entry.address_id).is_empty(), turn)
     });
     let mut tip = None;
@@ -267,7 +266,8 @@ impl Pass<'_> {
         let head = &account.last_transaction_id;
         let address_id = self.entry.address_id;
         // The walk reaches back to this lt to see the sent payment settle.
-        let floor = self.states.sent(address_id).map(|(payment, _)| payment.before_lt);
+        let sent = self.states.sends.at(address_id).pop().filter(HeldSend::is_sent);
+        let floor = sent.map(|held| held.payment.before_lt);
         cursor.returns.hold();
         let walked = self.walk(reader, cursor, Stream::Wallet, head, floor).await;
         if walked.as_ref().is_err_and(|error| !is_answer(error)) {
@@ -474,7 +474,6 @@ impl Pass<'_> {
         stop_lt: u64,
         returns: &mut Returns,
     ) -> Result<(Position, u32), TonError> {
-        let address_id = self.entry.address_id;
         let address = jetton_wallet.map_or(&self.entry.address, |wallet| &wallet.address);
         let rows = self.client.transactions(address, &position).await?;
         let mut expected = position;
@@ -484,18 +483,15 @@ impl Pass<'_> {
                 return Err(TonError::Protocol);
             }
             let tx = row.read(address)?;
+            let txid = TxId::new(CHAIN, &tx.txid);
             let (mut reading, landed) = match jetton_wallet {
-                None => {
-                    let sent = self.states.sent(address_id);
-                    let landed = sent.filter(|(_, txid)| txid.value() == tx.txid);
-                    (reader.wallet_tx(&tx, returns)?, landed)
-                }
+                None => (reader.wallet_tx(&tx, returns)?, self.states.sends.find(&txid)),
                 Some(wallet) => (reader.jetton_tx(&tx, wallet, returns)?, None),
             };
             // A jetton payment reads as Gram alone when it failed before the transfer left, or when
             // the user removed the jetton. The Gram record carries the fee.
             let records = &mut reading.records;
-            if let Some((payment, _)) = &landed
+            if let Some(HeldSend { payment, .. }) = &landed
                 && records.iter().all(|record| record.asset != payment.asset())
                 && let Some(gram) = records.iter().find(|record| record.txid.value() == tx.txid)
             {
@@ -509,7 +505,7 @@ impl Pass<'_> {
                 records.push(record);
             }
             self.report(reading).await;
-            if let Some((_, txid)) = landed {
+            if landed.is_some() {
                 self.states.sends.settle(&txid).await?;
             }
             expected = tx.previous;

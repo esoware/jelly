@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
-    AssetId, BookedPayment, CursorBytes, CursorScope, CursorStore, CustomToken, HeldSend, RawTx,
-    ReservationSlot, ScanStream, SendBook, SendStage, SignedTx, Token, TxId,
+    AssetId, BookedPayment, CursorBytes, CursorScope, CursorStore, CustomToken, RawTx,
+    ReservationSlot, ScanStream, SendBook, SignedTx, Token, TxId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -173,12 +173,5 @@ impl States {
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())
-    }
-
-    pub(crate) fn sent(&self, address_id: i64) -> Option<(Payment, TxId)> {
-        match self.sends.at(address_id).pop()? {
-            HeldSend { payment, stage: SendStage::Sent(signed) } => Some((payment, signed.txid)),
-            HeldSend { stage: SendStage::Built | SendStage::Signed(_), .. } => None,
-        }
     }
 }

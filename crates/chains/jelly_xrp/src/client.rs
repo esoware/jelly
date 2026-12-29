@@ -65,8 +65,7 @@ pub(crate) struct AccountRoot {
     owner_count: u32,
     flags: u32,
     /// The last ledger that changed the account.
-    #[serde(rename = "PreviousTxnLgrSeq")]
-    pub(crate) previous_ledger: Option<u32>,
+    pub(crate) previous_txn_lgr_seq: Option<u32>,
     #[serde(rename = "FirstNFTokenSequence")]
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]

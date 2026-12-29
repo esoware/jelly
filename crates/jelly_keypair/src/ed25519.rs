@@ -18,7 +18,6 @@ impl Ed25519Key {
         Self { seed: Zeroizing::new(*seed), public }
     }
 
-    /// Reads the seed and the public key side by side.
     pub fn from_keypair_bytes(keypair: &[u8; 64]) -> Result<Self, KeyError> {
         let (seed, public) = keypair.split_first_chunk().expect("64 bytes hold a seed");
         let key = Self::from_seed_bytes(seed);

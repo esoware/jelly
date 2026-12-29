@@ -203,25 +203,21 @@ impl ChainAdapter for SolanaAdapter {
             return Err(SolanaError::ForeignChain { chain }.into());
         }
         let (raw, signature) = (tx.raw.as_bytes(), tx.txid.value());
-        let attempt =
-            async |_send| match broadcast::deliver(&self.client, raw, signature, Attempt::First)
-                .await
-            {
-                Ok(delivery) => {
-                    if delivery == Delivery::AlreadyLanded {
-                        tracing::info!(
-                            target: TARGET,
-                            "the network already had this transaction, so the send is done"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(error) => Err(Undelivered {
-                    is_absent: matches!(error, SolanaError::Rejected(_))
-                        || matches!(&error, SolanaError::Net(error) if error.is_unsent()),
-                    error: error.into(),
-                }),
-            };
+        let attempt = async |_send| {
+            let delivered = broadcast::deliver(&self.client, raw, signature, Attempt::First).await;
+            let delivery = delivered.map_err(|error| Undelivered {
+                is_absent: matches!(error, SolanaError::Rejected(_))
+                    || matches!(&error, SolanaError::Net(error) if error.is_unsent()),
+                error: error.into(),
+            })?;
+            if delivery == Delivery::AlreadyLanded {
+                tracing::info!(
+                    target: TARGET,
+                    "the network already had this transaction, so the send is done"
+                );
+            }
+            Ok(())
+        };
         self.states.sends.submit(tx, attempt).await
     }
 

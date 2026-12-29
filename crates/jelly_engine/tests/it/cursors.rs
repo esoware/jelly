@@ -468,3 +468,44 @@ async fn bug_a_payment_is_not_forgotten_after_the_row_of_its_end_was_lost() {
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"")).await.unwrap();
     assert_eq!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
 }
+
+/// A pass can lose a row long before it lets go of the payment that the row is about.
+#[tokio::test]
+async fn bug_a_row_lost_earlier_in_the_pass_keeps_its_payment_too() {
+    let config = EngineConfig {
+        write_attempts: NonZeroU32::MIN,
+        event_flush: Duration::from_millis(10),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("sending").await;
+    let id = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap().id;
+    let scope = CursorScope::Address(id);
+    let cursors = harness.builder.cursors();
+    let sink = test_util::event_sink(&harness.engine);
+    let held = |payload: &[u8]| HeldReservation {
+        scope,
+        slot: PLAIN_SLOT,
+        payload: CursorBytes::copied(payload),
+    };
+    cursors.load_scan(scope, PLAIN).await.unwrap();
+    cursors.reserve_all(vec![held(b"sent")]).await.unwrap();
+
+    let refused =
+        BalanceUpdate::new(987_654, AssetId::Native(ChainId::Bitcoin), Amount::from_base_units(1));
+    sink.emit(WalletEvent::BalanceChanged(refused)).await;
+    sink.emit(failed(id, "ended")).await;
+    settled(&harness.engine).await;
+    let one = cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"")).await;
+    let together = cursors.reserve_all(vec![held(b"")]).await;
+    for forgotten in [one, together] {
+        assert!(matches!(forgotten, Err(CoreError::Storage { .. })), "{forgotten:?}");
+    }
+    assert!(is_holding(cursors.load_reservation(scope, PLAIN_SLOT).await.unwrap(), b"sent"));
+
+    // The next pass reads its scan first, and then reports the end again.
+    cursors.load_scan(scope, PLAIN).await.unwrap();
+    sink.emit(failed(id, "ended")).await;
+    cursors.reserve_all(vec![held(b"")]).await.unwrap();
+    assert_eq!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
+}

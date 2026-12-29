@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::future::ready;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use jelly_core::{
@@ -50,6 +51,21 @@ async fn a_ring_is_durable_before_the_transaction_carrying_it_leaves_the_adapter
         }),
         "the ring is stored under the key image of the output it surrounds"
     );
+}
+
+#[tokio::test]
+async fn bug_a_ring_that_could_not_be_stored_is_stored_before_a_node_hears_of_it() {
+    let harness = Harness::new().await;
+    harness.cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    harness.adapter.build_tx(&harness.request(Some(1_000))).await.expect_err("the write failed");
+    assert!(harness.node.ring_requests().is_empty(), "the ring was asked for");
+    harness.cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    let offered = rings_in(&abandoned(&harness, 1_000).await);
+
+    let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
+    let unsigned = reopened.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = reopened.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    assert_eq!(rings_in(&signed), offered, "a second ring would reveal the coin");
 }
 
 #[tokio::test]

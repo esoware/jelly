@@ -273,10 +273,9 @@ impl SolanaToken {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
     }
 
-    /// Zero for an account that was closed or changed hands, which one that isn't associated can.
-    pub(crate) fn balance_elsewhere(self, owner: &Pubkey, account: Option<&RawAccount>) -> u64 {
-        account
-            .and_then(TokenAccount::read)
+    /// Zero for an account of another token, or one that changed hands.
+    pub(crate) fn balance_elsewhere(self, owner: &Pubkey, account: &RawAccount) -> u64 {
+        TokenAccount::read(account)
             .filter(|held| held.is_of(self) && held.owner == *owner)
             .map_or(0, |held| held.amount)
     }
@@ -312,16 +311,15 @@ impl SolanaToken {
             return Ok(Destination { account: recipient, is_open: true });
         }
         let is_program = recipient_account.is_some_and(|account| account.owner != SYSTEM_PROGRAM);
-        if !recipient.is_on_curve() {
-            // A token account nobody has opened has such an address too.
-            if recipient_account.is_none() {
-                return Err(SolanaError::Invalid(
-                    "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address.".into(),
-                ));
-            }
-            if is_program {
-                return Err(SolanaError::OffCurveRecipient { token: self.token });
-            }
+        let is_on_curve = recipient.is_on_curve();
+        // A token account nobody has opened has such an address too.
+        if !is_on_curve && recipient_account.is_none() {
+            return Err(SolanaError::Invalid(
+                "This address has no private key and holds nothing yet. If it is a multisig vault, send it some SOL first. Otherwise, paste the recipient's wallet address.".into(),
+            ));
+        }
+        if !is_on_curve && is_program {
+            return Err(SolanaError::OffCurveRecipient { token: self.token });
         }
         // No program can sign for an address on the curve, so it couldn't move the tokens either.
         if is_program {

@@ -92,7 +92,7 @@ impl Pass<'_> {
             cursor = Cursor::default();
         }
         let followed_up = self.follow_up(entry, account.as_ref()).await;
-        let last_change = account.and_then(|account| account.previous_ledger);
+        let last_change = account.and_then(|account| account.previous_txn_lgr_seq);
         if last_change.is_some_and(|last_change| cursor.has_read_through(last_change)) {
             return followed_up.map(|()| true);
         }

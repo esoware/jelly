@@ -54,12 +54,10 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         Ok(Address::assume_canonical(self.spec().chain, request.address))
     }
 
-    /// The form of `address` that carries `tag`, on a chain that has one.
     fn tagged_address(&self, _address: &str, _tag: u32) -> Option<String> {
         None
     }
 
-    /// The output script that pays `address`, on a chain that has them.
     fn script_pubkey(&self, _address: &str) -> Option<Vec<u8>> {
         None
     }

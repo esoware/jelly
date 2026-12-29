@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alloy::eips::BlockNumberOrTag;
@@ -121,21 +120,16 @@ impl EvmClient {
         Ok((answered.decode_at(1, Method::GetLogs)?, height))
     }
 
-    /// The time of each block the node has.
-    pub(crate) async fn block_times(
-        &self,
-        heights: &[u64],
-    ) -> Result<BTreeMap<u64, u64>, EvmError> {
+    pub(crate) async fn block_times(&self, heights: &[u64]) -> Result<Vec<Option<u64>>, EvmError> {
         let call = |height: &u64| {
             RpcCall::new(Method::GetBlockByNumber, &(BlockNumberOrTag::Number(*height), false))
         };
         let answered = self.node.batch(&heights.iter().map(call).collect::<Vec<_>>()).await?;
-        let mut times = BTreeMap::new();
-        for (index, height) in heights.iter().enumerate() {
+        let time_at = |index| {
             let head: Option<BlockHead> = answered.decode_at(index, Method::GetBlockByNumber)?;
-            times.extend(head.map(|head| (*height, head.timestamp)));
-        }
-        Ok(times)
+            Ok(head.map(|head| head.timestamp))
+        };
+        (0..heights.len()).map(time_at).collect()
     }
 
     pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {
@@ -339,9 +333,7 @@ impl EvmClient {
                 BalanceRead::Token { owner, token } => {
                     calls.push(abi::call3(token.address(), abi::balance_of_calldata(owner)));
                 }
-                BalanceRead::Nonce { owner } => {
-                    nonces.push(RpcCall::new(Method::GetTransactionCount, &(owner, block)));
-                }
+                BalanceRead::Nonce { .. } => nonces.push(read.call(block)),
             }
         }
         let aggregated = calls.len();
@@ -445,9 +437,10 @@ impl EvmClient {
         let history =
             fee_history_blocks.map(|_| answered.decode_at(next, Method::FeeHistory)).transpose()?;
         let mined = mined_read.decode(&answered, calls.len() - 1)?;
+        let mined_nonce = units::to_u64("nonce", mined)?;
         Ok(Preflight {
-            nonce: units::to_u64("nonce", nonce)?,
-            mined_nonce: units::to_u64("nonce", mined)?,
+            nonce: units::to_u64("nonce", nonce)?.max(mined_nonce),
+            mined_nonce,
             native_balance_wei: units::to_u128("native balance", native)?,
             token: holding,
             fees: history,

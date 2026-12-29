@@ -14,7 +14,7 @@ use crate::chain::ElectrumChain;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_btc_per_kvb};
 use crate::header::{Tip, header_from_hex, is_linked};
-use crate::history::{HistoryEntry, Listing};
+use crate::history::{HistoryEntry, ListedTx, history_of, status_of};
 use crate::method::Method;
 use crate::reject::classify_rejection;
 use crate::rpc_socket::RpcSocket;
@@ -190,35 +190,27 @@ impl Connection {
         scripts: &[ScriptBuf],
     ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         let mut known = self.histories.lock().await;
-        let statuses = self.statuses(scripts).await?;
-        for (script, status) in scripts.iter().zip(statuses) {
+        for (script, status) in scripts.iter().zip(self.statuses(scripts).await?) {
             if known.get(script).is_some_and(|read| !status.is_ok_and(|now| now == read.status)) {
                 known.remove(script);
             }
         }
-        let asked: Vec<ScriptBuf> =
+        let changed: Vec<ScriptBuf> =
             scripts.iter().filter(|script| !known.contains_key(*script)).cloned().collect();
-        let listings: Vec<Result<Listing, ElectrumError>> =
-            self.socket.call_each(Method::GetHistory, &script_hashes(&asked)).await?;
-        let mut listings = listings.into_iter();
-        let mut histories = Vec::with_capacity(scripts.len());
-        for script in scripts {
-            if !known.contains_key(script) {
-                match listings.next().expect("one answer for each one asked for") {
-                    Ok(listing) => {
-                        let status = listing.status();
-                        let read = ReadHistory { status, entries: listing.into_history() };
-                        known.insert(script.clone(), read);
-                    }
-                    Err(error) => {
-                        histories.push(Err(error));
-                        continue;
-                    }
-                }
+        let answers: Vec<Result<Vec<ListedTx>, ElectrumError>> =
+            self.socket.call_each(Method::GetHistory, &script_hashes(&changed)).await?;
+        let mut answers = answers.into_iter();
+        let histories = scripts.iter().map(|script| {
+            if let Some(read) = known.get(script) {
+                return Ok(read.entries.clone());
             }
-            histories.push(Ok(known[script].entries.clone()));
-        }
-        Ok(histories)
+            let listed = answers.next().expect("one answer for each changed script")?;
+            let entries = history_of(&listed);
+            let read = ReadHistory { status: status_of(&listed), entries: entries.clone() };
+            known.insert(script.clone(), read);
+            Ok(entries)
+        });
+        Ok(histories.collect())
     }
 
     pub(crate) async fn unspents(

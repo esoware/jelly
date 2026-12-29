@@ -27,7 +27,6 @@ use crate::rpc::{
     RawAccount, SignatureRow, SignatureStatus, Simulation, TransactionRow,
 };
 
-const TARGET: &str = "jelly::solana::node";
 const MISSHAPEN: &str = "the result is not the shape that was asked for";
 
 /// Agave reports its local ledger's first slot while its long-term storage fails, so an archive
@@ -177,9 +176,9 @@ impl PooledNode {
 
     /// A pin is asked alone, since it keeps other hosts from learning of a payment.
     fn has_another(&self, endpoint: &EndpointLabel) -> bool {
-        let mut endpoints = self.pool.endpoints().iter();
-        endpoints.clone().all(|other| other.origin() != EndpointOrigin::Pinned)
-            && endpoints.any(|other| other.label() != endpoint)
+        let endpoints = self.pool.endpoints();
+        let has_pin = endpoints.iter().any(|other| other.origin() == EndpointOrigin::Pinned);
+        !has_pin && endpoints.iter().any(|other| other.label() != endpoint)
     }
 
     fn standing(&self, call: &RpcCall, endpoint: &Endpoint) -> Standing {
@@ -233,14 +232,7 @@ impl SolanaNode for PooledNode {
         }
         // `jelly_net` matches answers to ids, reorders them, and checks the count.
         match self.batch_from_one(calls).await {
-            Err(error) if should_retry_singly(&error) => {
-                tracing::debug!(
-                    target: TARGET,
-                    %error,
-                    "no endpoint answered a batch, so each call goes out alone"
-                );
-                self.sequentially(first, rest).await
-            }
+            Err(error) if should_retry_singly(&error) => self.sequentially(first, rest).await,
             answered => answered,
         }
     }
@@ -311,7 +303,6 @@ impl SolanaNode for PooledNode {
             }
         };
         let has_refused = &AtomicBool::new(false);
-        let behind = &Mutex::new(Vec::new());
         let mut sent = self
             .pool
             .broadcast_once_ranked(
@@ -329,7 +320,6 @@ impl SolanaNode for PooledNode {
                         match BroadcastReply::read(label, &body) {
                             // Agave checks its health before it forwards anything.
                             Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
-                                behind.lock().push(label.clone());
                                 Err(NetError::passed_over(label, "it is behind"))
                             }
                             Ok(BroadcastReply::Refused(rejection))
@@ -348,9 +338,14 @@ impl SolanaNode for PooledNode {
                 },
             )
             .await;
-        if let Err(NetError::AllFailed { has_sent, .. }) = &mut sent {
+        if let Err(NetError::AllFailed { attempts, has_sent, .. }) = &mut sent {
+            let behind: Vec<_> = attempts
+                .iter()
+                .filter(|attempt| attempt.kind == FailureKind::MissingData)
+                .collect();
+            // One endpoint's word that it took nothing isn't proof while there is another.
             *has_sent |= has_refused.load(Ordering::Relaxed)
-                || matches!(behind.lock().as_slice(), [only] if self.has_another(only));
+                || matches!(behind[..], [only] if self.has_another(&only.endpoint));
         }
         sent
     }

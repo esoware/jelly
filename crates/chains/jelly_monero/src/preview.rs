@@ -58,12 +58,13 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         };
         details.push(TxDetail::new("Priority", priority));
     }
-    let set_aside = [
+    for (label, amount) in [
         ("Still locked", plan.balance.locked()),
         ("Set aside for pending sends", plan.balance.reserved()),
-    ];
-    for (label, amount) in set_aside.into_iter().filter(|(_, amount)| !amount.is_zero()) {
-        details.push(TxDetail::new(label, CHAIN.format_amount(amount)));
+    ] {
+        if !amount.is_zero() {
+            details.push(TxDetail::new(label, CHAIN.format_amount(amount)));
+        }
     }
     details
 }
@@ -86,7 +87,7 @@ fn warnings(plan: &Plan, built: &Built) -> Vec<TxWarning> {
         ));
     }
     let mut spent = plan.candidates.iter().take(built.input_count);
-    if spent.any(|coin| coin.subaddress != plan.subaddress) {
+    if spent.any(|coin| coin.subaddress() != plan.subaddress) {
         warnings.push(TxWarning::new(
             TxWarningKind::Caution,
             "The chosen address does not cover this alone, so it also spends coins of other addresses in this account. That can show others that all of them are yours.",

@@ -62,9 +62,10 @@ impl Funding<'_> {
     }
 
     fn is_own(&self, tx: &Transaction) -> bool {
-        let Some(spends) = self.spends(tx) else { return false };
-        let mut spent = spends.iter().filter_map(|outpoint| self.prevouts.get(*outpoint));
-        !spends.is_empty() && spends.len() == tx.input.len() && spent.all(|txout| self.owns(txout))
+        let mut spent = tx.input.iter().map(|txin| self.prevouts.get(txin.previous_output));
+        !tx.input.is_empty()
+            && spent.all(|txout| txout.is_some_and(|txout| self.owns(txout)))
+            && self.spends(tx).is_some()
     }
 
     /// What `tx` provably spends, or `None` if the wallet never signed for one of its coins. A
@@ -73,15 +74,17 @@ impl Funding<'_> {
         let spent = |txin: &TxIn| self.prevouts.get(txin.previous_output).cloned();
         let prevouts: Option<Vec<TxOut>> = tx.input.iter().map(spent).collect();
         let signed = prevouts.map_or_default(|prevouts| signatures(tx, &prevouts));
-        let known = tx.input.iter().enumerate().filter_map(|(index, txin)| {
-            let txout = self.prevouts.get(txin.previous_output)?;
+        let mut spends = Vec::with_capacity(tx.input.len());
+        for (index, txin) in tx.input.iter().enumerate() {
+            let Some(txout) = self.prevouts.get(txin.previous_output) else { continue };
             // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
-            let is_spent = !self.owns(txout)
-                || self.params.has_fork_id
-                || signed.get(index).is_some_and(Option::is_some);
-            Some(is_spent.then_some(txin.previous_output))
-        });
-        known.collect()
+            let needs_signature = self.owns(txout) && !self.params.has_fork_id;
+            if needs_signature && signed.get(index).copied().flatten().is_none() {
+                return None;
+            }
+            spends.push(txin.previous_output);
+        }
+        Some(spends)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::future::ready;
+use std::iter::once;
 use std::ops::RangeBounds;
 
 use monero_interface::{
@@ -19,8 +19,7 @@ use crate::cursor::Blobs;
 use crate::error::MoneroError;
 use crate::node::{MoneroNode, height_index};
 use crate::params::RING_LEN;
-use crate::state::ScanState;
-use crate::subaddress::Subaddress;
+use crate::state::{OwnedOutput, ScanState};
 
 const TARGET: &str = "jelly::monero::decoys";
 
@@ -63,29 +62,22 @@ impl Distribution {
 
     /// With counts that put it in another block, a coin can be the newest member of its ring for
     /// everyone to see.
-    fn holds(&self, coin: &Candidate) -> bool {
-        let depth = usize::try_from(self.height.saturating_sub(coin.height)).unwrap_or(usize::MAX);
+    fn holds(&self, coin: &OwnedOutput) -> bool {
+        let depth =
+            usize::try_from(self.height.saturating_sub(coin.height())).unwrap_or(usize::MAX);
         let mut older = self.cumulative_outputs.iter().rev().skip(depth);
-        let place = coin.output.index_on_blockchain();
+        let place = coin.output().index_on_blockchain();
         older.next().is_some_and(|&end| place < end) && older.next().is_none_or(|&end| place >= end)
     }
-}
-
-/// No `Debug`, because the output carries its key offset.
-pub(crate) struct Candidate {
-    pub output: WalletOutput,
-    pub height: u64,
-    pub key_image: [u8; 32],
-    pub subaddress: Subaddress,
 }
 
 /// Key (32), key offset (32), and commitment (40), which precede the decoys in the
 /// encoding `OutputWithDecoys::read` takes.
 const OUTPUT_DATA_BYTES: usize = 104;
 
-/// Asked for with each ring, 75 positions in all as in wallet2, because a second request for what
-/// a node denies would show it the members the ring keeps.
-const SPARES: usize = 59;
+/// Asked for with each ring, as in wallet2, because a second request for what a node denies would
+/// show it the members the ring keeps.
+const ASKED_POSITIONS: usize = 75;
 
 /// Lets the library pick positions without a node hearing of them.
 struct Picker<'a> {
@@ -96,7 +88,7 @@ struct Picker<'a> {
 
 impl ProvidesBlockchainMeta for Picker<'_> {
     fn latest_block_number(&self) -> impl Send + Future<Output = Result<usize, InterfaceError>> {
-        ready(Ok(self.height))
+        async move { Ok(self.height) }
     }
 }
 
@@ -109,12 +101,14 @@ impl ProvidesUnvalidatedDecoys for Picker<'_> {
         &self,
         _range: impl Send + RangeBounds<usize>,
     ) -> impl Send + Future<Output = Result<Vec<u64>, InterfaceError>> {
-        let mut counts = self.distribution.cumulative_outputs.clone();
-        if let Some(unlocked) = counts.len().checked_sub(DEFAULT_LOCK_WINDOW) {
-            let count = counts[unlocked];
-            counts[unlocked..].fill(count);
+        async move {
+            let mut counts = self.distribution.cumulative_outputs.clone();
+            if let Some(unlocked) = counts.len().checked_sub(DEFAULT_LOCK_WINDOW) {
+                let count = counts[unlocked];
+                counts[unlocked..].fill(count);
+            }
+            Ok(counts)
         }
-        ready(Ok(counts))
     }
 
     /// The library keeps every position whose output it could put in a ring.
@@ -123,7 +117,7 @@ impl ProvidesUnvalidatedDecoys for Picker<'_> {
         indexes: &[u64],
         _evaluate_unlocked: EvaluateUnlocked,
     ) -> impl Send + Future<Output = Result<Vec<Option<[Point; 2]>>, TransactionsError>> {
-        ready(Ok(vec![Some(self.real); indexes.len()]))
+        async move { Ok(vec![Some(self.real); indexes.len()]) }
     }
 }
 
@@ -145,29 +139,22 @@ impl RingMaker<'_> {
     /// stored before a node hears of it, and later keeps every member it can.
     pub(crate) async fn make(
         &self,
-        coins: &[Candidate],
+        coins: &[OwnedOutput],
     ) -> Result<Vec<OutputWithDecoys>, MoneroError> {
-        let ring_len = usize::from(RING_LEN);
         let endpoint = self.distribution.endpoint();
         if let Some(coin) = coins.iter().find(|coin| !self.distribution.holds(coin)) {
-            self.state.lock().doubt_index(coin.key_image, endpoint);
+            self.state.lock().doubt_index(coin.key_image(), endpoint);
             return Err(MoneroError::Decoys);
         }
-        let mut rings: Vec<BTreeSet<u64>> = Vec::with_capacity(coins.len());
-        let mut spares: Vec<Vec<u64>> = Vec::with_capacity(coins.len());
+        let mut offers = Vec::with_capacity(coins.len());
         for coin in coins {
-            let mut ring = self.offered_ring(coin);
-            let mut picked = self.pick(coin, ring_len + SPARES - ring.len()).await?;
-            picked.retain(|position| !ring.contains(position));
-            picked.sort_by_cached_key(|_| OsRng.next_u64());
-            ring.extend(picked.drain(..ring_len - ring.len()));
-            rings.push(ring);
-            spares.push(picked);
+            offers.push(self.offer(coin).await?);
         }
-        self.keep(coins, &rings).await?;
+        self.state.lock().sends_mut().remember_rings(rings_of(coins, &offers));
+        // Also if none is new, since the last write may have failed.
+        self.blobs.write_sends(self.state).await?;
 
-        let asked: BTreeSet<u64> =
-            rings.iter().flatten().chain(spares.iter().flatten()).copied().collect();
+        let asked: BTreeSet<u64> = offers.iter().flatten().copied().collect();
         let asked: Vec<u64> = asked.into_iter().collect();
         let answers = self.node.ring_members(endpoint, &asked).await?;
         let members: BTreeMap<u64, [Point; 2]> = asked
@@ -177,79 +164,89 @@ impl RingMaker<'_> {
             .filter(|(_, member)| member.iter().copied().all(has_prime_order))
             .collect();
         if let Some(coin) = coins.iter().find(|coin| {
-            members.get(&coin.output.index_on_blockchain()) != Some(&real_member(&coin.output))
+            members.get(&coin.output().index_on_blockchain()) != Some(&real_member(coin.output()))
         }) {
             // The node that served the coin's block may have misplaced it, not this one.
-            self.state.lock().doubt_index(coin.key_image, endpoint);
+            self.state.lock().doubt_index(coin.key_image(), endpoint);
             return Err(MoneroError::Decoys);
         }
-        for (ring, spares) in rings.iter_mut().zip(spares) {
-            ring.retain(|position| members.contains_key(position));
-            let usable = spares.into_iter().filter(|position| members.contains_key(position));
-            ring.extend(usable.take(ring_len - ring.len()));
-            if ring.len() < ring_len {
+        for positions in &mut offers {
+            positions.retain(|position| members.contains_key(position));
+            if positions.len() < usize::from(RING_LEN) {
                 return Err(MoneroError::Decoys);
             }
         }
-        self.keep(coins, &rings).await?;
-        let coins = coins.iter().zip(&rings);
-        Ok(coins
-            .map(|(coin, ring)| {
-                let ring = ring.iter().map(|position| (*position, members[position]));
-                with_ring(&coin.output, ring.collect())
-            })
-            .collect())
-    }
-
-    async fn keep(&self, coins: &[Candidate], rings: &[BTreeSet<u64>]) -> Result<(), MoneroError> {
-        let images = coins.iter().map(|coin| coin.key_image);
-        let rings = images.zip(rings.iter().map(|ring| ring.iter().copied().collect())).collect();
+        let rings = rings_of(coins, &offers);
+        let inputs = coins
+            .iter()
+            .map(|coin| with_ring(coin.output(), &rings[&coin.key_image()], &members))
+            .collect();
         if self.state.lock().sends_mut().remember_rings(rings) {
             self.blobs.write_sends(self.state).await?;
         }
-        Ok(())
+        Ok(inputs)
     }
 
-    /// What is left of the ring the coin was offered with, or the coin alone.
-    fn offered_ring(&self, coin: &Candidate) -> BTreeSet<u64> {
-        let place = coin.output.index_on_blockchain();
+    /// The coin's own position, then the rest of the ring it was offered with, then new decoys.
+    async fn offer(&self, coin: &OwnedOutput) -> Result<Vec<u64>, MoneroError> {
+        let mut picked = self.pick(coin, ASKED_POSITIONS - 1).await?;
+        picked.sort_by_cached_key(|_| OsRng.next_u64());
+        let place = coin.output().index_on_blockchain();
         let state = self.state.lock();
         // A ring around a place the coin turned out not to have names the coin if it's kept.
-        let ring = state.sends().rings().get(&coin.key_image).filter(|ring| ring.contains(&place));
+        let ring =
+            state.sends().rings().get(&coin.key_image()).filter(|ring| ring.contains(&place));
         // One position the node doesn't have fails the whole request.
         let count = self.distribution.output_count();
         let kept = ring.into_iter().flatten().copied().filter(|&position| position < count);
-        kept.chain([place]).collect()
+        let mut seen = BTreeSet::new();
+        let positions = once(place).chain(kept).chain(picked);
+        Ok(positions.filter(|&position| seen.insert(position)).take(ASKED_POSITIONS).collect())
     }
 
     /// The coin's own position and `decoys` others.
-    async fn pick(&self, coin: &Candidate, decoys: usize) -> Result<Vec<u64>, MoneroError> {
+    async fn pick(&self, coin: &OwnedOutput, decoys: usize) -> Result<Vec<u64>, MoneroError> {
         let height = height_index(self.distribution.height())?;
-        let real = real_member(&coin.output);
+        let real = real_member(coin.output());
         let picker = Picker { distribution: self.distribution, height, real };
-        let ring_len = u8::try_from(decoys + 1).expect("a ring and its spares are 75 at most");
-        OutputWithDecoys::new(&mut OsRng, &picker, ring_len, height, coin.output.clone())
+        let ring_len = u8::try_from(decoys + 1).expect("the library counts a ring in a byte");
+        OutputWithDecoys::new(&mut OsRng, &picker, ring_len, height, coin.output().clone())
             .await
             .map(|picked| picked.decoys().positions())
             .map_err(|error| {
-                tracing::debug!(target: TARGET, %error, "no decoys could be picked");
+                tracing::debug!(target: TARGET, %error, "ring selection failed");
                 MoneroError::Decoys
             })
     }
 }
 
-fn with_ring(output: &WalletOutput, ring: Vec<(u64, [Point; 2])>) -> OutputWithDecoys {
-    let signer = ring.partition_point(|&(position, _)| position < output.index_on_blockchain());
+/// The first sixteen positions of each offer in ascending order, by key image.
+fn rings_of(coins: &[OwnedOutput], offers: &[Vec<u64>]) -> BTreeMap<[u8; 32], Vec<u64>> {
+    let rings = offers.iter().map(|positions| {
+        let mut ring = positions[..usize::from(RING_LEN)].to_vec();
+        ring.sort_unstable();
+        ring
+    });
+    coins.iter().map(OwnedOutput::key_image).zip(rings).collect()
+}
+
+fn with_ring(
+    output: &WalletOutput,
+    positions: &[u64],
+    members: &BTreeMap<u64, [Point; 2]>,
+) -> OutputWithDecoys {
+    let signer = positions.partition_point(|&position| position < output.index_on_blockchain());
+    let ring = positions.iter().map(|position| members[position]).collect();
+    let offsets = positions
+        .iter()
+        .scan(0, |previous, &position| {
+            let offset = position - *previous;
+            *previous = position;
+            Some(offset)
+        })
+        .collect();
     let signer = u8::try_from(signer).expect("a ring has sixteen members");
-    let mut previous = 0;
-    let mut offsets = Vec::with_capacity(ring.len());
-    let mut members = Vec::with_capacity(ring.len());
-    for (position, member) in ring {
-        offsets.push(position - previous);
-        previous = position;
-        members.push(member);
-    }
-    let decoys = Decoys::new(offsets, signer, members).expect("the ring holds the coin");
+    let decoys = Decoys::new(offsets, signer, ring).expect("the ring was checked for shape");
     let mut bytes =
         Zeroizing::new(Vec::with_capacity(OUTPUT_DATA_BYTES + decoys.serialize().len()));
     bytes.extend_from_slice(&output.key().compress().to_bytes());
@@ -281,13 +278,7 @@ mod tests {
             state: &Mutex::new(ScanState::new(PUBLIC_SPEND, 0, (1, 1))),
             blobs: &Blobs::new(Arc::new(MemoryCursorStore::new())),
         };
-        let owned = recorded_outputs().swap_remove(0);
-        let coin = Candidate {
-            output: owned.output().clone(),
-            height: 0,
-            key_image: owned.key_image(),
-            subaddress: Subaddress::PRIMARY,
-        };
+        let coin = recorded_outputs().swap_remove(0);
         let mut decoys = Vec::new();
         while decoys.len() < count {
             let picked = maker.pick(&coin, AT_ONCE).await.expect("the chain has enough");

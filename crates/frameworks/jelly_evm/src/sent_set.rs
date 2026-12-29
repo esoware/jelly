@@ -217,14 +217,11 @@ pub(crate) async fn reserve(
         (owner, address_id, SentSet::with(&ledger, owner, Some(txid)))
     };
     if let Err(error) = write(cursors, address_id, &set).await {
-        let set = {
-            let mut ledger = ledger.lock();
-            if !ledger.entry(txid).is_some_and(Tracked::is_sent) {
-                ledger.release(txid);
-            }
-            SentSet::of(&ledger, owner)
-        };
+        if !ledger.lock().was_sent(txid) {
+            ledger.lock().release(txid);
+        }
         // The failed write may have landed, and must not send the payment at the next start.
+        let set = SentSet::of(&ledger.lock(), owner);
         let _ = write(cursors, address_id, &set).await;
         return Err(error);
     }
@@ -238,8 +235,7 @@ async fn write(cursors: &dyn CursorStore, address_id: i64, set: &SentSet) -> Res
         .map_err(EvmError::Cursor)
 }
 
-/// `watched` is the watch set the ledger will have, and `scans` has the cursor of each address to
-/// load.
+/// `watched` is the watch set the ledger will have.
 pub(crate) async fn load(
     cursors: &dyn CursorStore,
     chain: ChainId,
@@ -270,9 +266,8 @@ pub(crate) async fn load(
         restored.settled.extend(found.settled);
         // One settled by mistake would strand every later send, and the judged one gets corrected.
         let judged = scans.get(&address_id).and_then(|cursor| cursor.native_nonce).unwrap_or(0);
-        restored
-            .settled_to
-            .extend(found.settled_to.iter().map(|&(owner, to)| (owner, to.min(judged))));
+        let settled_to = found.settled_to.into_iter().map(|(owner, to)| (owner, to.min(judged)));
+        restored.settled_to.extend(settled_to);
     }
     Ok(restored)
 }

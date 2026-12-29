@@ -165,7 +165,6 @@ impl Ledger {
         self.settled_to.get(&from).copied().unwrap_or(0)
     }
 
-    /// The lowest nonce below this one whose send is in no block yet.
     pub(crate) fn waits_for(&self, from: Address, nonce: u64, mined_nonce: u64) -> Option<u64> {
         self.outbound(from, None)
             .filter(|(entry, _)| {

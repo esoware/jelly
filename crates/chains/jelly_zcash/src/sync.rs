@@ -108,11 +108,10 @@ pub(crate) async fn run(
     };
     // Every balance before a history, which can take many passes, but within half of this one.
     let half = clock.deadline_in(deadline.remaining(clock) / 2);
-    for position in first..first + watched.len() {
+    for entry in watched.iter().cycle().skip(first).take(watched.len()) {
         if half.is_expired(clock) {
             break;
         }
-        let entry = &watched[position % watched.len()];
         match pass.newest(entry).await {
             Ok(page) => {
                 pass.newest.insert(entry.address_id, page);

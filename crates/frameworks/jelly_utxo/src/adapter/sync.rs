@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use bitcoin::{OutPoint, Script};
+use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
     HeldReason, HeldSend, TxOutcome, WalletEvent,
@@ -114,18 +114,16 @@ impl UtxoAdapter {
                 entry.cursor = Some(pass.cursor);
                 entry.has_listed_coins = pass.has_listed_coins;
             }
-            let ended: Vec<&SentTx> = followed
-                .iter()
-                .filter(|sent| {
-                    !state.unsettled().contains(&sent.txid())
-                        || state.confirmations(&sent.txid()) >= CONFIRMATION_WATCH_DEPTH
-                })
-                .collect();
+            let has_ended = |txid: &Txid| {
+                !state.unsettled().contains(txid)
+                    || state.confirmations(txid) >= CONFIRMATION_WATCH_DEPTH
+            };
+            let ended: Vec<Txid> = followed.iter().map(SentTx::txid).filter(has_ended).collect();
             *self.state.write() = state;
             // After the state, or a build could read a spent coin whose claim is already gone.
             self.claims.retain_live(&live);
-            for sent in ended {
-                self.sends.settle(&params.txid(sent.txid())).await.map_err(UtxoError::Cursor)?;
+            for txid in ended {
+                self.sends.settle(&params.txid(txid)).await.map_err(UtxoError::Cursor)?;
             }
             if is_stuck {
                 self.client.outdated.lock().insert(snapshot.server.clone());
@@ -169,15 +167,10 @@ impl UtxoAdapter {
             scripts.iter().map(|entry| entry.script.script_pubkey()).collect();
         let known = sent.spends().into_iter().zip(sent.prevouts.iter().cloned()).collect();
         let prevouts = PrevoutMap { known };
-        let touched: HashSet<&Script> = sent
-            .prevouts
-            .iter()
-            .chain(&sent.tx.output)
-            .map(|txout| txout.script_pubkey.as_script())
-            .collect();
         for entry in scripts {
             let script_pubkey = entry.script.script_pubkey();
-            if !touched.contains(script_pubkey) {
+            let mut moved = sent.prevouts.iter().chain(&sent.tx.output);
+            if !moved.any(|txout| txout.script_pubkey.as_script() == script_pubkey) {
                 continue;
             }
             let viewpoint = Viewpoint {

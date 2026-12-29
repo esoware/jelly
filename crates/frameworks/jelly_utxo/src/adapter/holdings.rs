@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use bitcoin::OutPoint;
 
 use crate::adapter::UtxoAdapter;
-use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
 use crate::cursor::CursorPending;
 use crate::unsettled::Unsettled;
@@ -20,16 +19,8 @@ pub(super) struct Holdings {
 }
 
 impl UtxoAdapter {
-    /// What passes have seen and what the wallet sent since.
-    fn with_sent(&self, state: &ChainState) -> Unsettled {
-        let sent: Vec<CursorPending> = self.sent().map(|sent| sent.pending()).collect();
-        let mut unsettled = state.unsettled().clone();
-        unsettled.extend(&sent);
-        unsettled
-    }
-
     pub(super) fn unsettled(&self) -> Unsettled {
-        self.with_sent(&self.state.read())
+        self.holdings(&[]).unsettled
     }
 
     /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
@@ -37,7 +28,9 @@ impl UtxoAdapter {
     /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
     pub(super) fn holdings(&self, sources: &[Watched]) -> Holdings {
         let state = self.state.read();
-        let unsettled = self.with_sent(&state);
+        let mut unsettled = state.unsettled().clone();
+        let sent: Vec<CursorPending> = self.sent().map(|sent| sent.pending()).collect();
+        unsettled.extend(&sent);
         let tip = state.tip();
         let mut coins: Vec<Utxo> = sources
             .iter()

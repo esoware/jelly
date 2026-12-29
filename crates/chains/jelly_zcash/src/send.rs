@@ -69,9 +69,9 @@ pub(crate) async fn resolve(
     let mut coins = Vec::new();
     let mut unconfirmed_zat = 0;
     for source in &sources {
-        let (listed, waiting_zat) = client.coins(&source.address, states).await?;
-        coins.extend(listed);
-        unconfirmed_zat = add(unconfirmed_zat, waiting_zat)?;
+        let held = client.coins(&source.address, states).await?;
+        coins.extend(held.listed);
+        unconfirmed_zat = add(unconfirmed_zat, held.unconfirmed_zat)?;
     }
     let marginal_zat = marginal_fee(target_height);
     // A payment dies with an unconfirmed coin it spends, so settled ones go first.
@@ -83,11 +83,9 @@ pub(crate) async fn resolve(
     let mut selected = select(&coins, request.amount, target_height, chosen_zat);
     let mut unspendable_zat = 0;
     // Looking up a coin takes seconds, so only the chosen ones are, unless one can't be spent.
-    let is_final = match &selected {
-        Ok(selection) => client.drop_unspendable(&mut selection.inputs.clone()).await? == 0,
-        Err(_) => true,
-    };
-    if !is_final {
+    if let Ok(selection) = &selected
+        && client.drop_unspendable(&mut selection.inputs.clone()).await? > 0
+    {
         unspendable_zat = client.drop_unspendable(&mut coins).await?;
         selected = select(&coins, request.amount, target_height, chosen_zat);
     }

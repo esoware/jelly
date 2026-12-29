@@ -10,7 +10,7 @@ use crate::account::MoneroAccount;
 use crate::address::parse_recipient;
 use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
-use crate::decoys::{Candidate, RingMaker};
+use crate::decoys::RingMaker;
 use crate::error::MoneroError;
 use crate::fee::{self, Chosen, MoneroPriority};
 use crate::params::ASSET;
@@ -73,10 +73,9 @@ impl Request {
             });
             chosen.push(left.remove(next.unwrap_or(0)));
         }
-        let amounts = || chosen.iter().map(|coin| coin.amount());
-        let count = fee::inputs_for(amounts(), self.target_piconero, rate);
-        let held: u128 = amounts().take(count).map(u128::from).sum();
-        let needed = u128::from(target_piconero) + fee::estimate_fee(rate, count).base_units();
+        let held: u128 = chosen.iter().map(|coin| u128::from(coin.amount())).sum();
+        let fee = fee::estimate_fee(rate, chosen.len()).base_units();
+        let needed = u128::from(target_piconero) + fee;
         // With too many small ones first, only the largest can fit into one transaction.
         if held < needed { spendable } else { chosen }
     }
@@ -93,7 +92,7 @@ pub(crate) struct Plan {
     pub priority: Option<MoneroPriority>,
     pub rate: FeeRate,
     /// In the order to spend them.
-    pub candidates: Vec<Candidate>,
+    pub candidates: Vec<OwnedOutput>,
     /// What the coins past the most inputs hold.
     pub left_out: Amount,
     pub balance: MoneroBalance,
@@ -117,7 +116,7 @@ pub(crate) async fn build(
     plan: &Plan,
 ) -> Result<UnsignedTx, MoneroError> {
     let wanted = fee::inputs_for(
-        plan.candidates.iter().map(|candidate| candidate.output.commitment().amount),
+        plan.candidates.iter().map(OwnedOutput::amount),
         plan.target_piconero,
         plan.rate,
     );
@@ -130,13 +129,16 @@ pub(crate) async fn build(
             return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
         }
         let spendable = plan.balance.spendable().base_units();
-        let needed = if spendable < target { target } else { with_fee };
-        // Coins that cost more to spend than they hold can add up to more than is needed.
-        let is_short = plan.target_piconero.is_some() && spendable < needed;
+        let (needed, available) = match plan.target_piconero {
+            Some(_) if spendable < target => (target, spendable),
+            Some(_) if spendable < with_fee => (with_fee, spendable),
+            // Coins that cost more to spend than they hold can add up to more than is needed.
+            Some(_) | None => (with_fee, held),
+        };
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
             needed: Amount::from_base_units(needed),
-            available: Amount::from_base_units(if is_short { spendable } else { held }),
+            available: Amount::from_base_units(available),
         });
     }
 
@@ -241,12 +243,8 @@ fn resolve_sweep(
     build_signable(input_sum - fee)
 }
 
-fn total_of(candidates: &[Candidate], count: usize) -> u128 {
-    candidates
-        .iter()
-        .take(count)
-        .map(|candidate| u128::from(candidate.output.commitment().amount))
-        .sum()
+fn total_of(candidates: &[OwnedOutput], count: usize) -> u128 {
+    candidates.iter().take(count).map(|candidate| u128::from(candidate.amount())).sum()
 }
 
 #[cfg(test)]

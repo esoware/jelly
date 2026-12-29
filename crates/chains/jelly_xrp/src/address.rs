@@ -37,14 +37,14 @@ impl XrpDestination {
         if value.is_empty() {
             return Err(AddressError::Empty { chain: CHAIN });
         }
-        // Some exchanges print `r...:123`, and others `r...?dt=123`.
-        let tagged = value
-            .split_once(':')
-            .filter(|(address, _)| decode_address(address).is_ok())
-            .map(|(address, tag)| format!("{address}?dt={tag}"));
-        let value = tagged.as_deref().unwrap_or(value);
-        let (scheme, rest) = value.split_once(':').unwrap_or(("xrpl", value));
-        let (target, uri_tag) = payment_request(scheme, rest)?;
+        let (target, uri_tag) = match value.split_once(':') {
+            // Some exchanges print `r...:123`, and others `r...?dt=123`.
+            Some((address, tag)) if decode_address(address).is_ok() => {
+                (address, payment_request("xrpl", &format!("?dt={tag}"))?.1)
+            }
+            Some((scheme, rest)) => payment_request(scheme, rest)?,
+            None => payment_request("xrpl", value)?,
+        };
         let Self { account, tag: embedded_tag } = decode_address(target)?;
         if let (Some(embedded), Some(explicit)) = (embedded_tag, uri_tag)
             && embedded != explicit

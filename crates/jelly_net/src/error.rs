@@ -177,19 +177,19 @@ impl NetError {
                 && !matches!(kind, FailureKind::RateLimited | FailureKind::Unavailable)
         };
         match self {
+            Self::Endpoint { kind, .. } => is_answer(*kind),
             Self::AllFailed { attempts, .. } => {
                 attempts.iter().any(|attempt| is_answer(attempt.kind))
             }
-            Self::Endpoint { .. }
-            | Self::Timeout { .. }
-            | Self::Protocol { .. }
+            Self::Protocol { .. }
             | Self::TooLarge { .. }
             | Self::Status { .. }
-            | Self::RateLimited { .. }
             | Self::Rpc { .. }
-            | Self::PassedOver { .. }
-            | Self::NoneReady { .. } => is_answer(self.kind()),
-            Self::WrongNetwork { .. }
+            | Self::PassedOver { .. } => true,
+            Self::Timeout { .. }
+            | Self::RateLimited { .. }
+            | Self::NoneReady { .. }
+            | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::InvalidUrl { .. }
             | Self::Config { .. } => false,

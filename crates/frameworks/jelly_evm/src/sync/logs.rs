@@ -279,8 +279,10 @@ async fn read_window(
     for heights in undated.into_iter().collect::<Vec<_>>().chunks(RECEIPT_BATCH) {
         let times = inputs.in_time(inputs.client.block_times(heights)).await;
         let Some(Ok(times)) = times else { break };
-        for log in logs.iter_mut().filter(|log| log.block_timestamp.is_none()) {
-            log.block_timestamp = log.block_number.and_then(|height| times.get(&height).copied());
+        for (height, time) in heights.iter().zip(times) {
+            for log in logs.iter_mut().filter(|log| log.block_number == Some(*height)) {
+                log.block_timestamp = log.block_timestamp.or(time);
+            }
         }
     }
     Ok(Some((logs, reached)))

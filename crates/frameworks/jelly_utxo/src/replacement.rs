@@ -135,7 +135,6 @@ struct Planner<'a> {
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
-    /// `None` for a cancel.
     payment: Option<&'a TxOut>,
     own: &'a SpendableScript,
     params: &'a UtxoParams,

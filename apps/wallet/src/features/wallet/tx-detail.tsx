@@ -80,7 +80,7 @@ interface TxFiatValues {
     currentValue: bigint | null
     historicalValue: bigint | null
     isCurrentStale: boolean
-    isPreviousDay: boolean
+    historicalUnixSecs: number | null
 }
 
 export function useTxFiat(row: TxEntry): TxFiatValues {
@@ -90,11 +90,8 @@ export function useTxFiat(row: TxEntry): TxFiatValues {
         row.timestampUnixSecs !== null &&
         row.timestampUnixSecs < prices.judgedAtUnixSecs &&
         dayKey(row.timestampUnixSecs) !== dayKey(prices.judgedAtUnixSecs)
-    const historicalPrice = useHistoricalPrice(
-        row.asset,
-        prices.currency,
-        isPreviousDay ? row.timestampUnixSecs : null,
-    )
+    const historicalUnixSecs = isPreviousDay ? row.timestampUnixSecs : null
+    const historicalPrice = useHistoricalPrice(row.asset, prices.currency, historicalUnixSecs)
     const raw = hasNotRun(row) ? null : amountToBigInt(shownAmount(row))
     const signed = raw === null ? null : raw * directionSign(shownDirection(row))
     const decimals = assetDecimals(row.asset)
@@ -104,7 +101,7 @@ export function useTxFiat(row: TxEntry): TxFiatValues {
         currentValue: fiatValue(signed, decimals, priceForAsset(row.asset, prices)),
         historicalValue: fiatValue(signed, decimals, historicalPrice),
         isCurrentStale: isPriceStale(row.asset, prices),
-        isPreviousDay,
+        historicalUnixSecs,
     }
 }
 
@@ -220,17 +217,13 @@ interface TxCostProps {
 }
 
 function TxCost({ label, row, amount }: TxCostProps) {
-    const { currency, isPreviousDay } = useTxFiat(row)
+    const { currency, historicalUnixSecs } = useTxFiat(row)
     const native = nativeAsset(assetChain(row.asset))
-    const historicalPrice = useHistoricalPrice(
-        native,
-        currency,
-        isPreviousDay ? row.timestampUnixSecs : null,
-    )
+    const historicalPrice = useHistoricalPrice(native, currency, historicalUnixSecs)
     const historicalValue = fiatValue(amount, assetDecimals(native), historicalPrice)
     return (
         <TxFact label={label}>
-            <CryptoAmount amount={amount} asset={native} hasFiat={!isPreviousDay} />
+            <CryptoAmount amount={amount} asset={native} hasFiat={historicalUnixSecs === null} />
             {historicalValue === null ? null : (
                 <FiatValue
                     value={historicalValue}
@@ -265,7 +258,6 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     const chain = assetChain(row.asset)
     const { hasDestinationTags } = chainMeta(chain)
     const isPlaceholder = isBalanceChange(row)
-    const height = isPlaceholder ? null : row.height
     const contactDialog = useDialogPayload<Payee>()
     const resend = useIpcMutation({
         mutationFn: () => ipc.resendTx({ chain, value: row.txid }),
@@ -330,7 +322,9 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
             {row.confirmations > 0 && !isPlaceholder ? (
                 <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
             ) : null}
-            {height === null ? null : <TxFact label="Block">{String(height)}</TxFact>}
+            {row.height === null || isPlaceholder ? null : (
+                <TxFact label="Block">{String(row.height)}</TxFact>
+            )}
             {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxCost label="Network fee" row={row} amount={row.fee} />
             )}

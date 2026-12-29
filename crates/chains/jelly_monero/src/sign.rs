@@ -36,7 +36,7 @@ pub(crate) fn sign(
     }
 
     let &UnsignedPayload { ref signable, public_spend, build_height, subaddress, ref endpoint } =
-        UnsignedPayload::of(tx)?;
+        tx.payload.read().ok_or(MoneroError::Payload)?;
     if public_spend != account.public_spend() {
         return Err(MoneroError::PayloadForeignAccount);
     }

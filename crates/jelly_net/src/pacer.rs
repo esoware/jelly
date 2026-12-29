@@ -45,7 +45,7 @@ struct Lane {
     last_refill_millis: u64,
     cooldown_until_millis: u64,
     consecutive_failures: u32,
-    last_failure_millis: Option<u64>,
+    last_failure_millis: u64,
     slots: Arc<Semaphore>,
 }
 
@@ -56,13 +56,9 @@ impl Lane {
             last_refill_millis: now_millis,
             cooldown_until_millis: 0,
             consecutive_failures: 0,
-            last_failure_millis: None,
+            last_failure_millis: 0,
             slots: Arc::new(Semaphore::new(policy.max_concurrent.min(Semaphore::MAX_PERMITS))),
         }
-    }
-
-    fn began_before_the_last_failure(&self, started_millis: u64) -> bool {
-        self.last_failure_millis.is_some_and(|failed_millis| started_millis < failed_millis)
     }
 
     fn refill(&mut self, policy: &PacerPolicy, now_millis: u64) {
@@ -76,18 +72,6 @@ impl Lane {
         let gained = u32::try_from(earned).unwrap_or(u32::MAX);
         self.tokens = self.tokens.saturating_add(gained).min(policy.burst);
         self.last_refill_millis += earned * interval_millis;
-    }
-
-    fn take(&mut self, policy: &PacerPolicy, now_millis: u64) {
-        if self.tokens >= policy.burst {
-            // The interval runs from the request that takes the first token, not from before it.
-            self.last_refill_millis = now_millis;
-        }
-        if self.tokens > 0 {
-            self.tokens -= 1;
-        } else {
-            self.last_refill_millis += duration_millis(policy.min_interval);
-        }
     }
 
     fn wait(&self, policy: &PacerPolicy, now_millis: u64) -> Duration {
@@ -135,16 +119,11 @@ impl Pacer {
         };
     }
 
-    fn min_interval(&self, url: &str) -> Option<Duration> {
-        self.min_intervals.lock().get(url).copied()
-    }
-
     fn policy_of(&self, url: &str) -> PacerPolicy {
-        self.min_interval(url).map_or(self.policy, |min_interval| PacerPolicy {
-            min_interval,
-            burst: 1,
-            ..self.policy
-        })
+        match self.min_intervals.lock().get(url) {
+            Some(&min_interval) => PacerPolicy { min_interval, burst: 1, ..self.policy },
+            None => self.policy,
+        }
     }
 
     #[cfg(test)]
@@ -172,23 +151,28 @@ impl Pacer {
         let slot = Arc::clone(&lane.slots)
             .try_acquire_owned()
             .map_err(|_| Refusal { wait: policy.min_interval, is_short_of_tokens: false })?;
-        lane.take(&policy, now_millis);
+        if lane.tokens >= policy.burst {
+            // The interval runs from the request that takes the first token, not from before it.
+            lane.last_refill_millis = now_millis;
+        }
+        lane.tokens -= 1;
         Ok(slot)
     }
 
     /// The turn of another request under a permit already held, and how long it is off. Only an
     /// endpoint with an interval of its own counts it.
     pub(crate) fn take_turn(&self, url: &str) -> Duration {
-        if self.min_interval(url).is_none() {
+        let policy = self.policy_of(url);
+        if policy == self.policy {
             return Duration::ZERO;
         }
-        let policy = self.policy_of(url);
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &policy, now_millis);
         lane.refill(&policy, now_millis);
         let wait = lane.token_wait(&policy, now_millis);
-        lane.take(&policy, now_millis);
+        lane.tokens = 0;
+        lane.last_refill_millis = now_millis + duration_millis(wait);
         wait
     }
 
@@ -197,7 +181,7 @@ impl Pacer {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        if !lane.began_before_the_last_failure(started_millis) {
+        if started_millis >= lane.last_failure_millis {
             lane.consecutive_failures = 0;
         }
     }
@@ -221,10 +205,10 @@ impl Pacer {
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
         let mut wait = retry_after.map_or_default(|value| value.resolve(now_unix_secs));
-        let is_counted = !lane.began_before_the_last_failure(started_millis);
+        let is_counted = started_millis >= lane.last_failure_millis;
         if is_counted {
             lane.consecutive_failures += 1;
-            lane.last_failure_millis = Some(now_millis);
+            lane.last_failure_millis = now_millis;
             wait = wait.max(backoff(&self.policy, lane.consecutive_failures));
         }
         let wait_millis = duration_millis(wait.min(LONGEST_COOLDOWN));

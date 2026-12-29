@@ -103,6 +103,14 @@ pub struct AddressNote {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct AddressRefusal {
+    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
+    pub prefix: &'static str,
+    /// Copy the interface renders verbatim.
+    pub message: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Locking<'a> {
     pub(crate) script: &'a Script,
     pub(crate) has_tokens: bool,

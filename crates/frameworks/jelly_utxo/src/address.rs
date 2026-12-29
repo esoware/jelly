@@ -6,23 +6,7 @@ use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
 use jelly_core::{Address, AddressError, ChainId};
 
 use crate::legacy::{Base58Versions, Legacy, decode_base58};
-
-#[derive(Debug, Clone, Copy)]
-pub struct AddressRefusal {
-    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
-    pub prefix: &'static str,
-    /// Copy the interface renders verbatim.
-    pub message: &'static str,
-}
-
-/// Goes before any decoding, which can fail with an error that hides what the address is.
-pub fn check_refusals(refusals: &[AddressRefusal], trimmed: &str) -> Result<(), AddressError> {
-    let lowered = trimmed.to_ascii_lowercase();
-    match refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix)) {
-        Some(refusal) => Err(AddressError::Refused { message: refusal.message }),
-        None => Ok(()),
-    }
-}
+use crate::params::AddressRefusal;
 
 pub trait AddressCodec: Send + Sync + fmt::Debug {
     /// Returns the canonical form.
@@ -81,18 +65,22 @@ impl UtxoCodec {
         if trimmed.is_empty() {
             return Err(AddressError::Empty { chain });
         }
-        check_refusals(self.refusals, trimmed)?;
-        match segwit::decode(trimmed) {
-            Ok((parsed_hrp, version, program)) => {
-                self.parse_segwit(trimmed, parsed_hrp, version, &program)
-            }
-            Err(error) => {
-                match self.segwit_hrp.and_then(|hrp| segwit_error(chain, hrp, trimmed, &error.0)) {
-                    Some(error) => Err(error),
-                    None => self.parse_base58(trimmed),
-                }
-            }
+        // Before any decoding, which can fail with an error that hides what the address is.
+        let lowered = trimmed.to_ascii_lowercase();
+        if let Some(refusal) =
+            self.refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
+        {
+            return Err(AddressError::Refused { message: refusal.message });
         }
+        if let Some(hrp) = self.segwit_hrp
+            && let Some(error) = segwit_error(chain, hrp, trimmed)
+        {
+            return Err(error);
+        }
+        if let Ok((parsed_hrp, version, program)) = segwit::decode(trimmed) {
+            return self.parse_segwit(trimmed, parsed_hrp, version, &program);
+        }
+        self.parse_base58(trimmed)
     }
 
     /// Relies on the decoder having applied every BIP-173 and BIP-350 rule.
@@ -125,13 +113,9 @@ impl UtxoCodec {
 
 /// No base58 address on a segwit chain starts with the chain's `hrp` and separator, so
 /// such a string gets a segwit error instead of a base58 one.
-fn segwit_error(
-    chain: ChainId,
-    hrp: &str,
-    value: &str,
-    error: &SegwitHrpstringError,
-) -> Option<AddressError> {
-    Some(match *error {
+fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> {
+    let error = segwit::decode(value).err()?;
+    Some(match error.0 {
         SegwitHrpstringError::Unchecked(_) => {
             let (prefix, rest) = value.split_at_checked(hrp.len())?;
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {

@@ -198,11 +198,9 @@ impl PooledNode {
     /// An endpoint stuck on an old block goes on answering, and keeps what is sent to it from every
     /// other node, so it is asked last.
     fn standing(&self, endpoint: &Endpoint) -> Standing {
-        let stuck_until = self.stuck_until.lock();
-        match stuck_until.get(endpoint.label()) {
-            Some(until) if !until.is_expired(self.clock.as_ref()) => Standing::Fallback,
-            Some(_) | None => Standing::Preferred,
-        }
+        let until = self.stuck_until.lock().get(endpoint.label()).copied();
+        let is_stuck = until.is_some_and(|until| !until.is_expired(self.clock.as_ref()));
+        if is_stuck { Standing::Fallback } else { Standing::Preferred }
     }
 
     /// The height of the first endpoint with a recent block, or the newest of the old ones.
@@ -212,28 +210,22 @@ impl PooledNode {
             &(CallObject::read(MULTICALL3, abi::block_time_calldata()), BlockNumberOrTag::Latest),
         );
         let batch = JsonRpcBatch::new(&[document(1, height)?, document(2, &block_time)?]);
-        let now_secs = self.clock.now_secs().ok().and_then(|now| u64::try_from(now).ok());
+        let now_secs = u64::try_from(self.clock.now_secs().unwrap_or(0)).unwrap_or(0);
         let best = BestAnswer::default();
-        let run = |endpoint: Arc<HttpEndpoint>| {
-            let (batch, best) = (&batch, &best);
-            async move {
-                let answers = endpoint.rpc_batch(batch, REQUEST_TIMEOUT).await?;
-                let [answer, time] = answers.try_into().expect("`jelly_net` checks the length");
-                let answer = height.checked(endpoint.label(), answer?)?;
-                let answered = Answered::new(endpoint.label().clone(), vec![answer]);
-                let time = time.ok().and_then(|time| {
-                    let returned: Bytes = serde_json::from_str(time.get()).ok()?;
-                    abi::decode_block_time(&returned)
-                });
-                let is_old = |time: &u64| now_secs.is_some_and(|now| time + MAX_TIP_AGE_SECS < now);
-                let Some(time) = time.filter(is_old) else {
-                    self.stuck_until.lock().remove(endpoint.label());
-                    return Ok(answered);
-                };
-                let until = self.clock.deadline_in(STUCK_FOR);
-                self.stuck_until.lock().insert(endpoint.label().clone(), until);
-                Err(best.set_aside(endpoint.label(), time, answered))
-            }
+        let run = async |endpoint: Arc<HttpEndpoint>| {
+            let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
+            let [answer, time] = answers.try_into().expect("`jelly_net` checks the length");
+            let answer = height.checked(endpoint.label(), answer?)?;
+            let answered = Answered::new(endpoint.label().clone(), vec![answer]);
+            let time = time.ok().and_then(|time| {
+                let returned: Bytes = serde_json::from_str(time.get()).ok()?;
+                abi::decode_block_time(&returned)
+            });
+            let is_old = |time: &u64| now_secs.saturating_sub(*time) > MAX_TIP_AGE_SECS;
+            let Some(time) = time.filter(is_old) else { return Ok(answered) };
+            let until = self.clock.deadline_in(STUCK_FOR);
+            self.stuck_until.lock().insert(endpoint.label().clone(), until);
+            Err(best.set_aside(endpoint.label(), time, answered))
         };
         let method = height.method();
         let standing = |endpoint: &Endpoint| self.standing(endpoint);
@@ -316,10 +308,10 @@ impl EvmNode for PooledNode {
         }
         let batch = JsonRpcBatch::new(&items);
         // A batch never holds a broadcast, so it fails over like an ordinary read.
-        let asks_for = |method: Method| calls.iter().any(|call| call.method() == method);
-        let (method, classify): (Method, fn(&NetError) -> Outcome) = if asks_for(Method::GetLogs) {
+        let is_log_read = calls.iter().any(|call| call.method() == Method::GetLogs);
+        let (method, classify): (Method, fn(&NetError) -> Outcome) = if is_log_read {
             (Method::GetLogs, error::classify_logs)
-        } else if asks_for(Method::GetTransactionReceipt) {
+        } else if calls.iter().any(|call| call.method() == Method::GetTransactionReceipt) {
             (Method::GetTransactionReceipt, error::classify_logs)
         } else {
             (calls[0].method(), classify_batch)

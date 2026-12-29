@@ -130,15 +130,13 @@ pub(super) async fn read_sheets(
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
     let at = inputs.params.balance_depth_blocks.map(|depth| tip.saturating_sub(depth));
+    let until = *missing_until.get_or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
     let mut read = inputs.client.balances(&reads, at).await;
-    if at.is_some() && read.is_err() {
-        // One endpoint can report a height that no chain has.
-        let until = missing_until.get_or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
-        if until.is_expired(inputs.clock) {
-            read = inputs.client.balances(&reads, None).await;
-        }
-    } else {
+    if read.is_ok() {
         *missing_until = None;
+    } else if at.is_some() && until.is_expired(inputs.clock) {
+        // One endpoint can report a height that no chain has.
+        read = inputs.client.balances(&reads, None).await;
     }
     let (answers, height) = read?;
     let mut answers = answers.into_iter();
@@ -218,10 +216,11 @@ pub(super) fn judge_balances(
             let outgoing = sheet.nonce.and_then(|mined| {
                 inputs.ledger.lock().outgoing(entry.owner, asset, mined, mined, u64::MAX).ok()
             });
-            let sending = outgoing.map_or(0, |outgoing| match asset {
+            let outgoing = outgoing.unwrap_or_default();
+            let sending = match asset {
                 AssetId::Native(_) => outgoing.native_wei,
                 AssetId::Token(_) => outgoing.token_units,
-            });
+            };
             inputs.events.try_emit(WalletEvent::BalanceChanged(
                 BalanceUpdate::new(entry.address_id, asset, Amount::from_base_units(balance))
                     .holding(HeldReason::Sending, Amount::from_base_units(sending)),

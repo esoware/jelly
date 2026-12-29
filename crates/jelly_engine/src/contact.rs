@@ -46,7 +46,8 @@ impl Parties {
         reference: Option<&str>,
     ) -> Option<KnownParty> {
         let contact = |reference| self.contacts.get(&(chain, address.to_owned(), reference));
-        let contact = contact(reference.map(str::to_owned)).or_else(|| contact(None));
+        let reference = reference.filter(|text| !text.is_empty()).map(str::to_owned);
+        let contact = contact(reference).or_else(|| contact(None));
         let own = self.own.get(&(chain, address.to_owned()));
         let name = contact.cloned().or_else(|| own?.clone());
         (name.is_some() || own.is_some()).then_some(KnownParty { name, is_own: own.is_some() })

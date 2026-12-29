@@ -18,9 +18,7 @@ const TARGET: &str = "jelly::monero::cursor";
 const SCAN_MAGIC: &[u8; 8] = b"JLYXMRSC";
 const SCAN_VERSION: u16 = 4;
 
-const SCAN_VERSION_WITHOUT_UNMINED: u16 = 3;
-
-/// Version 2 has no flag but `IS_SPENT`, and otherwise the layout of version 3.
+/// Versions 2 and 3 end after the outputs, and version 2 has no flag but `IS_SPENT`.
 const OLDEST_SCAN_VERSION: u16 = 2;
 
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
@@ -300,7 +298,7 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
         );
     }
 
-    if version > SCAN_VERSION_WITHOUT_UNMINED {
+    if version == SCAN_VERSION {
         for _ in 0..reader.u32()? {
             let (txid, address_id) = (reader.array32()?, reader.u64()?.cast_signed());
             state.note_unmined(txid, address_id, reader.u64()?);

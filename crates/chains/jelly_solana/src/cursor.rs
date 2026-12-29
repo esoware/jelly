@@ -366,6 +366,10 @@ impl Walk {
         self.archived.contains(signature)
     }
 
+    pub(crate) fn lists(&self, signature: &str) -> bool {
+        self.found.iter().any(|row| row.signature == signature)
+    }
+
     /// One signature can appear in two walks, so the caller deduplicates across them.
     pub(crate) fn rows(&self) -> &[SignatureRow] {
         &self.found

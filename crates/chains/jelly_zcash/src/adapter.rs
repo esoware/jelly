@@ -123,7 +123,7 @@ impl ChainAdapter for ZcashAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut progress = self.gate.lock().await;
         let watched = self.watch_set();
-        let progressed = sync::run(
+        sync::run(
             &self.client,
             &self.states,
             &watched,
@@ -131,8 +131,9 @@ impl ChainAdapter for ZcashAdapter {
             self.clock.as_ref(),
             deadline,
             events,
-        );
-        Ok(progressed.await?)
+        )
+        .await
+        .map_err(ChainError::from)
     }
 
     /// The custom fee excludes dropped change, so choosing it rebuilds the same

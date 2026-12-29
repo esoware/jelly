@@ -35,7 +35,7 @@ const FEE_API_BLOCKS: [u16; 3] = [3, 2, 1];
 pub(super) struct FeeContext {
     levels: [FeeRate; 3],
     /// How soon each level aims to confirm, where the source of the rates says so.
-    target_blocks: Option<[u16; 3]>,
+    pub(super) target_blocks: Option<[u16; 3]>,
     /// False when no fee source answered. The levels are then only the floor.
     pub(super) is_market_read: bool,
     /// Floored only at the relay floor, so a custom rate is judged slow against what
@@ -54,36 +54,28 @@ impl FeeContext {
         relay_floor: FeeRate,
         incremental_relay_fee: FeeRate,
         dearest: Option<FeeRate>,
+        target_blocks: Option<[u16; 3]>,
     ) -> Self {
         let minimum = params.min_tx_fee;
         let times_minimum = |factor| FeeRate::from_sat_per_kwu(minimum.sat_per_kwu() * factor);
         let most = times_minimum(MAX_RATE_FACTOR);
         let most_stated =
-            dearest.unwrap_or_else(|| times_minimum(MAX_FLOOR_FACTOR)).max(minimum).min(most);
+            dearest.unwrap_or_else(|| times_minimum(MAX_FLOOR_FACTOR)).clamp(minimum, most);
         let [relay_floor, incremental_relay_fee] =
             [relay_floor, incremental_relay_fee].map(|rate| rate.min(most_stated));
         let [slow_market, normal_market, fast_market] =
-            market.map(|rate| rate.max(relay_floor).min(most));
+            market.map(|rate| rate.clamp(relay_floor, most));
         let slow = slow_market.max(minimum);
         let normal = normal_market.max(slow);
         let fast = fast_market.max(normal);
         Self {
             levels: [slow, normal, fast],
-            target_blocks: None,
+            target_blocks,
             is_market_read: true,
             slow_market,
             relay_floor,
             incremental_relay_fee,
         }
-    }
-
-    const fn aiming_at(mut self, target_blocks: [u16; 3]) -> Self {
-        self.target_blocks = Some(target_blocks);
-        self
-    }
-
-    pub(super) fn target_blocks(&self, level: FeeLevel) -> Option<u16> {
-        self.target_blocks.map(|targets| level.pick(targets))
     }
 
     pub(super) const fn level(&self, level: FeeLevel) -> FeeRate {
@@ -143,6 +135,7 @@ async fn flat(params: &UtxoParams, client: &UtxoClient) -> FeeContext {
         // Dogecoin's is a tenth of its relay fee, so the relay fee never stands in for it.
         params.incremental_relay_floor(stated.and_then(|info| info.incremental_relay_fee)),
         None,
+        None,
     )
 }
 
@@ -173,12 +166,12 @@ async fn bid(
     let increment = observed.and_then(|info| info.incremental_relay_fee.or(info.min_relay_tx_fee));
     let incremental_relay_fee = params.incremental_relay_floor(increment);
     let dearest = recommended.and_then(|fees| fees.minimum.max(Some(fees.fastest)));
-    let settle = |market: [FeeRate; 3]| {
-        FeeContext::settle(params, market, relay_floor, incremental_relay_fee, dearest)
+    let settle = |market: [FeeRate; 3], targets| {
+        FeeContext::settle(params, market, relay_floor, incremental_relay_fee, dearest, targets)
     };
 
     if let Some(fees) = recommended {
-        return settle([fees.hour, fees.half_hour, fees.fastest]).aiming_at(FEE_API_BLOCKS);
+        return settle([fees.hour, fees.half_hour, fees.fastest], Some(FEE_API_BLOCKS));
     }
 
     // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
@@ -203,7 +196,7 @@ async fn bid(
         }
     }
     if let [Some(slow), Some(normal), Some(fast)] = estimates {
-        return settle([slow, normal, fast]).aiming_at(auction.target_blocks);
+        return settle([slow, normal, fast], Some(auction.target_blocks));
     }
 
     match client.fee_histogram().await {
@@ -212,16 +205,16 @@ async fn bid(
                 .target_blocks
                 .map(|target_blocks| rate_from_histogram(target_blocks, &buckets));
             if let [Some(slow), Some(normal), Some(fast)] = read {
-                return settle([slow, normal, fast]).aiming_at(auction.target_blocks);
+                return settle([slow, normal, fast], Some(auction.target_blocks));
             }
-            return settle([relay_floor; 3]);
+            return settle([relay_floor; 3], None);
         }
         Err(error) => {
             tracing::debug!(target: TARGET, chain, %error, "no histogram from the server");
         }
     }
 
-    FeeContext { is_market_read: false, ..settle([relay_floor; 3]) }
+    FeeContext { is_market_read: false, ..settle([relay_floor; 3], None) }
 }
 
 #[derive(Debug)]

@@ -28,8 +28,7 @@ use crate::pending::follow_up;
 use crate::record::{Scanned, late_payment_records, record_block, spends_in};
 use crate::rpc::hash_in;
 use crate::state::{
-    BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, followed, subaddress_of,
-    timelock_now_secs,
+    BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, followed, timelock_now_secs,
 };
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
@@ -177,9 +176,7 @@ pub(crate) async fn run(
     }
     recheck_indexes(pass, carried).await;
     follow_up(pass, has_acknowledged).await?;
-    // The next pass reads the whole pool again unless this one ends well.
-    let known = mem::take(&mut carried.pooled);
-    let pooled = read_pool(pass, carried, known, tip).await.unwrap_or_else(|error| {
+    let pooled = read_pool(pass, carried, tip).await.unwrap_or_else(|error| {
         tracing::debug!(target: TARGET, %error, "the monero transaction pool could not be read");
         HashSet::new()
     });
@@ -196,6 +193,7 @@ pub(crate) async fn run(
         pass.events.emit(WalletEvent::BalanceChanged(update)).await;
     }
     pass.blobs.write_scan(pass.state).await?;
+    // The next pass reads the whole pool again unless this one gets here.
     carried.pooled = pooled;
     Ok(progress_of(restore_height, synced, tip))
 }
@@ -203,36 +201,40 @@ pub(crate) async fn run(
 /// Rewinds at most once, since two nodes on different branches would undo each other's blocks for
 /// as long as they take turns.
 async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result<(), MoneroError> {
-    let Some(endpoint) = scan_forward(pass, carried, tip).await? else { return Ok(()) };
-    let fork = locate_fork(pass, &endpoint, tip).await?;
-    let (should_rescan, removed) = {
-        let mut state = pass.state.lock();
-        let should_rescan = !state.has_block_below(fork);
-        // The rescan reports again what the new chain holds, but reads nothing under the
-        // birthday.
-        let floor = if should_rescan { fork.min(state.restore_height()) } else { fork };
-        state.return_to_pool(floor);
-        (should_rescan, state.txids_from(floor))
-    };
-    for txid in removed {
-        let txid = TxId::new(CHAIN, hex::encode(txid));
-        pass.events.emit(WalletEvent::TxDropped(txid)).await;
-    }
-    if should_rescan {
-        pass.state.lock().reset_scan();
-        tracing::warn!(
-            target: TARGET,
-            fork,
-            "a monero reorganization is deeper than this wallet remembers; rescanning"
-        );
-        return pass.blobs.write_scan(pass.state).await;
-    }
-    pass.state.lock().rewind_to(fork);
-    tracing::info!(target: TARGET, fork, "a monero reorganization was located; rewinding");
-    pass.blobs.write_scan(pass.state).await?;
-    match scan_forward(pass, carried, tip).await? {
-        None => Ok(()),
-        Some(_) => Err(MoneroError::ChainSplit),
+    let mut has_rewound = false;
+    loop {
+        let Some(endpoint) = scan_forward(pass, carried, tip).await? else { return Ok(()) };
+        if has_rewound {
+            return Err(MoneroError::ChainSplit);
+        }
+        let fork = locate_fork(pass, &endpoint, tip).await?;
+        let (should_rescan, removed) = {
+            let mut state = pass.state.lock();
+            let should_rescan = !state.has_block_below(fork);
+            // The rescan reports again what the new chain holds, but reads nothing under the
+            // birthday.
+            let floor = if should_rescan { fork.min(state.restore_height()) } else { fork };
+            state.return_to_pool(floor);
+            (should_rescan, state.txids_from(floor))
+        };
+        for txid in removed {
+            let txid = TxId::new(CHAIN, hex::encode(txid));
+            pass.events.emit(WalletEvent::TxDropped(txid)).await;
+        }
+        if should_rescan {
+            pass.state.lock().reset_scan();
+            tracing::warn!(
+                target: TARGET,
+                fork,
+                "a monero reorganization is deeper than this wallet remembers; rescanning"
+            );
+            pass.blobs.write_scan(pass.state).await?;
+            return Ok(());
+        }
+        pass.state.lock().rewind_to(fork);
+        tracing::info!(target: TARGET, fork, "a monero reorganization was located; rewinding");
+        pass.blobs.write_scan(pass.state).await?;
+        has_rewound = true;
     }
 }
 
@@ -460,30 +462,28 @@ fn scan_blocks(
         let hash = block.block.hash();
         let timestamp_secs = block.block.header.timestamp;
         let spends = spends_in(&block);
-        let found = loop {
-            let found = match scanner.scanner.scan(block.clone()) {
-                Ok(found) => found.ignore_additional_timelock(),
-                Err(ScanError::UnsupportedProtocol(version)) => {
-                    return Err(MoneroError::ProtocolTooNew { version, height });
-                }
-                Err(ScanError::InvalidScannableBlock(_)) => {
-                    return Err(MoneroError::UnscannableBlock { height });
-                }
-            };
-            // What the block pays near the end of the window makes it worth reading once more.
-            let window = found
-                .iter()
-                .map(subaddress_of)
-                .fold(scanner.window, |window, used| followed(window, used, scanner.step));
-            if window == scanner.window {
-                break found;
+        let found = match scanner.scanner.scan(block.clone()) {
+            Ok(found) => found.ignore_additional_timelock(),
+            Err(ScanError::UnsupportedProtocol(version)) => {
+                return Err(MoneroError::ProtocolTooNew { version, height });
             }
-            scanner.widen(window);
+            Err(ScanError::InvalidScannableBlock(_)) => {
+                return Err(MoneroError::UnscannableBlock { height });
+            }
         };
         let mut outputs = Vec::with_capacity(found.len());
         for output in found {
             let key_image = account.key_image(&output);
             outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
+        }
+        let window = outputs
+            .iter()
+            .fold(scanner.window, |window, paid| followed(window, paid.subaddress(), scanner.step));
+        if window != scanner.window {
+            // The block can pay subaddresses that only the wider window holds.
+            scanner.widen(window);
+            scanned.extend(scan_blocks(scanner, account, vec![block])?);
+            continue;
         }
         let block = BlockRef { height, hash };
         scanned.push(Scanned { block, timestamp_secs, outputs, spends, is_pool: false });
@@ -520,9 +520,9 @@ fn apply(
 async fn read_pool(
     pass: &Pass<'_>,
     carried: &mut Carried,
-    mut known: HashSet<[u8; 32]>,
     tip: u64,
 ) -> Result<HashSet<[u8; 32]>, MoneroError> {
+    let mut known = mem::take(&mut carried.pooled);
     // Until then, a transaction in a block left to read would look like it's in none.
     if pass.state.lock().synced_height() < tip {
         return Ok(HashSet::new());

@@ -18,7 +18,6 @@ const LOW_RATE_DIVISOR: u64 = 2;
 pub(crate) struct PreviewQuote {
     pub(crate) fast: FeeRate,
     pub(crate) slow_market: FeeRate,
-    /// False when no fee source answered.
     pub(crate) is_market_read: bool,
     pub(crate) evicted: usize,
     /// It spends the change of an unconfirmed payment that pays far less, and miners take the two
@@ -78,9 +77,8 @@ fn decode<'a>(params: &UtxoParams, payload: &'a UtxoPayload) -> Result<DecodedTx
         })
         .collect();
     // The review names only the payment, so nothing else may leave the wallet.
-    let known = outputs.iter().filter(|output| output.is_change).count()
-        + usize::from(recipient_index.is_some());
-    if known < outputs.len() {
+    let mut indexed = outputs.iter().enumerate();
+    if indexed.any(|(index, output)| !output.is_change && Some(index) != recipient_index) {
         return Err(UtxoError::payload("an output is neither the payment nor the change"));
     }
 

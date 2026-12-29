@@ -1,5 +1,5 @@
 use bitcoin::{OutPoint, Transaction, TxOut, Txid, Weight};
-use jelly_core::{Amount, UnsignedTx};
+use jelly_core::Amount;
 
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
@@ -93,11 +93,6 @@ impl UtxoPayload {
             tx.output.iter().map(|txout| txout.script_pubkey.as_script()),
         );
         Ok(Self { tx, intent, inputs, fee, weight })
-    }
-
-    /// The one that a build made.
-    pub(crate) fn of(tx: &UnsignedTx) -> Result<&Self, UtxoError> {
-        tx.payload.read().ok_or_else(|| UtxoError::payload("another adapter built it"))
     }
 
     #[cfg(test)]

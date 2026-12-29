@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
@@ -167,7 +166,7 @@ pub(super) async fn poll_sends(
             }
         }
     }
-    let mut in_flight = inputs.ledger.lock().watching();
+    let in_flight = inputs.ledger.lock().watching();
     for entry in &in_flight {
         let sent = inputs.ledger.lock().entry(entry.txid).cloned();
         if let Some((address_id, sent)) = address_of(watched, entry.from).zip(sent) {
@@ -176,22 +175,22 @@ pub(super) async fn poll_sends(
         }
     }
     let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
-    let mut receipts = match inputs.client.receipts(&txids).await {
-        Ok(receipts) => receipts,
+    let mut polled: Vec<_> = match inputs.client.receipts(&txids).await {
+        Ok(receipts) => in_flight.into_iter().zip(receipts).collect(),
         Err(error) => {
             tracing::warn!(target: TARGET, %error, "the pending sends could not be looked up");
             let ledger = inputs.ledger.lock();
             // Defers the judgment of a balance that already counts one of them.
-            recovered_spends.extend(mem::take(&mut in_flight).into_iter().filter_map(|entry| {
+            recovered_spends.extend(in_flight.into_iter().filter_map(|entry| {
                 let address_id = address_of(watched, entry.from)?;
                 Some(Spend { address_id, nonce: ledger.entry(entry.txid)?.nonce, spent: None })
             }));
             Vec::new()
         }
     };
-    let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
+    let recheck = recheck(inputs, &polled, tip).await;
     if let Some(found) = &recheck {
-        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
+        for (entry, receipt) in &mut polled {
             let replaced_at = carried.replaced_at.get(&entry.txid);
             if let Some(Place::Block(landing)) = found.place_of(entry.txid)
                 && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
@@ -218,15 +217,7 @@ pub(super) async fn poll_sends(
         retired,
         resends,
         unmined,
-    } = judge(
-        inputs,
-        watched,
-        cursors,
-        &in_flight.into_iter().zip(receipts).collect::<Vec<_>>(),
-        recheck.as_ref(),
-        carried,
-        tip,
-    );
+    } = judge(inputs, watched, cursors, &polled, recheck.as_ref(), carried, tip);
     credits.extend(new_credits);
     for mut record in recovered_income.into_iter().chain(records) {
         name_placeholder(cursors, watched, &mut record);
@@ -299,13 +290,11 @@ pub(super) async fn poll_sends(
 /// receipt would have retired the send that took it.
 async fn recheck(
     inputs: &PassInputs<'_>,
-    in_flight: &[InFlight],
-    receipts: &[Option<Receipt>],
+    polled: &[(InFlight, Option<Receipt>)],
     tip: u64,
 ) -> Option<Recheck> {
-    let unresolved: Vec<InFlight> = in_flight
+    let unresolved: Vec<InFlight> = polled
         .iter()
-        .zip(receipts)
         .filter(|(_, receipt)| receipt.as_ref().and_then(Receipt::landing).is_none())
         .map(|(entry, _)| *entry)
         .collect();

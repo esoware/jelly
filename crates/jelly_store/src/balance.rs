@@ -35,7 +35,6 @@ statements! {
              WHERE h.wallet_id = a.wallet_id AND h.asset = b.asset)";
 }
 
-/// What a wallet's addresses hold of one asset together.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssetBalance {
     pub amount: Amount,

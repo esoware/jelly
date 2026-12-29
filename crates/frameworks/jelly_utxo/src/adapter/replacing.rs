@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use bitcoin::{Script, Txid};
+use bitcoin::{Script, TxOut, Txid};
 use jelly_core::{Amount, FeeLevel, FeeRate};
 
 use crate::adapter::market::FeeContext;
@@ -51,28 +51,30 @@ impl Replacing {
             return Err(UtxoError::SharedFunding { txid });
         }
         let outputs = &original.tx().output;
-        let paid_by = |owners: &[Watched]| {
-            outputs
-                .iter()
-                .position(|txout| !owners.iter().any(|entry| pays(entry, &txout.script_pubkey)))
-        };
-        let stranger = paid_by(watched);
-        if is_cancel && stranger.is_none() {
+        let owner_of =
+            |txout: &TxOut| watched.iter().find(|entry| pays(entry, &txout.script_pubkey));
+        let is_spender =
+            |txout: &TxOut| spenders.iter().any(|entry| pays(entry, &txout.script_pubkey));
+        // A stranger, or else another address of the wallet.
+        let (recipient, payment) = outputs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, txout)| (owner_of(txout).is_some(), is_spender(txout)))
+            .ok_or(UtxoError::RecipientNotFound)?;
+        if is_cancel && owner_of(payment).is_some() {
             return Err(UtxoError::NothingToCancel { txid });
         }
-        let recipient = stranger.or_else(|| paid_by(&spenders)).unwrap_or(0);
-        let paid = &outputs.get(recipient).ok_or(UtxoError::RecipientNotFound)?.script_pubkey;
-        let change =
-            outputs.iter().enumerate().rev().filter(|&(index, _)| index != recipient).find_map(
-                |(_, txout)| watched.iter().find(|entry| pays(entry, &txout.script_pubkey)),
-            );
+        let mut others = outputs.iter().enumerate().rev().filter(|&(index, _)| index != recipient);
+        let change = others.find_map(|(_, txout)| owner_of(txout));
         let sources = sources_led_by(change, spenders);
         let to = if is_cancel {
             sources[0].address.clone()
         } else if outputs.len() > 1 + usize::from(change.is_some()) {
             return Err(UtxoError::UnknownOutput { txid });
         } else {
-            params.address_of(paid).ok_or(UtxoError::UnnameableRecipient { txid })?
+            params
+                .address_of(&payment.script_pubkey)
+                .ok_or(UtxoError::UnnameableRecipient { txid })?
         };
         let recipient = (!is_cancel).then_some(recipient);
         Ok(Self { original, sources, recipient, to, eviction, ancestors })
@@ -100,7 +102,6 @@ impl Replacing {
     pub(super) fn sent(&self, params: &UtxoParams) -> SentTx {
         SentTx {
             chain: params.chain,
-            address_id: self.sources[0].address_id,
             tx: self.original.tx().clone(),
             prevouts: self.original.prevouts().to_vec(),
         }

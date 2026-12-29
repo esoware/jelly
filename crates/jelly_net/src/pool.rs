@@ -303,9 +303,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         let mut token_wait_left = self.timeouts.per_attempt;
         let mut attempts: Vec<EndpointAttempt> = Vec::new();
         let mut has_sent = false;
-        // With nowhere else to go, a read asks its one endpoint a second time.
         let is_lone_read = rotation == Rotation::Failover && queue.len() == 1;
-        let mut can_ask_again = is_lone_read;
         let mut ready_in: Option<Duration>;
 
         loop {
@@ -370,24 +368,25 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     }
                     Outcome::Fail => return Err(error),
                     Outcome::Rotate => {
+                        // With nowhere else to go, a read asks its one endpoint a second time. A
+                        // timeout has already used up the user's patience.
+                        let should_ask_again = is_lone_read
+                            && attempts.is_empty()
+                            && matches!(
+                                error.kind(),
+                                FailureKind::Connect
+                                    | FailureKind::Transport
+                                    | FailureKind::RateLimited
+                                    | FailureKind::Unavailable
+                                    | FailureKind::Server
+                            );
                         if is_lone_read {
                             attempts.clear();
                         }
                         attempts.push(self.penalize(endpoint, operation, started_millis, &error));
-                        // A timeout has already used up the user's patience.
-                        let can_pass = matches!(
-                            error.kind(),
-                            FailureKind::Connect
-                                | FailureKind::Transport
-                                | FailureKind::RateLimited
-                                | FailureKind::Unavailable
-                                | FailureKind::Server
-                        );
-                        if can_ask_again && can_pass {
-                            can_ask_again = false;
+                        if should_ask_again {
                             sleep_left = sleep_left.min(SETTLE_WAIT);
-                            ready_in = Some(Duration::ZERO);
-                            paced.push_back(endpoint);
+                            queue.push_back(endpoint);
                         }
                     }
                     Outcome::Skip => attempts.push(EndpointAttempt::new(

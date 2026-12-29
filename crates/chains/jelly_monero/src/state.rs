@@ -49,6 +49,7 @@ pub(crate) enum Recorded {
     Burnt,
 }
 
+#[derive(Clone)]
 pub(crate) struct OwnedOutput {
     output: WalletOutput,
     height: u64,
@@ -127,8 +128,11 @@ impl OwnedOutput {
         counted.spend.is_none() && self.amount() > counted.amount()
     }
 
+    /// The scanner reports the primary address, `(0, 0)`, as `None`.
     pub(crate) fn subaddress(&self) -> Subaddress {
-        subaddress_of(&self.output)
+        self.output
+            .subaddress()
+            .map_or(Subaddress::PRIMARY, |index| Subaddress::new(index.account(), index.address()))
     }
 
     /// A coinbase output's sixty-block lock is an additional timelock, so this covers
@@ -147,13 +151,6 @@ impl OwnedOutput {
 
 const fn is_unlocked_at(output_height: u64, tip: u64) -> bool {
     tip.saturating_add(1) >= output_height.saturating_add(LOCK_WINDOW)
-}
-
-/// The scanner reports the primary address, `(0, 0)`, as `None`.
-pub(crate) fn subaddress_of(output: &WalletOutput) -> Subaddress {
-    output
-        .subaddress()
-        .map_or(Subaddress::PRIMARY, |index| Subaddress::new(index.account(), index.address()))
 }
 
 pub(crate) fn followed(window: (u32, u32), used: Subaddress, step: (u32, u32)) -> (u32, u32) {
@@ -190,6 +187,8 @@ pub(crate) struct Sends {
     first_attempts: BTreeSet<[u8; 32]>,
     /// Never persisted.
     resent_at: BTreeMap<[u8; 32], u64>,
+    /// Never persisted. The coins that a transaction in the pool spends, by key image.
+    spent_in_pool: BTreeMap<[u8; 32], [u8; 32]>,
 }
 
 impl Sends {
@@ -277,7 +276,8 @@ impl Sends {
     }
 
     fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
-        self.in_flight.values().flat_map(|send| send.key_images.iter().copied()).collect()
+        let in_flight = self.in_flight.values().flat_map(|send| &send.key_images);
+        in_flight.chain(self.spent_in_pool.keys()).copied().collect()
     }
 }
 
@@ -307,8 +307,6 @@ pub(crate) struct ScanState {
     settled_through: u64,
     /// The rows of transactions in no block, each with the tip when a pool last held it.
     unmined: BTreeMap<([u8; 32], i64), u64>,
-    /// Never persisted. The coins that a transaction in the pool spends, by key image.
-    spent_in_pool: BTreeMap<[u8; 32], [u8; 32]>,
     /// Never persisted. A pass compares it to tell that its batch predates a reset.
     generation: u64,
     /// Never persisted. The ring node that didn't find an output, by the output's key image.
@@ -347,7 +345,6 @@ impl ScanState {
             sends: Sends::default(),
             settled_through: 0,
             unmined: BTreeMap::new(),
-            spent_in_pool: BTreeMap::new(),
             generation: 0,
             doubted: BTreeMap::new(),
         }
@@ -448,7 +445,6 @@ impl ScanState {
         let has_acknowledged = before != terminal.len();
         committed.sends = mem::take(&mut self.sends);
         committed.doubted = mem::take(&mut self.doubted);
-        committed.spent_in_pool = mem::take(&mut self.spent_in_pool);
         committed.generation = self.generation;
         *self = committed;
         has_acknowledged
@@ -605,15 +601,13 @@ impl ScanState {
             }
         }
         let unmined = &self.unmined;
-        self.spent_in_pool.retain(|_, txid| unmined.keys().any(|(known, _)| known == txid));
+        self.sends.spent_in_pool.retain(|_, txid| unmined.keys().any(|(known, _)| known == txid));
         gone
     }
 
     pub(crate) fn has_mined(&self, txid: &[u8; 32]) -> bool {
-        self.outputs.iter().any(|output| {
-            output.output.transaction() == *txid
-                || output.mined_spend().is_some_and(|spend| spend.txid == *txid)
-        })
+        self.outputs.iter().any(|output| output.output.transaction() == *txid)
+            || has_spend(&self.outputs, *txid)
     }
 
     pub(crate) fn has_orphaned_spend(&self, txid: &[u8; 32]) -> bool {
@@ -631,7 +625,7 @@ impl ScanState {
         if self.outputs[index].mined_spend().is_some() {
             return None;
         }
-        self.spent_in_pool.insert(*key_image, txid);
+        self.sends.spent_in_pool.insert(*key_image, txid);
         Some(index)
     }
 
@@ -832,7 +826,7 @@ impl ScanState {
     }
 
     pub(crate) fn balances(&self, tip: u64, now_secs: u64) -> BTreeMap<Subaddress, MoneroBalance> {
-        let reserved = self.reserved_key_images();
+        let reserved = self.sends.reserved_key_images();
         self.by_subaddress
             .iter()
             .map(|(index, positions)| {
@@ -847,7 +841,7 @@ impl ScanState {
             .iter()
             .filter(|(index, _)| index.major == major)
             .flat_map(|(_, positions)| positions.iter().copied());
-        self.balance_of(positions, &self.reserved_key_images(), tip, now_secs)
+        self.balance_of(positions, &self.sends.reserved_key_images(), tip, now_secs)
     }
 
     fn balance_of(
@@ -898,12 +892,6 @@ impl ScanState {
         paid
     }
 
-    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
-        let mut reserved = self.sends.reserved_key_images();
-        reserved.extend(self.spent_in_pool.keys());
-        reserved
-    }
-
     /// Largest first minimizes inputs and so the fee, at some privacy cost against
     /// wallet2's randomized selection. The index tie-break makes it deterministic, so a
     /// rebuild picks the same inputs and conflicts with the transaction it replaces
@@ -914,7 +902,7 @@ impl ScanState {
         tip: u64,
         now_secs: u64,
     ) -> Vec<&OwnedOutput> {
-        let reserved = self.reserved_key_images();
+        let reserved = self.sends.reserved_key_images();
         let mut chosen: Vec<&OwnedOutput> = self
             .by_subaddress
             .iter()

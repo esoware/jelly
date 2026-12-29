@@ -11,25 +11,25 @@ fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    let address =
-        MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
-            monero_address::AddressError::DifferentNetwork { .. }
-            | monero_address::AddressError::InvalidTypeByte(_) => {
-                AddressError::WrongNetwork { chain: CHAIN }
-            }
-            monero_address::AddressError::InvalidLength => {
-                AddressError::WrongLength { chain: CHAIN }
-            }
-            monero_address::AddressError::InvalidEncoding => {
-                AddressError::Checksum { chain: CHAIN }
-            }
-            monero_address::AddressError::InvalidKey
-            | monero_address::AddressError::UnknownFeatures(_)
-            | monero_address::AddressError::PaymentIDsUnsupported => {
-                AddressError::Invalid { chain: CHAIN }
-            }
-        })?;
-    // Otherwise nobody can spend the payment, or anybody can read it. The library checks neither.
+    MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
+        monero_address::AddressError::DifferentNetwork { .. }
+        | monero_address::AddressError::InvalidTypeByte(_) => {
+            AddressError::WrongNetwork { chain: CHAIN }
+        }
+        monero_address::AddressError::InvalidLength => AddressError::WrongLength { chain: CHAIN },
+        monero_address::AddressError::InvalidEncoding => AddressError::Checksum { chain: CHAIN },
+        monero_address::AddressError::InvalidKey
+        | monero_address::AddressError::UnknownFeatures(_)
+        | monero_address::AddressError::PaymentIDsUnsupported => {
+            AddressError::Invalid { chain: CHAIN }
+        }
+    })
+}
+
+/// Refuses an address whose payments nobody could spend or anybody could read. The library checks
+/// neither.
+fn parse_payable(value: &str) -> Result<MoneroAddress, AddressError> {
+    let address = parse(value)?;
     let is_payable = has_prime_order(address.spend()) && has_prime_order(address.view());
     is_payable.then_some(address).ok_or(AddressError::Invalid { chain: CHAIN })
 }
@@ -55,11 +55,13 @@ fn request_target(value: &str) -> Result<(&str, Option<Amount>), AddressError> {
 
 pub(crate) fn request(value: &str) -> Result<PaymentRequest, AddressError> {
     let (target, amount) = request_target(value)?;
-    Ok(PaymentRequest::to(parse(target)?.to_string()).of_coin(amount))
+    Ok(PaymentRequest::to(parse_payable(target)?.to_string()).of_coin(amount))
 }
 
 pub(crate) fn parse_recipient(value: &str) -> Result<MoneroAddress, MoneroError> {
-    request_target(value).and_then(|(target, _)| parse(target)).map_err(MoneroError::Address)
+    request_target(value)
+        .and_then(|(target, _)| parse_payable(target))
+        .map_err(MoneroError::Address)
 }
 
 #[cfg(test)]

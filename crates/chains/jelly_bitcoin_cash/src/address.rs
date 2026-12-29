@@ -3,9 +3,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
 use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash};
 use jelly_core::{Address, AddressError, ChainId};
-use jelly_utxo::{
-    AddressCodec, AddressRefusal, Base58Versions, Legacy, check_refusals, decode_base58,
-};
+use jelly_utxo::{AddressCodec, Base58Versions, Legacy, decode_base58};
 
 use crate::bitcoin_cash::SPEC;
 use crate::cashaddr::{self, CashAddr};
@@ -18,10 +16,7 @@ const LEGACY: Base58Versions = Base58Versions { p2pkh: 0x00, p2sh: 0x05, superse
 
 /// Bitcoin's own form, which usually wraps segwit there. On Bitcoin Cash only a miner can spend
 /// that.
-const REFUSALS: &[AddressRefusal] = &[AddressRefusal {
-    prefix: "3",
-    message: "This 3... address is usually a Bitcoin address, and Bitcoin Cash sent to one usually can't be recovered. Ask the recipient for their bitcoincash: address.",
-}];
+const P2SH_REFUSAL: &str = "This 3... address is usually a Bitcoin address, and Bitcoin Cash sent to one usually can't be recovered. Ask the recipient for their bitcoincash: address.";
 
 /// A token-aware type pays the same script as its plain twin. It only tells a token
 /// wallet that the recipient accepts `CashTokens`.
@@ -63,11 +58,9 @@ fn parse(value: &str) -> Result<Parsed, AddressError> {
         return Err(AddressError::Empty { chain: CHAIN });
     }
     match decode_base58(CHAIN, trimmed) {
-        Ok(payload) => {
-            // Not before the checksum, since another chain's address can start with a 3 too.
-            check_refusals(REFUSALS, trimmed)?;
-            parse_legacy(trimmed, &payload)
-        }
+        // Not before the checksum, since another chain's address can start with a 3 too.
+        Ok(_) if trimmed.starts_with('3') => Err(AddressError::Refused { message: P2SH_REFUSAL }),
+        Ok(payload) => parse_legacy(trimmed, &payload),
         Err(_) if trimmed.contains(':') || is_bare_cashaddr(trimmed) => parse_cashaddr(trimmed),
         Err(_) if segwit::decode(trimmed).is_ok() => {
             Err(AddressError::WrongNetwork { chain: CHAIN })

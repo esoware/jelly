@@ -89,8 +89,7 @@ impl EvmAdapter {
         let (nonce, missing_nonce, replaces, outgoing, waits_for) = {
             let ledger = self.ledger.lock();
             let mined_nonce = read.mined_nonce;
-            let node_pending = read.nonce.max(mined_nonce);
-            let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, node_pending));
+            let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, read.nonce));
             let first_free = ledger.next_nonce(from, mined_nonce);
             let missing_nonce =
                 (overrides.nonce.is_none() && first_free < nonce).then_some(first_free);
@@ -98,7 +97,7 @@ impl EvmAdapter {
             let outgoing = if draft.is_cancel {
                 Outgoing::default()
             } else {
-                ledger.outgoing(from, draft.asset, mined_nonce, node_pending, nonce)?
+                ledger.outgoing(from, draft.asset, mined_nonce, read.nonce, nonce)?
             };
             let replaces = ledger.replacement_floor(from, nonce)?;
             // The node asked can trail the one that gave the receipt of another send at this nonce.

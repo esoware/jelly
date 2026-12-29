@@ -250,10 +250,9 @@ impl States {
         let scans =
             self.cursors.load_scans(&scopes, &[SCAN_STREAM]).await.map_err(SolanaError::Cursor)?;
         for &address_id in address_ids {
+            let scope = CursorScope::Address(address_id);
             let mut state = AddressState::default();
-            if let Some(row) =
-                scans.iter().find(|row| row.scope == CursorScope::Address(address_id))
-            {
+            if let Some(row) = scans.iter().find(|row| row.scope == scope) {
                 if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
                     state.scan = wire.scan;
                     state.token_scans = wire.tokens;
@@ -332,20 +331,12 @@ impl States {
         }
     }
 
-    pub(crate) fn other_accounts(
-        &self,
-        address_id: i64,
-        tokens: &[SolanaToken],
-    ) -> Vec<(SolanaToken, Pubkey)> {
+    pub(crate) fn other_accounts(&self, address_id: i64, tokens: &[SolanaToken]) -> Vec<Pubkey> {
         let addresses = self.addresses.lock();
         let Some(state) = addresses.get(&address_id) else { return Vec::new() };
-        let others = state.other_accounts.iter();
-        others
-            .filter_map(|(account, key)| {
-                let token = tokens.iter().find(|token| token.asset().key() == *key)?;
-                Some((*token, account.parse().ok()?))
-            })
-            .collect()
+        let is_carried = |key: &String| tokens.iter().any(|token| token.asset().key() == *key);
+        let others = state.other_accounts.iter().filter(|(_, key)| is_carried(key));
+        others.filter_map(|(account, _)| account.parse().ok()).collect()
     }
 
     /// Whether a token's account has history left to read. The owner signs whatever leaves such an
@@ -371,10 +362,13 @@ impl States {
     }
 
     pub(crate) async fn persist_dirty(&self) -> Result<(), SolanaError> {
-        let dirty: Vec<i64> = {
-            let addresses = self.addresses.lock();
-            addresses.iter().filter(|(_, state)| state.is_scan_dirty).map(|(id, _)| *id).collect()
-        };
+        let dirty: Vec<_> = self
+            .addresses
+            .lock()
+            .iter()
+            .filter(|(_, state)| state.is_scan_dirty)
+            .map(|(id, _)| *id)
+            .collect();
         for address_id in dirty {
             self.persist_scan(address_id).await?;
         }
@@ -398,13 +392,9 @@ impl States {
             .await
             .map_err(SolanaError::Cursor)?;
         if let Some(state) = self.addresses.lock().get_mut(&address_id)
-            && (&state.scan, &state.token_scans, &state.token_accounts, &state.other_accounts)
-                == (
-                    &snapshot.scan,
-                    &snapshot.tokens,
-                    &snapshot.token_accounts,
-                    &snapshot.other_accounts,
-                )
+            && (&state.scan, &state.token_scans, &state.token_accounts)
+                == (&snapshot.scan, &snapshot.tokens, &snapshot.token_accounts)
+            && state.other_accounts == snapshot.other_accounts
         {
             state.is_scan_dirty = false;
         }

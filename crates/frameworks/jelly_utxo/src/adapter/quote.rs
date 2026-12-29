@@ -57,7 +57,8 @@ pub(super) fn level_fees(
         .iter()
         .filter_map(|&level| {
             let fee = fee_at(fee_context.level(level)).ok()?;
-            Some(LevelFee { level, fee, target_blocks: fee_context.target_blocks(level) })
+            let target_blocks = fee_context.target_blocks.map(|targets| level.pick(targets));
+            Some(LevelFee { level, fee, target_blocks })
         })
         .collect();
     // Levels that cost the same don't confirm any sooner.

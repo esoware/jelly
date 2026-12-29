@@ -278,19 +278,16 @@ fn changeless(
 
     let coins: Vec<Modeled> = candidates
         .iter()
-        .map(|coin| {
-            let input_wu = coin.input_weight().to_wu();
-            Modeled {
-                effective_milli: coin.effective_milli(request.fee_rate),
-                input_wu,
-                fee_milli: i128::from(input_wu) * rate_per_kwu,
-            }
+        .map(|coin| Modeled {
+            effective_milli: coin.effective_milli(request.fee_rate),
+            input_wu: coin.input_weight().to_wu(),
         })
         .collect();
     let bounds = Bounds {
         target_milli,
         limit_milli,
         max_input_wu: weight::MAX_STANDARD_WEIGHT.to_wu() - overhead_wu,
+        rate_per_kwu,
         most_milli,
     };
     search(&coins, &bounds, |picked| {
@@ -315,7 +312,6 @@ fn changeless(
 struct Modeled {
     effective_milli: i128,
     input_wu: u64,
-    fee_milli: i128,
 }
 
 #[derive(Debug)]
@@ -323,6 +319,7 @@ struct Bounds {
     target_milli: i128,
     limit_milli: i128,
     max_input_wu: u64,
+    rate_per_kwu: i128,
     /// What a selection has to stay under to be worth it.
     most_milli: i128,
 }
@@ -338,12 +335,12 @@ fn search(
     let mut selected: Vec<usize> = Vec::new();
     let mut value_milli = 0;
     let mut input_wu = 0;
-    let mut fee_milli = 0;
     let mut least_milli = bounds.most_milli;
     let mut best = None;
     let mut index = 0;
     for _ in 0..MAX_BNB_ROUNDS {
         let excess_milli = value_milli - bounds.target_milli;
+        let fee_milli = i128::from(input_wu) * bounds.rate_per_kwu;
         let should_backtrack = if excess_milli + available_milli < 0
             || excess_milli >= bounds.limit_milli
             || input_wu > bounds.max_input_wu
@@ -372,7 +369,6 @@ fn search(
                 coins[next..index].iter().map(|passed| passed.effective_milli).sum::<i128>();
             value_milli -= coin.effective_milli;
             input_wu -= coin.input_wu;
-            fee_milli -= coin.fee_milli;
             index = next;
         } else {
             let Some(coin) = coins.get(index) else { break };
@@ -383,7 +379,6 @@ fn search(
                 selected.push(index);
                 value_milli += coin.effective_milli;
                 input_wu += coin.input_wu;
-                fee_milli += coin.fee_milli;
             }
             index += 1;
         }

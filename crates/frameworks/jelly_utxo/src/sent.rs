@@ -12,16 +12,14 @@ use crate::original::Original;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SentTx {
     pub(crate) chain: ChainId,
-    /// The one its row in the activity belongs to.
-    pub(crate) address_id: i64,
     pub(crate) tx: Transaction,
     /// In input order.
     pub(crate) prevouts: Vec<TxOut>,
 }
 
-/// On disk, one after the other in Bitcoin's own encoding: the chain, the address id, the
-/// transaction, and the outputs it spends.
-type Stored = (String, u64, Transaction, Vec<TxOut>);
+/// On disk, one after the other in Bitcoin's own encoding: the chain, the transaction, and the
+/// outputs it spends.
+type Stored = (String, Transaction, Vec<TxOut>);
 
 impl SentTx {
     pub(crate) fn txid(&self) -> Txid {
@@ -64,9 +62,8 @@ impl BookedPayment for SentTx {
 
     fn encode(sent: &[(Self, SignedTx)]) -> CursorBytes {
         let stored = sent.iter().flat_map(|(payment, _)| {
-            let Self { chain, address_id, tx, prevouts } = payment.clone();
-            let stored: Stored =
-                (chain.as_str().to_owned(), address_id.cast_unsigned(), tx, prevouts);
+            let Self { chain, tx, prevouts } = payment.clone();
+            let stored: Stored = (chain.as_str().to_owned(), tx, prevouts);
             serialize(&stored)
         });
         CursorBytes::new(stored.collect())
@@ -75,11 +72,11 @@ impl BookedPayment for SentTx {
     fn decode(_address_id: i64, mut payload: &[u8]) -> Result<Vec<(Self, SignedTx)>, String> {
         let mut sent = Vec::new();
         while !payload.is_empty() {
-            let ((chain, address_id, tx, prevouts), read) =
+            let ((chain, tx, prevouts), read) =
                 deserialize_partial::<Stored>(payload).map_err(|error| error.to_string())?;
             payload = &payload[read..];
             let chain = ChainId::parse(&chain).ok_or("its chain is unknown")?;
-            let payment = Self { chain, address_id: address_id.cast_signed(), tx, prevouts };
+            let payment = Self { chain, tx, prevouts };
             sent.push((payment.clone(), payment.signed()));
         }
         Ok(sent)
@@ -94,16 +91,15 @@ mod tests {
     #[test]
     fn stored_payments_come_back_whole_and_a_cut_one_is_refused() {
         let funding = tx_paying(&[(vec![0x51].into(), 70_000)]);
-        let sent = |address_id, to: u8| {
+        let sent = |to: u8| {
             let payment = SentTx {
                 chain: ChainId::Litecoin,
-                address_id,
                 tx: tx_spending(&funding, 0, &[(vec![to].into(), 50_000)]),
                 prevouts: funding.output.clone(),
             };
             (payment.clone(), payment.signed())
         };
-        let both = [sent(7, 0x52), sent(8, 0x51)];
+        let both = [sent(0x52), sent(0x51)];
         let stored = SentTx::encode(&both).with_bytes(<[u8]>::to_vec);
         assert_eq!(SentTx::decode(7, &stored).unwrap(), both);
         SentTx::decode(7, &stored[..stored.len() - 1]).unwrap_err();

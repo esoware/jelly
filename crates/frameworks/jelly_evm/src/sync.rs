@@ -112,7 +112,7 @@ impl Carried {
     }
 
     pub(crate) fn hurry(&mut self) {
-        self.indexing_by_address.values_mut().for_each(Indexing::hurry);
+        self.indexing_by_address.values_mut().for_each(|indexing| indexing.reread.hurry());
         self.log_news.clear();
     }
 }

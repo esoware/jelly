@@ -142,7 +142,7 @@ pub(super) fn payload_of<'a>(
     tx: &'a UnsignedTx,
 ) -> Result<&'a UtxoPayload, UtxoError> {
     params.check_chain(tx.chain())?;
-    UtxoPayload::of(tx)
+    tx.payload.read().ok_or_else(|| UtxoError::payload("another adapter built it"))
 }
 
 /// `keys` follow the preview's sources, which have to match the payload's.

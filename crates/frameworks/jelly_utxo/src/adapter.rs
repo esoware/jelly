@@ -134,11 +134,10 @@ impl UtxoAdapter {
             .load_cursors(admitted.iter().copied())
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
-        let ids = |entries: &[&Watched]| -> Vec<i64> {
-            entries.iter().map(|entry| entry.address_id).collect()
-        };
-        self.sends.load(&ids(&admitted)).await.map_err(UtxoError::Cursor)?;
-        self.sends.retain(&ids(&Vec::from_iter(&resolved)));
+        let admitted_ids: Vec<i64> = admitted.iter().map(|entry| entry.address_id).collect();
+        self.sends.load(&admitted_ids).await.map_err(UtxoError::Cursor)?;
+        let kept_ids: Vec<i64> = resolved.iter().map(|entry| entry.address_id).collect();
+        self.sends.retain(&kept_ids);
         {
             let mut state = self.state.write();
             state.retain(&resolved);
@@ -222,9 +221,11 @@ impl UtxoAdapter {
         let named = |address: &String| watched.iter().find(|entry| entry.address == *address);
         let sources = payload.intent().sources.iter().filter_map(named);
         let address_ids: Vec<i64> = sources.map(|entry| entry.address_id).collect();
-        let address_id = *address_ids.first().ok_or(UtxoError::NoSource)?;
+        if address_ids.is_empty() {
+            return Err(UtxoError::NoSource);
+        }
         let prevouts = payload.prevouts();
-        let sent = SentTx { chain: self.params.chain, address_id, tx: signed, prevouts };
+        let sent = SentTx { chain: self.params.chain, tx: signed, prevouts };
         let signed = sent.signed();
         Ok(self.sends.track(address_ids, sent, signed))
     }

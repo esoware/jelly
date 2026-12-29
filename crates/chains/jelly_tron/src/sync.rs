@@ -68,12 +68,6 @@ pub(crate) async fn run(
                 gates.entry(entry.address_id).or_default().observe(&balances, inputs.clock);
             }
             Err(error) => {
-                tracing::warn!(
-                    target: TARGET,
-                    address_id = entry.address_id,
-                    %error,
-                    "no endpoint reported this address's TRX balance this pass"
-                );
                 failure.get_or_insert(error);
             }
         }
@@ -105,7 +99,18 @@ async fn balances(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<Vec<(AssetId, Amount)>, TronError> {
-    let account = inputs.client.account(&entry.address).await?;
+    let account = match inputs.client.account(&entry.address).await {
+        Ok(account) => account,
+        Err(error) => {
+            tracing::warn!(
+                target: TARGET,
+                address_id = entry.address_id,
+                %error,
+                "no endpoint reported this address's TRX balance this pass"
+            );
+            return Err(error);
+        }
+    };
     let staked = account.staked_sun();
     // With the stake, so one that starts or ends is no news.
     let trx_balance = Amount::from_base_units(u128::from(account.balance_sun()) + staked);
@@ -146,27 +151,16 @@ async fn follow_up(
     events: &dyn EventSink,
 ) -> Result<HashSet<i64>, TronError> {
     let sends = &inputs.states.sends;
+    sends.release_unsent(|held| pending::has_expired(&head.block, held.payment.expiration_millis));
     let mut reported_ids = HashSet::new();
     for HeldSend { payment: entry, stage } in sends.followed() {
-        let SendStage::Sent(signed) = stage else {
-            if pending::has_expired(&head.block, entry.expiration_millis) {
-                sends.release_unsent(|held| held.payment == entry);
-            }
-            continue;
-        };
+        let SendStage::Sent(signed) = stage else { continue };
         match follow_up_send(inputs, &entry, &signed, head, events).await {
             Ok(FollowedUp::Waiting) => {}
-            Ok(FollowedUp::Reported { height }) => {
+            Ok(FollowedUp::Reported) => {
                 reported_ids.insert(entry.address_id);
-                if entry.height != height {
-                    let seen = Tracked { height, ..entry };
-                    sends.update(&signed.txid, seen).await.map_err(TronError::Cursor)?;
-                }
             }
-            Ok(FollowedUp::Ended) => {
-                reported_ids.insert(entry.address_id);
-                sends.settle(&signed.txid).await.map_err(TronError::Cursor)?;
-            }
+            Err(error @ TronError::Cursor(_)) => return Err(error),
             Err(error) => tracing::warn!(
                 target: TARGET,
                 txid = %entry.txid,
@@ -181,14 +175,14 @@ async fn follow_up(
 #[derive(Debug, Clone, Copy)]
 enum FollowedUp {
     Waiting,
-    Reported { height: Option<u64> },
-    Ended,
+    Reported,
 }
 
 #[derive(Debug)]
 struct Judged {
+    tip: BlockRef,
     verdict: Verdict,
-    is_missing: bool,
+    has_lost_block: bool,
     /// The one whose word the verdict is.
     endpoint: EndpointLabel,
 }
@@ -208,12 +202,14 @@ async fn judge(client: &TronClient, entry: &Tracked, head: &Head) -> Result<Judg
     };
     let has_landed = receipt.row.height().is_some();
     let is_missing = !has_landed && receipt.is_conclusive;
+    let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
     let is_held = !is_missing
         || !is_over
         || client.holds_transaction(&entry.txid, mined_millis, head).await?;
     Ok(Judged {
+        tip,
         verdict: pending::verdict(&receipt.row, is_held, &tip),
-        is_missing,
+        has_lost_block,
         endpoint: if has_landed { receipt.endpoint } else { head.endpoint.clone() },
     })
 }
@@ -225,29 +221,30 @@ async fn follow_up_send(
     head: &Head,
     events: &dyn EventSink,
 ) -> Result<FollowedUp, TronError> {
+    let sends = &inputs.states.sends;
     // The app may have closed before the submission recorded it.
     events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
-    let mut tip = head.block;
     let mut judged = judge(inputs.client, entry, head).await?;
     if judged.verdict.has_failed() {
         // A user told that a payment failed pays again, so it takes a second endpoint to say so.
         let second = async {
             let head = inputs.client.newest_head(inputs.clock, Some(&judged.endpoint)).await?;
-            Ok((head.block, judge(inputs.client, entry, &head).await?))
+            judge(inputs.client, entry, &head).await
         };
         match second.await {
-            Ok(second) => (tip, judged) = second,
+            Ok(second) => judged = second,
             // One that never answers would keep the send pending for good.
-            Err(_) if tip.timestamp_millis > entry.expiration_millis + LONE_WORD_MILLIS => {}
+            Err(_) if head.block.timestamp_millis > entry.expiration_millis + LONE_WORD_MILLIS => {}
             Err(error) => return Err(error),
         }
     }
-    let has_lost_block =
-        judged.is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
+    let Judged { tip, verdict, has_lost_block, .. } = judged;
     if has_lost_block {
         events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &entry.txid))).await;
+        let seen = Tracked { height: None, ..entry.clone() };
+        sends.update(&signed.txid, seen).await.map_err(TronError::Cursor)?;
     }
-    match judged.verdict {
+    match verdict {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
             if !landed.result.is_success() {
@@ -258,21 +255,20 @@ async fn follow_up_send(
                     "a transaction this wallet sent landed and failed"
                 );
             }
-            Ok(if is_settled {
-                FollowedUp::Ended
-            } else {
-                FollowedUp::Reported { height: Some(landed.height) }
-            })
+            if is_settled {
+                sends.settle(&signed.txid).await.map_err(TronError::Cursor)?;
+            } else if entry.height != Some(landed.height) {
+                let seen = Tracked { height: Some(landed.height), ..entry.clone() };
+                sends.update(&signed.txid, seen).await.map_err(TronError::Cursor)?;
+            }
         }
         Verdict::InFlight => {
             if !pending::has_expired(&tip, entry.expiration_millis) {
                 resend(inputs, signed).await;
             }
-            Ok(if has_lost_block {
-                FollowedUp::Reported { height: None }
-            } else {
-                FollowedUp::Waiting
-            })
+            if !has_lost_block {
+                return Ok(FollowedUp::Waiting);
+            }
         }
         Verdict::Expired => {
             events
@@ -285,9 +281,10 @@ async fn follow_up_send(
                 txid = %entry.txid,
                 "a transaction this wallet sent expired without landing"
             );
-            Ok(FollowedUp::Ended)
+            sends.settle(&signed.txid).await.map_err(TronError::Cursor)?;
         }
     }
+    Ok(FollowedUp::Reported)
 }
 
 /// Safe to repeat, since the network answers `DUP_TRANSACTION_ERROR` for a transaction it holds.

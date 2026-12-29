@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, KeyError,
     Rejection, Token,
@@ -30,7 +28,7 @@ pub enum SolanaError {
     #[error("{0}")]
     Rejected(Rejection),
     #[error("{0}")]
-    Invalid(Cow<'static, str>),
+    Invalid(String),
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),

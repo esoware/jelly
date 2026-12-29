@@ -67,27 +67,28 @@ pub(crate) async fn run(
     *inputs.states.last_tip.lock() = same_tip.or(Some((tip.slot, now_millis)));
     inputs.states.set_block_height(tip.block_height);
 
-    let asked = inputs.states.balances_asked.load(Ordering::Relaxed);
-    let (later, first) = watched.split_at(asked % watched.len().max(1));
-    let watched = [first, later].concat();
+    let start = inputs.states.balances_asked.load(Ordering::Relaxed) % watched.len().max(1);
+    let mut rotated = watched.to_vec();
+    rotated.rotate_left(start);
+    let watched = rotated.as_slice();
     let mut holdings = Vec::with_capacity(watched.len());
     // Its failure waits, since an endpoint that has had enough balance reads still answers others.
-    let read = emit_balances(inputs, &watched, tip, &mut holdings, events).await;
-    events.try_emit(WalletEvent::SyncProgress(progress(inputs, &watched, tip)));
+    let read = emit_balances(inputs, watched, tip, &mut holdings, events).await;
+    events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
 
     if !deadline.is_expired(inputs.clock) {
         // Not under the tip of a node that stopped, which would end a payment that can still land.
         let has_moved = last_tip.is_some_and(|(slot, _)| slot < tip.slot);
         follow_up(inputs, tip, has_moved, events).await?;
     }
-    let is_read_through = !deadline.is_expired(inputs.clock)
-        && walk(inputs, &watched, &holdings, tip, deadline, events).await?;
+    if deadline.is_expired(inputs.clock)
+        || !walk(inputs, watched, &holdings, tip, deadline, events).await?
+    {
+        read?;
+        return Ok(ChainSyncProgress::at_tip(CHAIN, tip.slot, false));
+    }
     read?;
-    Ok(if is_read_through {
-        progress(inputs, &watched, tip)
-    } else {
-        ChainSyncProgress::at_tip(CHAIN, tip.slot, false)
-    })
+    Ok(progress(inputs, watched, tip))
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
@@ -117,16 +118,14 @@ async fn emit_balances(
                 Amount::from(holdings.lamports),
             )));
             let others = inputs.states.other_accounts(entry.address_id, inputs.tokens);
-            let addresses: Vec<Pubkey> = others.iter().map(|(_, account)| *account).collect();
-            let accounts = inputs.client.accounts(&addresses, Some(least_slot)).await?;
+            let others = inputs.client.accounts(&others, Some(least_slot)).await?;
             for holding in &holdings.tokens {
-                let elsewhere = others
+                let elsewhere: u128 = others
                     .iter()
-                    .zip(&accounts)
-                    .filter(|((token, _), _)| *token == holding.token)
-                    .map(|((token, _), held)| token.balance_elsewhere(&entry.owner, held.as_ref()))
+                    .flatten()
+                    .map(|account| holding.token.balance_elsewhere(&entry.owner, account))
                     .map(u128::from)
-                    .sum::<u128>();
+                    .sum();
                 let balance = u128::from(holding.balance.unwrap_or(0)) + elsewhere;
                 let asset = holding.token.asset();
                 let update =
@@ -153,12 +152,12 @@ async fn follow_up(
         sends.followed().into_iter().filter(HeldSend::is_sent).map(|held| held.payment).collect();
     // No blockhash lasts longer, so the endpoint that gave a later one was wrong.
     let latest = tip.block_height.saturating_add(BLOCKHASH_BLOCKS + LONE_WORD_BLOCKS);
-    for entry in sent.iter_mut().filter(|entry| can_cap_expiry && entry.expiry_height > latest) {
-        entry.expiry_height = latest;
-        let txid = TxId::new(CHAIN, &entry.signature);
-        sends.update(&txid, entry.clone()).await.map_err(SolanaError::Cursor)?;
-    }
-    for entry in &sent {
+    for entry in &mut sent {
+        if can_cap_expiry && entry.expiry_height > latest {
+            entry.expiry_height = latest;
+            let txid = TxId::new(CHAIN, &entry.signature);
+            sends.update(&txid, entry.clone()).await.map_err(SolanaError::Cursor)?;
+        }
         events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
     }
 
@@ -544,14 +543,14 @@ async fn emit_records<'a>(
     events: &dyn EventSink,
 ) -> Emitted<'a> {
     let mut emitted = Emitted::default();
-    let mut stopped: HashSet<&str> = HashSet::new();
+    let mut stopped: Vec<&Walk> = Vec::new();
     let mut archive_reads = 0;
     for row in rows {
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let signature = row.signature.as_str();
-        if stopped.contains(signature) {
+        if stopped.iter().any(|walk| walk.lists(signature)) {
             continue;
         }
         let is_archive_row = walks.iter().any(|walk| walk.is_archived(signature));
@@ -588,10 +587,7 @@ async fn emit_records<'a>(
             }
             Err(error) if emitted.failure.is_none() => {
                 emitted.failure = Some(error);
-                let has_row =
-                    |walk: &&Walk| walk.rows().iter().any(|row| row.signature == signature);
-                let left = walks.iter().filter(has_row).flat_map(Walk::rows);
-                stopped.extend(left.map(|row| row.signature.as_str()));
+                stopped.extend(walks.iter().filter(|walk| walk.lists(signature)));
                 continue;
             }
             Err(_) => break,

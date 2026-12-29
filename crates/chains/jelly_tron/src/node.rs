@@ -127,37 +127,37 @@ impl Answered {
         Some(NetError::passed_over(&self.endpoint, detail))
     }
 
-    /// Whether it says what `request` asks for.
+    /// An error in another shape must not pass for an account without coins.
     fn is_readable(&self, request: &Request) -> bool {
         let read = |body: &str| serde_json::from_str::<Value>(body).unwrap_or_default();
         let (answer, asked) = (read(&self.body), read(request.body().unwrap_or_default()));
-        let member = &answer[self.route.answer_member()];
+        let has = |member: &str| !answer[member].is_null();
         let account = |value: &Value| address::Body::parse("account", value.as_str()?).ok();
-        let is_whole = match self.route {
-            Route::ChainParameters => !member[0].is_null(),
-            Route::Contract => self.decode::<SmartContract>().is_ok(),
-            _ if self.is_empty() => return true,
+        match self.route {
+            Route::ChainParameters => !answer["chainParameter"][0].is_null(),
+            Route::Contract => has("origin_address") && self.decode::<SmartContract>().is_ok(),
+            _ if self.is_empty() => true,
+            Route::NowBlock => has("blockID"),
             Route::Account => {
-                account(member) == account(&asked["address"]) && self.decode::<Account>().is_ok()
+                account(&answer["address"]) == account(&asked["address"])
+                    && self.decode::<Account>().is_ok()
             }
-            Route::AccountResource => self.decode::<Resources>().is_ok(),
-            Route::ConstantContract => self.decode::<ConstantCall>().is_ok_and(|call| {
+            Route::AccountResource => has("freeNetLimit") && self.decode::<Resources>().is_ok(),
+            Route::ConstantContract => {
                 let is_test_run = asked["function_selector"] == abi::TRANSFER_SIGNATURE;
-                let has_energy = call.energy_used() > 0 || !is_test_run;
-                call.failure().is_some() || (call.first_word().is_some() && has_energy)
-            }),
-            Route::TransactionById => *member == asked["value"],
-            Route::TransactionInfoById => {
-                *member == asked["value"] && answer["blockNumber"].is_u64()
+                has("result")
+                    && self.decode::<ConstantCall>().is_ok_and(|call| {
+                        let has_energy = call.energy_used() > 0 || !is_test_run;
+                        call.failure().is_some() || (call.first_word().is_some() && has_energy)
+                    })
             }
-            Route::NowBlock
-            | Route::BroadcastHex
-            | Route::BroadcastTransaction
-            | Route::NativeHistory
-            | Route::TokenHistory
-            | Route::InternalHistory => true,
-        };
-        is_whole && !member.is_null()
+            Route::TransactionById => answer["txID"] == asked["value"],
+            Route::TransactionInfoById => {
+                answer["id"] == asked["value"] && answer["blockNumber"].is_u64()
+            }
+            Route::NativeHistory | Route::TokenHistory | Route::InternalHistory => has("data"),
+            Route::BroadcastHex | Route::BroadcastTransaction => true,
+        }
     }
 
     fn is_call_not_run(&self) -> bool {
@@ -229,11 +229,12 @@ impl PooledNode {
     /// A pin's word is enough, so no other host learns of the payment. `TronGrid` is asked about a
     /// transaction again, since no other one keeps every block.
     fn can_leave_out(&self, first: &EndpointLabel, wanted: Wanted) -> bool {
-        let (firsts, others): (Vec<_>, Vec<_>) =
-            self.pool.endpoints().iter().partition(|endpoint| endpoint.label() == first);
-        !others.is_empty()
-            && firsts.iter().all(|first| first.origin() != EndpointOrigin::Pinned)
-            && !(wanted == Wanted::Transaction && is_trongrid(first))
+        let endpoints = self.pool.endpoints();
+        let has_other = endpoints.iter().any(|endpoint| endpoint.label() != first);
+        let is_pinned = endpoints.iter().any(|endpoint| {
+            endpoint.label() == first && endpoint.origin() == EndpointOrigin::Pinned
+        });
+        has_other && !is_pinned && !(wanted == Wanted::Transaction && is_trongrid(first))
     }
 
     async fn exchange(

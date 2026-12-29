@@ -44,21 +44,19 @@ impl ChainEntry for UtxoEntry {
     fn payment_request(&self, value: &str) -> Result<PaymentRequest, AddressError> {
         let chain = self.spec.chain;
         let trimmed = value.trim();
-        let uri = payment_uri(self.spec.uri_scheme, trimmed);
-        let mut amount = None;
-        if let Some(uri) = uri {
-            uri.check(chain)?;
-            // A request with only a lightning invoice has no address at all.
-            if uri.target.is_empty() {
-                return Err(AddressError::UnsupportedRequest { chain });
-            }
-            amount = uri.coins("amount", chain)?;
-            if amount.is_some_and(|amount| amount > self.params.max_money) {
-                return Err(AddressError::RequestedAmount { chain });
-            }
+        let Some(uri) = payment_uri(self.spec.uri_scheme, trimmed) else {
+            return Ok(PaymentRequest::to(self.params.codec.validate(trimmed)?.into_value()));
+        };
+        uri.check(chain)?;
+        // A request with only a lightning invoice has no address at all.
+        if uri.target.is_empty() {
+            return Err(AddressError::UnsupportedRequest { chain });
         }
-        let target = uri.map_or(trimmed, |uri| uri.target);
-        let address = self.params.codec.validate(target)?;
+        let amount = uri.coins("amount", chain)?;
+        if amount.is_some_and(|amount| amount > self.params.max_money) {
+            return Err(AddressError::RequestedAmount { chain });
+        }
+        let address = self.params.codec.validate(uri.target)?;
         Ok(PaymentRequest::to(address.into_value()).of_coin(amount))
     }
 
