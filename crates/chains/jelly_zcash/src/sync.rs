@@ -13,7 +13,7 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, SCAN_VERSION};
 use crate::error::ZcashError;
 use crate::payload::txid_text;
-use crate::record::{self, Record};
+use crate::record::{self, Record, is_settled};
 use crate::route::TXS_PER_PAGE;
 use crate::state::States;
 use crate::watched::Watched;
@@ -285,13 +285,7 @@ impl Pass<'_> {
                 self.record(txid, &entry.address, &mut cache).await
             };
             match read {
-                Ok(Some(mut record)) => {
-                    // The transaction doesn't say that a TEX or unified address was paid.
-                    if record.counterparty.is_some()
-                        && let Some(paid) = self.states.sent_to(entry.address_id, txid)
-                    {
-                        record.counterparty = Some(paid);
-                    }
+                Ok(Some(record)) => {
                     draft.unverified.remove(txid);
                     draft.records.insert(txid.clone(), record);
                     draft.has_new = true;
@@ -444,7 +438,7 @@ impl Pass<'_> {
         let mut finished = Vec::new();
         let mut unlisted = Vec::new();
         for send in states.held(entry.address_id) {
-            let is_past_expiry = tip_height > send.payment.expiry_height;
+            let is_past_expiry = is_settled(send.payment.expiry_height, tip_height);
             let Some(signed) = send.signed() else {
                 if is_past_expiry {
                     finished.push(send.payment);

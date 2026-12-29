@@ -61,52 +61,7 @@ impl Original {
     /// Whether the key behind every input signed for all of it. A server can make up a transaction
     /// that spends the wallet's coins and pays somebody else.
     pub(crate) fn is_signed(&self) -> bool {
-        let mut cache = SighashCache::new(&self.tx);
-        (0..self.tx.input.len()).all(|index| self.check_input(&mut cache, index).is_some())
-    }
-
-    fn check_input(&self, cache: &mut SighashCache<&Transaction>, index: usize) -> Option<()> {
-        let (txin, prevout) = (&self.tx.input[index], &self.prevouts[index]);
-        let script = &prevout.script_pubkey;
-        let kind = SpendableScript::new(script.clone()).ok()?.kind();
-        if kind == UtxoScript::P2tr {
-            let taproot::Signature { signature, sighash_type } =
-                taproot::Signature::from_slice(txin.witness.nth(0)?).ok()?;
-            if !matches!(sighash_type, TapSighashType::Default | TapSighashType::All) {
-                return None;
-            }
-            let prevouts = Prevouts::All(&self.prevouts);
-            let digest =
-                cache.taproot_key_spend_signature_hash(index, &prevouts, sighash_type).ok()?;
-            let message = Message::from_digest(digest.to_byte_array());
-            let key = XOnlyPublicKey::from_slice(&script.as_bytes()[2..]).ok()?;
-            return verification_context().verify_schnorr(&signature, &message, &key).ok();
-        }
-        let parts: Vec<&[u8]> = if kind == UtxoScript::P2pkh {
-            let pushes = txin.script_sig.instructions().filter_map(|part| match part {
-                Ok(Instruction::PushBytes(push)) => Some(push.as_bytes()),
-                Ok(Instruction::Op(_)) | Err(_) => None,
-            });
-            pushes.collect()
-        } else {
-            txin.witness.iter().collect()
-        };
-        let [signature, key] = *parts.as_slice() else { return None };
-        let signature = ecdsa::Signature::from_slice(signature).ok()?;
-        let key = CompressedPublicKey::from_slice(key).ok()?;
-        // Anyone can sign with a key of their own.
-        if signature.sighash_type != EcdsaSighashType::All || kind.script_pubkey(&key) != *script {
-            return None;
-        }
-        let digest = if kind == UtxoScript::P2pkh {
-            let sighash_type = EcdsaSighashType::All.to_u32();
-            cache.legacy_signature_hash(index, script, sighash_type).ok()?.to_byte_array()
-        } else {
-            let program = ScriptBuf::new_p2wpkh(&key.wpubkey_hash());
-            let (value, sighash_type) = (prevout.value, EcdsaSighashType::All);
-            cache.p2wpkh_signature_hash(index, &program, value, sighash_type).ok()?.to_byte_array()
-        };
-        key.verify(verification_context(), &Message::from_digest(digest), &signature).ok()
+        signatures(&self.tx, &self.prevouts).into_iter().all(|covers_all| covers_all == Some(true))
     }
 
     pub(crate) const fn txid(&self) -> Txid {
@@ -148,6 +103,61 @@ impl Original {
     pub(crate) fn evicted_fee(&self, descendant_fee: Amount) -> Amount {
         sum([self.fee, descendant_fee])
     }
+}
+
+/// By input, whether the key behind it signed, and if so, whether for all of `tx`.
+///
+/// `prevouts` in input order. Bitcoin Cash's signatures don't count.
+pub(crate) fn signatures(tx: &Transaction, prevouts: &[TxOut]) -> Vec<Option<bool>> {
+    let mut cache = SighashCache::new(tx);
+    (0..).zip(&tx.input).map(|(index, txin)| signature(&mut cache, index, txin, prevouts)).collect()
+}
+
+fn signature(
+    cache: &mut SighashCache<&Transaction>,
+    index: usize,
+    txin: &TxIn,
+    prevouts: &[TxOut],
+) -> Option<bool> {
+    let TxOut { value, script_pubkey: ref script } = prevouts[index];
+    let kind = SpendableScript::new(script.clone()).ok()?.kind();
+    let parts: Vec<&[u8]> = if kind == UtxoScript::P2pkh {
+        let pushes = txin.script_sig.instructions().filter_map(|part| match part {
+            Ok(Instruction::PushBytes(push)) => Some(push.as_bytes()),
+            Ok(Instruction::Op(_)) | Err(_) => None,
+        });
+        pushes.collect()
+    } else {
+        txin.witness.iter().collect()
+    };
+    if kind == UtxoScript::P2tr {
+        let [signature] = *parts.as_slice() else { return None };
+        let taproot::Signature { signature, sighash_type } =
+            taproot::Signature::from_slice(signature).ok()?;
+        let digest = cache
+            .taproot_key_spend_signature_hash(index, &Prevouts::All(prevouts), sighash_type)
+            .ok()?;
+        let message = Message::from_digest(digest.to_byte_array());
+        let key = XOnlyPublicKey::from_slice(&script.as_bytes()[2..]).ok()?;
+        verification_context().verify_schnorr(&signature, &message, &key).ok()?;
+        return Some(matches!(sighash_type, TapSighashType::Default | TapSighashType::All));
+    }
+    let [signature, key] = *parts.as_slice() else { return None };
+    let signature = ecdsa::Signature::from_slice(signature).ok()?;
+    let sighash_type = signature.sighash_type;
+    let key = CompressedPublicKey::from_slice(key).ok()?;
+    // Anyone can sign with a key of their own.
+    if kind.script_pubkey(&key) != *script {
+        return None;
+    }
+    let digest = if kind == UtxoScript::P2pkh {
+        cache.legacy_signature_hash(index, script, sighash_type.to_u32()).ok()?.to_byte_array()
+    } else {
+        let program = ScriptBuf::new_p2wpkh(&key.wpubkey_hash());
+        cache.p2wpkh_signature_hash(index, &program, value, sighash_type).ok()?.to_byte_array()
+    };
+    key.verify(verification_context(), &Message::from_digest(digest), &signature).ok()?;
+    Some(sighash_type == EcdsaSighashType::All)
 }
 
 #[cfg(test)]

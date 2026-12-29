@@ -82,14 +82,15 @@ pub(crate) async fn resolve(
     if from == to {
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
+    // Before the ledger is read, so a payment that ends meanwhile can't hand out its sequence again.
+    if !states.sends.at(source_id).is_empty() {
+        return Err(XrpError::Busy);
+    }
     let ledger = client.newest_ledger(clock).await?;
     if !is_current(ledger.close_time, clock.now_secs()?) {
         return Err(XrpError::Invalid(
             "The newest XRP ledger does not match this computer's clock. Check the clock, or try another endpoint.",
         ));
-    }
-    if !states.sends.at(source_id).is_empty() {
-        return Err(XrpError::Busy);
     }
     let kind = send_kind(request)?;
     let (sender, recipient) =

@@ -22,8 +22,8 @@ use jelly_electrum::{
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, claimed, cursor_summary, test_key, tx_paying,
-        tx_spending, tx_spending_each, units,
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, claimed, cursor_summary, signed_by, test_key,
+        tx_paying, tx_spending, tx_spending_each, units,
     },
 };
 use serde_json::Value;
@@ -54,8 +54,9 @@ async fn replays_a_discarded_replacement(should_confirm: bool) {
         Arc::<ControlledCursorStore>::clone(&cursors),
     );
     let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
-    let original = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 170_000)]);
-    let replacement = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 160_000)]);
+    let original = wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 170_000)]);
+    let replacement =
+        wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 160_000)]);
     Ledger::new()
         .known(&wallet.funding)
         .confirmed(&wallet.payment, MINED_AT)
@@ -891,6 +892,7 @@ async fn bug_a_send_never_silently_spends_the_coin_of_another_still_pending() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
     let send = harness.request(wallet.theirs.address(), 50_000, "2");
     let first = payload(&harness.adapter.build_tx(&send).await.unwrap()).tx;
+    let first = signed_by(&BITCOIN, &[&wallet.ours], &[&wallet.payment], first);
     let spent = first.input[0].previous_output;
     Ledger::new()
         .known(&wallet.funding)
@@ -1163,7 +1165,7 @@ fn is_named(unsigned: &UnsignedTx, txid: &str) -> bool {
 async fn a_coin_a_pending_send_spends_pays_only_what_no_other_coin_can() {
     let harness = Harness::new(Setup::on(&BITCOIN));
     let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT, 60_000]);
-    let send = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
+    let send = wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
     let contested = send.input[0].previous_output;
     Ledger::new()
         .known(&wallet.funding)
@@ -1202,7 +1204,7 @@ async fn a_coin_a_pending_send_spends_pays_only_what_no_other_coin_can() {
 #[tokio::test]
 async fn a_send_a_reorg_dropped_keeps_its_coin_from_being_spent_unsaid() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
-    let send = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
+    let send = wallet.spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
     Ledger::new()
         .known(&wallet.funding)
         .confirmed(&wallet.payment, MINED_AT)
@@ -1246,7 +1248,7 @@ async fn a_speed_up_names_the_other_transaction_that_spends_the_same_coin() {
     );
 }
 
-/// By transaction, how each one reported it ended.
+/// Drains the events.
 fn outcomes_of(harness: &Harness, tx: &Transaction) -> Vec<TxOutcome> {
     let txid = tx.compute_txid().to_string();
     let records = harness.records().into_iter();
@@ -1274,6 +1276,67 @@ async fn bug_a_dearer_conflict_settles_nothing_on_a_chain_without_replacement() 
         harness.sync().await.unwrap();
         assert_eq!(outcomes_of(&harness, &send), [TxOutcome::Replaced], "{}", params.chain);
     }
+}
+
+/// The second pass knows the rival only from the cursor, and in the last lie a coin of a stranger
+/// hides where the wallet's comes from.
+#[tokio::test]
+async fn bug_only_a_rival_the_wallet_signed_settles_its_payment() {
+    for &kind in BITCOIN.script_kinds {
+        let (harness, wallet) = synced(Setup::on(&BITCOIN), kind, &[FUNDING_SAT]).await;
+        let to = |value| [(wallet.theirs.script_pubkey(), value)];
+        let [send, signed] =
+            [170_000, 160_000].map(|value| wallet.spending(&wallet.payment, 0, &to(value)));
+        let made_up = tx_spending(&wallet.payment, 0, &to(150_000));
+        let elsewhere = tx_paying(&to(90_000));
+        let coins = [&elsewhere, &wallet.payment]
+            .map(|funding| OutPoint { txid: funding.compute_txid(), vout: 0 });
+        let hidden = tx_spending_each(&coins, &to(150_000));
+        let ledger = || Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, MINED_AT);
+        for (listed, expected) in [
+            (ledger().mempool(&send), &[TxOutcome::Success][..]),
+            (ledger().mempool(&made_up), &[]),
+            (ledger().mempool(&made_up), &[]),
+            (ledger().confirmed(&made_up, MINED_LATER), &[]),
+            (
+                Ledger::new()
+                    .known(&elsewhere)
+                    .known(&wallet.payment)
+                    .confirmed(&hidden, MINED_LATER),
+                &[],
+            ),
+            (ledger().mempool(&signed), &[TxOutcome::Replaced]),
+        ] {
+            listed.serve(&harness);
+            harness.sync().await.unwrap();
+            assert_eq!(outcomes_of(&harness, &send), expected, "{kind:?}: {listed:?}");
+        }
+    }
+}
+
+/// Only the stranger's own signature could tell that the rival is made up.
+#[tokio::test]
+async fn bug_a_rival_of_a_received_payment_never_settles_what_the_wallet_sent_on() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let elsewhere = tx_paying(&[(wallet.theirs.script_pubkey(), 90_000)]);
+    let [received, made_up] = [80_000, 1_000]
+        .map(|value| tx_spending(&elsewhere, 0, &[(wallet.ours.script_pubkey(), value)]));
+    let sent = wallet.spending(&received, 0, &[(wallet.theirs.script_pubkey(), 70_000)]);
+    let ledger = || Ledger::new().known(&elsewhere).confirmed(&wallet.payment, MINED_AT);
+    ledger().confirmed(&received, TIP).mempool(&sent).serve(&harness);
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    ledger().confirmed(&made_up, TIP).serve(&harness);
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let outcomes = |tx: &Transaction| -> Vec<TxOutcome> {
+        let txid = tx.compute_txid().to_string();
+        let own = records.iter().filter(|record| record.txid.value() == txid);
+        own.map(|record| record.outcome).collect()
+    };
+    assert_eq!(outcomes(&received), [TxOutcome::Replaced]);
+    assert_eq!(outcomes(&sent), []);
 }
 
 /// Whoever sent it can replace it with a payment to somebody else, which no history here shows.

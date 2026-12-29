@@ -353,6 +353,19 @@ async fn the_hazards_a_build_can_see_become_typed_warnings() {
     let preview = build(&harness, &request).await.unwrap().preview;
     assert!(preview.warnings.iter().any(|warning| warning.message.contains("nonce 41 manually")));
     assert_eq!(detail(&preview.details, "Nonce"), "41");
+
+    let automatic = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+    harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(1_000)));
+    let warnings = build(&harness, &automatic).await.unwrap().preview.warnings;
+    let names_the_hole = |text: &str| text.contains("cannot confirm before one at nonce 2,");
+    assert!(warnings.iter().any(|warning| names_the_hole(&warning.message)), "{warnings:?}");
+
+    for (cap, tip) in [(5 * GWEI, GWEI), (30 * GWEI, 0)] {
+        let slow = pinned(PEER, ETHEREUM.native(), ETH, cap, tip, 21_000);
+        let warnings = build(&harness, &slow).await.unwrap().preview.warnings;
+        let is_slow = |text: &str| text.contains("The network asks for");
+        assert!(warnings.iter().any(|warning| is_slow(&warning.message)), "{warnings:?}");
+    }
 }
 
 #[tokio::test]

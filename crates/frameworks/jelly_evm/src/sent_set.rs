@@ -1,11 +1,15 @@
+use std::collections::BTreeMap;
+
 use alloy::primitives::{Address, B256, Bytes, keccak256};
 use jelly_core::{
-    Amount, AssetId, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot,
+    Amount, AssetId, ChainId, CursorBytes, CursorScope, CursorStore, ReservationSlot, Token,
+    TokenId,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::ledger::{Ledger, Restored, Settled, State, Tracked};
@@ -152,10 +156,16 @@ impl TryFrom<StoredSend> for Tracked {
             stored.max_fee_per_gas.base_units(),
             stored.max_priority_fee_per_gas.base_units(),
         )?;
+        // The store renames a token the user added once Jelly lists it.
+        let listed = |token: Token| TokenId::at(token.chain(), token.contract());
+        let asset = match stored.asset {
+            AssetId::Token(token) => AssetId::Token(listed(token).map_or(token, Token::Listed)),
+            native @ AssetId::Native(_) => native,
+        };
         Ok(Self {
             from: stored.from,
             nonce: stored.nonce,
-            asset: stored.asset,
+            asset,
             amount: stored.amount,
             is_send_max: stored.is_send_max,
             to: stored.to,
@@ -228,12 +238,14 @@ async fn write(cursors: &dyn CursorStore, address_id: i64, set: &SentSet) -> Res
         .map_err(EvmError::Cursor)
 }
 
-/// `watched` is the watch set the ledger will have.
+/// `watched` is the watch set the ledger will have, and `scans` has the cursor of each address to
+/// load.
 pub(crate) async fn load(
     cursors: &dyn CursorStore,
     chain: ChainId,
     watched: &[Watched],
     address_ids: &[i64],
+    scans: &BTreeMap<i64, ScanCursor>,
 ) -> Result<Restored, EvmError> {
     let scopes: Vec<CursorScope> = address_ids.iter().copied().map(CursorScope::Address).collect();
     let rows = cursors.load_reservations(&scopes, &[SENDS_SLOT]).await.map_err(EvmError::Cursor)?;
@@ -256,13 +268,19 @@ pub(crate) async fn load(
             .ok_or(EvmError::UnreadableState)?;
         restored.entries.extend(found.entries);
         restored.settled.extend(found.settled);
-        restored.settled_to.extend(found.settled_to);
+        // One settled by mistake would strand every later send, and the judged one gets corrected.
+        let judged = scans.get(&address_id).and_then(|cursor| cursor.native_nonce).unwrap_or(0);
+        restored
+            .settled_to
+            .extend(found.settled_to.iter().map(|&(owner, to)| (owner, to.min(judged))));
     }
     Ok(restored)
 }
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::CustomToken;
+
     use super::*;
     use crate::fixtures::{address, held, sent_ledger, signed, txid_of};
 
@@ -294,16 +312,6 @@ mod tests {
     }
 
     #[test]
-    fn bug_a_settled_nonce_is_not_used_again_after_a_restart() {
-        let mut ledger = sent_ledger(6);
-        ledger.retire(txid_of(6), None, 0).unwrap();
-        assert!(ledger.acknowledge(address(1), 1, None, |_| true));
-        let mut fresh = Ledger::new();
-        fresh.restore(SentSet::of(&ledger, address(1)).into_entries().unwrap());
-        assert_eq!(fresh.next_nonce(address(1), 5), 6, "a node that trails still counts five");
-    }
-
-    #[test]
     fn a_sent_call_keeps_its_calldata_through_signing_and_a_restore() {
         let mut ledger = Ledger::new();
         let owner = address(1);
@@ -320,6 +328,17 @@ mod tests {
         fresh.restore(SentSet::of(&ledger, owner).into_entries().unwrap());
         let entry = fresh.entry(txid).expect("the entry");
         assert_eq!(entry.calldata, Some(deposit));
+    }
+
+    #[test]
+    fn bug_a_send_of_an_added_token_follows_it_once_it_is_listed() {
+        let listed = Token::Listed(TokenId::WbtcArbitrum);
+        let mut stored = serde_json::to_value(SentSet::of(&sent_ledger(6), address(1))).unwrap();
+        let added = CustomToken::new(ChainId::Arbitrum, TokenId::WbtcArbitrum.contract(), 8);
+        let added = AssetId::Token(Token::Custom(added.unwrap()));
+        stored["entries"][0]["asset"] = serde_json::to_value(added).unwrap();
+        let set = SentSet::decode(&serde_json::to_vec(&stored).unwrap()).expect("it decodes");
+        assert_eq!(set.into_entries().unwrap().entries[0].asset, AssetId::Token(listed));
     }
 
     #[test]

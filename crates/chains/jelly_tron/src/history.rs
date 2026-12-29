@@ -8,8 +8,8 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 
 use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::abi;
@@ -23,23 +23,10 @@ use crate::token::TokenTable;
 const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Page<T> {
-    #[serde(deserialize_with = "readable_rows", bound(deserialize = "T: DeserializeOwned"))]
-    pub(crate) data: Vec<T>,
+pub(crate) struct Page {
+    pub(crate) data: Vec<Value>,
     #[serde(default)]
     meta: PageMeta,
-}
-
-/// Passes over a row that doesn't decode, since it would hide every newer payment for good.
-fn readable_rows<'de, D: Deserializer<'de>, T: DeserializeOwned>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error> {
-    let read = |row| {
-        serde_json::from_value(row)
-            .inspect_err(|error| tracing::warn!(target: TARGET, %error, "skipped a history row"))
-            .ok()
-    };
-    Ok(Vec::<Value>::deserialize(deserializer)?.into_iter().filter_map(read).collect())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -47,9 +34,21 @@ struct PageMeta {
     fingerprint: Option<String>,
 }
 
-impl<T> Page<T> {
+impl Page {
     pub(crate) fn fingerprint(&self) -> Option<&str> {
         self.meta.fingerprint.as_deref()
+    }
+
+    /// Passes over a row that doesn't decode, since it would hide every newer payment for good.
+    pub(crate) fn rows<T: DeserializeOwned>(self) -> Vec<T> {
+        let read = |row| {
+            let row = serde_json::from_value(row).ok();
+            if row.is_none() {
+                tracing::warn!(target: TARGET, "skipped an unreadable history row");
+            }
+            row
+        };
+        self.data.into_iter().filter_map(read).collect()
     }
 }
 
@@ -70,10 +69,11 @@ pub(crate) fn place(
     timestamp_millis: Option<i64>,
     tip_height: u64,
 ) -> TxRecord {
-    let unix_secs = timestamp_millis.map(millis_to_secs);
-    match (height, unix_secs) {
-        (Some(height), _) => record.confirmed_at(height, unix_secs, tip_height),
-        (None, Some(seen)) => record.seen_at(seen),
+    match (height, timestamp_millis) {
+        (Some(height), _) => {
+            record.confirmed_at(height, timestamp_millis.map(millis_to_secs), tip_height)
+        }
+        (None, Some(seen)) => record.seen_at(millis_to_secs(seen)),
         (None, None) => record,
     }
     .build()
@@ -844,15 +844,16 @@ mod tests {
 
     #[test]
     fn an_empty_page_still_carries_its_fingerprint_and_an_odd_row_hides_no_other() {
-        let page: Page<TokenRow> =
+        let page: Page =
             serde_json::from_str(r#"{"data":[],"meta":{"fingerprint":"Fp1"}}"#).expect("a page");
         assert_eq!(page.fingerprint(), Some("Fp1"));
         assert!(page.data.is_empty());
 
-        let odd: Page<TokenRow> =
+        let odd: Page =
             serde_json::from_str(r#"{"data":[7,{"transaction_id":"aa"}]}"#).expect("a page");
-        assert_eq!((odd.fingerprint(), odd.data.len()), (None, 1));
-        serde_json::from_str::<Page<TokenRow>>("{}").expect_err("an answer without rows");
+        assert_eq!(odd.fingerprint(), None);
+        assert_eq!(odd.rows::<TokenRow>().len(), 1);
+        serde_json::from_str::<Page>("{}").expect_err("an answer without rows");
     }
 
     fn step(note: &str, is_rejected: bool, call_value: &str) -> InternalRow {

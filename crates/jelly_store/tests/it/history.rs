@@ -1255,4 +1255,8 @@ async fn pending_sends_come_first_and_the_newest_stands_for_those_it_replaced() 
 
     let by_txid = TxFilter { txid: Some(String::from("stuck")), ..TxFilter::new(wallet.id) };
     assert_eq!(txids(&store.list_txs(by_txid).await.unwrap().rows), ["stuck"]);
+
+    write(store, (0..60).map(|n| sent(&format!("queued-{n}"), None)).collect()).await.unwrap();
+    let rows = store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    assert_eq!(rows.len(), PAGE_SIZE + 61, "no pending send waits for a later page");
 }

@@ -95,15 +95,18 @@ async fn a_ledger_path_holds_a_v4r2_wallet_added_by_hand() {
 }
 
 #[tokio::test]
-async fn a_failed_probe_keeps_the_address_and_what_was_found_before() {
+async fn a_failed_probe_keeps_the_address_and_the_other_versions_that_were_used() {
+    let other = harness().await;
+    ton_wallet(&other).await;
+    let v3r2 = other.engine.add_address(ChainId::Ton, Some(ScriptKind::TonV3r2), None).await;
     let harness = harness().await;
     ton_wallet(&harness).await;
     let state = harness.builder.state(ChainId::Ton);
-    state.used_addresses.lock().push(TRUST_V4R2.to_owned());
+    state.used_addresses.lock().push(v3r2.unwrap().address);
     state.should_fail_probe.store(true, Ordering::SeqCst);
     harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
     let rows = harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap();
-    assert_eq!(rows.len(), 2, "V5R1 and the V4R2 that is asked about first: {rows:?}");
+    assert_eq!(rows.len(), 2, "V5R1 and V3R2, although V4R2 could not be checked: {rows:?}");
 }
 
 #[tokio::test]

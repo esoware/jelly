@@ -98,6 +98,17 @@ fn the_committed_vault_can_be_rewritten_and_reopened() {
     reopened.read(added).expect("read").with_bytes(|bytes| assert_eq!(bytes, vec![0x66; 32]));
 }
 
+/// 0.5.0 kept the scan in the vault file.
+#[test]
+fn bug_a_removed_scan_does_not_come_back_from_the_vault_file() {
+    let fixture = staged();
+    let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");
+    let (scan, _) = unlocked.entries_of_kind(BlobKind::MoneroScanState).next().expect("a scan");
+    unlocked.remove(scan).expect("remove");
+    let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");
+    assert!(reopened.read_first(BlobKind::MoneroScanState).is_none());
+}
+
 #[test]
 fn a_vault_sealed_under_a_decomposed_password_opens_with_the_bytes_that_sealed_it() {
     let fixture = TempVault::with_master_key(WALLET_ID, master_key("v3-decomposed.master-key"));

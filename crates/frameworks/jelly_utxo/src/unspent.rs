@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use bitcoin::{OutPoint, Script, Transaction, Txid};
+use bitcoin::{OutPoint, Script, Transaction, TxIn, TxOut, Txid};
 use jelly_core::Amount;
 use jelly_electrum::Unspent;
 
 use crate::cursor::CursorUtxo;
+use crate::original::signatures;
 use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
 use crate::script::SpendableScript;
@@ -55,13 +56,33 @@ pub(crate) struct Funding<'a> {
 }
 
 impl Funding<'_> {
+    fn owns(&self, txout: &TxOut) -> bool {
+        let locking = self.params.locking(txout.script_pubkey.as_script());
+        self.own_scripts.contains(&locking.script)
+    }
+
     fn is_own(&self, tx: &Transaction) -> bool {
-        tx.input.iter().all(|txin| {
-            self.prevouts.get(txin.previous_output).is_some_and(|txout| {
-                let locking = self.params.locking(txout.script_pubkey.as_script());
-                self.own_scripts.contains(&locking.script)
+        let spends = self.spends(tx);
+        let mut spent = spends.iter().filter_map(|outpoint| self.prevouts.get(*outpoint));
+        !spends.is_empty() && spends.len() == tx.input.len() && spent.all(|txout| self.owns(txout))
+    }
+
+    /// What `tx` provably spends. A server can make up one that spends the wallet's coins, and that
+    /// must not settle a payment of the wallet.
+    pub(crate) fn spends(&self, tx: &Transaction) -> Vec<OutPoint> {
+        let spent = |txin: &TxIn| self.prevouts.get(txin.previous_output).cloned();
+        let prevouts: Option<Vec<TxOut>> = tx.input.iter().map(spent).collect();
+        let signed = prevouts.map_or_default(|prevouts| signatures(tx, &prevouts));
+        let is_spent = |(index, outpoint): &(usize, OutPoint)| {
+            self.prevouts.get(*outpoint).is_some_and(|txout| {
+                // Electron Cash signs with a Schnorr scheme that libsecp256k1 doesn't have.
+                !self.owns(txout)
+                    || self.params.has_fork_id
+                    || signed.get(*index).is_some_and(Option::is_some)
             })
-        })
+        };
+        let outpoints = tx.input.iter().map(|txin| txin.previous_output).enumerate();
+        outpoints.filter(is_spent).map(|(_, outpoint)| outpoint).collect()
     }
 }
 
@@ -148,7 +169,9 @@ mod tests {
     use super::*;
     use crate::cursor::SyncCursor;
     use crate::fixtures::{BITCOIN, BITCOIN_CASH, FUNDED_SAT, LITECOIN, RECEIVED_SAT, received};
-    use crate::test_util::{MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, units};
+    use crate::test_util::{
+        MINED_AT, TestKey, fixture_txid, signed_by, tx_paying, tx_spending, units,
+    };
 
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
@@ -415,7 +438,7 @@ mod tests {
     #[test]
     fn only_a_transaction_spending_the_wallets_own_coins_makes_trusted_change() {
         let received = received();
-        let change = tx_spending(
+        let made_up = tx_spending(
             &received.payment,
             0,
             &[
@@ -423,6 +446,7 @@ mod tests {
                 (received.ours.script_pubkey(), CHANGE_SAT),
             ],
         );
+        let change = signed_by(&BITCOIN, &[&received.ours], &[&received.payment], made_up.clone());
         let txs: BTreeMap<Txid, Transaction> = [&received.funding, &received.payment, &change]
             .into_iter()
             .map(|tx| (tx.compute_txid(), tx.clone()))
@@ -450,12 +474,17 @@ mod tests {
         assert_eq!(kept.iter().filter(|coin| coin.is_trusted()).count(), 1);
 
         let unread = PrevoutMap::index([&change]);
-        let (kept, _) = verified_unspents(
-            &[listed(change.compute_txid(), 1, CHANGE_SAT)],
-            received.ours.script(),
-            &[],
-            &funding(&txs, &unread, &received.ours),
-        );
-        assert_eq!(kept[0].origin(), Origin::Ordinary);
+        let from_nothing = Transaction { input: Vec::new(), ..made_up.clone() };
+        for (tx, prevouts) in [(change, &unread), (made_up, &prevouts), (from_nothing, &prevouts)] {
+            let txid = tx.compute_txid();
+            let txs = BTreeMap::from([(txid, tx)]);
+            let (kept, _) = verified_unspents(
+                &[listed(txid, 1, CHANGE_SAT)],
+                received.ours.script(),
+                &[],
+                &funding(&txs, prevouts, &received.ours),
+            );
+            assert_eq!(kept[0].origin(), Origin::Ordinary);
+        }
     }
 }

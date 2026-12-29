@@ -424,6 +424,19 @@ async fn bug_a_send_priced_with_no_fee_source_answering_says_so() {
     assert!(warning.starts_with("The current network fees could not be read."), "{warning}");
 }
 
+/// 1500 sat/vB is where Electrum stops too.
+#[tokio::test]
+async fn bug_a_server_never_names_a_price_without_end() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[50_000_000]).await;
+    let floors = r#"{"mempoolminfee":1,"minrelaytxfee":1,"incrementalrelayfee":1}"#;
+    for (method, answer) in [(Method::EstimateFee, "1"), (Method::MempoolInfo, floors)] {
+        harness.serve(method, answer);
+        harness.clock.advance(Duration::from_secs(60));
+        let quote = quote_over(&harness, &wallet).await.unwrap();
+        assert_eq!(quoted_rate(&quote), kwu(375_000), "{method}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn bug_a_good_fee_reading_outlives_an_outage_of_some_minutes() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;

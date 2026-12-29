@@ -125,6 +125,11 @@ pub(crate) async fn resolve(
     }
     let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
     let expires_at_unix_secs = request.expires_at_unix_secs.unwrap_or(i64::MAX);
+    if expires_at_unix_secs <= now_unix_secs {
+        return Err(TonError::Invalid(
+            "This payment link has expired. Ask the recipient for a new one.",
+        ));
+    }
     let valid_until = u32::try_from((now_unix_secs + VALIDITY_SECONDS).min(expires_at_unix_secs))
         .map_err(|_| TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
@@ -139,7 +144,7 @@ pub(crate) async fn resolve(
     };
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
-        Some(token) => jetton_payment(client, &sender, request.amount, destination, token).await?,
+        Some(token) => jetton_payment(inputs, &sender, request.amount, destination, token).await?,
     };
     payment.validate()?;
     Ok((source_id, payment))
@@ -207,22 +212,29 @@ async fn native_payment(
 }
 
 async fn jetton_payment(
-    client: &TonClient,
+    inputs: &Inputs<'_>,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
-    if matches!(token, Token::Custom(_))
-        && client.on_chain_decimals(token).await?.is_some_and(|answer| answer != token.decimals())
-    {
-        return Err(TonError::Invalid(
-            "This token's contract answers with other decimals than when you added it. Remove the \
-             token and add it again, or try another endpoint.",
-        ));
+    let Inputs { client, states, .. } = *inputs;
+    if matches!(token, Token::Custom(_)) && !states.checked.lock().contains(&token) {
+        if client.on_chain_decimals(token).await?.is_some_and(|answer| answer != token.decimals()) {
+            return Err(TonError::Invalid(
+                "This token's contract answers with other decimals than when you added it. Remove \
+                 the token and add it again, or try another endpoint.",
+            ));
+        }
+        states.checked.lock().insert(token);
     }
     let owner = &sender.source.address;
     let wallet = client.jetton_wallet_address(token, owner, sender.tip).await?;
+    // A payment would spend that token instead.
+    let known = states.jetton_wallets(sender.source.address_id);
+    if known.iter().any(|other| other.token != token && other.address == wallet) {
+        return Err(TonError::MethodFailed);
+    }
     let account = client.account(&wallet, sender.tip).await?;
     let balance = if account.state == AccountState::Active {
         client.jetton_balance(&wallet, owner, token, sender.tip).await?

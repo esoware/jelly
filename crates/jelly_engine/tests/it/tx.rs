@@ -639,9 +639,12 @@ async fn a_payment_link_fills_what_the_form_leaves_out_and_never_contradicts_it(
     let linked = TxRequestBuilder::new(from, to, AssetId::Native(TON), amount).build();
     let preview = harness.engine.prepare_tx(linked.clone()).await.unwrap().preview;
     assert_eq!(preview.comment.as_deref(), Some("4711"));
-    let refused = TxRequest { comment: Some("other".to_owned()), ..linked };
-    let refused = harness.engine.prepare_tx(refused).await;
-    assert!(matches!(refused, Err(CoreError::InvalidInput { .. })), "{refused:?}");
+    let contradicted = TxRequest { comment: Some("other".to_owned()), ..linked.clone() };
+    let expired = TxRequest { to: format!("{to}&exp=1"), ..linked };
+    for refused in [contradicted, expired] {
+        let refused = harness.engine.prepare_tx(refused).await;
+        assert!(matches!(refused, Err(CoreError::InvalidInput { .. })), "{refused:?}");
+    }
 }
 
 #[tokio::test]
@@ -654,7 +657,7 @@ async fn history_names_who_was_paid_and_hides_the_links_of_strangers() {
     for (txid, from, text) in [
         ("greeting", FRIEND, "See t.me/friend"),
         ("order", "a stranger", "order 7."),
-        ("spam", "a stranger", "Claim at ton-bonus.org now"),
+        ("spam", "a stranger", "Claim at ton-bonus.org?id=1"),
     ] {
         let amount = Amount::from_base_units(1);
         let txid = TxId::new(TON, txid);

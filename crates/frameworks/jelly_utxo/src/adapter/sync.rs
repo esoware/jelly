@@ -17,6 +17,7 @@ use crate::params::UtxoParams;
 use crate::pass::{
     self, AddressPass, CONFIRMATION_WATCH_DEPTH, Fetched, Round, Snapshot, WatchedScript,
 };
+use crate::prevout::PrevoutMap;
 use crate::record::{Viewpoint, tx_record};
 use crate::sent::SentTx;
 use crate::utxo::{Utxo, sum};
@@ -82,7 +83,7 @@ impl UtxoAdapter {
             }
             // No server has these, so another round wouldn't get further.
             let unread = snapshot.unread(&round, fetched);
-            round.leave_out(&unread);
+            round.txids.retain(|txid| !unread.contains(txid));
             let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
             fetched.keep_later(&round);
 
@@ -158,24 +159,36 @@ impl UtxoAdapter {
         snapshot: &Snapshot,
         events: &dyn EventSink,
     ) {
-        let source = scripts.iter().find(|entry| entry.address_id == sent.address_id);
-        let Some(source) = source.filter(|_| !snapshot.heights.contains_key(&sent.txid())) else {
+        if snapshot.heights.contains_key(&sent.txid()) {
             return;
-        };
+        }
         let own_scripts: Vec<&Script> =
             scripts.iter().map(|entry| entry.script.script_pubkey()).collect();
-        let viewpoint = Viewpoint {
-            address_id: sent.address_id,
-            script_pubkey: source.script.script_pubkey(),
-            own_scripts: &own_scripts,
-            heights: &snapshot.heights,
-        };
-        let prevouts = sent.spends().into_iter().zip(sent.prevouts.iter().cloned()).collect();
-        let (mut record, _) =
-            tx_record(&self.params, &viewpoint, &sent.tx, &prevouts, None, snapshot.tip.height);
-        record.outcome = TxOutcome::Unknown;
-        record.is_whole = false;
-        events.emit(WalletEvent::TxDetected(record)).await;
+        let known = sent.spends().into_iter().zip(sent.prevouts.iter().cloned()).collect();
+        let prevouts = PrevoutMap { known };
+        let touched: HashSet<&Script> = sent
+            .prevouts
+            .iter()
+            .chain(&sent.tx.output)
+            .map(|txout| txout.script_pubkey.as_script())
+            .collect();
+        for entry in scripts {
+            let script_pubkey = entry.script.script_pubkey();
+            if !touched.contains(script_pubkey) {
+                continue;
+            }
+            let viewpoint = Viewpoint {
+                address_id: entry.address_id,
+                script_pubkey,
+                own_scripts: &own_scripts,
+                heights: &snapshot.heights,
+            };
+            let (mut record, _) =
+                tx_record(&self.params, &viewpoint, &sent.tx, &prevouts, None, snapshot.tip.height);
+            record.outcome = TxOutcome::Unknown;
+            record.is_whole = false;
+            events.emit(WalletEvent::TxDetected(record)).await;
+        }
     }
 
     fn balance(&self, pass: &AddressPass, tip_height: u32) -> BalanceUpdate {

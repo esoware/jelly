@@ -587,8 +587,8 @@ impl ScanState {
         self.unmined.insert((txid, address_id), seen_at_height);
     }
 
-    /// Returns the rows whose transaction no block has and no pool had for twenty minutes. No two
-    /// nodes hold the same ones, and passes ask different nodes.
+    /// Returns the rows whose transaction no block has, no pool had for twenty minutes, and no coin
+    /// is held for. No two nodes hold the same ones, and passes ask different nodes.
     pub(crate) fn settle_unmined(&mut self, pooled: &HashSet<[u8; 32]>) -> Vec<([u8; 32], i64)> {
         const GRACE_BLOCKS: u64 = 10;
         let tip = self.tip_height();
@@ -598,7 +598,7 @@ impl ScanState {
                 continue;
             }
             let seen_at_height = if pooled.contains(&txid) { tip } else { seen_at_height };
-            if tip.saturating_sub(seen_at_height) < GRACE_BLOCKS {
+            if tip.saturating_sub(seen_at_height) < GRACE_BLOCKS || self.has_orphaned_spend(&txid) {
                 self.note_unmined(txid, address_id, seen_at_height);
             } else {
                 gone.push((txid, address_id));
@@ -614,6 +614,11 @@ impl ScanState {
             output.output.transaction() == *txid
                 || output.mined_spend().is_some_and(|spend| spend.txid == *txid)
         })
+    }
+
+    pub(crate) fn has_orphaned_spend(&self, txid: &[u8; 32]) -> bool {
+        let mut spends = self.outputs.iter().filter_map(|output| output.spend);
+        spends.any(|spend| spend.is_orphaned && spend.txid == *txid)
     }
 
     pub(crate) fn has_key_image(&self, key_image: &[u8; 32]) -> bool {
@@ -678,13 +683,18 @@ impl ScanState {
         Some(index)
     }
 
-    /// An orphaned transaction can still be mined again while a mempool holds it.
+    /// An orphaned transaction can still be mined again while a mempool holds it, unless it lost
+    /// another coin.
     pub(crate) fn release_orphaned_spends(&mut self) {
         let Some(scanned) = self.recent_blocks.back().map(|last| last.height) else { return };
+        let terminal = &self.sends.terminal;
+        let is_failed = |txid| terminal.iter().any(|send| send.is_failed && send.txid == txid);
         let mut has_released = false;
         for output in &mut self.outputs {
             if output.spend.is_some_and(|spend| {
-                spend.is_orphaned && scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS
+                spend.is_orphaned
+                    && (scanned.saturating_sub(spend.height) >= RETURNED_TX_BLOCKS
+                        || is_failed(spend.txid))
             }) {
                 output.spend = None;
                 has_released = true;
@@ -973,7 +983,7 @@ impl ScanState {
 }
 
 fn has_spend(outputs: &[OwnedOutput], txid: [u8; 32]) -> bool {
-    outputs.iter().any(|output| output.spend.is_some_and(|spend| spend.txid == txid))
+    outputs.iter().any(|output| output.mined_spend().is_some_and(|spend| spend.txid == txid))
 }
 
 #[cfg(test)]

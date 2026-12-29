@@ -187,6 +187,11 @@ fn select(
             if wanted_zat.is_none() {
                 break;
             }
+            let mut largest_first = coins.to_vec();
+            largest_first.sort_by_key(|coin| Reverse(coin.value_zat));
+            if largest_first != coins {
+                return select(&largest_first, amount, target_height, chosen_zat);
+            }
             return Err(ZcashError::Invalid(
                 "These addresses have too many inputs for one payment. Send a smaller amount \
                  first.",

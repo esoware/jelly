@@ -12,10 +12,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 const BACKOFF_FLOOR: Duration = Duration::from_secs(30);
 
-const BACKOFF_CEILING: Duration = Duration::from_mins(15);
-
 /// The user can be back online any moment.
-const UNREACHABLE_CEILING: Duration = Duration::from_mins(2);
+const BACKOFF_CEILING: Duration = Duration::from_mins(2);
 
 const MAX_SHIFT: u32 = 16;
 
@@ -27,27 +25,22 @@ pub(crate) struct Schedule {
 impl Schedule {
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
         if report.is_failure() {
-            return self.backoff(report.retry_after, report.is_unreachable);
+            return self.backoff(report.retry_after);
         }
         self.failures = 0;
         POLL_INTERVAL + full_jitter(POLL_INTERVAL / 4)
     }
 
-    pub(crate) fn backoff(
-        &mut self,
-        retry_after: Option<Duration>,
-        is_unreachable: bool,
-    ) -> Duration {
+    pub(crate) fn backoff(&mut self, retry_after: Option<Duration>) -> Duration {
         self.failures += 1;
-        let ceiling = if is_unreachable { UNREACHABLE_CEILING } else { BACKOFF_CEILING };
-        let span = self.backoff_span(ceiling);
+        let span = self.backoff_span();
         let jittered = BACKOFF_FLOOR + full_jitter(span);
         retry_after.map_or(jittered, |asked| asked.max(jittered))
     }
 
-    fn backoff_span(&self, ceiling: Duration) -> Duration {
+    fn backoff_span(&self) -> Duration {
         let top = BACKOFF_FLOOR * (1 << self.failures.min(MAX_SHIFT));
-        top.min(ceiling).saturating_sub(BACKOFF_FLOOR)
+        top.min(BACKOFF_CEILING).saturating_sub(BACKOFF_FLOOR)
     }
 }
 
@@ -88,15 +81,7 @@ mod tests {
             assert!(delay <= BACKOFF_CEILING, "{delay:?}");
             longest = longest.max(delay);
         }
-        assert!(longest > Duration::from_secs(450), "the window never neared the ceiling");
-    }
-
-    #[test]
-    fn a_provider_out_of_reach_is_asked_again_within_two_minutes() {
-        let mut schedule = Schedule::default();
-        let offline = PassReport { is_unreachable: true, ..PassReport::default() };
-        let longest = repeat_with(|| schedule.next_delay(offline)).take(84).max();
-        assert!(longest <= Some(Duration::from_mins(2)), "{longest:?}");
+        assert!(longest > Duration::from_secs(60), "the window never neared the ceiling");
     }
 
     #[test]
@@ -130,7 +115,7 @@ mod tests {
         let brief = Duration::from_secs(1);
         let longest =
             repeat_with(|| schedule.next_delay(nothing_answered(Some(brief)))).take(84).max();
-        assert!(longest > Some(Duration::from_secs(450)), "a brief wait replaced the backoff");
+        assert!(longest > Some(Duration::from_secs(60)), "a brief wait replaced the backoff");
     }
 
     #[test]

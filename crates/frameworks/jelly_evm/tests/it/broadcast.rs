@@ -203,13 +203,16 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
 
 /// A gateway can deliver a payment and pass on the refusal of its own second copy.
 #[tokio::test]
-async fn bug_a_payment_refused_for_its_own_nonce_is_followed_and_not_called_failed() {
-    for is_mined in [true, false] {
+async fn bug_a_payment_refused_because_it_was_mined_is_followed_and_not_called_failed() {
+    for (refusal, is_mined) in
+        [("nonce too low", true), ("InsufficientFunds", true), ("nonce too low", false)]
+    {
         let (harness, signed) = signed().await;
-        harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too low"));
-        let receipt = receipt_for(signed.txid.value(), TIP);
-        let receipt = if is_mined { receipt.as_str() } else { "null" };
-        harness.node.on(Method::GetTransactionReceipt, Answer::ok(receipt));
+        harness.node.on(Method::SendRawTransaction, Answer::refused(refusal));
+        if is_mined {
+            let receipt = receipt_for(signed.txid.value(), TIP);
+            harness.node.on(Method::GetTransactionReceipt, Answer::ok(&receipt));
+        }
         let sent = harness.adapter.broadcast(&signed).await;
         assert_eq!(sent.is_ok(), is_mined, "{sent:?}");
         assert!(is_mined || matches!(sent, Err(ChainError::Unresolved(_))), "{sent:?}");
@@ -297,7 +300,6 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
     harness
         .node
         .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
-    harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     let retried = harness.adapter.broadcast(&signed).await;
     assert!(
         matches!(retried, Err(ChainError::Unresolved(_))),

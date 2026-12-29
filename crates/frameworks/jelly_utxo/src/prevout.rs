@@ -7,13 +7,7 @@ use crate::utxo::{sum, value_of};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
-    known: HashMap<OutPoint, TxOut>,
-}
-
-impl FromIterator<(OutPoint, TxOut)> for PrevoutMap {
-    fn from_iter<T: IntoIterator<Item = (OutPoint, TxOut)>>(iter: T) -> Self {
-        Self { known: iter.into_iter().collect() }
-    }
+    pub(crate) known: HashMap<OutPoint, TxOut>,
 }
 
 impl PrevoutMap {

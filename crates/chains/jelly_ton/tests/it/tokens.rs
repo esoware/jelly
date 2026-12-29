@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, CustomToken,
-    ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome, TxRecord,
+    ScriptKind, Token, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome, TxRecord,
     WalletEvent,
     test_util::{FakeEventSink, MemoryCursorStore, assert_refused, balances, records},
 };
@@ -559,21 +559,32 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
 }
 
 #[tokio::test]
-async fn bug_a_payment_of_an_added_jetton_is_never_made_from_the_wallet_of_a_listed_one() {
-    let node = Node::new();
-    let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
-    jetton.status = String::from("active");
-    jetton.balance = 5_000_000;
-    {
-        let mut state = node.state.lock();
-        state.content = Some(NOT_CONTENT.to_owned());
-        jetton.wallet = state.jetton(TokenId::XautJetton).wallet.clone();
-        // It confirms that wallet too.
-        state.jettons.insert(0, jetton);
+async fn bug_a_payment_of_an_added_jetton_is_never_made_from_the_wallet_of_another() {
+    let master = TonAddress::new(0, [8; 32].into()).to_base64_url();
+    let other = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
+    for victim in [TokenId::XautJetton.into(), Token::Custom(other)] {
+        let node = Node::new();
+        node.state.lock().content = Some(NOT_CONTENT.to_owned());
+        for (token, seed) in [(custom(), ADDED_SEED), (other, 8)] {
+            let mut jetton = FakeJetton::new(token.into(), seed);
+            jetton.status = String::from("active");
+            jetton.balance = 5_000_000;
+            node.state.lock().jettons.push(jetton);
+        }
+        let adapter = node.adapter_carrying(&[custom(), other], watched()).await;
+        // The wallet of a listed one is known before any pass.
+        if victim == other.into() {
+            pass(&node, &adapter).await;
+        }
+        {
+            // The node confirms the wallet it names.
+            let mut state = node.state.lock();
+            state.jetton(custom()).wallet = state.jetton(victim).wallet.clone();
+            state.jettons.rotate_left(3);
+        }
+        let refused = adapter.build_tx(&jetton_request(custom(), 5_000_000)).await.unwrap_err();
+        assert!(matches!(refused, ChainError::Rpc(_)), "{refused:?}");
     }
-    let adapter = node.adapter_carrying(&[custom()], watched()).await;
-    let refused = adapter.build_tx(&jetton_request(custom(), 5_000_000)).await.unwrap_err();
-    assert!(matches!(refused, ChainError::Rpc(_)), "{refused:?}");
 }
 
 /// With four-byte counts, indices, and offsets.

@@ -3,10 +3,11 @@ use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, FeeRate, FeeSelection, KeyMaterial, ScriptKind,
     TxRequest, UnsignedTx, test_util::TxRequestBuilder,
 };
+use jelly_electrum::Method;
 use jelly_utxo::test_util::{MINED_AT, TestKey, claimed, tx_paying, tx_spending_each, units};
 
 use crate::common::{
-    BITCOIN, CHANGE_VOUT, Harness, ScriptLedger, Setup, at, decode, payload, watched,
+    BITCOIN, CHANGE_VOUT, Harness, ScriptLedger, Setup, at, decode, payload, quoted, watched,
 };
 
 /// Above Bitcoin's 10 sat/vB long-term rate, so a build adds no coin it doesn't need.
@@ -109,6 +110,25 @@ fn spent(unsigned: &UnsignedTx) -> Vec<OutPoint> {
         payload(unsigned).tx.input.iter().map(|txin| txin.previous_output).collect();
     spent.sort();
     spent
+}
+
+#[tokio::test]
+async fn bug_a_pooled_payment_no_server_lists_keeps_its_whole_amount() {
+    let wallet = wallet().await;
+    let adapter = &wallet.harness.adapter;
+    let request = wallet.send(&[NATIVE, TAPROOT], PAYMENT_SAT);
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &wallet.keys_for(&unsigned)).unwrap();
+    wallet.harness.serve(Method::Broadcast, &quoted(signed.txid.value()));
+    adapter.broadcast(&signed).await.unwrap();
+    wallet.harness.sync().await.unwrap();
+
+    let records = wallet.harness.events.detected();
+    let sent = records.iter().filter(|record| record.txid == signed.txid);
+    let (sources, amounts): (Vec<i64>, Vec<u128>) =
+        sent.map(|record| (record.address_id, record.amount.base_units())).unzip();
+    assert_eq!(sources, [NATIVE, TAPROOT], "each source has its share: {records:?}");
+    assert_eq!(amounts.iter().sum::<u128>(), u128::from(PAYMENT_SAT), "{records:?}");
 }
 
 #[tokio::test]

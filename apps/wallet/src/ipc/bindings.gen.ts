@@ -486,7 +486,7 @@ export type IpcError = {
 export type IpcErrorCode = ErrorCode | ShellErrorCode;
 
 /**  `NoAdapter` has no reason when the chain is off or the adapters aren't built yet. */
-export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | { kind: "rejected"; rejection: RejectionKind } | { kind: "unresolved"; txid: TxId } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
+export type IpcErrorDetail = { kind: "insufficient_funds"; asset: AssetId; needed: Amount; available: Amount } | { kind: "no_adapter"; chain: ChainId; reason: SkipReason | null } | { kind: "endpoints_down"; chain: ChainId; attempts: EndpointAttempt[] } | { kind: "rejected"; rejection: RejectionKind } | { kind: "protocol_too_new"; chain: ChainId; version: string } | { kind: "schema_too_new"; found: number; supported: number };
 
 export type KeySource = { kind: "derived"; path: DerivationPath } | { kind: "imported"; vaultEntry: string } | { kind: "subaddress"; major: number; minor: number };
 

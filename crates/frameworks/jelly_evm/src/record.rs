@@ -79,7 +79,7 @@ pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxR
         .build()
 }
 
-/// For a send that the app may have closed on before it was recorded.
+/// For a send whose broadcast may never have been recorded.
 pub(crate) fn of_sent(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
     sent_by(tracked, address_id, txid, tracked.amount).outcome(TxOutcome::Unknown).build()
 }

@@ -59,7 +59,7 @@ pub enum ZcashError {
 
 impl ZcashError {
     pub(crate) const fn is_unsent(&self) -> bool {
-        matches!(self, Self::Invalid(_)) || matches!(self, Self::Net(inner) if inner.is_unsent())
+        matches!(self, Self::Net(inner) if inner.is_unsent())
     }
 }
 

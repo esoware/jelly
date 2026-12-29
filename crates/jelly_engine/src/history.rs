@@ -176,11 +176,13 @@ impl WalletEngine {
 
 /// Spammers send dust with a link to a site that asks for the seed phrase.
 fn has_link(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || c == '/').any(|word| {
-        word.trim_matches(|c: char| !c.is_alphanumeric())
-            .rsplit_once('.')
-            .is_some_and(|(_, end)| end.chars().count() > 1 && end.chars().all(char::is_alphabetic))
-    })
+    let is_in_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '.');
+    text.contains("://")
+        || text.split(|c| !is_in_name(c)).any(|word| {
+            word.trim_matches('.').rsplit_once('.').is_some_and(|(_, end)| {
+                end.chars().count() > 1 && end.chars().all(char::is_alphabetic)
+            })
+        })
 }
 
 enum Entry {

@@ -87,14 +87,15 @@ impl ChainTable {
         if value.contains('.') && !value.contains([':', '/', '?']) {
             return AddressError::Name.into();
         }
-        let mut accepting =
-            self.entries.iter().filter(|entry| entry.validate_address(value).is_ok());
-        let explained = accepting.next().map_or(error, |entry| AddressError::OtherChain {
-            found: entry.spec().chain,
-            is_shared: accepting.next().is_some(),
-            chain,
-        });
-        explained.into()
+        let accepting = self.entries.iter().filter(|entry| entry.validate_address(value).is_ok());
+        let chains: Vec<ChainId> = accepting.map(|entry| entry.spec().chain).collect();
+        match chains[..] {
+            // `chain` refuses its native coin as a token, though it reads the address.
+            [found, ..] if !chains.contains(&chain) => {
+                AddressError::OtherChain { found, is_shared: chains.len() > 1, chain }.into()
+            }
+            _ => error.into(),
+        }
     }
 
     fn refuse_foreign_scheme<'a>(

@@ -210,10 +210,6 @@ impl JettonCursor {
         self.is_confirmed && self.balance_lt == head_lt
     }
 
-    pub(crate) const fn is_confirmed(&self) -> bool {
-        self.is_confirmed
-    }
-
     pub(crate) const fn seen(&self) -> Seen {
         Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
     }
@@ -307,6 +303,14 @@ impl Cursor {
 
     pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
         self.seen = self.seen.advanced_to(tip, lt, utime);
+    }
+
+    /// Starts over when a walk began at a head that a node made up, since the logical time of an
+    /// account only grows. A deleted account has none.
+    pub(crate) fn drop_false_head(&mut self, stream: Stream, head_lt: u64) {
+        if (1..self.walk_mut(stream).head_lt).contains(&head_lt) {
+            self.start_over();
+        }
     }
 
     pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {

@@ -167,14 +167,14 @@ pub(super) async fn poll_sends(
             }
         }
     }
-    let unlisted = inputs.ledger.lock().take_unlisted();
-    for sent in unlisted {
-        if let Some((address_id, txid)) = address_of(watched, sent.from).zip(sent.txid()) {
-            let record = record::of_sent(&sent, address_id, txid);
+    let mut in_flight = inputs.ledger.lock().watching();
+    for entry in &in_flight {
+        let sent = inputs.ledger.lock().entry(entry.txid).cloned();
+        if let Some((address_id, sent)) = address_of(watched, entry.from).zip(sent) {
+            let record = record::of_sent(&sent, address_id, entry.txid);
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
         }
     }
-    let mut in_flight = inputs.ledger.lock().watching();
     let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
     let mut receipts = match inputs.client.receipts(&txids).await {
         Ok(receipts) => receipts,
@@ -192,11 +192,16 @@ pub(super) async fn poll_sends(
     let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
     if let Some(found) = &recheck {
         for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
+            let replaced_at = carried.replaced_at.get(&entry.txid);
             if let Some(Place::Block(landing)) = found.place_of(entry.txid)
                 && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
             {
-                let old = inputs.client.old_receipt(entry.txid).await;
-                *receipt = Some(old.unwrap_or_else(|| Receipt::unstated(entry.txid, landing)));
+                let kept = inputs.client.kept_receipt(entry.txid).await;
+                *receipt = Some(kept.unwrap_or_else(|| Receipt::unstated(entry.txid, landing)));
+            } else if receipt.is_none() && replaced_at.is_some_and(|at| at.is_expired(inputs.clock))
+            {
+                // One host that looks up no transactions must not end a mined payment as replaced.
+                *receipt = inputs.client.kept_receipt(entry.txid).await;
             }
         }
     }

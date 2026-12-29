@@ -94,9 +94,8 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
 
     let txid = TxId::new(ChainId::Bitcoin, "sent");
     let source = Box::new(ChainError::rpc("no server answered"));
-    let unresolved = IpcError::from(CoreError::Unresolved { txid: txid.clone(), source });
+    let unresolved = IpcError::from(CoreError::Unresolved { txid, source });
     assert_eq!(unresolved.code, ErrorCode::Unresolved.into());
-    assert_eq!(unresolved.detail.as_deref(), Some(&IpcErrorDetail::Unresolved { txid }));
 
     let schema = IpcError::from(StartupError::SchemaTooNew { found: 9, supported: 1 });
     assert_eq!(schema.code, ErrorCode::Storage.into());

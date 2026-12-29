@@ -59,7 +59,7 @@ impl BalanceRead {
     }
 }
 
-/// One node answers the whole batch, so its nonces and receipts describe the same chain.
+/// Read in one batch, which a gateway can split over nodes that disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recheck {
     pub(crate) at_block: u64,
@@ -192,8 +192,8 @@ impl EvmClient {
             .collect()
     }
 
-    /// For a transaction in an old block, whose receipt one node can have pruned and another not.
-    pub(crate) async fn old_receipt(&self, txid: B256) -> Option<Receipt> {
+    /// Asks every host until one has it, because each prunes on its own schedule.
+    pub(crate) async fn kept_receipt(&self, txid: B256) -> Option<Receipt> {
         let call = RpcCall::new(Method::GetTransactionReceipt, &(txid,)).that_exists();
         let answered = self.node.call(&call).await.ok()?;
         let receipt: Receipt = answered.decode(Method::GetTransactionReceipt).ok()?;

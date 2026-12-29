@@ -201,6 +201,24 @@ async fn bug_a_missing_status_from_a_node_that_is_behind_proves_nothing() {
     assert!(listing.contains(&least_slot), "a node behind the tip lists nothing: {listing:?}");
 }
 
+#[tokio::test]
+async fn bug_a_window_an_endpoint_cuts_short_ends_no_payment_that_can_still_land() {
+    let harness = Harness::priced().await;
+    harness.sync().await.unwrap();
+    let blockhash = json!({
+        "blockhash": common::BLOCKHASH,
+        "lastValidBlockHeight": common::BLOCK_HEIGHT + 1,
+    });
+    let blockhash = Answer::ok(&common::contextual(&blockhash));
+    harness.node.always(Method::GetLatestBlockhash, blockhash);
+    in_flight(&harness).await;
+    for (block_height, followed) in [(common::EXPIRY_HEIGHT, 1), (common::EXPIRY_HEIGHT + 1, 0)] {
+        harness.node.set_tip(common::SLOT, block_height);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), followed, "at {block_height}");
+    }
+}
+
 /// The app can close between a broadcast and the record of it.
 #[tokio::test]
 async fn bug_a_pass_lists_a_payment_it_still_follows() {

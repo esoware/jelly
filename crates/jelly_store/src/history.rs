@@ -390,7 +390,8 @@ impl Reader<'_> {
         mut map: impl FnMut(&Row<'_>) -> Result<T, StoreError>,
     ) -> Result<(Vec<T>, Option<PageCursor>), StoreError> {
         let mut read = |is_pending: bool, position: PageCursor| {
-            let probe = i64::from(TX_PAGE_SIZE) + 1;
+            // SQLite reads a negative limit as none.
+            let probe = if is_pending { -1 } else { i64::from(TX_PAGE_SIZE) + 1 };
             let page = params![is_pending, position.sort_time, position.id, probe];
             sql::all(self.connection, list, params_from_iter(filters.iter().chain(page)), |row| {
                 Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?)))

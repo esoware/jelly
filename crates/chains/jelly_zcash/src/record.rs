@@ -23,12 +23,17 @@ pub(crate) struct Record {
     amount_zat: u64,
     /// Only the address that paid it has one.
     pub(crate) fee_zat: Option<u64>,
-    pub(crate) counterparty: Option<String>,
+    counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
     /// The last block that can hold the transaction. `None` when it never expires, or was read
     /// before this was kept.
     expiry_height: Option<u32>,
+}
+
+/// Until then a reorganization can still change which transactions the block holds.
+pub(crate) const fn is_settled(height: u32, tip_height: u32) -> bool {
+    height <= tip_height.saturating_sub(SPEC.settled_confirmations)
 }
 
 impl Record {
@@ -52,8 +57,7 @@ impl Record {
     }
 
     pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
-        self.height
-            .is_some_and(|height| height <= tip_height.saturating_sub(SPEC.settled_confirmations))
+        self.height.is_some_and(|height| is_settled(height, tip_height))
     }
 
     pub(crate) const fn can_expire(&self) -> bool {
@@ -61,7 +65,7 @@ impl Record {
     }
 
     pub(crate) fn has_expired(&self, tip_height: u32) -> bool {
-        self.expiry_height.is_some_and(|expiry_height| tip_height > expiry_height)
+        self.expiry_height.is_some_and(|expiry_height| is_settled(expiry_height, tip_height))
     }
 
     /// An expired transaction paid no fee. The amount stays what it tried to move.

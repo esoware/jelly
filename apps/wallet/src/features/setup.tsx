@@ -143,11 +143,6 @@ const PASSPHRASE_HINTS: Record<PassphrasePolicy, string> = {
     prompt: "Enter it each time you unlock. Back it up. Without it, the seed phrase opens a different wallet.",
 }
 
-function SecretScreen() {
-    useSecretScreen()
-    return null
-}
-
 interface WalletFieldsProps {
     flow: SetupFlow
     form: WalletFormState
@@ -211,21 +206,18 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
             ) : null}
 
             {flow === "restore" ? (
-                <>
-                    <SecretScreen />
-                    <Field
-                        label="First Monero payment"
-                        hint="Jelly then scans Monero from about that day. Leave blank if you are not sure, since a later date hides older payments."
-                    >
-                        <Input
-                            type="date"
-                            value={form.firstMoneroPayment}
-                            onChange={(e) => {
-                                onChange({ firstMoneroPayment: e.target.value })
-                            }}
-                        />
-                    </Field>
-                </>
+                <Field
+                    label="First Monero payment"
+                    hint="Jelly then scans Monero from about that day. Leave blank if you are not sure, since a later date hides older payments."
+                >
+                    <Input
+                        type="date"
+                        value={form.firstMoneroPayment}
+                        onChange={(e) => {
+                            onChange({ firstMoneroPayment: e.target.value })
+                        }}
+                    />
+                </Field>
             ) : null}
 
             <div className="grid grid-cols-2 items-start gap-3">
@@ -262,11 +254,7 @@ function WalletFields({ flow, form, errors, onChange }: WalletFieldsProps) {
                     <Select
                         value={form.passphrasePolicy}
                         onValueChange={(policy) => {
-                            onChange({
-                                passphrasePolicy: policy,
-                                passphrase: "",
-                                confirmPassphrase: "",
-                            })
+                            onChange({ passphrasePolicy: policy })
                         }}
                     >
                         <SelectTrigger className="w-full">
@@ -380,6 +368,8 @@ function SetupForm({ onCreated }: SetupFormProps) {
     const [flow, setFlow] = useState<SetupFlow>("create")
     const [form, setForm] = useState<WalletFormState>(EMPTY_WALLET_FORM)
     const [hasAttempted, setHasAttempted] = useState(false)
+
+    useSecretScreen(flow === "restore")
 
     const saveRestoreDate = useIpcMutation<null, string>({
         mutationFn: (date) => ipc.setRestoreDate("monero", Date.parse(date) / MS_PER_SECOND),

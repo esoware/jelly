@@ -21,6 +21,10 @@ const RETRY_MILLIS: u64 = 5_000;
 /// How long the last good reading stands in when no fee source answers. A block's time on Bitcoin.
 const OUTAGE_MILLIS: u64 = 600_000;
 
+/// Times the chain's own minimum. A server or fee service can state any rate, and on Bitcoin this is
+/// where Electrum stops, at 1500 sat/vB.
+const MAX_RATE_FACTOR: u64 = 1_500;
+
 /// mempool.space recommends the medians of its next three projected blocks.
 const FEE_API_BLOCKS: [u16; 3] = [3, 2, 1];
 
@@ -47,7 +51,11 @@ impl FeeContext {
         relay_floor: FeeRate,
         incremental_relay_fee: FeeRate,
     ) -> Self {
-        let [slow_market, normal_market, fast_market] = market.map(|rate| rate.max(relay_floor));
+        let most = FeeRate::from_sat_per_kwu(params.min_tx_fee.sat_per_kwu() * MAX_RATE_FACTOR);
+        let [relay_floor, incremental_relay_fee] =
+            [relay_floor, incremental_relay_fee].map(|rate| rate.min(most));
+        let [slow_market, normal_market, fast_market] =
+            market.map(|rate| rate.max(relay_floor).min(most));
         let slow = slow_market.max(params.min_tx_fee);
         let normal = normal_market.max(slow);
         let fast = fast_market.max(normal);
@@ -244,20 +252,14 @@ impl FeeCache {
             FeeMarket::Flat => flat(params, client).await,
         };
         let now_millis = clock.elapsed_millis();
+        let lasts_millis = if fresh.is_market_read { FEE_CACHE_TTL_MILLIS } else { RETRY_MILLIS };
+        let expires_millis = now_millis + lasts_millis;
+        let kept_until_millis = now_millis + OUTAGE_MILLIS;
         let reading = match *held {
             Some(last) if !fresh.is_market_read && now_millis < last.kept_until_millis => {
-                Reading { expires_millis: now_millis + RETRY_MILLIS, ..last }
+                Reading { expires_millis, ..last }
             }
-            _ if fresh.is_market_read => Reading {
-                expires_millis: now_millis + FEE_CACHE_TTL_MILLIS,
-                kept_until_millis: now_millis + OUTAGE_MILLIS,
-                context: fresh,
-            },
-            _ => Reading {
-                expires_millis: now_millis + RETRY_MILLIS,
-                kept_until_millis: now_millis,
-                context: fresh,
-            },
+            _ => Reading { expires_millis, kept_until_millis, context: fresh },
         };
         *held = Some(reading);
         reading.context

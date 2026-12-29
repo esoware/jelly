@@ -6,34 +6,32 @@ use crate::entry::SPEC;
 use crate::error::MoneroError;
 use crate::params::CHAIN;
 
-fn decode(value: &str) -> Result<MoneroAddress, AddressError> {
+fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
-        monero_address::AddressError::DifferentNetwork { .. }
-        | monero_address::AddressError::InvalidTypeByte(_) => {
-            AddressError::WrongNetwork { chain: CHAIN }
-        }
-        monero_address::AddressError::InvalidLength => AddressError::WrongLength { chain: CHAIN },
-        monero_address::AddressError::InvalidEncoding => AddressError::Checksum { chain: CHAIN },
-        monero_address::AddressError::InvalidKey
-        | monero_address::AddressError::UnknownFeatures(_)
-        | monero_address::AddressError::PaymentIDsUnsupported => {
-            AddressError::Invalid { chain: CHAIN }
-        }
-    })
-}
-
-fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
-    let address = decode(value)?;
+    let address =
+        MoneroAddress::from_str(Network::Mainnet, trimmed).map_err(|error| match error {
+            monero_address::AddressError::DifferentNetwork { .. }
+            | monero_address::AddressError::InvalidTypeByte(_) => {
+                AddressError::WrongNetwork { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidLength => {
+                AddressError::WrongLength { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidEncoding => {
+                AddressError::Checksum { chain: CHAIN }
+            }
+            monero_address::AddressError::InvalidKey
+            | monero_address::AddressError::UnknownFeatures(_)
+            | monero_address::AddressError::PaymentIDsUnsupported => {
+                AddressError::Invalid { chain: CHAIN }
+            }
+        })?;
     // Otherwise nobody can spend the payment, or anybody can read it. The library checks neither.
-    if has_prime_order(address.spend()) && has_prime_order(address.view()) {
-        Ok(address)
-    } else {
-        Err(AddressError::Invalid { chain: CHAIN })
-    }
+    let is_payable = has_prime_order(address.spend()) && has_prime_order(address.view());
+    is_payable.then_some(address).ok_or(AddressError::Invalid { chain: CHAIN })
 }
 
 /// Whether a point is neither the identity nor one with torsion, as wallet2 wants of an address's

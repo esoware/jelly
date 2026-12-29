@@ -161,8 +161,9 @@ function DatabaseRebuiltDialog({ rebuilt }: DatabaseRebuiltDialogProps) {
                 <DialogBody>
                     <Callout tone="warn" heading="Add your addresses again">
                         Your key files are still on this device. Unlock each wallet with its
-                        password and add its addresses. Jelly will then reload its balances and
-                        history. A payment you sent just before can still go through.
+                        password, add its addresses, and import its standalone keys again. Jelly
+                        will then reload its balances and history. A payment you sent just before
+                        can still go through.
                     </Callout>
 
                     <FileLocation label="Old database" path={rebuilt.movedTo} />

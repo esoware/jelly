@@ -3,6 +3,7 @@ import { useState } from "react"
 import type { ReactNode } from "react"
 
 import { ContactDialog } from "@/features/wallet/contacts.tsx"
+import type { Payee } from "@/features/wallet/contacts.tsx"
 import { Donut } from "@/features/wallet/donut.tsx"
 import type { DonutSlice } from "@/features/wallet/donut.tsx"
 import { NORMAL_FEE } from "@/features/wallet/fee-form.ts"
@@ -14,7 +15,6 @@ import type {
     FeeSelection,
     FiatCurrency,
     PendingChange,
-    PreparedTx,
     TxEntry,
     TxId,
 } from "@/ipc/bindings.gen.ts"
@@ -236,7 +236,7 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     const { hasDestinationTags } = chainMeta(chain)
     const isPlaceholder = isBalanceChange(row)
     const height = isPlaceholder ? null : row.height
-    const contactDialog = useDialogPayload<string>()
+    const contactDialog = useDialogPayload<Payee>()
     const resend = useIpcMutation({
         mutationFn: () => ipc.resendTx({ chain, value: row.txid }),
         errorTitle: "Could not send the payment again",
@@ -389,7 +389,10 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
                             size="sm"
                             variant="secondary"
                             onClick={() => {
-                                contactDialog.show(newPayee)
+                                contactDialog.show({
+                                    address: newPayee,
+                                    reference: row.reference,
+                                })
                             }}
                         >
                             <Icon name="contacts" />
@@ -405,7 +408,7 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
                     contact={null}
                     chains={[chain]}
                     defaultChain={chain}
-                    defaultAddress={contactDialog.payload}
+                    defaultPayee={contactDialog.payload}
                 />
             )}
         </div>
@@ -508,10 +511,6 @@ interface ReplacementIntent {
     fee: FeeSelection
 }
 
-function prepareReplacement(intent: ReplacementIntent): Promise<PreparedTx> {
-    return ipc.prepareChange(intent.txid, intent.replacement, intent.fee)
-}
-
 interface TxDetailContentProps {
     opened: TxEntry
     addressId: number | null
@@ -535,7 +534,7 @@ function TxDetailContent({ opened, addressId, shouldNameNative, onClose }: TxDet
     const feeQuote = useFeeQuote(quoteTarget, replacement === null ? null : fee)
 
     const flow = useSend<ReplacementIntent>({
-        prepare: prepareReplacement,
+        prepare: (intent) => ipc.prepareChange(intent.txid, intent.replacement, intent.fee),
         prepareErrorTitle:
             replacement === "cancel"
                 ? "Could not build the cancel"

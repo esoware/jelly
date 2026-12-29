@@ -132,7 +132,7 @@ pub enum UtxoError {
     )]
     SharedFunding { txid: Txid },
     #[error(
-        "The server no longer has transaction {txid}, and Jelly has no copy of it, so it cannot be sped up or canceled."
+        "The servers no longer have transaction {txid}, and Jelly has no copy of it, so it cannot be sped up or canceled."
     )]
     LostOriginal { txid: Txid },
     #[error("Jelly cannot send transaction {} again.", txid.value())]

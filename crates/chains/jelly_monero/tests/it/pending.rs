@@ -26,6 +26,9 @@ use crate::common::{
 /// The blocks a reorganization can undo.
 const REORG_WINDOW: u64 = 128;
 
+/// The blocks one node can undo.
+const TRUSTED_REORG_BLOCKS: u64 = 20;
+
 #[tokio::test]
 async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanwhile() {
     let harness = Harness::new().await;
@@ -165,7 +168,12 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
             funded_chain().landed(landed, 1, &signed).run(landed + 1, REORG_WINDOW, 1)
         }
         TerminalCase::Displaced => {
-            funded_chain().spending(landed, 1, [0xee; 32], &key_images(&signed), 900)
+            harness.node.know([0xee; 32]);
+            funded_chain().spending(landed, 1, [0xee; 32], &key_images(&signed), 900).run(
+                landed + 1,
+                TRUSTED_REORG_BLOCKS,
+                1,
+            )
         }
         TerminalCase::Abandoned => {
             harness.node.forget(&bytes32(signed.txid.value()));
@@ -175,7 +183,7 @@ async fn terminal_replay(case: TerminalCase, session: Session) {
     harness.node.serve(chain.finish());
     harness.node.set_tip(match case {
         TerminalCase::Landed => landed + REORG_WINDOW,
-        TerminalCase::Displaced => landed,
+        TerminalCase::Displaced => landed + TRUSTED_REORG_BLOCKS,
         TerminalCase::Abandoned => landed + 5,
     });
     let baseline = stored_scan(cursors.as_ref()).await.expect("a load");
@@ -729,6 +737,35 @@ async fn bug_a_send_a_reorganization_removed_is_sent_again() {
     assert_eq!(harness.node.published().len(), sent + 1);
     assert!(failed(&records(&events)).is_none());
     assert!(account_balance(&harness.adapter, 0).reserved() > Amount::ZERO);
+}
+
+#[tokio::test]
+async fn bug_a_send_another_one_replaced_fails_only_once_no_reorganization_can_bring_it_back() {
+    const OTHER: [u8; 32] = [0xee; 32];
+    let harness = Harness::new().await;
+    let (_, swept) = harness.send(None).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &swept).finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+
+    let coin = key_images(&swept)[0];
+    let chain = base_chain(harness.height).spending(landed, 9, OTHER, &[coin], 900);
+    harness.node.serve(chain.run(landed + 1, TRUSTED_REORG_BLOCKS, 9).finish());
+    let outcome = async |depth| {
+        harness.node.set_tip(landed + depth);
+        let (_, events) = harness.sync().await;
+        failed(&records(&events)).map(|record| record.txid.clone())
+    };
+    harness.node.know(OTHER);
+    assert_eq!(outcome(TRUSTED_REORG_BLOCKS - 1).await, None);
+    harness.node.forget(&OTHER);
+    assert_eq!(outcome(TRUSTED_REORG_BLOCKS).await, None, "one node can make the blocks up");
+    harness.node.know(OTHER);
+    assert_eq!(outcome(TRUSTED_REORG_BLOCKS).await, Some(swept.txid.clone()));
+    let left = account_balance(&harness.adapter, 0);
+    let other_coin = Amount::from(harness.recorded.output_amount);
+    assert_eq!((left.total(), left.spendable()), (other_coin, other_coin), "it is free again");
 }
 
 /// The app can stop between the broadcast and the row the engine writes after it.

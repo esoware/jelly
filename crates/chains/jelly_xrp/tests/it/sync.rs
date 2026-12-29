@@ -64,6 +64,28 @@ async fn bug_servers_that_keep_only_recent_ledgers_still_show_what_arrives() {
 }
 
 #[tokio::test]
+async fn bug_one_wrong_ledger_does_not_end_the_history() {
+    // The second read of a marker that doesn't move leaves the walk half done.
+    for marker in [None, Some("stuck")] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        node.state.lock().ledger = 4_000_000_000;
+        let page = json!({"account":OWNER,"validated":true,"transactions":[],"marker":marker,
+            "ledger_index_min":32_570,"ledger_index_max":4_000_000_000_u32});
+        node.state.lock().pages = [page.clone(), page].into();
+        let read = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+        assert_eq!(read.is_ok(), marker.is_none());
+        node.clock.advance(Duration::from_secs(4));
+        node.state.lock().ledger = 90_000_000;
+        node.state.lock().pages.clear();
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        let last = node.calls_to(Method::AccountTx).pop().unwrap();
+        assert_eq!((&last["ledger_index_min"], &last["marker"]), (&json!(32_570), &Value::Null));
+        assert_eq!(last["ledger_index_max"], 90_000_000);
+    }
+}
+
+#[tokio::test]
 async fn bug_an_account_nothing_changed_is_asked_for_no_history() {
     let node = Node::new();
     let adapter = node.adapter().await;

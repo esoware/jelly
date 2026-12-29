@@ -540,6 +540,17 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
 }
 
 #[tokio::test]
+async fn bug_a_page_of_rows_nobody_can_read_hides_no_newer_payment() {
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&["7"], Some("Fp1")))
+        .on_matching(Route::NativeHistory, "fingerprint=Fp1", history_page(&[&received(1)], None));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    assert!(pass(&harness, &sink).await.is_history_complete);
+    assert_eq!(txids(&records(&sink.drain())), [txid_of(1)]);
+}
+
+#[tokio::test]
 async fn bug_a_payment_listed_an_hour_late_is_read_although_the_walk_ended_hours_later() {
     let indexed = Indexed::over(payments(0..300), 1).await;
     indexed.indexer.rows.lock().push((HEAD_MILLIS - 600_000, 301, 1));

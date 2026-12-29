@@ -37,7 +37,7 @@ use crate::watched::Watched;
 const TARGET: &str = "jelly::monero::sync";
 
 /// Undone on one node's word. Mainnet's deepest reorganization took 18 blocks, in September 2025.
-const TRUSTED_REORG_BLOCKS: u64 = 20;
+pub(crate) const TRUSTED_REORG_BLOCKS: u64 = 20;
 
 const PROGRESS_EVERY_BLOCKS: u64 = 200;
 

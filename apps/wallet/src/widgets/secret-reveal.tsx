@@ -28,13 +28,16 @@ function setSecretScreen(isProtected: boolean): void {
     attempt("Secret screen protection", () => ipc.setSecretScreen(isProtected))
 }
 
-export function useSecretScreen(): void {
+export function useSecretScreen(isSecret = true): void {
     useEffect(() => {
+        if (!isSecret) {
+            return
+        }
         setSecretScreen(true)
         return () => {
             setSecretScreen(false)
         }
-    }, [])
+    }, [isSecret])
 }
 
 interface WordGridProps {

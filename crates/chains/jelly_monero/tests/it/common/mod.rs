@@ -40,8 +40,10 @@ use zeroize::Zeroizing;
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
 const OTHER_ENDPOINT: &str = "https://other.invalid:18081";
 
-const DISTRIBUTION_BLOCKS: u64 = 8_000;
-const OUTPUTS_PER_BLOCK: u64 = 4;
+/// Four a block, from the recorded one on, which is block 5.
+const fn outputs_through(height: u64) -> u64 {
+    height.saturating_sub(4) * 4
+}
 
 /// Decoy selection draws output ages with a median of about a day and a half and
 /// rejects any older than the chain, so a shorter chain can't fill a ring.
@@ -209,7 +211,7 @@ impl ChainBuilder {
         self.blocks.push(ScannableBlock {
             block,
             transactions: bodies,
-            output_index_for_first_ringct_output: Some(height * OUTPUTS_PER_BLOCK),
+            output_index_for_first_ringct_output: Some(outputs_through(height - 1)),
         });
         self
     }
@@ -231,7 +233,7 @@ pub(crate) struct FakeNode {
     /// What the node behind [`OTHER_ENDPOINT`] has instead.
     other_blocks: Mutex<Option<Chain>>,
     is_distrusted: AtomicBool,
-    distribution: Mutex<Vec<u64>>,
+    outputs_through: Mutex<Box<dyn Fn(u64) -> u64 + Send + Sync>>,
     real_outputs: Mutex<HashMap<u64, [Point; 2]>>,
     published: Mutex<Vec<Vec<u8>>>,
     known_txids: Mutex<HashSet<[u8; 32]>>,
@@ -282,14 +284,12 @@ impl fmt::Debug for FakeNode {
 
 impl FakeNode {
     pub(crate) fn new(tip: u64) -> Self {
-        let distribution =
-            (0..DISTRIBUTION_BLOCKS).map(|index| (index + 1) * OUTPUTS_PER_BLOCK).collect();
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
             other_blocks: Mutex::new(None),
             is_distrusted: AtomicBool::new(false),
-            distribution: Mutex::new(distribution),
+            outputs_through: Mutex::new(Box::new(outputs_through)),
             real_outputs: Mutex::new(HashMap::new()),
             published: Mutex::new(Vec::new()),
             known_txids: Mutex::new(HashSet::new()),
@@ -380,6 +380,11 @@ impl FakeNode {
         self.pool.lock().remove(txid);
     }
 
+    /// Every node claims it from now on.
+    pub(crate) fn know(&self, txid: [u8; 32]) {
+        self.known_txids.lock().insert(txid);
+    }
+
     /// The ring node goes on claiming it, and no other node has it.
     pub(crate) fn withhold(&self, txid: [u8; 32]) {
         self.withheld_txids.lock().insert(txid);
@@ -428,8 +433,8 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64) {
-        *self.distribution.lock() = (0..DISTRIBUTION_BLOCKS).map(outputs_through).collect();
+    pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64 + Send + Sync + 'static) {
+        *self.outputs_through.lock() = Box::new(outputs_through);
     }
 
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
@@ -525,7 +530,8 @@ impl MoneroNode for FakeNode {
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
         self.distribution_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Distribution::new(self.distribution.lock().clone(), height, ENDPOINT))
+        let cumulative = (0..=height).map(&*self.outputs_through.lock()).collect();
+        Ok(Distribution::new(cumulative, height, ENDPOINT))
     }
 
     async fn ring_members(

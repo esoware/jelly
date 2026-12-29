@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::mem;
 
 use alloy::primitives::{Address, B256, Bytes};
 use jelly_core::{Amount, AssetId};
@@ -143,18 +142,11 @@ pub(crate) struct Ledger {
     /// The nonce after each sender's highest settled one, which a node that trails the chain
     /// still counts as free.
     settled_to: BTreeMap<Address, u64>,
-    /// Restored sends, which the app may have closed on before it listed them.
-    unlisted: Vec<Tracked>,
 }
 
 impl Ledger {
     pub(crate) const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            settled: Vec::new(),
-            settled_to: BTreeMap::new(),
-            unlisted: Vec::new(),
-        }
+        Self { entries: Vec::new(), settled: Vec::new(), settled_to: BTreeMap::new() }
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -181,10 +173,6 @@ impl Ledger {
             })
             .map(|(entry, _)| entry.nonce)
             .min()
-    }
-
-    pub(crate) fn take_unlisted(&mut self) -> Vec<Tracked> {
-        mem::take(&mut self.unlisted)
     }
 
     /// The balance already reflects the sends below `mined_nonce`. Only one transaction can take
@@ -423,7 +411,6 @@ impl Ledger {
             if self.entries.iter().any(|known| known.txid() == entry.txid()) {
                 continue;
             }
-            self.unlisted.push(entry.clone());
             self.entries.push(entry);
         }
     }

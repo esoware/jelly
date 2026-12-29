@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
 use jelly_core::{
-    EndpointLabel, FeeRate, RejectionKind, RetryPolicy, Undelivered, is_too_young_to_lag,
+    EndpointLabel, FailureKind, FeeRate, RejectionKind, RetryPolicy, Undelivered,
+    is_too_young_to_lag,
 };
 use jelly_electrum::{
     ElectrumClient, ElectrumError, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, Tip,
@@ -91,11 +92,10 @@ impl UtxoClient {
     /// than a fee the server reports.
     pub(super) async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
         let lacking = |error: ElectrumError| {
-            if matches!(error, ElectrumError::Rpc { .. }) {
-                UtxoError::LostOriginal { txid }
-            } else {
-                UtxoError::Electrum(error)
+            if let ElectrumError::Rpc { ref endpoint, .. } = error {
+                return UtxoError::Net(NetError::passed_over(endpoint, "it lacks a transaction"));
             }
+            UtxoError::Electrum(error)
         };
         self.call("original transaction", async |client| {
             let mut fetched = client.txs(&[txid]).await?;
@@ -112,6 +112,11 @@ impl UtxoClient {
                 .map_err(|error| UtxoError::from_server(client.label(), error))
         })
         .await
+        .map_err(|error| {
+            let is_lost = matches!(error, UtxoError::Net(NetError::AllFailed { ref attempts, .. })
+                if attempts.iter().all(|attempt| attempt.kind == FailureKind::MissingData));
+            if is_lost { UtxoError::LostOriginal { txid } } else { error }
+        })
     }
 
     /// Whether each script has a history. A server refuses only one that is too long for it.

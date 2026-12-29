@@ -15,8 +15,8 @@ use tokio::time::timeout;
 
 use crate::common::{
     Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup,
-    TEST_KEY, TIP, USDT, aggregate, key_material, payment, pinned, quantity, receipt, receipt_for,
-    sheet, sheets_on, token_facts, watched, word,
+    TEST_KEY, TIP, USDT, aggregate, detail, key_material, payment, pinned, quantity, receipt,
+    receipt_for, sheet, sheets_on, token_facts, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -1116,4 +1116,48 @@ async fn a_receipt_one_host_pruned_is_asked_of_the_others() {
     harness.node.always(Method::GetTransactionReceipt, receipt);
     harness.sync().await.unwrap();
     assert_eq!(harness.records()[0].outcome, TxOutcome::Success);
+}
+
+#[tokio::test]
+async fn bug_a_mined_payment_that_one_host_never_shows_is_not_called_replaced() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.sync().await.unwrap();
+    harness.clock.advance(REPLACED_AFTER);
+    for _ in 0..2 {
+        harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
+    }
+    let another_host = Answer::ok(&receipt_for(&txid, TIP - 100));
+    harness.node.always(Method::GetTransactionReceipt, another_host);
+    harness.sync().await.unwrap();
+    assert_eq!(harness.records()[0].outcome, TxOutcome::Success);
+}
+
+#[tokio::test]
+async fn bug_a_mined_nonce_is_not_used_again_after_a_restart() {
+    let mut harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 100)));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+
+    let stored = harness.stored_sent_set().await.expect("a stored set");
+    let stored = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).expect("json");
+    let wrong = stored.replace(",13]]", ",1000]]");
+    assert_ne!(stored, wrong);
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    for (set, reason) in [(stored, "the node trails"), (wrong, "it was settled by mistake")] {
+        harness.seed_sent_set(CursorBytes::new(set.into_bytes())).await;
+        harness = harness.carrying(&[]);
+        harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+        let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+        let next = harness.adapter.build_tx(&request).await.expect("the send builds");
+        assert_eq!(detail(&next.preview.details, "Nonce"), "13", "{reason}");
+    }
 }

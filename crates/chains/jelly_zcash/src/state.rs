@@ -146,13 +146,6 @@ impl States {
         })
     }
 
-    pub(crate) fn sent_to(&self, address_id: i64, txid: &str) -> Option<String> {
-        self.held(address_id)
-            .into_iter()
-            .find(|send| send.signed().is_some_and(|signed| signed.txid.value() == txid))
-            .map(|send| send.payment.to)
-    }
-
     pub(crate) fn is_own_send(&self, txid: &str) -> bool {
         self.pending.read().values().flatten().any(|send| {
             send.is_sent() && send.signed().is_some_and(|signed| signed.txid.value() == txid)
@@ -260,8 +253,8 @@ impl States {
     }
 
     /// Releases `finished` under `address_id` only. Other sources keep their copies. Stores before
-    /// releasing, because a refused write can mean that the last row of a payment was lost, and
-    /// only a payment still held is reported again.
+    /// releasing, since a refused write can mean that a payment's last row was lost too, and only a
+    /// held one is reported again.
     pub(crate) async fn settle(
         &self,
         address_id: i64,

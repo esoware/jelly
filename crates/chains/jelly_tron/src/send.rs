@@ -92,7 +92,7 @@ pub(crate) async fn resolve(
 
     let client = inputs.client;
     let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
-    let head = client.newest_head(inputs.clock).await?;
+    let head = client.newest_head(inputs.clock, None).await?;
     if now_millis.is_some_and(|now| head.block.timestamp_millis < now - MAX_HEAD_AGE_MILLIS) {
         return Err(TronError::HeadTooOld);
     }

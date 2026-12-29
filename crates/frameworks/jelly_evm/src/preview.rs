@@ -6,7 +6,7 @@ use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::abi::{self, TokenCall};
 use crate::error::EvmError;
-use crate::fee::GasSource;
+use crate::fee::{FeeMarket, GasSource};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::Plan;
@@ -162,6 +162,14 @@ fn warnings(
             ),
         ));
     }
+    if let Some(missing) = plan.missing_nonce {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Caution,
+            format!(
+                "This transaction cannot confirm before one at nonce {missing}, which this wallet did not send."
+            ),
+        ));
+    }
     if let Some(earlier) = plan.waits_for {
         warnings.push(TxWarning::new(
             TxWarningKind::Caution,
@@ -170,15 +178,16 @@ fn warnings(
             ),
         ));
     }
-    if let Some(market) = plan.market
-        && let least = market.base_fee_per_gas().saturating_add(params.min_priority_fee_wei)
-        && plan.fee.max_fee_per_gas() < least
+    if let Some(base_fee) = plan.market.map(FeeMarket::base_fee_per_gas)
+        && let Ok(paid) = plan.fee.expected_cost_wei(1, base_fee)
+        && let least = base_fee.saturating_add(params.min_priority_fee_wei)
+        && paid < least
     {
         warnings.push(TxWarning::new(
             TxWarningKind::Caution,
             format!(
-                "The maximum fee of {} per gas is below the {} that the network asks for now. The transaction waits until fees drop.",
-                gwei(plan.fee.max_fee_per_gas()),
+                "This pays {} per gas. The network asks for {} now, so the transaction may wait until fees drop.",
+                gwei(paid),
                 gwei(least)
             ),
         ));

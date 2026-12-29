@@ -86,12 +86,15 @@ impl EvmAdapter {
         }
         let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
 
-        let (nonce, replaces, outgoing, waits_for) = {
+        let (nonce, missing_nonce, replaces, outgoing, waits_for) = {
             let ledger = self.ledger.lock();
             let mined_nonce = read.mined_nonce;
             let nonce = overrides
                 .nonce
                 .unwrap_or_else(|| ledger.next_nonce(from, read.nonce.max(mined_nonce)));
+            let first_free = ledger.next_nonce(from, mined_nonce);
+            let missing_nonce =
+                (overrides.nonce.is_none() && first_free < nonce).then_some(first_free);
             // Nothing may stand in the way of a cancel, which only lowers what the sends take.
             let outgoing = if draft.is_cancel {
                 Outgoing::default()
@@ -103,7 +106,7 @@ impl EvmAdapter {
                 return Err(EvmError::NonceUsed { nonce });
             }
             let waits_for = replaces.and_then(|_| ledger.waits_for(from, nonce, mined_nonce));
-            (nonce, replaces, outgoing, waits_for)
+            (nonce, missing_nonce, replaces, outgoing, waits_for)
         };
         let native_wei = read.native_balance_wei.saturating_sub(outgoing.native_wei);
         let holding = read.token.map(|holding| TokenHolding {
@@ -174,6 +177,7 @@ impl EvmAdapter {
             reduced_from: draft.at_most.filter(|at_most| amount < *at_most),
             nonce,
             is_nonce_pinned: overrides.nonce.is_some(),
+            missing_nonce,
             waits_for,
             market,
             fee: pair,

@@ -2,8 +2,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldSend, TxId,
-    TxRetraction, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink,
+    HeldSend, TxId, TxRetraction, WalletEvent,
 };
 use solana_pubkey::Pubkey;
 use tokio::time::timeout;
@@ -34,6 +34,9 @@ const STATE_LAG_SLOTS: u64 = 32;
 
 const STALLED_AFTER_MILLIS: u64 = 60_000;
 
+/// About an hour past the last block that could take a send.
+const LONE_WORD_BLOCKS: u64 = 9_000;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
     pub(crate) client: &'a SolanaClient,
@@ -58,7 +61,7 @@ pub(crate) async fn run(
         let has_stalled = now_millis.saturating_sub(since_millis) >= STALLED_AFTER_MILLIS;
         if has_stalled { slot + 1 } else { slot.saturating_sub(STATE_LAG_SLOTS) }
     });
-    let tip = inputs.client.tip(READ_COMMITMENT, least_slot).await?;
+    let tip = inputs.client.tip(READ_COMMITMENT, least_slot, None).await?;
     let same_tip = last_tip.filter(|(slot, _)| *slot == tip.slot);
     *inputs.states.last_tip.lock() = same_tip.or(Some((tip.slot, now_millis)));
     inputs.states.set_block_height(tip.block_height);
@@ -139,14 +142,28 @@ async fn follow_up(
     }
 
     let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
-    let readings = inputs.client.statuses(&signatures, tip).await?;
+    let readings = inputs.client.statuses(&signatures, tip, None).await?;
     for (entry, reading) in sent.iter().zip(readings) {
         let status = reading.status.as_ref();
-        let verdict = pending::verdict(status, reading.block_height, entry.expiry_height);
-        let verdict = if verdict == Verdict::Expired {
-            judge_expired(inputs, entry).await
-        } else {
-            Some(verdict)
+        let verdict = match pending::verdict(status, reading.block_height, entry.expiry_height) {
+            Verdict::Expired | Verdict::Landed { is_failed: true, is_settled: true, .. } => {
+                let mut judged = judge(inputs, entry, tip, Some(&reading.endpoint)).await;
+                // One that never answers would keep the send pending for good.
+                if judged.is_err() && reading.block_height > entry.expiry_height + LONE_WORD_BLOCKS
+                {
+                    judged = judge(inputs, entry, tip, None).await;
+                }
+                judged.unwrap_or_else(|error| {
+                    tracing::debug!(
+                        target: TARGET,
+                        signature = %entry.signature,
+                        %error,
+                        "no second endpoint said what became of a send"
+                    );
+                    None
+                })
+            }
+            verdict @ (Verdict::Landed { .. } | Verdict::InFlight) => Some(verdict),
         };
         if let Some(verdict) = verdict {
             settle(inputs, entry, verdict, tip, events).await?;
@@ -163,31 +180,26 @@ async fn follow_up(
     Ok(())
 }
 
-/// `None` keeps the send followed, since a user told that a landed payment failed pays again.
-async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdict> {
-    match inputs.client.listing(entry, Source::Any).await {
-        Ok(listing) => {
-            if let Some(verdict) = listing.verdict(entry) {
-                return Some(verdict);
-            }
-        }
-        Err(error) => tracing::debug!(
-            target: TARGET,
-            signature = %entry.signature,
-            %error,
-            "no endpoint listed the payer's signatures for a send past its window"
-        ),
+/// `None` keeps the send followed. A user told that a payment failed pays again, so an endpoint
+/// other than `first` has to say so too. An error means that none could.
+async fn judge(
+    inputs: &PassInputs<'_>,
+    entry: &Tracked,
+    tip: Tip,
+    first: Option<&EndpointLabel>,
+) -> Result<Option<Verdict>, SolanaError> {
+    let second = inputs.client.statuses(&[&entry.signature], tip, first).await?;
+    if let Some(status) = second.into_iter().find_map(|reading| reading.status) {
+        return Ok(Some(pending::verdict(Some(&status), 0, 0)));
     }
-    if !inputs.states.can_ask_archive(inputs.clock) {
-        return None;
+    let listing = inputs.client.listing(entry, Source::Any, first).await;
+    let verdict = listing.map(|listing| listing.verdict(entry));
+    if matches!(verdict, Ok(Some(_))) || !inputs.states.can_ask_archive(inputs.clock) {
+        return verdict;
     }
-    inputs
-        .client
-        .listing(entry, Source::Archive)
-        .await
-        .inspect_err(|error| pause_archive(inputs, error))
-        .ok()?
-        .verdict(entry)
+    // No pause after an error. The only archive can be `first`, and the walks may still ask it.
+    let listing = inputs.client.listing(entry, Source::Archive, first).await?;
+    Ok(listing.verdict(entry))
 }
 
 async fn settle(
@@ -525,6 +537,10 @@ async fn emit_records<'a>(
         // One that outlasts the pass's grace would cost the progress of the rows before it.
         let Ok(served) = timeout(deadline.remaining(inputs.clock), read).await else { break };
         match served {
+            // The follow-up says so once a second endpoint does.
+            Ok(Served::Transaction(transaction))
+                if transaction.meta.as_ref().is_some_and(|metadata| metadata.err.is_some())
+                    && inputs.states.sends.find(&TxId::new(CHAIN, signature)).is_some() => {}
             Ok(Served::Transaction(transaction)) => {
                 let moved = emit(inputs, watched, signature, &transaction, tip, events).await;
                 emitted.moved.extend(moved);

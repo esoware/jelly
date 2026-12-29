@@ -133,7 +133,7 @@ export function ContactPicker({ chain, payee, ownAddresses, anchor, onPick }: Co
                         ))}
                     </MenuGroup>
                 )}
-                {ownAddresses.length < 2 ? null : (
+                {ownAddresses.length === 0 ? null : (
                     <MenuGroup label="Your addresses">
                         {ownAddresses.map((row) => (
                             <MenuItem
@@ -253,21 +253,22 @@ interface ContactDialogProps extends DialogStateProps {
     contact: ContactRecord | null
     chains: readonly ChainId[]
     defaultChain: ChainId
-    defaultAddress?: string | undefined
+    defaultPayee?: Payee | undefined
 }
 
 export function ContactDialog({
     contact,
     chains,
     defaultChain,
-    defaultAddress = "",
+    defaultPayee,
     ...dialog
 }: ContactDialogProps) {
     const contacts = useQuery(contactQueries.all())
+    const payee = contact ?? defaultPayee
     const [chain, setChain] = useState<ChainId>(contact?.chain ?? defaultChain)
     const [name, setName] = useState(contact?.name ?? "")
-    const [address, setAddress] = useState(contact?.address ?? defaultAddress)
-    const [reference, setReference] = useState(contact?.reference ?? "")
+    const [address, setAddress] = useState(payee?.address ?? "")
+    const [reference, setReference] = useState(payee?.reference ?? "")
     const [note, setNote] = useState(contact?.note ?? "")
 
     const trimmedName = name.trim()

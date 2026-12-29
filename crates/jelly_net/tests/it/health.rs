@@ -77,8 +77,10 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(3600));
     assert_eq!(fixture.entry().score_permille, 425);
 
-    fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(86_400));
-    assert_eq!(fixture.entry().score_permille, 750);
+    for age in [86_400, -86_400] {
+        fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored(age));
+        assert_eq!(fixture.entry().score_permille, 750);
+    }
 }
 
 #[test]

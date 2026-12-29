@@ -157,11 +157,17 @@ async fn bug_an_account_the_node_cannot_read_leaves_the_other_addresses_alone() 
     let other = WatchedAddress { id: 2, ..watched_as(USDT_SECRET, ScriptKind::TonV5r1) };
     adapter.set_watch_set(&[watched(), other]).await.unwrap();
     let unread = TonAddress::from_base64_url(watched().address.value()).unwrap();
-    node.state.lock().failures = vec![(unread, || TonError::Protocol)];
-    let events = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &events).await.expect_err("one address is unread");
-    let read = balances(&events.drain());
-    assert_eq!(read.len(), 4, "Gram and the listed jettons of the other: {read:?}");
+    let down = || NetError::NoneReady { chain: ChainId::Ton, operation: "call" }.into();
+    // Without an answer the pass ends there, and the next one begins with the other address. Four
+    // are its Gram and the listed jettons.
+    for (failure, balance_count) in
+        [(down as fn() -> TonError, 0), (down, 4), (|| TonError::Protocol, 4)]
+    {
+        node.state.lock().failures = vec![(unread.clone(), failure)];
+        let events = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &events).await.expect_err("one address is unread");
+        assert_eq!(balances(&events.drain()).len(), balance_count);
+    }
 }
 
 #[tokio::test]
@@ -332,22 +338,26 @@ async fn history_no_endpoint_could_serve_is_read_once_one_can_and_adds_up() {
 }
 
 #[tokio::test]
-async fn an_empty_jetton_wallet_is_asked_for_again_after_a_restart() {
-    let node = Node::new();
-    node.state.lock().jettons.push(FakeJetton::new(added().into(), 7));
-    let adapter = node.adapter_carrying(&[added()], watched()).await;
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    {
-        let mut state = node.state.lock();
-        let jetton = state.jetton(added());
-        jetton.wallet = TonAddress::new(0, [ADDED_SEED; 32].into());
-        jetton.status = String::from("active");
-        jetton.balance = 42;
+async fn the_wallet_of_an_added_jetton_is_asked_for_again_after_a_restart() {
+    // One node made up the active one.
+    for status in ["uninitialized", "active"] {
+        let node = Node::new();
+        node.state.lock().jettons.push(FakeJetton::new(added().into(), 7));
+        node.state.lock().jetton(added()).status = String::from(status);
+        let adapter = node.adapter_carrying(&[added()], watched()).await;
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        {
+            let mut state = node.state.lock();
+            let jetton = state.jetton(added());
+            jetton.wallet = TonAddress::new(0, [ADDED_SEED; 32].into());
+            jetton.status = String::from("active");
+            jetton.balance = 42;
+        }
+        let events = FakeEventSink::new();
+        let adapter = node.adapter_carrying(&[added()], watched()).await;
+        adapter.sync(Deadline::NEVER, &events).await.unwrap();
+        assert_eq!(balances_of(&events, added()), [42]);
     }
-    let events = FakeEventSink::new();
-    let adapter = node.adapter_carrying(&[added()], watched()).await;
-    adapter.sync(Deadline::NEVER, &events).await.unwrap();
-    assert_eq!(balances_of(&events, added()), [42]);
 }
 
 #[tokio::test]

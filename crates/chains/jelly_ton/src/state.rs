@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::CHAIN;
 use crate::cursor::{Cursor, Seen};
 use crate::error::TonError;
+use crate::history::JettonWallet;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
 use crate::sign;
@@ -73,7 +74,9 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     custom: Vec<CustomToken>,
     /// The engine takes a read of the stored cursor for the start of a pass, so a payment reads this.
-    seen: Mutex<BTreeMap<i64, Seen>>,
+    known: Mutex<BTreeMap<i64, (Seen, Vec<JettonWallet>)>>,
+    /// The added jettons whose decimals a payment has compared.
+    pub(crate) checked: Mutex<BTreeSet<Token>>,
     /// How often each history was read, so those a pass left out go first in the next.
     pub(crate) turns: Mutex<BTreeMap<i64, usize>>,
     /// Whether the last pass to reach each address read all of it.
@@ -87,7 +90,8 @@ impl States {
             sends: SendBook::new(Arc::clone(&cursors)),
             cursors,
             custom,
-            seen: Mutex::default(),
+            known: Mutex::default(),
+            checked: Mutex::default(),
             turns: Mutex::default(),
             read: Mutex::default(),
             asked: Mutex::default(),
@@ -135,7 +139,11 @@ impl States {
     }
 
     pub(crate) fn seen(&self, address_id: i64) -> Seen {
-        self.seen.lock().get(&address_id).copied().unwrap_or_default()
+        self.known.lock().get(&address_id).map_or_default(|(seen, _)| *seen)
+    }
+
+    pub(crate) fn jetton_wallets(&self, address_id: i64) -> Vec<JettonWallet> {
+        self.known.lock().get(&address_id).map_or_default(|(_, wallets)| wallets.clone())
     }
 
     pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
@@ -156,7 +164,7 @@ impl States {
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
-        self.seen.lock().insert(address_id, cursor.seen());
+        self.known.lock().insert(address_id, (cursor.seen(), cursor.jetton_wallets()?));
         let scope = CursorScope::Address(address_id);
         self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())

@@ -27,7 +27,7 @@ pub(crate) const READ_SPACING: Duration = Duration::from_secs(2);
 pub trait ZcashNode: Send + Sync + fmt::Debug {
     /// Fails when the response holds an `error` key.
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
-    /// One attempt, never repeated.
+    /// An error after any endpoint read the payment is never [`NetError::is_unsent`].
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
     /// The next [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
@@ -38,6 +38,9 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 struct View {
     expected_height: u32,
+    /// Gave the newest status. The rest changes only once its block is read, so a quote leaves a
+    /// running pass its view until then.
+    newest: Option<EndpointLabel>,
     height: u32,
     hash: Option<String>,
     endpoints: BTreeSet<EndpointLabel>,
@@ -58,6 +61,15 @@ fn behind(endpoint: &HttpEndpoint) -> NetError {
 
 const fn rotate(_error: &NetError) -> Outcome {
     Outcome::Rotate
+}
+
+/// Every pass offers an unlisted payment again, and refusals of it say nothing about an endpoint.
+const fn classify_broadcast(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Status { .. } | NetError::Protocol { .. }) {
+        Outcome::Skip
+    } else {
+        Outcome::Rotate
+    }
 }
 
 impl PooledNode {
@@ -93,22 +105,27 @@ impl PooledNode {
             .await;
         let (height, label, document) = best.settle(answered)?;
         if let Some(height) = height {
-            *self.view.write() = View {
-                expected_height: expected_height.max(height),
-                height,
-                hash: None,
-                endpoints: BTreeSet::from([label]),
-            };
+            let mut view = self.view.write();
+            view.expected_height = expected_height.max(height);
+            view.newest = Some(label);
         }
         Ok(document)
     }
 
     async fn read_in_view(&self, route: Route<'_>) -> Result<Value, ZcashError> {
-        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let is_tip = matches!(route, Route::Block(_));
+        let newest = self.view.read().newest.clone().filter(|_| is_tip);
+        let standing = |endpoint: &Endpoint| match &newest {
+            Some(label) if label == endpoint.label() => Standing::Preferred,
+            Some(_) => Standing::Fallback,
+            None => self.standing(endpoint),
+        };
         let (label, value) = self
             .pool
             .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
-                self.require_view(&endpoint).await?;
+                if !is_tip {
+                    self.require_view(&endpoint).await?;
+                }
                 let value = read(&endpoint, route, None).await?;
                 // Blockbook names no hash for a block it doesn't have.
                 if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
@@ -119,10 +136,9 @@ impl PooledNode {
             .await?;
         if let Route::Block(height) = route {
             let mut view = self.view.write();
-            if view.hash.is_none() && view.height == height {
-                view.hash = value.get("hash").and_then(Value::as_str).map(str::to_owned);
-                view.endpoints = BTreeSet::from([label]);
-            }
+            view.height = height;
+            view.hash = value.get("hash").and_then(Value::as_str).map(str::to_owned);
+            view.endpoints = BTreeSet::from([label]);
         }
         Ok(value)
     }
@@ -156,8 +172,16 @@ pub(crate) async fn read(
     timeout: Option<Duration>,
 ) -> Result<Value, NetError> {
     let (path, query) = route.path_and_query();
-    let request = HttpRequest::get().with_timeout(timeout);
-    let body = endpoint.send_query(&path, &query, request).await?.into_body()?;
+    fetch(endpoint, &path, &query, HttpRequest::get().with_timeout(timeout)).await
+}
+
+async fn fetch(
+    endpoint: &HttpEndpoint,
+    path: &str,
+    query: &str,
+    request: HttpRequest<'_>,
+) -> Result<Value, NetError> {
+    let body = endpoint.send_query(path, query, request).await?.into_body()?;
     let value: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid Zcash response"))?;
     if value.get("error").is_some() {
@@ -182,23 +206,19 @@ impl ZcashNode for PooledNode {
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         let _guard = self.gate.lock().await;
-        let answer = self
+        let response = self
             .pool
-            .broadcast_once(BROADCAST, rotate, async |endpoint: Arc<HttpEndpoint>| {
+            .call(BROADCAST, classify_broadcast, async |endpoint: Arc<HttpEndpoint>| {
                 // An endpoint stuck on an old block would keep the payment from every other node.
                 self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
                 let request = HttpRequest::post_bytes("text/plain", raw_hex.as_bytes());
-                endpoint.send("api/v2/sendtx/", request).await?.into_answer()
+                fetch(&endpoint, "api/v2/sendtx/", "", request).await
             })
             .await?;
-        // `RPC_DESERIALIZATION_ERROR`. After any other refusal a node can keep the payment and try
-        // it again by itself.
-        if answer.contains("\"-22: ") {
-            return Err(ZcashError::Invalid("The Zcash endpoint could not read this payment."));
-        }
-        serde_json::from_str::<Value>(&answer)
-            .ok()
-            .and_then(|answer| answer.get("result")?.as_str().map(str::to_owned))
+        response
+            .get("result")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
             .ok_or(ZcashError::Protocol)
     }
 
@@ -361,15 +381,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_refusal_to_decode_a_payment_ends_it() {
-        for (refusal, is_final) in [("-22: TX decode failed", true), ("-25: missing inputs", false)]
-        {
-            let answer = json!({"error":refusal}).to_string();
-            let server =
-                LoopbackHttp::start(move |_| ("400 Bad Request", answer.clone())).await.unwrap();
-            let refused = node_over(&[&server]).broadcast("00").await.unwrap_err();
-            assert_eq!(refused.is_unsent(), is_final, "{refused:?}");
-        }
+    async fn a_payment_one_server_refuses_goes_to_the_next_and_can_land_if_all_do() {
+        let refusal = json!({"error":"-26: refused"}).to_string();
+        let refusing = LoopbackHttp::start(move |_| ("400 Bad Request", refusal.clone()));
+        let refusing = refusing.await.unwrap();
+        let taking = LoopbackHttp::start(|_| ("200 OK", r#"{"result":"txid"}"#)).await.unwrap();
+        let node = node_over(&[&refusing, &taking]);
+        assert_eq!(node.broadcast("00").await.unwrap(), "txid");
+        let refused = node_over(&[&refusing]).broadcast("00").await.unwrap_err();
+        assert!(!refused.is_unsent(), "{refused:?}");
     }
 
     #[tokio::test]
@@ -409,6 +429,8 @@ mod tests {
         let node = node_over(&[&current, &behind]);
         let client = ZcashClient::new(Arc::<PooledNode>::clone(&node));
         assert_eq!(client.tip(&SystemClock).await.unwrap().height, HEIGHT);
+        // As a quote does in the middle of a pass.
+        node.get(Route::Status).await.unwrap();
         drop(current);
         node.get(Route::History { address: RECIPIENT, page: 1 }).await.unwrap_err();
         let refused = node.broadcast("00").await.unwrap_err();

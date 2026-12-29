@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, HeldReason,
-    HeldSend, SendStage, SignedTx, TxId, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EndpointLabel, EventSink,
+    HeldReason, HeldSend, SendStage, SignedTx, TxId, WalletEvent,
 };
 
 use crate::broadcast::{self, BroadcastReply};
@@ -19,6 +19,9 @@ use crate::walk;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::sync";
+
+/// How long after a send expired one endpoint's word is enough if no other answers.
+const LONE_WORD_MILLIS: i64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
@@ -36,7 +39,7 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TronError> {
-    let head = inputs.client.newest_head(inputs.clock).await?;
+    let head = inputs.client.newest_head(inputs.clock, None).await?;
     let tip = head.block;
     gates.retain(|address_id, _| watched.iter().any(|entry| entry.address_id == *address_id));
     if watched.is_empty() {
@@ -178,6 +181,39 @@ enum FollowedUp {
     Ended,
 }
 
+#[derive(Debug)]
+struct Judged {
+    verdict: Verdict,
+    is_missing: bool,
+    /// The one whose word the verdict is.
+    endpoint: EndpointLabel,
+}
+
+async fn judge(client: &TronClient, entry: &Tracked, head: &Head) -> Result<Judged, TronError> {
+    let tip = head.block;
+    let mined_millis = entry.expiration_millis;
+    // Bytes that can't be read can't be told dead either.
+    let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
+    // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
+    // fork can put it there.
+    let is_over = pending::has_expired(&tip, mined_millis) && tip.has_settled(last_height);
+    let receipt = if is_over {
+        client.receipt_everywhere(&entry.txid, mined_millis, head).await?
+    } else {
+        client.receipt(&entry.txid, mined_millis, head).await?
+    };
+    let has_landed = receipt.row.height().is_some();
+    let is_missing = !has_landed && receipt.is_conclusive;
+    let is_held = !is_missing
+        || !is_over
+        || client.holds_transaction(&entry.txid, mined_millis, head).await?;
+    Ok(Judged {
+        verdict: pending::verdict(&receipt.row, is_held, &tip),
+        is_missing,
+        endpoint: if has_landed { receipt.endpoint } else { head.endpoint.clone() },
+    })
+}
+
 async fn follow_up_send(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
@@ -185,30 +221,29 @@ async fn follow_up_send(
     head: &Head,
     events: &dyn EventSink,
 ) -> Result<FollowedUp, TronError> {
-    let tip = head.block;
     // The app may have closed before the submission recorded it.
     events.emit(WalletEvent::TxDetected(entry.sent_record())).await;
-    let mined_millis = entry.expiration_millis;
-    let has_expired = pending::has_expired(&tip, mined_millis);
-    // Bytes that can't be read can't be told dead either.
-    let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
-    // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
-    // fork can put it there.
-    let is_over = has_expired && tip.has_settled(last_height);
-    let receipt = if is_over {
-        inputs.client.receipt_everywhere(&entry.txid, mined_millis, head).await?
-    } else {
-        inputs.client.receipt(&entry.txid, mined_millis, head).await?
-    };
-    let is_missing = receipt.row.height().is_none() && receipt.is_conclusive;
-    let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
+    let mut tip = head.block;
+    let mut judged = judge(inputs.client, entry, head).await?;
+    if judged.verdict.has_failed() {
+        // A user told that a payment failed pays again, so it takes a second endpoint to say so.
+        let second = async {
+            let head = inputs.client.newest_head(inputs.clock, Some(&judged.endpoint)).await?;
+            Ok((head.block, judge(inputs.client, entry, &head).await?))
+        };
+        match second.await {
+            Ok(second) => (tip, judged) = second,
+            // One that never answers would keep the send pending for good.
+            Err(_) if tip.timestamp_millis > entry.expiration_millis + LONE_WORD_MILLIS => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let has_lost_block =
+        judged.is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
     if has_lost_block {
         events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &entry.txid))).await;
     }
-    let is_held = !is_missing
-        || !is_over
-        || inputs.client.holds_transaction(&entry.txid, mined_millis, head).await?;
-    match pending::verdict(&receipt.row, is_held, &tip) {
+    match judged.verdict {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
             if !landed.result.is_success() {
@@ -226,7 +261,7 @@ async fn follow_up_send(
             })
         }
         Verdict::InFlight => {
-            if !has_expired {
+            if !pending::has_expired(&tip, entry.expiration_millis) {
                 resend(inputs, signed).await;
             }
             Ok(if has_lost_block {

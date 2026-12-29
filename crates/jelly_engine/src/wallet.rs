@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::chains::{enabled_chains, poll_overrides, restore_heights};
 use crate::error::{blocking, derivation_slot};
+use crate::secret_cursor::forget_scan;
 use crate::seed::{self, NewSeed, SeedSource};
 use crate::session::{LockReason, LockState, Session};
 use crate::{WalletEngine, derive};
@@ -116,11 +117,9 @@ impl WalletEngine {
         }
         for wallet_id in strays {
             let handle = self.vault_handle(wallet_id);
-            let checked = blocking(move || {
-                let checked = handle.authorize_destruction();
-                handle.forget_scan().and(checked)
-            });
-            if matches!(checked.await, Err(CoreError::VaultUnreadable(_))) {
+            let checked = blocking(move || handle.authorize_destruction()).await;
+            // The user can have taken it off the list.
+            if matches!(checked, Err(CoreError::VaultUnreadable(_))) {
                 continue;
             }
             let wallet = NewWallet {
@@ -188,6 +187,10 @@ impl WalletEngine {
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
         self.verify_passphrase(&session).await?;
+        // A scan in the vault would go on past the history that a lost database held.
+        if self.inner.store.list_addresses(wallet_id, None).await?.is_empty() {
+            session.vault_write(forget_scan).await?;
+        }
 
         self.install_session(session, row.name);
         self.remember_opened(wallet_id).await;

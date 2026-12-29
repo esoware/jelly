@@ -26,7 +26,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, formatAmount, toBaseUnits } from "@/lib/amount.ts"
-import { assetContract, assetDecimals, assetLabel, isSameAsset, nativeAsset } from "@/lib/chain.ts"
+import { assetContract, assetDecimals, assetLabel, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
@@ -151,13 +151,11 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
             checked.comment ??
             checked.expiresAtUnixSecs) !== null
     if (isLink) {
-        let linkedAsset: AssetId | undefined = asset
-        if (checked.asset?.kind === "native") {
-            linkedAsset = nativeAsset(chain)
-        } else if (checked.asset?.kind === "token") {
-            const { contract } = checked.asset
-            linkedAsset = assets.find((option) => assetContract(option) === contract)
-        }
+        const contract = checked.asset?.kind === "token" ? checked.asset.contract : null
+        const linkedAsset =
+            checked.asset === null
+                ? asset
+                : assets.find((option) => assetContract(option) === contract)
         if (linkedAsset === undefined) {
             recipientError =
                 "This link asks for a token you do not show. Add it under Manage tokens first."
@@ -268,7 +266,9 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                               reference: trimmedOrNull(reference),
                                           }
                                 }
-                                ownAddresses={sourceAddresses}
+                                ownAddresses={sourceAddresses.filter(
+                                    (row) => sources.length > 1 || !sources.includes(row),
+                                )}
                                 onValueChange={(next) => {
                                     changeRecipient({ address: next, reference: null })
                                 }}

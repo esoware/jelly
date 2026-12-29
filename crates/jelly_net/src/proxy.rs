@@ -103,7 +103,17 @@ fn has_unread_setting() -> bool {
     })
 }
 
-#[cfg(not(windows))]
+/// `from_system` leaves out the SOCKS proxy and the script of macOS.
+#[cfg(target_os = "macos")]
+fn has_unread_setting() -> bool {
+    let shown = std::process::Command::new("/usr/sbin/scutil").arg("--proxy").output();
+    shown.is_ok_and(|shown| {
+        let settings = String::from_utf8_lossy(&shown.stdout);
+        ["SOCKSEnable : 1", "ProxyAutoConfigEnable : 1"].iter().any(|set| settings.contains(set))
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 const fn has_unread_setting() -> bool {
     false
 }

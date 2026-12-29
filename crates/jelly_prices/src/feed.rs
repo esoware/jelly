@@ -103,7 +103,6 @@ pub(crate) struct PassReport {
     pub(crate) moved: usize,
     pub(crate) refreshed: usize,
     pub(crate) retry_after: Option<Duration>,
-    pub(crate) is_unreachable: bool,
 }
 
 impl PassReport {
@@ -158,15 +157,15 @@ impl PricePoller {
         if matches!(decoded, Err(PriceError::Refused)) {
             decoded = self.ask_for_every_pair().await;
         }
-        let (outcome, quotes, retry_after, is_unreachable) = match decoded {
+        let (outcome, quotes, retry_after) = match decoded {
             Ok(quotes) => {
                 log_rejections(&quotes);
-                (PassOutcome::Answered, quotes, None, false)
+                (PassOutcome::Answered, quotes, None)
             }
             Err(error) => {
                 let retry_after = error.retry_after(now_unix_secs);
                 tracing::warn!(target: TARGET, %error, "a price request failed");
-                (PassOutcome::Failed, Quotes::default(), retry_after, error.is_unreachable())
+                (PassOutcome::Failed, Quotes::default(), retry_after)
             }
         };
 
@@ -180,7 +179,6 @@ impl PricePoller {
             moved: published.moved,
             refreshed: published.refreshed,
             retry_after,
-            is_unreachable,
         };
         log_pass(&report);
         report

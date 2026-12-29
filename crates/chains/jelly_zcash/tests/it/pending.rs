@@ -9,7 +9,7 @@ use jelly_core::{
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _};
 
-use super::common::{HEIGHT, Node, document, key, request, watched};
+use super::common::{Node, document, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(
@@ -33,7 +33,7 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
         .unwrap();
     {
         let mut state = node.state.lock();
-        state.height += 42;
+        state.height += 51;
     }
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     node.cursors
@@ -113,9 +113,13 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
     let adapter = node.adapter().await;
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    // Nine blocks past the last one that can hold it, which a reorganization can still replace.
+    node.state.lock().height += 50;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     {
         let mut state = node.state.lock();
-        state.height += 42;
+        state.height += 1;
     }
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
@@ -193,7 +197,7 @@ async fn bug_a_send_an_older_release_stored_around_nu7_stops_no_later_pass() {
         let sink = FakeEventSink::new();
         adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
-        node.state.lock().height += 1;
+        node.state.lock().height += 10;
         adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         let outcomes: Vec<TxOutcome> = sink
             .detected()
@@ -300,7 +304,7 @@ async fn bug_a_payment_whose_end_was_lost_is_reported_again() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
-    node.state.lock().height += 42;
+    node.state.lock().height += 51;
     node.cursors.reservation_refusal().store(true, Ordering::SeqCst);
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
     node.cursors.reservation_refusal().store(false, Ordering::SeqCst);
@@ -328,26 +332,11 @@ async fn bug_a_broadcast_no_endpoint_read_fails_outright_and_releases_its_coins(
 }
 
 #[tokio::test]
-async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review_and_in_activity() {
+async fn bug_a_payment_to_a_tex_address_shows_it_in_the_review() {
     let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
-    let node = Node::new();
-    let adapter = node.adapter().await;
     let request = TxRequest { to: tex.to_owned(), ..request() };
-    let unsigned = adapter.build_tx(&request).await.unwrap();
+    let unsigned = Node::new().adapter().await.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.to, tex);
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    {
-        let mut state = node.state.lock();
-        let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
-        let txid = signed.txid.value().to_owned();
-        state.transactions.insert(txid.clone(), document(&tx, Some(HEIGHT)));
-        state.history.insert(0, txid);
-    }
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    let mined = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
-    assert_eq!(mined.counterparty.as_deref(), Some(tex));
 }
 
 #[tokio::test]

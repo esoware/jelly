@@ -36,14 +36,14 @@ pub struct RpcCall {
     params: Box<RawValue>,
     least_height: u64,
     can_be_unknown: bool,
-    must_exist: bool,
+    should_exist: bool,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("every parameter list this crate sends is json");
-        Self { method, params, least_height: 0, can_be_unknown: false, must_exist: false }
+        Self { method, params, least_height: 0, can_be_unknown: false, should_exist: false }
     }
 
     /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
@@ -61,7 +61,7 @@ impl RpcCall {
     /// For what some node must have, so one that answers null is passed over.
     #[must_use]
     pub(crate) fn that_exists(self) -> Self {
-        Self { must_exist: true, ..self }
+        Self { should_exist: true, ..self }
     }
 
     pub const fn method(&self) -> Method {
@@ -110,7 +110,7 @@ impl RpcCall {
             let detail = "it has not reached the block this request needs";
             return Err(NetError::passed_over(endpoint, detail));
         }
-        if self.must_exist && answer.get() == RawValue::NULL.get() {
+        if self.should_exist && answer.get() == RawValue::NULL.get() {
             return Err(NetError::set_aside(endpoint, "it no longer has what this request needs"));
         }
         Ok(answer)

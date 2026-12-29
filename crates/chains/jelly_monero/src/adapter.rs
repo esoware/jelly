@@ -222,6 +222,7 @@ impl MoneroAdapter {
             .into_iter()
             .map(|owned| Candidate {
                 output: owned.output().clone(),
+                height: owned.height(),
                 key_image: owned.key_image(),
                 subaddress: owned.subaddress(),
             })

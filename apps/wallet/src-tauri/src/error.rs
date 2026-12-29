@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
-    RejectionKind, SkipReason, TxId, wire_enum,
+    RejectionKind, SkipReason, wire_enum,
 };
 use jelly_engine::StartupError;
 use serde::Serialize;
@@ -54,7 +54,6 @@ pub enum IpcErrorDetail {
     NoAdapter { chain: ChainId, reason: Option<SkipReason> },
     EndpointsDown { chain: ChainId, attempts: Vec<EndpointAttempt> },
     Rejected { rejection: RejectionKind },
-    Unresolved { txid: TxId },
     ProtocolTooNew { chain: ChainId, version: String },
     SchemaTooNew { found: u32, supported: u32 },
 }
@@ -122,8 +121,8 @@ impl From<CoreError> for IpcError {
             CoreError::NoAdapter { chain, reason } => {
                 Some(IpcErrorDetail::NoAdapter { chain, reason })
             }
-            CoreError::Unresolved { txid, .. } => Some(IpcErrorDetail::Unresolved { txid }),
-            CoreError::Chain(
+            CoreError::Unresolved { .. }
+            | CoreError::Chain(
                 ChainError::Unresolved(_)
                 | ChainError::Expired
                 | ChainError::Storage { .. }

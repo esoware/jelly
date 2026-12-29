@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, CustomToken, Token, TokenFacts};
+use jelly_core::{Amount, Clock, CustomToken, EndpointLabel, Token, TokenFacts};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -37,6 +37,7 @@ const fn is_kept(mined_millis: i64, head: &Head) -> bool {
 #[derive(Debug)]
 pub(crate) struct Lookup<T> {
     pub(crate) row: T,
+    pub(crate) endpoint: EndpointLabel,
     /// Whether an empty row means the transaction is in no block up to the head.
     pub(crate) is_conclusive: bool,
 }
@@ -55,10 +56,15 @@ impl TronClient {
     }
 
     /// The newest one if all are old, since a wallet with a wrong clock still has balances.
-    pub(crate) async fn newest_head(&self, clock: &dyn Clock) -> Result<Head, TronError> {
+    pub(crate) async fn newest_head(
+        &self,
+        clock: &dyn Clock,
+        left_out: Option<&EndpointLabel>,
+    ) -> Result<Head, TronError> {
         let now_millis = clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
         let timestamp_millis = now_millis.map_or(i64::MIN, |now| now - STALE_HEAD_MILLIS);
-        self.head(&Request::now_block().wanting(Wanted::HeadSince { timestamp_millis })).await
+        let request = Request::now_block().wanting(Wanted::HeadSince { timestamp_millis });
+        self.head(&request.but(left_out)).await
     }
 
     /// The block a send names. The head stands in for one its endpoint doesn't have.
@@ -71,7 +77,11 @@ impl TronClient {
     async fn head(&self, request: &Request) -> Result<Head, TronError> {
         let answer = self.node.call(request).await?;
         let block: NowBlock = answer.decode()?;
-        Ok(Head { block: block.block_ref(&answer)?, endpoint: answer.endpoint().clone() })
+        Ok(Head {
+            block: block.block_ref(&answer)?,
+            endpoint: answer.endpoint().clone(),
+            left_out: request.left_out().cloned(),
+        })
     }
 
     pub(crate) async fn chain_parameters(&self) -> Result<ChainParams, TronError> {
@@ -258,9 +268,11 @@ impl TronClient {
     ) -> Result<Lookup<T>, TronError> {
         let is_kept = mined_millis.is_some_and(|mined| is_kept(mined, head));
         let wanted = if is_kept { Wanted::Anything } else { Wanted::Transaction };
-        let answer = self.node.call(&request.wanting(wanted)).await?;
-        let is_conclusive = !is_kept || *answer.endpoint() == head.endpoint;
-        Ok(Lookup { row: answer.decode()?, is_conclusive })
+        let request = request.wanting(wanted).but(head.left_out.as_ref());
+        let answer = self.node.call(&request).await?;
+        let endpoint = answer.endpoint().clone();
+        let is_conclusive = !is_kept || endpoint == head.endpoint;
+        Ok(Lookup { row: answer.decode()?, endpoint, is_conclusive })
     }
 
     /// Whole blocks of rows, and whether they are the last ones.
@@ -279,7 +291,7 @@ impl TronClient {
         loop {
             let request =
                 Request::history(stream, address, order, page_rows, fingerprint.as_deref());
-            let page: Page<T> = match self.node.call(&request).await {
+            let page: Page = match self.node.call(&request).await {
                 Err(TronError::Net(NetError::TooLarge { .. })) if page_rows > 1 => {
                     page_rows = (page_rows / 10).max(1);
                     fingerprint = None;
@@ -290,12 +302,12 @@ impl TronClient {
             };
             fingerprint = page.fingerprint().map(str::to_owned);
             let is_last = fingerprint.is_none() || page.data.is_empty();
-            rows.extend(page.data);
+            rows.extend(page.rows());
             if is_last {
                 return Ok((rows, true));
             }
             let cut_millis = rows.last().and_then(Row::timestamp_millis);
-            if rows[0].timestamp_millis() != cut_millis {
+            if rows.first().is_some_and(|row| row.timestamp_millis() != cut_millis) {
                 rows.retain(|row| row.timestamp_millis() != cut_millis);
                 return Ok((rows, false));
             }

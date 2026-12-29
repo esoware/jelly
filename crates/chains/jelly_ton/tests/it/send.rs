@@ -1,4 +1,5 @@
 use std::slice::from_ref;
+use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, KeyKind, ScriptKind,
@@ -124,6 +125,12 @@ async fn a_payment_ends_no_later_than_its_link() {
     let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
     let body = WalletExtMsgBodyV5::from_cell(&message.body.value).unwrap();
     assert_eq!(i64::from(body.valid_until), expiry_unix_secs);
+    adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
+    node.clock.advance(Duration::from_secs(60));
+    assert_refused(
+        &adapter.quote_fee(&request).await.unwrap_err(),
+        "This payment link has expired. Ask the recipient for a new one.",
+    );
 }
 
 #[tokio::test]

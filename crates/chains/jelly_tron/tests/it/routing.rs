@@ -504,7 +504,12 @@ async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
 }
 
 /// A full node some time behind the clock. java-tron ships with contract calls off.
-async fn full_node(behind_secs: i64, balance_sun: u64, can_call: bool) -> LoopbackHttp {
+async fn full_node(
+    behind_secs: i64,
+    balance_sun: u64,
+    can_call: bool,
+    receipt: &'static str,
+) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
         let body = match request.path() {
             "/wallet/getblock" => head_json(-behind_secs),
@@ -515,7 +520,7 @@ async fn full_node(behind_secs: i64, balance_sun: u64, can_call: bool) -> Loopba
             "/wallet/triggerconstantcontract" => {
                 String::from(r#"{"result":{"code":"CONTRACT_VALIDATE_ERROR","message":"off"}}"#)
             }
-            _ => String::from("{}"),
+            _ => receipt.to_owned(),
         };
         ("200 OK", body)
     })
@@ -527,9 +532,15 @@ async fn full_node(behind_secs: i64, balance_sun: u64, can_call: bool) -> Loopba
 async fn bug_a_node_that_has_stopped_or_runs_no_calls_is_passed_over_for_one_that_can_answer() {
     const HOURS: i64 = 3_600;
     for (first, second) in [
-        (full_node(6 * HOURS, 9_000_000, true).await, full_node(60, 7_000_000, true).await),
-        (full_node(6 * HOURS, 9_000_000, true).await, full_node(HOURS, 7_000_000, true).await),
-        (full_node(0, 7_000_000, false).await, full_node(0, 7_000_000, true).await),
+        (
+            full_node(6 * HOURS, 9_000_000, true, "{}").await,
+            full_node(60, 7_000_000, true, "{}").await,
+        ),
+        (
+            full_node(6 * HOURS, 9_000_000, true, "{}").await,
+            full_node(HOURS, 7_000_000, true, "{}").await,
+        ),
+        (full_node(0, 7_000_000, false, "{}").await, full_node(0, 7_000_000, true, "{}").await),
     ] {
         let clock = Arc::new(FakeClock::new(1_786_585_806_000));
         let urls = [first.url(), second.url()];
@@ -599,6 +610,55 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
         "the send landed, and a user told it failed because one node has dropped its block pays \
          again"
     );
+}
+
+#[tokio::test]
+async fn bug_a_send_has_failed_only_once_a_second_endpoint_says_so() {
+    const REVERTED: &str = r#"{"id":"aa","blockNumber":85304890,"receipt":{"result":"REVERT"}}"#;
+    // What each says of the send, and how long after the build.
+    const FAILED: Option<(&str, i64)> = Some((REVERTED, 0));
+    const PENDING: Option<(&str, i64)> = Some(("{}", 0));
+    const EXPIRED: Option<(&str, i64)> = Some(("{}", 700));
+    const LONG_EXPIRED: Option<(&str, i64)> = Some(("{}", 700 + 3_600));
+    const DOWN: Option<(&str, i64)> = None;
+    for (endpoints, has_failed) in [
+        (&[FAILED, PENDING][..], false),
+        (&[FAILED, DOWN], false),
+        (&[FAILED, FAILED], true),
+        (&[FAILED], true),
+        (&[EXPIRED, PENDING], false),
+        (&[EXPIRED, DOWN], false),
+        (&[EXPIRED, EXPIRED], true),
+        (&[EXPIRED], true),
+        (&[LONG_EXPIRED, DOWN], true),
+        (&[LONG_EXPIRED, PENDING], false),
+    ] {
+        let signer = ready(&sender()).await;
+        let unsigned = signer.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+        let signed = signer.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+        signer.adapter.broadcast(&signed).await.unwrap();
+
+        let mut servers = Vec::new();
+        for &endpoint in endpoints {
+            servers.push(match endpoint {
+                Some((receipt, secs)) => full_node(-secs, 7_000_000, true, receipt).await,
+                None => LoopbackHttp::start(|_| ("502 Bad Gateway", String::new())).await.unwrap(),
+            });
+        }
+        let urls: Vec<&str> = servers.iter().map(LoopbackHttp::url).collect();
+        // On a fake clock, the cooldown of the one that is down would never end.
+        let pool = http_pool(ChainId::Tron, Transport::TronHttp, Arc::new(SystemClock), &urls);
+        let clock = Arc::new(FakeClock::default());
+        let node = Arc::new(PooledNode::new(pool, None));
+        let adapter = TronAdapter::new(node, signer.cursors, Arc::<FakeClock>::clone(&clock), &[]);
+        adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+        let sink = FakeEventSink::new();
+        adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
+        let reported = records(&sink.drain());
+        let outcomes: Vec<TxOutcome> = reported.iter().map(|record| record.outcome).collect();
+        assert_eq!(outcomes == [TxOutcome::Failed], has_failed, "{endpoints:?}: {outcomes:?}");
+        assert_eq!(adapter.in_flight(), usize::from(!has_failed), "{endpoints:?}");
+    }
 }
 
 #[tokio::test]

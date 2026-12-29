@@ -8,6 +8,7 @@ use crate::error::XrpError;
 const SCAN_VERSION: u8 = 2;
 // Earlier mainnet ledgers were lost, so no server has them.
 const FIRST_MAINNET_LEDGER: u32 = 32_570;
+const LEDGERS_PER_DAY: u32 = 22_000;
 
 /// Stored per address, so the field names are a disk format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,13 @@ impl Cursor {
 
     pub(crate) fn from_ledger(next_ledger: u32) -> Self {
         Self { next_ledger: Some(next_ledger), ..Self::default() }
+    }
+
+    /// A server that reported a ledger far above the real one never listed what this calls read. One
+    /// that is hours behind proves nothing.
+    pub(crate) fn is_disproved_by(&self, tip: u32) -> bool {
+        let (next_ledger, last_ledger) = self.range(tip);
+        next_ledger.max(last_ledger).saturating_sub(tip) > LEDGERS_PER_DAY
     }
 
     pub(crate) fn range(&self, tip: u32) -> (u32, u32) {

@@ -260,15 +260,6 @@ impl HttpResponse {
         String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
     }
 
-    /// Also the body of a failed answer, which can say why. A 429 or a 503 only turns the request
-    /// away.
-    pub fn into_answer(mut self) -> Result<String, NetError> {
-        if !matches!(self.status, 429 | 503) {
-            self.status = 200;
-        }
-        self.into_body()
-    }
-
     /// Some hosts send a JSON-RPC error under an HTTP status of its own, such as Pocket Network's
     /// 500 for what a node refused. The statuses left out say more than such a body would.
     fn into_rpc_body(self) -> Result<String, NetError> {

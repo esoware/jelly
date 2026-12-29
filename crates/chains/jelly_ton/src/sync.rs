@@ -5,7 +5,7 @@ use jelly_core::{
 
 use crate::client::{Account, AccountState, Position, TonClient};
 use crate::config::CHAIN;
-use crate::cursor::{Cursor, JettonCursor, Stream};
+use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
 use crate::state::States;
@@ -59,7 +59,13 @@ pub(crate) async fn run(
         let (height, account) = match read {
             Ok(read) => read,
             Err(error) => {
+                let is_down = !is_answer(&error);
                 failure.get_or_insert(error);
+                if is_down {
+                    // Another address can only take as long again, so the next pass begins with those.
+                    states.next_turn(entry.address_id);
+                    break;
+                }
                 continue;
             }
         };
@@ -137,6 +143,7 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let entry = self.entry;
         let head = &account.last_transaction_id;
+        cursor.drop_false_head(Stream::Wallet, head.lt);
         cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
@@ -192,15 +199,13 @@ impl Pass<'_> {
         let address_id = self.entry.address_id;
         let mut is_resolved = true;
         for token in self.states.tokens() {
-            let known = cursor.jettons.iter().find(|known| known.token == token);
-            let is_known = known.is_some();
-            // A wallet that never named its owner back is a single node's word.
-            let is_confirmed = known.is_some_and(JettonCursor::is_confirmed);
+            let is_known = cursor.jettons.iter().any(|known| known.token == token);
             let is_late = self.deadline.is_expired(self.clock);
             if is_late && !is_known {
                 return Ok(false);
             }
-            let should_ask = !is_late && !is_confirmed && self.states.ask_once(address_id, token);
+            // The wallet of an added jetton is a single node's word, so each session asks again.
+            let should_ask = !is_late && self.states.ask_once(address_id, token);
             if is_known && !should_ask {
                 continue;
             }
@@ -314,10 +319,11 @@ impl Pass<'_> {
         else {
             return Ok(());
         };
-        // Another app with the same key can have used the number.
-        let is_seqno_used = account
-            .sequence(&payment.pubkey, payment.version)
-            .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno);
+        // Another app with the same key can have used the number, but only in a later transaction.
+        let is_seqno_used = account.last_transaction_id.lt > payment.before_lt
+            && account
+                .sequence(&payment.pubkey, payment.version)
+                .is_ok_and(|(next_seqno, _)| next_seqno > payment.seqno);
         let is_dead = is_seqno_used || account.sync_utime > payment.valid_until;
         let SendStage::Sent(signed) = stage else {
             self.states.sends.release_unsent(|held| is_dead && held.payment == payment);
@@ -369,6 +375,8 @@ impl Pass<'_> {
         if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
+        cursor.drop_false_head(Stream::Jetton(index), head.lt);
+        let jetton = &mut cursor.jettons[index];
         match account.state {
             AccountState::Active if jetton.is_confirmed_at(head.lt) => {}
             AccountState::Active => {

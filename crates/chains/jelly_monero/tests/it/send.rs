@@ -201,7 +201,9 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     for output in owned_in(&recorded, paid.clone(), &[]) {
         fake.register_real(&output);
     }
-    fake.distribute(|block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 });
+    fake.distribute(
+        move |block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 },
+    );
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
         Arc::<FakeNode>::clone(&fake),

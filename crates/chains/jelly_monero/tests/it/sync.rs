@@ -614,6 +614,28 @@ async fn bug_a_transaction_from_another_device_shows_before_a_block_has_it() {
 }
 
 #[tokio::test]
+async fn bug_a_send_from_another_device_keeps_its_row_as_long_as_it_holds_its_coins() {
+    let harness = Harness::new().await;
+    let other = copy(&harness).await;
+    let (_, signed) = paid(&harness, &stranger().address(0, 0), 1_000).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    sync(&harness, &other).await;
+    let left = account_balance(&other, 0).spendable();
+
+    harness.node.forget(&bytes32(signed.txid.value()));
+    harness.node.serve(base_chain(harness.height).run(landed, 30, 9).finish());
+    for tip in [landed + 1, landed + 29] {
+        harness.node.set_tip(tip);
+        let events = sync(&harness, &other).await;
+        let is_gone = events.iter().any(|event| matches!(event, WalletEvent::TxRetracted(_)));
+        assert!(!is_gone, "a node can still have it: {events:?}");
+        assert_eq!(account_balance(&other, 0).spendable(), left);
+    }
+}
+
+#[tokio::test]
 async fn a_restore_asks_for_more_blocks_at_a_time_while_answers_are_quick() {
     const REFUSED: u64 = 800;
     let harness = Harness::unsynced(MoneroConfig { batch_blocks: 100, ..config() }).await;

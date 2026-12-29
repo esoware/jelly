@@ -10,6 +10,7 @@ use crate::config::{NATIVE, SolanaConfig};
 use crate::error::SolanaError;
 use crate::fee::{self, ComputeUnits, Pricing};
 use crate::payload::SolanaPayload;
+use crate::pending::BLOCKHASH_BLOCKS;
 use crate::preview::sol_text;
 use crate::rent::RentQuote;
 use crate::route::{Leg, Route};
@@ -68,10 +69,11 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     };
     route.memo = request.comment.clone().filter(|comment| !comment.is_empty());
     let sampled_accounts = route.writable_accounts();
+    let block_height = inputs.states.block_height();
     // Before the balance, so one that a pass settles in between isn't missed.
     let sends = inputs.states.in_flight(address_id);
     let (reads, optional) = tokio::join!(
-        inputs.client.build_reads(&route, inputs.states.block_height(), &sends),
+        inputs.client.build_reads(&route, block_height, &sends),
         inputs.client.optional_reads(&route)
     );
     let reads = reads?;
@@ -126,7 +128,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         pricing,
         market,
         blockhash: reads.blockhash.blockhash,
-        expiry_height: reads.blockhash.last_valid_block_height,
+        // One endpoint's word, and too low a height calls a payment dead that can still land.
+        expiry_height: reads.blockhash.last_valid_block_height.max(block_height + BLOCKHASH_BLOCKS),
         lamports: reads.lamports,
         available: reads.available,
         account_rent,

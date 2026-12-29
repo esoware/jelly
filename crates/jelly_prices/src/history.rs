@@ -124,15 +124,15 @@ impl PriceHistoryLoader {
         let mut missing = self.requests.clone();
         let mut schedule = Schedule::default();
         loop {
-            let (retry_after, is_unreachable) = self.load(&mut missing).await;
+            let retry_after = self.load(&mut missing).await;
             if missing.is_empty() {
                 return;
             }
-            sleep(schedule.backoff(retry_after, is_unreachable)).await;
+            sleep(schedule.backoff(retry_after)).await;
         }
     }
 
-    async fn load(&self, missing: &mut Vec<CandleRequest>) -> (Option<Duration>, bool) {
+    async fn load(&self, missing: &mut Vec<CandleRequest>) -> Option<Duration> {
         let mut in_flight = JoinSet::new();
         for request in &*missing {
             let request = request.clone();
@@ -154,7 +154,6 @@ impl PriceHistoryLoader {
 
         let mut loaded = Vec::new();
         let mut retry_after = None;
-        let mut is_unreachable = false;
         while let Some(answered) = in_flight.join_next().await {
             match answered {
                 Ok(Ok(series)) => loaded.push(series),
@@ -166,7 +165,6 @@ impl PriceHistoryLoader {
                         .ok()
                         .and_then(|now_unix_secs| error.retry_after(now_unix_secs));
                     retry_after = retry_after.max(asked);
-                    is_unreachable |= error.is_unreachable();
                 }
                 Err(error) => {
                     tracing::warn!(target: TARGET, %error, "a price history task didn't finish");
@@ -193,7 +191,7 @@ impl PriceHistoryLoader {
                 }
             });
         }
-        (retry_after, is_unreachable)
+        retry_after
     }
 }
 
@@ -474,8 +472,8 @@ mod tests {
         assert!(asked_by_minute[0] >= 2, "the first retry comes within a minute");
         let quiet_minutes: Vec<usize> =
             asked_by_minute.chunk_by(|left, right| left == right).map(<[usize]>::len).collect();
-        assert!(quiet_minutes.iter().all(|&minutes| minutes <= 15), "{quiet_minutes:?}");
-        assert!(quiet_minutes.iter().any(|&minutes| minutes >= 10), "{quiet_minutes:?}");
+        assert!(quiet_minutes.iter().all(|&minutes| minutes <= 2), "{quiet_minutes:?}");
+        assert!(quiet_minutes.contains(&2), "{quiet_minutes:?}");
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }

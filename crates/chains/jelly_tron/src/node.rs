@@ -1,5 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, SecretText};
@@ -54,8 +55,9 @@ const fn classify_unbounded(error: &NetError) -> Outcome {
 /// has no such transaction.
 ///
 /// A broadcast tries `fallback` on the same endpoint only when `preferred` answers 404 or 405,
-/// since any other failure leaves the outcome unknown. A node behind the others refuses bytes they
-/// take, so they are refused only once every endpoint refuses them, or the user's pin.
+/// since any other failure leaves the outcome unknown. An endpoint can keep bytes it refused, and
+/// one behind the others refuses bytes they take. So all are offered them and two have to refuse
+/// them, unless there is one or the user pinned it.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -191,6 +193,16 @@ impl PooledNode {
         Self { pool, api_key, leader: Mutex::default() }
     }
 
+    /// A pin's word is enough, so no other host learns of the payment. `TronGrid` is asked about a
+    /// transaction again, since no other one keeps every block.
+    fn can_leave_out(&self, first: &EndpointLabel, wanted: Wanted) -> bool {
+        let (firsts, others): (Vec<_>, Vec<_>) =
+            self.pool.endpoints().iter().partition(|endpoint| endpoint.label() == first);
+        !others.is_empty()
+            && firsts.iter().all(|first| first.origin() != EndpointOrigin::Pinned)
+            && !(wanted == Wanted::Transaction && is_trongrid(first))
+    }
+
     async fn exchange(
         &self,
         endpoint: &HttpEndpoint,
@@ -225,8 +237,12 @@ impl TronNode for PooledNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
         let route = request.route();
         let leader = self.leader.lock().clone();
+        let left_out =
+            request.left_out().filter(|first| self.can_leave_out(first, request.wanted()));
         let standing = |endpoint: &Endpoint| {
-            if route.is_indexer() {
+            if left_out == Some(endpoint.label()) {
+                Standing::Excluded
+            } else if route.is_indexer() {
                 indexer_standing(endpoint)
             } else if leader.as_ref() == Some(endpoint.label()) {
                 Standing::First
@@ -265,6 +281,7 @@ impl TronNode for PooledNode {
         fallback: &Request,
     ) -> Result<Answered, TronError> {
         let refusals = BestAnswer::default();
+        let refusal_count = AtomicUsize::new(0);
         let sent = self
             .pool
             .broadcast_once_ranked(
@@ -290,13 +307,18 @@ impl TronNode for PooledNode {
                     if is_absent && endpoint.endpoint().origin() == EndpointOrigin::Pinned {
                         return Ok(answer);
                     }
+                    refusal_count.fetch_add(1, Ordering::Relaxed);
                     // java-tron can answer `NOT_ENOUGH_EFFECTIVE_CONNECTION` after it took the bytes
                     // into its pool, so such an answer has the last word.
                     Err(refusals.set_aside(endpoint.label(), u64::from(!is_absent), answer))
                 },
             )
             .await;
+        let is_lone = refusal_count.into_inner() == 1 && self.pool.endpoints().len() > 1;
         match sent {
+            Err(NetError::AllFailed { chain, operation, attempts, .. }) if is_lone => {
+                Err(NetError::AllFailed { chain, operation, attempts, has_sent: true })
+            }
             Err(error) if error.is_unsent() => refusals.settle(Err(error)),
             sent => sent,
         }
@@ -335,11 +357,13 @@ mod tests {
         const TAKEN: &str = r#"{"result":true}"#;
         const STALE: &str = r#"{"result":false,"code":"TAPOS_ERROR"}"#;
         const UNRELAYED: &str = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
+        const BUSY: &str = r#"{"Error":"lack of computing resources"}"#;
         const LOST: &str = "";
         for (answers, is_pinned, last_word) in [
             ([STALE, TAKEN], false, Some(TAKEN)),
             ([STALE, STALE], false, Some(STALE)),
             ([STALE, LOST], false, None),
+            ([STALE, BUSY], false, None),
             ([UNRELAYED, STALE], false, Some(UNRELAYED)),
             ([STALE, UNRELAYED], false, Some(UNRELAYED)),
             ([STALE, TAKEN], true, Some(STALE)),
@@ -347,8 +371,22 @@ mod tests {
             let (node, _servers) = serving(&answers, is_pinned).await;
             let [preferred, fallback] =
                 [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
-            let answer = node.broadcast(&preferred, &fallback).await.ok();
-            assert_eq!(answer.as_ref().map(|answer| &*answer.body), last_word, "{answers:?}");
+            let answer = node.broadcast(&preferred, &fallback).await;
+            if let Err(TronError::Net(error)) = &answer {
+                assert!(!error.is_unsent(), "the one that refused it can have it: {answers:?}");
+            }
+            assert_eq!(answer.ok().map(|answer| answer.body).as_deref(), last_word, "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_opinion_comes_from_another_endpoint_unless_the_first_is_a_pin() {
+        for (is_pinned, asked) in [(false, [1, 1]), (true, [2, 0])] {
+            let (node, servers) = serving(&[r#"{"id":"aa"}"#; 2], is_pinned).await;
+            let request = Request::transaction_info_by_id("aa");
+            let first = node.call(&request).await.unwrap();
+            node.call(&request.but(Some(first.endpoint()))).await.unwrap();
+            assert_eq!([0, 1].map(|index| servers[index].requests().len()), asked);
         }
     }
 

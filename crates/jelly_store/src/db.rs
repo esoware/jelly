@@ -107,7 +107,12 @@ pub(crate) fn open(
     // Read now so a broken clock fails the open, not the first write.
     let now_unix_secs = clock.now_secs()?;
 
-    let (mut writer, mut moved_to) = match open_checked(&path) {
+    let opened = match open_checked(&path) {
+        // The check also reports a page that it failed to read just once.
+        Err(StoreError::Corrupt) => open_checked(&path),
+        opened => opened,
+    };
+    let (mut writer, mut moved_to) = match opened {
         Ok(connection) => (connection, None),
         Err(StoreError::Corrupt) => {
             let moved_to = move_damaged_aside(&path, now_unix_secs)?;

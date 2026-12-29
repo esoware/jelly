@@ -9,7 +9,7 @@ use monero_interface::{
 };
 use monero_wallet::ed25519::Point;
 use monero_wallet::ringct::clsag::Decoys;
-use monero_wallet::{DEFAULT_LOCK_WINDOW, OutputWithDecoys, WalletOutput};
+use monero_wallet::{OutputWithDecoys, WalletOutput};
 use parking_lot::Mutex;
 use rand_core_06::OsRng;
 use zeroize::Zeroizing;
@@ -61,17 +61,20 @@ impl Distribution {
         self.cumulative_outputs.last().copied().unwrap_or_default()
     }
 
-    /// With counts that end or slow down below it, an output is the newest member of its ring for
+    /// With counts that put it in another block, a coin can be the newest member of its ring for
     /// everyone to see.
-    fn has_unlocked(&self, position: u64) -> bool {
-        let mut newest_first = self.cumulative_outputs.iter().rev();
-        newest_first.nth(DEFAULT_LOCK_WINDOW - 1).is_some_and(|&unlocked| position < unlocked)
+    fn holds(&self, coin: &Candidate) -> bool {
+        let depth = usize::try_from(self.height.saturating_sub(coin.height)).unwrap_or(usize::MAX);
+        let mut older = self.cumulative_outputs.iter().rev().skip(depth);
+        let place = coin.output.index_on_blockchain();
+        older.next().is_some_and(|&end| place < end) && older.next().is_none_or(|&end| place >= end)
     }
 }
 
 /// No `Debug`, because the output carries its key offset.
 pub(crate) struct Candidate {
     pub output: WalletOutput,
+    pub height: u64,
     pub key_image: [u8; 32],
     pub subaddress: Subaddress,
 }
@@ -135,10 +138,7 @@ impl RingMaker<'_> {
         // A first answer can deny a few members, such as mining rewards that are still locked.
         const MOST_REQUESTS: usize = 5;
         let endpoint = self.distribution.endpoint();
-        if let Some(coin) = coins
-            .iter()
-            .find(|coin| !self.distribution.has_unlocked(coin.output.index_on_blockchain()))
-        {
+        if let Some(coin) = coins.iter().find(|coin| !self.distribution.holds(coin)) {
             self.state.lock().doubt_index(coin.key_image, endpoint);
             return Err(MoneroError::Decoys);
         }

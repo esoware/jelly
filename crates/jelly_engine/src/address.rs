@@ -410,10 +410,16 @@ impl WalletEngine {
                 Ok::<_, CoreError>(unheld)
             })
             .await?;
-        // One at a time, so a later one that fails or hangs doesn't cost those already found.
+        // One at a time, so one that fails or hangs doesn't cost the others.
+        let mut outcome = Ok(());
         for (script, address) in unheld {
-            if probe.used(slice::from_ref(&address)).await?.is_empty() {
-                continue;
+            match probe.used(slice::from_ref(&address)).await {
+                Ok(used) if used.is_empty() => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    outcome = Err(error.into());
+                    continue;
+                }
             }
             let new = NewAddress {
                 wallet_id: session.wallet_id(),
@@ -429,7 +435,7 @@ impl WalletEngine {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        outcome
     }
 
     pub(crate) async fn require_row(

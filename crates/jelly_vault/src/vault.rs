@@ -164,11 +164,6 @@ impl Vault {
         Ok(())
     }
 
-    /// The scan would go on past a history that the database lost.
-    pub fn forget_scan(&self) -> Result<(), VaultError> {
-        disk::remove_if_present(&self.state_path())
-    }
-
     fn staged_path(&self) -> PathBuf {
         self.path.with_added_extension("deleting")
     }
@@ -343,7 +338,10 @@ impl UnlockedVault {
         if path.exists() {
             let bytes = fs::read(&path).map_err(|error| VaultError::io(path, error))?;
             let plaintext = VaultFile::parse(&bytes)?.open(&self.keys.cipher)?;
-            self.entries.extend(payload::decode(&plaintext)?);
+            let state = payload::decode(&plaintext)?;
+            // The vault file still holds a copy until it is written again.
+            self.entries.retain(|_, blob| blob.kind() != BlobKind::MoneroScanState);
+            self.entries.extend(state);
         } else if self.find(BlobKind::MoneroScanState).is_some() {
             self.persist(BlobKind::MoneroScanState)?;
         }

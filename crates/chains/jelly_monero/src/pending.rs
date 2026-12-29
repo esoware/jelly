@@ -1,6 +1,7 @@
 use std::fmt;
 
 use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
+use jelly_net::NetError;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
@@ -9,9 +10,9 @@ use crate::node::{NodeChoice, broadcast_through_ring};
 use crate::params::{ASSET, REORG_WINDOW};
 use crate::record::pruned_fee_of;
 use crate::sign::parse_signed;
-use crate::state::ScanState;
+use crate::state::{ScanState, Spend};
 use crate::subaddress::Subaddress;
-use crate::sync::Pass;
+use crate::sync::{Pass, TRUSTED_REORG_BLOCKS};
 
 const TARGET: &str = "jelly::monero::pending";
 
@@ -47,27 +48,11 @@ impl fmt::Debug for InFlight {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settled {
-    /// The scan has already reported it with its real height and fee.
-    Landed {
-        height: u64,
-    },
-    Displaced,
-}
-
 impl InFlight {
-    fn settled(&self, state: &ScanState) -> Option<Settled> {
-        let mut landed = None;
-        for image in &self.key_images {
-            let Some(spend) = state.spend_of(image) else { continue };
-            if spend.txid == self.txid {
-                landed = Some(landed.map_or(spend.height, |height: u64| height.min(spend.height)));
-            } else {
-                return Some(Settled::Displaced);
-            }
-        }
-        landed.map(|height| Settled::Landed { height })
+    /// The spend of one of its coins in a block, another transaction's if there is one.
+    fn settled(&self, state: &ScanState) -> Option<Spend> {
+        let spends = self.key_images.iter().filter_map(|image| state.spend_of(image));
+        spends.max_by_key(|spend| spend.txid != self.txid)
     }
 
     const fn age_at(&self, tip_height: u64) -> u64 {
@@ -83,12 +68,9 @@ impl InFlight {
     /// A pool holds what a reorganization returned to it for longer than what was sent to it.
     fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
-        let has_returned = state.outputs().iter().any(|output| {
-            output.spend().is_some_and(|spend| spend.is_orphaned && spend.txid == self.txid)
-        });
         self.age_at(tip) >= budget_blocks
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
-            && !has_returned
+            && !state.has_orphaned_spend(&self.txid)
     }
 
     /// The payment and its fee.
@@ -157,23 +139,28 @@ impl TerminalSend {
 pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
     let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
     for send in waiting_sends {
-        // A guard in the match scrutinee would live through the arms, which lock the
-        // state again.
-        let verdict = send.settled(&pass.state.lock());
-        match verdict {
-            Some(Settled::Landed { height }) => {
-                let mut state = pass.state.lock();
-                if state.tip_height().saturating_sub(height) >= REORG_WINDOW {
-                    state.retire_landed(&send.txid);
+        let (tip, settled) = {
+            let state = pass.state.lock();
+            (state.tip_height(), send.settled(&state))
+        };
+        if let Some(Spend { txid, height, .. }) = settled {
+            let depth = tip.saturating_sub(height);
+            if txid == send.txid {
+                if depth >= REORG_WINDOW {
+                    pass.state.lock().retire_landed(&txid);
                     tracing::info!(target: TARGET, height, "a monero send landed");
                 }
-                continue;
+            } else if depth >= TRUSTED_REORG_BLOCKS {
+                // One node can make the blocks up, and a payment made again would land beside this
+                // one. A user may run just one node.
+                let other = NodeChoice::AnyBut(&send.endpoint);
+                if let Ok(true) | Err(MoneroError::Net(NetError::NoEndpoints { .. })) =
+                    pass.node.is_known(other, txid).await
+                {
+                    pass.state.lock().retire_failed(&send.txid);
+                }
             }
-            Some(Settled::Displaced) => {
-                pass.state.lock().retire_failed(&send.txid);
-                continue;
-            }
-            None => {}
+            continue;
         }
         if let Some(address_id) = pass.watched.attribute(send.subaddress) {
             let Subaddress { major, minor } = send.subaddress;
@@ -182,8 +169,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
             pass.events.emit(WalletEvent::TxDetected(record)).await;
         }
 
-        let age = send.age_at(pass.state.lock().tip_height());
-        let choice = if age < SECOND_OPINION_BLOCKS {
+        let choice = if send.age_at(tip) < SECOND_OPINION_BLOCKS {
             NodeChoice::Only(&send.endpoint)
         } else {
             NodeChoice::AnyBut(&send.endpoint)
@@ -220,7 +206,6 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
                 state.retire_failed(&send.txid);
                 continue;
             }
-            let tip = state.tip_height();
             send.age_at(tip) <= pass.config.resend_blocks()
                 && state.sends_mut().claim_resend(send.txid, tip)
         };

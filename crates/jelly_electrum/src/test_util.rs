@@ -61,19 +61,15 @@ fn foreign_header() -> block::Header {
     header
 }
 
-/// A key of [`Answer::Keyed`].
+/// The key of [`Answer::Keyed`] for any other first parameter.
 pub const ANYTHING_ELSE: &str = "*";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Result(String),
     Each(Vec<String>),
-    /// By the first parameter, or [`ANYTHING_ELSE`].
     Keyed(BTreeMap<String, String>),
-    Error {
-        code: i64,
-        message: String,
-    },
+    Error { code: i64, message: String },
     Deferred(String),
     Silence,
     HangUp,

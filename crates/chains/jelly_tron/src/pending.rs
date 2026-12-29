@@ -105,6 +105,16 @@ pub(crate) enum Verdict {
     Expired,
 }
 
+impl Verdict {
+    pub(crate) const fn has_failed(&self) -> bool {
+        match self {
+            Self::Landed { landed, .. } => !landed.result.is_success(),
+            Self::InFlight => false,
+            Self::Expired => true,
+        }
+    }
+}
+
 /// `is_held` while a block could still take the send.
 pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
     if let Some(height) = info.height() {

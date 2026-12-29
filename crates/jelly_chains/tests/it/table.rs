@@ -81,6 +81,14 @@ fn an_address_is_accepted_by_its_own_family_and_named_by_every_other_chain() {
         refused.unwrap_err().to_string(),
         "This address belongs to TRON. Enter an address for Ethereum."
     );
+    let coins = [
+        (ChainId::Solana, "So11111111111111111111111111111111111111112"),
+        (ChainId::Polygon, "0x0000000000000000000000000000000000001010"),
+    ];
+    for (chain, coin) in coins {
+        let refused = chains().token_contract(chain, coin).unwrap_err().to_string();
+        assert_eq!(refused, AddressError::Invalid { chain }.to_string());
+    }
 }
 
 #[test]

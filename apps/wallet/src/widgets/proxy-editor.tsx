@@ -156,7 +156,7 @@ export function ProxyEditor({ proxy, onSave, isPending }: ProxyEditorProps) {
                         variant="secondary"
                         size="sm"
                         isLoading={isPending}
-                        disabled={isMissing || isUnchanged}
+                        disabled={isMissing || (isUnchanged && draft.route !== "system")}
                     >
                         Save
                     </Button>

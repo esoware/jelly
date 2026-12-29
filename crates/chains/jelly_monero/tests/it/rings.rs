@@ -60,6 +60,8 @@ async fn a_ring_the_chain_no_longer_holds_is_drawn_again_and_kept() {
     let redrawn = rings_in(&abandoned(&harness, 1_000).await);
     assert_ne!(redrawn, first, "a ring with a member the node no longer has is not reused");
     assert!(!redrawn[0].contains(&decoy));
+    let shared = redrawn[0].iter().filter(|position| first[0].contains(position)).count();
+    assert_eq!(shared, 15, "whoever sees both finds the coin among what they share");
     assert!(redrawn[0].iter().any(|position| real.contains(position)), "it still spends ours");
 
     let after = rings_in(&abandoned(&harness, 1_000).await);
@@ -156,19 +158,6 @@ async fn bug_failed_requests_never_narrow_a_recheck_to_the_block_of_the_coin() {
 }
 
 #[tokio::test]
-async fn bug_a_ring_that_loses_a_member_keeps_the_others() {
-    let harness = Harness::new().await;
-    let first = rings_in(&abandoned(&harness, 1_000).await).swap_remove(0);
-    let real: Vec<u64> = harness.outputs.iter().map(WalletOutput::index_on_blockchain).collect();
-    let decoy = first.iter().copied().find(|position| !real.contains(position)).unwrap();
-    harness.node.drop_member(decoy);
-    let second = rings_in(&abandoned(&harness, 1_000).await).swap_remove(0);
-    assert_eq!(second.len(), 16);
-    let shared = first.iter().filter(|position| second.contains(position)).count();
-    assert_eq!(shared, 15, "whoever saw both finds the coin among what they share");
-}
-
-#[tokio::test]
 async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
     let harness = Harness::new().await;
     harness.node.time_out_rings_until_distribution(2);
@@ -179,10 +168,17 @@ async fn bug_a_retry_after_a_failed_request_asks_for_the_same_ring() {
 }
 
 #[tokio::test]
-async fn bug_a_distribution_that_does_not_reach_the_coin_is_refused() {
-    let harness = Harness::new().await;
+async fn bug_a_distribution_that_does_not_have_the_coin_in_its_block_is_refused() {
     // The coin would be the newest member of its ring for everyone to see.
-    harness.node.distribute(|_| 0);
-    harness.adapter.build_tx(&harness.request(Some(1_000))).await.expect_err("no ring hides it");
-    assert!(harness.node.ring_requests().is_empty(), "no node hears of a ring");
+    let distributions: [fn(u64) -> u64; 2] = [|_| 0, |_| 9_000];
+    for outputs_through in distributions {
+        let harness = Harness::new().await;
+        harness.node.distribute(outputs_through);
+        harness
+            .adapter
+            .build_tx(&harness.request(Some(1_000)))
+            .await
+            .expect_err("nothing hides it");
+        assert!(harness.node.ring_requests().is_empty(), "no node hears of a ring");
+    }
 }

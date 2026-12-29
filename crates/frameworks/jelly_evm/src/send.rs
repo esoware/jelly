@@ -1,7 +1,6 @@
 use alloy::primitives::{Address, B256, Bytes};
 use jelly_core::{
-    Amount, AssetId, FeeQuote, LevelFee, RejectionKind, RetryPolicy, SignedTx, TxPayload,
-    UnsignedTx,
+    Amount, AssetId, FeeQuote, LevelFee, RetryPolicy, SignedTx, TxPayload, UnsignedTx,
 };
 
 use crate::client::EvmClient;
@@ -26,6 +25,8 @@ pub(crate) struct Plan {
     pub(crate) reduced_from: Option<Amount>,
     pub(crate) nonce: u64,
     pub(crate) is_nonce_pinned: bool,
+    /// A lower nonce that is free as far as this wallet knows, though the node counts past it.
+    pub(crate) missing_nonce: Option<u64>,
     /// The nonce of an earlier send that a replacement can't confirm before.
     pub(crate) waits_for: Option<u64>,
     pub(crate) market: Option<FeeMarket>,
@@ -209,9 +210,8 @@ pub(crate) async fn deliver(client: &EvmClient, tx: &SignedTx, txid: B256) -> Re
             Ok(())
         }
         // A gateway can deliver a payment and pass on the refusal of its own second copy.
-        Err(EvmError::Rejected(rejection))
-            if rejection.kind == RejectionKind::NonceTooLow
-                && client.receipts(&[txid]).await.is_ok_and(|found| found[0].is_some()) =>
+        Err(EvmError::Rejected(_))
+            if client.receipts(&[txid]).await.is_ok_and(|found| found[0].is_some()) =>
         {
             Ok(())
         }
@@ -242,6 +242,7 @@ mod tests {
             reduced_from: None,
             nonce: 7,
             is_nonce_pinned: false,
+            missing_nonce: None,
             waits_for: None,
             market,
             fee,

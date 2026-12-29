@@ -262,8 +262,7 @@ async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &
     let progress = adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
-    let is_whole = |record: &TxRecord| record.is_whole;
-    assert!(records.iter().all(is_whole), "a stored fee would stay");
+    assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
     rows.retain(|(address_id, _), _| ids.contains(address_id));
     rows.extend(
         records

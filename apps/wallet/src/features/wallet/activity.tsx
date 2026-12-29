@@ -70,10 +70,13 @@ interface TxStream {
     loadMore: () => void
 }
 
+const REFRESH_MS = 60_000
+
 function useTxStream(chain: ChainId | null, filter: TxFilter, search: string): TxStream {
     const query = useInfiniteQuery({
         ...txQueries.stream(txPageQuery({ chain, ...filter, search: search || null })),
         placeholderData: keepPreviousData,
+        refetchInterval: REFRESH_MS,
         select: (data) => data.pages.flatMap((page) => page.rows),
     })
 

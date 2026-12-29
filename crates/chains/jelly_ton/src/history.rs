@@ -29,7 +29,7 @@ use crate::tx::{Inbound, Outbound, Tx};
 /// A bounce or an excess lands seconds after its send.
 const RETURN_WINDOW_SECONDS: u32 = 3600;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct JettonWallet {
     pub(crate) token: Token,
     pub(crate) address: TonAddress,

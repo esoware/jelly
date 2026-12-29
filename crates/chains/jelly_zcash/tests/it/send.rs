@@ -218,6 +218,16 @@ async fn bug_settled_coins_are_spent_before_fresh_ones() {
 }
 
 #[tokio::test]
+async fn a_large_fresh_coin_pays_what_would_take_too_many_settled_ones() {
+    let node = Node::new();
+    let mut coins = vec![(5_500, 60); 601];
+    coins.push((1_000_000, 1));
+    seed_coins(&node, &coins);
+    let unsigned = node.adapter().await.build_tx(&request()).await.unwrap();
+    assert!(unsigned.preview.details.contains(&TxDetail::new("Inputs", "1")));
+}
+
+#[tokio::test]
 async fn bug_a_payment_of_the_maximum_names_the_coins_it_leaves_out() {
     let node = Node::new();
     let mut coins = vec![(100_000, 21); 602];

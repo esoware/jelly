@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind};
+use jelly_core::{Clock, Deadline, EndpointLabel, FailureKind, RetryPolicy};
 use jelly_net::{
     Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError,
     Pool, Standing, unparsed,
@@ -37,19 +37,25 @@ pub struct RpcCall {
     method: Method,
     params: Box<RawValue>,
     least_expiry_height: u64,
+    /// The endpoint whose word this call checks. Only a pool with no other asks it again.
+    checked: Option<EndpointLabel>,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params, least_expiry_height: 0 }
+        Self { method, params, least_expiry_height: 0, checked: None }
     }
 
     /// A node behind the network hands out a blockhash that is already dead at `block_height`.
     pub(crate) fn blockhash(commitment: Commitment, block_height: u64) -> Self {
         let query = (CommitmentQuery { commitment, min_context_slot: None },);
         Self { least_expiry_height: block_height, ..Self::new(Method::GetLatestBlockhash, &query) }
+    }
+
+    pub(crate) fn checking(self, endpoint: Option<&EndpointLabel>) -> Self {
+        Self { checked: endpoint.cloned(), ..self }
     }
 
     pub const fn method(&self) -> Method {
@@ -97,8 +103,11 @@ impl Answered {
     }
 }
 
-/// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
-/// one endpoint only, so a transport failure leaves the outcome unknown.
+/// `call` tries endpoints until one answers, and `batch` keeps call order.
+///
+/// `broadcast` stops at the first endpoint that takes the bytes or may have them, so a transport
+/// failure leaves the outcome unknown. One that refuses them can still land them later, so a second
+/// one has to refuse them too, if there is one.
 ///
 /// A refused `getFirstAvailableBlock` answers `null`, in a batch too. So does a signature page
 /// whose `before` the endpoint's ledger doesn't hold.
@@ -163,6 +172,22 @@ impl PooledNode {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// A pin is asked alone, since it keeps other hosts from learning of a payment.
+    fn has_another(&self, endpoint: &EndpointLabel) -> bool {
+        let mut endpoints = self.pool.endpoints().iter();
+        endpoints.clone().all(|other| other.origin() != EndpointOrigin::Pinned)
+            && endpoints.any(|other| other.label() != endpoint)
+    }
+
+    fn standing(&self, call: &RpcCall, endpoint: &Endpoint) -> Standing {
+        let is_checked = call.checked.as_ref() == Some(endpoint.label());
+        if is_checked && self.has_another(endpoint.label()) {
+            Standing::Excluded
+        } else {
+            Standing::Preferred
+        }
+    }
+
     fn document(&self, call: &RpcCall) -> Result<JsonRpcRequest, NetError> {
         JsonRpcRequest::new(self.next_id(), call.method().as_str(), &call.params())
     }
@@ -170,8 +195,9 @@ impl PooledNode {
     async fn one(&self, call: &RpcCall) -> Result<Answered, NetError> {
         let method = call.method();
         let request = self.document(call)?;
+        let standing = |endpoint: &Endpoint| self.standing(call, endpoint);
         self.pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(method.as_str(), error::classify, standing, move |endpoint| {
                 let request = request.clone();
                 async move {
                     let answer = endpoint.rpc(&request, None).await;
@@ -217,11 +243,12 @@ impl SolanaNode for PooledNode {
     }
 
     async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
-        let method = calls.first().expect("a batch carries at least one call").method();
+        let first = calls.first().expect("a batch carries at least one call");
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         let (singles, clock) = (&self.singles, self.clock.as_ref());
+        let standing = |endpoint: &Endpoint| self.standing(first, endpoint);
         self.pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(first.method().as_str(), error::classify, standing, move |endpoint| {
                 let items = items.clone();
                 async move { answer_on(&endpoint, calls, &items, singles, clock).await }
             })
@@ -229,13 +256,14 @@ impl SolanaNode for PooledNode {
     }
 
     async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, NetError> {
-        let method = calls.first().expect("an archive read carries at least one call").method();
+        let first = calls.first().expect("an archive read carries at least one call");
         let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         let singles = &self.singles;
         let clock = self.clock.as_ref();
         let ledgers = &self.ledgers;
         let standing = |endpoint: &Endpoint| match ledgers.lock().get(endpoint.label()) {
+            _ if self.standing(first, endpoint) == Standing::Excluded => Standing::Excluded,
             Some(Ledger::Whole) => Standing::Preferred,
             Some(Ledger::Pruned { recheck_at }) if !recheck_at.is_expired(clock) => {
                 Standing::Excluded
@@ -243,7 +271,7 @@ impl SolanaNode for PooledNode {
             Some(Ledger::Pruned { .. }) | None => Standing::Fallback,
         };
         self.pool
-            .call_ranked(method.as_str(), error::classify, standing, move |endpoint| {
+            .call_ranked(first.method().as_str(), error::classify, standing, move |endpoint| {
                 let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
@@ -277,12 +305,19 @@ impl SolanaNode for PooledNode {
                 Standing::Preferred
             }
         };
-        self.pool
+        let denied_by = Mutex::new(Vec::new());
+        let deny = |label: &EndpointLabel| {
+            let mut denied_by = denied_by.lock();
+            denied_by.push(label.clone());
+            denied_by.len()
+        };
+        let mut sent = self
+            .pool
             .broadcast_once_ranked(
                 Method::SendTransaction.as_str(),
                 error::classify,
                 standing,
-                move |endpoint: Arc<HttpEndpoint>| {
+                |endpoint: Arc<HttpEndpoint>| {
                     let request = request.clone();
                     async move {
                         let label = endpoint.label();
@@ -290,19 +325,34 @@ impl SolanaNode for PooledNode {
                             .send("", HttpRequest::post_json(request.as_str()))
                             .await?
                             .into_body()?;
-                        let reply = match BroadcastReply::read(label, &body) {
+                        match BroadcastReply::read(label, &body) {
                             // Agave checks its health before it forwards anything.
                             Err(NetError::Rpc { code: NODE_UNHEALTHY, .. }) => {
-                                return Err(NetError::passed_over(label, "it is behind"));
+                                deny(label);
+                                Err(NetError::passed_over(label, "it is behind"))
                             }
-                            reply => reply?,
-                        };
-                        *self.last_taker.lock() = Some(label.clone());
-                        Ok(reply)
+                            Ok(BroadcastReply::Refused(rejection))
+                                if rejection.retry != RetryPolicy::AlreadyLanded
+                                    && self.has_another(label)
+                                    && deny(label) == 1 =>
+                            {
+                                Err(NetError::set_aside(label, "it refused the transaction"))
+                            }
+                            reply => {
+                                *self.last_taker.lock() = Some(label.clone());
+                                reply
+                            }
+                        }
                     }
                 },
             )
-            .await
+            .await;
+        if let Err(NetError::AllFailed { has_sent, .. }) = &mut sent
+            && let [only] = denied_by.lock().as_slice()
+        {
+            *has_sent |= self.has_another(only);
+        }
+        sent
     }
 }
 
@@ -420,7 +470,7 @@ fn should_retry_singly(error: &NetError) -> bool {
 mod tests {
     use jelly_core::{
         ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EndpointAttempt,
-        ScanStream, SystemClock, Transport,
+        RawTx, ScanStream, SignedTx, SystemClock, Transport, TxId, TxOutcome,
         test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool};
@@ -431,8 +481,11 @@ mod tests {
     use crate::client::{SolanaClient, Source};
     use crate::config::SolanaConfig;
     use crate::cursor::{SignatureCursor, Walk};
-    use crate::fixtures::OWNER;
+    use crate::fixtures::{OWNER, tracked};
     use crate::route::Route;
+    use crate::state::States;
+    use crate::sync::{self, PassInputs};
+    use crate::watched;
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
@@ -674,12 +727,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bug_a_page_start_no_archive_knows_holds_back_only_its_own_history() {
+        let archive = answering(|method, params| match method {
+            "getFirstAvailableBlock" => Ok(json!(0)),
+            _ if params[1]["before"] == "lost" => Err(-32020),
+            _ => Ok(json!([])),
+        })
+        .await;
+        let config = SolanaConfig::default();
+        let client = SolanaClient::new(Arc::new(node(&[archive.url()])), &config);
+        let mut walks = ["lost", "known"].map(|before| {
+            let cursor = SignatureCursor {
+                backfill_before: Some(before.to_owned()),
+                should_ask_archive: true,
+                ..SignatureCursor::default()
+            };
+            Walk::new(cursor, &config, 10_000_000)
+        });
+        let requests = walks.each_ref().map(|walk| ("address", walk.next_page().unwrap()));
+        let pages = client.signature_pages(&requests, 0, Source::Archive).await.unwrap();
+        for (walk, page) in walks.iter_mut().zip(pages) {
+            walk.accept(page);
+        }
+        assert_eq!(walks.map(|walk| walk.finish(0, false).is_complete()), [false, true]);
+    }
+
+    #[tokio::test]
     async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
         let broken = answering(|_, _| Ok(Value::Null)).await;
         let working = answering(|_, _| Ok(json!({ "absoluteSlot": 7, "blockHeight": 6 }))).await;
         let node = node(&[broken.url(), working.url()]);
         let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
-        let tip = client.tip(Commitment::Confirmed, 0).await;
+        let tip = client.tip(Commitment::Confirmed, 0, None).await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.slot == 7),
             "a slot of null is no answer, and the next endpoint has one: {tip:?}"
@@ -796,6 +875,108 @@ mod tests {
             let reply = node.broadcast(&call).await.unwrap();
             assert!(matches!(reply, BroadcastReply::Accepted { .. }), "{reply:?}");
             assert_eq!(servers.each_ref().map(|server| server.requests().len()), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_ends_only_once_a_second_endpoint_agrees() {
+        let transaction = include_str!("../tests/fixtures/tx_native_transfer.json");
+        let transaction = transaction.replace(r#""err": null"#, r#""err": "AccountInUse""#);
+        let failed = || Some(json!({ "slot": 5, "confirmationStatus": "finalized", "err": "A" }));
+        let unknown = || Some(Value::Null);
+        // The last one, if any, answers nothing.
+        for (block_height, statuses, has_ended) in [
+            (331, vec![failed()], true),
+            (331, vec![unknown()], true),
+            (331, vec![failed(), failed()], true),
+            (331, vec![unknown(), unknown()], true),
+            (331, vec![failed(), None], false),
+            (331, vec![unknown(), None], false),
+            (9_331, vec![unknown(), None], true),
+        ] {
+            let mut servers = Vec::new();
+            for status in statuses.clone() {
+                let transaction = transaction.clone();
+                let server = answering(move |method, params| {
+                    let status = status.clone().ok_or(-32000)?;
+                    Ok(match method {
+                        "getEpochInfo" => {
+                            json!({ "absoluteSlot": 1_000, "blockHeight": block_height })
+                        }
+                        "getFirstAvailableBlock" => json!(0),
+                        "getBalance" => json!({ "value": 0 }),
+                        "getSignatureStatuses" => {
+                            json!({ "context": { "slot": 1_000 }, "value": [status] })
+                        }
+                        "getSignaturesForAddress" if params[0] == OWNER.to_string() => {
+                            json!([{ "signature": "sig", "slot": 5 }])
+                        }
+                        "getSignaturesForAddress" => json!([]),
+                        _ => serde_json::from_str(&transaction).expect("a transaction"),
+                    })
+                });
+                servers.push(server.await);
+            }
+            let urls: Vec<&str> = servers.iter().map(LoopbackHttp::url).collect();
+            let config = SolanaConfig::default();
+            let states = States::new(Arc::new(MemoryCursorStore::new()), Vec::new());
+            let signed = SignedTx {
+                raw: RawTx::from_bytes(vec![1, 2, 3]),
+                txid: TxId::new(ChainId::Solana, "sig"),
+            };
+            states.sends.adopt(vec![7], tracked("sig", 7), signed).await.unwrap();
+            let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
+            let inputs = PassInputs {
+                client: &SolanaClient::new(Arc::new(node(&urls)), &config),
+                config: &config,
+                states: &states,
+                tokens: &[],
+                clock: &SystemClock,
+            };
+            let events = FakeEventSink::new();
+            let watched = watched::resolve(&[owner]).unwrap();
+            sync::run(&inputs, &watched, Deadline::NEVER, &events).await.unwrap();
+            let has_failed =
+                events.records().iter().any(|record| record.outcome == TxOutcome::Failed);
+            let is_followed = !states.sends.all().is_empty();
+            assert_eq!(
+                (has_failed, is_followed),
+                (has_ended, !has_ended),
+                "{block_height}: {statuses:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_broadcast_is_refused_only_once_a_second_endpoint_refuses_it() {
+        const TAKEN: (&str, &str) = ("200 OK", r#"{"result":"sig"}"#);
+        const REFUSED: (&str, &str) = ("200 OK", r#"{"error":{"code":-32002,"message":"no"}}"#);
+        const BEHIND: (&str, &str) = ("200 OK", r#"{"error":{"code":-32005,"message":"no"}}"#);
+        const BUSY: (&str, &str) = ("429 Too Many Requests", "");
+        for (answers, expected) in [
+            (&[REFUSED, TAKEN][..], "taken"),
+            (&[REFUSED], "refused"),
+            (&[REFUSED, REFUSED], "refused"),
+            (&[BEHIND, REFUSED], "refused"),
+            (&[BEHIND], "unsent"),
+            (&[BEHIND, BEHIND], "unsent"),
+            (&[REFUSED, BUSY], "unknown"),
+            (&[BEHIND, BUSY], "unknown"),
+        ] {
+            let mut servers = Vec::new();
+            for &(status, body) in answers {
+                let server = LoopbackHttp::start(move |_| (status, body.to_owned()));
+                servers.push(server.await.expect("a loopback server"));
+            }
+            let urls: Vec<&str> = servers.iter().map(LoopbackHttp::url).collect();
+            let call = RpcCall::new(Method::SendTransaction, &("bytes",));
+            let outcome = match node(&urls).broadcast(&call).await {
+                Ok(BroadcastReply::Accepted { .. }) => "taken",
+                Ok(BroadcastReply::Refused(_)) => "refused",
+                Err(error) if error.is_unsent() => "unsent",
+                Err(_) => "unknown",
+            };
+            assert_eq!(outcome, expected, "{answers:?}");
         }
     }
 

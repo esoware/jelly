@@ -28,8 +28,8 @@ export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean)
     if (row.isCancel) {
         return "Cancellation"
     }
-    const isSuccess = row.outcome === "success" && row.direction === "outgoing"
-    if (isSuccess && canCarryData(row.asset) && isZeroAmount(row.amount)) {
+    const isCall = row.direction === "outgoing" && canCarryData(row.asset) && !hasNotRun(row)
+    if (isCall && isZeroAmount(row.amount)) {
         return "Contract call"
     }
     const title = row.paysFor === null ? DIRECTION_TITLES[row.direction] : "Speed-up"
@@ -39,7 +39,7 @@ export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean)
 export const DIRECTION_PARTIES: Record<TxDirection, string> = {
     incoming: "From",
     outgoing: "To",
-    self: "Between",
+    self: "To",
 }
 
 export function partyName(party: KnownParty | null): string | null {
@@ -145,8 +145,8 @@ export function canBumpFee(row: TxEntry): boolean {
 
 export function canCancel(row: TxEntry): boolean {
     const chain = chainMeta(assetChain(row.asset))
-    const isWithinWallet = row.direction === "self" || row.party?.isOwn === true
-    return isPendingSend(row) && chain.canCancel && !(chain.canPoolSources && isWithinWallet)
+    const isReturn = row.direction === "self" || (chain.canPoolSources && row.party?.isOwn === true)
+    return isPendingSend(row) && chain.canCancel && !isReturn
 }
 
 const CENT = pow10(PRICE_DECIMALS - 2)

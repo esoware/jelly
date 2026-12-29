@@ -118,10 +118,7 @@ function describeDetail(detail: IpcErrorDetail): string {
             return `Jelly could not reach ${chainName(detail.chain)}. Endpoint failures: ${describeAttempts(detail.attempts)}.`
         }
         case "rejected": {
-            return `${REJECTION_MESSAGES[detail.rejection]} Nothing was sent.`
-        }
-        case "unresolved": {
-            return UNRESOLVED_MESSAGE
+            return REJECTION_MESSAGES[detail.rejection]
         }
         case "no_adapter": {
             const name = chainName(detail.chain)

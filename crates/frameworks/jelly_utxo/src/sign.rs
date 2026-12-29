@@ -180,7 +180,7 @@ mod tests {
 
     use super::*;
     use crate::build::{BuildRequest, Source, build_tx};
-    use crate::fixtures::{BITCOIN, DOGECOIN, ONE_PER_VB, bitcoin_scene, confirmed, scene};
+    use crate::fixtures::{BITCOIN, ONE_PER_VB, bitcoin_scene, confirmed, scene};
     use crate::test_util::{TestKey, test_key};
     use crate::utxo::Utxo;
 
@@ -525,6 +525,7 @@ mod tests {
 
     mod dogecoin {
         use super::*;
+        use crate::fixtures::DOGECOIN;
 
         #[test]
         fn a_dogecoin_spend_signs_with_the_legacy_digest() {

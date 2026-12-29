@@ -8,7 +8,7 @@ import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { settingQueries } from "@/query/setting.ts"
-import { walletKeys, walletQueries } from "@/query/wallet.ts"
+import { walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -46,8 +46,6 @@ export function UnlockView() {
         mutationFn: (variables) =>
             ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
         errorTitle: null,
-        invalidates: [walletKeys.root],
-        shouldRefreshOnError: true,
     })
 
     if (wallets.isPending || settings.isPending) {

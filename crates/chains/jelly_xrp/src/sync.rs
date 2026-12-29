@@ -88,6 +88,9 @@ impl Pass<'_> {
     ) -> Result<bool, XrpError> {
         let Self { client, states, ref ledger, clock, deadline, events } = *self;
         let mut cursor = states.cursor(entry.address_id).await?;
+        if cursor.is_disproved_by(ledger.seq) {
+            cursor = Cursor::default();
+        }
         let followed_up = self.follow_up(entry, account.as_ref()).await;
         let last_change = account.and_then(|account| account.previous_ledger);
         if last_change.is_some_and(|last_change| cursor.has_read_through(last_change)) {
@@ -192,7 +195,7 @@ impl Pass<'_> {
                 events.emit(WalletEvent::TxDetected(failed)).await;
             }
             // The history says how it ended, once a server that keeps those ledgers is asked.
-            TxLookup::Unknown if has_expired => {}
+            TxLookup::Unknown if has_expired => client.mark_reached(payment.last_ledger),
             TxLookup::NotFound => {
                 let _ = client.submit(&signed.raw, payment.kind).await;
                 return Ok(());

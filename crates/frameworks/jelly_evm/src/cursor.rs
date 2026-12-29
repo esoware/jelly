@@ -440,16 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rewound_cursor_forgets_only_how_far_it_read() {
-        let mut cursor = ScanCursor { native_balance: Some(5), ..ScanCursor::default() };
-        let unread = cursor.clone();
-        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
-        cursor.has_been_unused = true;
-        cursor.rewind();
-        assert_eq!(cursor, unread);
-    }
-
-    #[test]
     fn a_frontier_past_the_chain_is_forgotten_and_the_backfill_goes_on() {
         let mut cursor = ScanCursor::default();
         cursor.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });

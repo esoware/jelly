@@ -38,9 +38,10 @@ const fn latency_tier(latency_ms: Option<u64>) -> u8 {
     }
 }
 
-/// The record keeps the score as of its last outcome, so the age is counted once.
+/// The record keeps the score as of its last outcome, so the age is counted once. A clock that was
+/// set back leaves a time ahead of it, which counts as old too.
 fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
-    let age_secs = now_unix_secs.saturating_sub(health.last_seen_unix_secs).max(0);
+    let age_secs = now_unix_secs.saturating_sub(health.last_seen_unix_secs).saturating_abs();
     let halvings = (age_secs / DECAY_HALF_LIFE_SECS).min(MAX_HALVINGS);
     let baseline = i64::from(BASELINE_PERMILLE);
     let distance = (i64::from(health.score_permille) - baseline) / (1 << halvings);

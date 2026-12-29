@@ -119,11 +119,10 @@ impl EvmAdapter {
             return Ok(());
         }
         let cursors = self.cursors.as_ref();
-        // Read only to prove they still decode.
-        sync::load_cursors(cursors, &missing)
+        let scans = sync::load_cursors(cursors, &missing)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
-        let restored = sent_set::load(cursors, self.params.chain, watched, &missing)
+        let restored = sent_set::load(cursors, self.params.chain, watched, &missing, &scans)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
         self.ledger.lock().restore(restored);

@@ -355,13 +355,13 @@ export function AmountField({
     const amountFiat = useFiatValue(amount, asset)
     const balanceFiat = useFiatValue(balance, asset)
     const isPriceStale = useIsFiatStale(asset)
-    const canSpendOthers = chainMeta(assetChain(asset)).hasSubaddresses
+    const limit = shouldSendMax || chainMeta(assetChain(asset)).hasSubaddresses ? null : balance
 
     let problem = error
     if (!shouldSendMax && !parsedAmount.isOk && input.text !== "") {
         problem ??= parsedAmount.error
-    } else if (amount !== null && balance !== null && amount > balance && !canSpendOthers) {
-        problem ??= "This is more than you can spend now."
+    } else if (amount !== null && limit !== null && amount > limit) {
+        problem ??= "This is more than the source can spend now."
     } else if (entry === "fiat" && isPriceStale) {
         problem ??= "The price is out of date."
     }

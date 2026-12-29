@@ -191,6 +191,23 @@ async fn a_send_that_lands_past_the_head_of_a_long_walk_is_resent_until_then_and
 }
 
 #[tokio::test]
+async fn bug_a_transaction_one_node_made_up_does_not_end_the_history() {
+    let node = Node::new();
+    node.state.lock().account_status = String::from("uninitialized");
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let made_up = land(&node, &adapter.sign_tx(&tx, &[key_of(USDT_SECRET)]).unwrap());
+    node.state.lock().pages.push_back(json!([made_up]));
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+
+    replay_usdt(&node, TokenId::UsdtJetton);
+    node.clock.advance(Duration::from_secs(10));
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert!(events.records().iter().any(|record| record.amount.base_units() == 220_000_000));
+}
+
+#[tokio::test]
 async fn bug_a_send_whose_sequence_number_another_app_used_fails_on_the_next_pass() {
     let sign = async |adapter: &TonAdapter, units: u128| {
         let mut request = request();

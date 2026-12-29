@@ -1,9 +1,11 @@
+use std::fs;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CoreError, CursorBytes, CursorScope, HeldReservation,
-    ReservationSlot, ScanStream, WalletEvent,
+    ReservationSlot, ScanStream, SecretText, WalletEvent,
 };
 use jelly_engine::{
     EngineConfig, TxQuery,
@@ -11,7 +13,7 @@ use jelly_engine::{
 };
 use tokio::time::timeout;
 
-use crate::common::{PASSWORD, harness, harness_with, record, secret};
+use crate::common::{PASSWORD, harness, harness_in, harness_with, record, secret};
 
 const SECRET: ScanStream = ScanStream::MoneroScan;
 const PLAIN: ScanStream = ScanStream::BitcoinElectrumStatus;
@@ -29,6 +31,7 @@ async fn a_secret_cursor_round_trips_through_the_vault() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
     let created = harness.seed_wallet("scanning").await;
+    harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     let cursors = harness.builder.cursors();
 
     assert_eq!(cursors.load_scan(WALLET, SECRET).await.unwrap(), None);
@@ -44,6 +47,29 @@ async fn a_secret_cursor_round_trips_through_the_vault() {
     harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
     let after = harness.builder.cursors();
     assert!(is_holding(after.load_scan(WALLET, SECRET).await.unwrap(), b"further along"));
+}
+
+#[tokio::test]
+async fn bug_a_lost_database_starts_the_scan_over_and_keeps_the_payments_on_their_way() {
+    let before = harness().await;
+    before.builder.install(&[ChainId::Monero]);
+    let wallet_id = before.seed_wallet("scanning").await.wallet.id;
+    before.engine.add_address(ChainId::Monero, None, None).await.unwrap();
+    let cursors = before.builder.cursors();
+    cursors.advance(WALLET, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
+    cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"a payment")).await.unwrap();
+    let keystore = Arc::clone(&before.keystore);
+    let scratch = before.shut_down().await;
+    fs::remove_file(scratch.path().join("jelly.sqlite")).unwrap();
+
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
+    harness.builder.install(&[ChainId::Monero]);
+    let blank = Some(SecretText::new(String::new()));
+    harness.engine.unlock_wallet(wallet_id, secret(PASSWORD), blank).await.unwrap();
+    let cursors = harness.builder.cursors();
+    assert_eq!(cursors.load_scan(WALLET, SECRET).await.unwrap(), None);
+    let kept = cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap();
+    assert!(is_holding(kept, b"a payment"));
 }
 
 #[tokio::test]

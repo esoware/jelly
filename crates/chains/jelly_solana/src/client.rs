@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use jelly_core::AssetId;
+use jelly_core::{AssetId, EndpointLabel};
 use jelly_net::{NetError, WsSubscription};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -57,6 +57,7 @@ pub(crate) struct Tip {
 /// against its own height.
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
+    pub(crate) endpoint: EndpointLabel,
     pub(crate) status: Option<SignatureStatus>,
     pub(crate) block_height: u64,
 }
@@ -120,9 +121,11 @@ impl SolanaClient {
         &self,
         commitment: Commitment,
         least_slot: u64,
+        checked: Option<&EndpointLabel>,
     ) -> Result<Tip, SolanaError> {
         let query = CommitmentQuery { commitment, min_context_slot: Some(least_slot) };
-        let answered = self.node.call(&RpcCall::new(Method::GetEpochInfo, &(query,))).await?;
+        let call = RpcCall::new(Method::GetEpochInfo, &(query,)).checking(checked);
+        let answered = self.node.call(&call).await?;
         let info: EpochInfo = answered.decode()?;
         Ok(Tip { slot: info.absolute_slot, block_height: info.block_height })
     }
@@ -358,11 +361,7 @@ impl SolanaClient {
                     let is_own_slot = answered.is_same_endpoint(index, requests.len());
                     SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot))
                 }
-                (None, Source::Any) => SignaturePage::unanchored(page),
-                (None, Source::Archive) => {
-                    let detail = "the archive does not know the signature a page starts at";
-                    return Err(NetError::protocol(answered.endpoint(), detail).into());
-                }
+                (None, _) => SignaturePage::unanchored(page),
             });
         }
         Ok(pages)
@@ -374,11 +373,13 @@ impl SolanaClient {
         &self,
         entry: &Tracked,
         source: Source,
+        checked: Option<&EndpointLabel>,
     ) -> Result<Listing, SolanaError> {
         // The node that lists may trail the one that gave the tip.
-        let tip = self.tip(HISTORY_COMMITMENT, 0).await?;
-        let mut calls =
-            vec![signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None, tip.slot)];
+        let tip = self.tip(HISTORY_COMMITMENT, 0, checked).await?;
+        let listed =
+            signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None, tip.slot);
+        let mut calls = vec![listed.checking(checked)];
         let answered = match source {
             Source::Any => {
                 calls.push(first_block_call());
@@ -401,15 +402,20 @@ impl SolanaClient {
         &self,
         signatures: &[&str],
         tip: Tip,
+        checked: Option<&EndpointLabel>,
     ) -> Result<Vec<StatusReading>, SolanaError> {
         let mut found = Vec::with_capacity(signatures.len());
         for group in signatures.chunks(MAX_STATUS_SIGNATURES) {
-            let answered = self.node.call(&statuses_call(group)).await?;
+            let answered = self.node.call(&statuses_call(group).checking(checked)).await?;
             let statuses = statuses_at(&answered, 0, group.len())?;
             let has_come_as_far = statuses.context.slot >= tip.slot;
             let block_height = if has_come_as_far { tip.block_height } else { 0 };
             let statuses = statuses.value.into_iter();
-            found.extend(statuses.map(|status| StatusReading { status, block_height }));
+            found.extend(statuses.map(|status| StatusReading {
+                endpoint: answered.endpoint().clone(),
+                status,
+                block_height,
+            }));
         }
         Ok(found)
     }

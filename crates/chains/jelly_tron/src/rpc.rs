@@ -26,6 +26,8 @@ impl BlockRef {
 pub(crate) struct Head {
     pub(crate) block: BlockRef,
     pub(crate) endpoint: EndpointLabel,
+    /// Has had its say, so a lookup by this head doesn't ask it.
+    pub(crate) left_out: Option<EndpointLabel>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -97,6 +99,8 @@ fn staked_sun(value: &Value) -> u128 {
     }
     let staked = |(name, value): (&String, &Value)| match value.as_u64() {
         Some(sun) if STAKES.contains(&name.as_str()) => sun.into(),
+        // Units of a TRC-10 token the account issued.
+        _ if name == "frozen_supply" => 0,
         _ => staked_sun(value),
     };
     value.as_object().map_or(0, |fields| fields.iter().map(staked).sum())
@@ -451,7 +455,11 @@ mod tests {
                     "frozen_balance_for_energy":{"frozen_balance":9}}"#,
                 16,
             ),
-            (r#""acquired_delegated_frozenV2_balance_for_bandwidth":17,"allowance":21"#, 0),
+            (
+                r#""acquired_delegated_frozenV2_balance_for_bandwidth":17,"allowance":21,
+                    "frozen_supply":[{"frozen_balance":5}]"#,
+                0,
+            ),
         ] {
             let body = format!(r#"{{"address":"{OWNER}","balance":100,{fields}}}"#);
             let account: Account = serde_json::from_str(&body).expect("an account");

@@ -1,4 +1,4 @@
-use jelly_core::wire_enum;
+use jelly_core::{EndpointLabel, wire_enum};
 use serde::Serialize;
 
 use crate::abi;
@@ -71,6 +71,7 @@ pub struct Request {
     query: String,
     body: Option<String>,
     wanted: Wanted,
+    left_out: Option<EndpointLabel>,
 }
 
 impl Request {
@@ -99,6 +100,16 @@ impl Request {
         self
     }
 
+    pub(crate) const fn left_out(&self) -> Option<&EndpointLabel> {
+        self.left_out.as_ref()
+    }
+
+    /// For a second opinion.
+    pub(crate) fn but(mut self, left_out: Option<&EndpointLabel>) -> Self {
+        self.left_out = left_out.cloned();
+        self
+    }
+
     fn wallet(route: Route, body: String) -> Self {
         Self {
             route,
@@ -106,6 +117,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
+            left_out: None,
         }
     }
 
@@ -235,6 +247,7 @@ impl Request {
             query,
             body: None,
             wanted: Wanted::Anything,
+            left_out: None,
         }
     }
 }

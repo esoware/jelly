@@ -15,8 +15,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
-    watched,
+    Answer, FakeNode, Harness, TRX, block_kept, body_of, head_after, history_page, key_material,
+    ready, request, sender, transfer_row, watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -126,6 +126,22 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
     assert_eq!(record.outcome, TxOutcome::Failed);
     assert_eq!(record.amount, Amount::ZERO, "a failure never contributes to a total");
     assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
+}
+
+#[tokio::test]
+async fn bug_a_send_only_the_indexer_lists_as_failed_is_not_reported_failed() {
+    let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+    let [owner, recipient] = [OWNER, RECIPIENT].map(|address| hex::encode(body_of(address)));
+    let row = transfer_row(signed.txid.value(), 1_786_585_800_000, &owner, &recipient, 1_000_000)
+        .replace("SUCCESS", "OUT_OF_TIME");
+    fake.always(Route::NativeHistory, history_page(&[&row], None));
+
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    assert_eq!(records(&sink.drain()), []);
+    assert_eq!(harness.adapter.in_flight(), 1);
 }
 
 #[tokio::test]

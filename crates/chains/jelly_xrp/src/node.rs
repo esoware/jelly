@@ -179,9 +179,19 @@ fn answer(method: Method, mut response: Value) -> Result<Value, &'static str> {
     {
         return Err("XRP request refused");
     }
-    // rippled reports `closed_ledger` in its place until it has synced.
-    if method == Method::ServerState && result.pointer("/state/validated_ledger").is_none() {
-        return Err("no validated XRP ledger");
+    // Another server can still answer in full.
+    let needed = match method {
+        // rippled reports `closed_ledger` in its place until it has synced.
+        Method::ServerState => "/state/validated_ledger",
+        Method::AccountInfo => "/account_data/Balance",
+        Method::AccountObjects => "/account_objects",
+        Method::AccountTx => "/transactions",
+        Method::DepositAuthorized => "/deposit_authorized",
+        Method::Fee => "/drops/open_ledger_fee",
+        Method::ServerInfo | Method::LedgerEntry | Method::Tx | Method::Submit => "",
+    };
+    if result["error"].is_null() && result.pointer(needed).is_none() {
+        return Err("incomplete XRP answer");
     }
     Ok(result)
 }
@@ -416,6 +426,17 @@ mod tests {
             ledger.as_ref().is_ok_and(|ledger| u64::from(ledger.seq) == TIP),
             "expected the synced server to report the validated ledger, got {ledger:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_that_leaves_out_what_was_asked_for_is_rotated_away_from() {
+        let broken = answering(|_, _| json!({"validated":true})).await;
+        let whole = following(&Arc::new(AtomicU64::new(TIP)), TIP, "tesSUCCESS").await;
+        let node = node(&[&broken, &whole], Arc::new(FakeClock::default()));
+        for _ in 0..2 {
+            node.call(Method::AccountInfo, json!({"account": OWNER})).await.unwrap();
+        }
+        assert_eq!((broken.requests().len(), whole.requests().len()), (1, 2));
     }
 
     #[tokio::test]

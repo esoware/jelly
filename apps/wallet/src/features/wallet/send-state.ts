@@ -334,7 +334,6 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         } catch (error) {
             if (hasCode(error, "unresolved") || hasCode(error, "panic")) {
                 dispatch({ type: "unresolved", message: UNRESOLVED_MESSAGE })
-                notify.warning("Transaction status unknown", UNRESOLVED_MESSAGE)
                 return null
             }
             if (!hasCode(error, "rebuild_required")) {

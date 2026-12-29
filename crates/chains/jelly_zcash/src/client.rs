@@ -291,8 +291,8 @@ impl ZcashClient {
         Ok(Tip { height, hash: hash.to_owned(), unix_secs })
     }
 
-    /// Looks past endpoints stuck on an old block, three at most. Settles for the newest block found,
-    /// since every endpoint can be behind, or the local clock wrong.
+    /// Looks past endpoints stuck on an old block, three at most. Settles for the newest one found,
+    /// since the chain can have stalled, or the local clock be wrong.
     async fn newest(&self, clock: &dyn Clock) -> Result<(Status, Tip), ZcashError> {
         let mut status = self.status().await?;
         let mut tip = self.tip_at(status.height).await?;

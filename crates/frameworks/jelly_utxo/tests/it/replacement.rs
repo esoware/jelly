@@ -3,17 +3,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::hashes::Hash as _;
+use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::transaction::Version;
-use bitcoin::{ScriptBuf, Transaction, WScriptHash};
+use bitcoin::{ScriptBuf, Transaction, WScriptHash, Witness};
 use jelly_core::{
     ChainAdapter as _, ChainError, FeeQuote, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
     TxOutcome, TxWarningKind, UnsignedTx,
 };
 use jelly_electrum::Method;
+use jelly_keypair::Secp256k1Key;
 use jelly_utxo::{
     UtxoParams,
     test_util::{
-        MINED_AT, claim_owner, claimed, signed_by, tx_paying, tx_spending, tx_spending_each, units,
+        MINED_AT, TestKey, claim_owner, claimed, signed_by, tx_paying, tx_spending,
+        tx_spending_each, units,
     },
 };
 
@@ -343,8 +346,8 @@ async fn a_replacement_pays_for_the_descendants_it_evicts() {
     let change = change_of(&sent.original);
     let child_fee = 5_000;
     let stranger = sent.harness.key(ScriptKind::P2wpkh, 9);
-    let child =
-        tx_spending(&sent.original, CHANGE_VOUT, &[(stranger.script_pubkey(), change - child_fee)]);
+    let kept = [(stranger.script_pubkey(), change - child_fee)];
+    let child = sent.wallet.spending(&sent.original, CHANGE_VOUT, &kept);
 
     let restarted = Harness::new(Setup::on(&BITCOIN));
     sent.ledger().mempool(&sent.original).mempool(&child).serve(&restarted);
@@ -474,8 +477,8 @@ async fn a_later_payment_the_mined_replacement_cancels_is_reported_replaced() {
     let sent = sent(&BITCOIN).await;
     let change = change_of(&sent.original);
     let stranger = sent.harness.key(ScriptKind::P2wpkh, 9);
-    let later =
-        tx_spending(&sent.original, CHANGE_VOUT, &[(stranger.script_pubkey(), change - 5_000)]);
+    let kept = [(stranger.script_pubkey(), change - 5_000)];
+    let later = sent.wallet.spending(&sent.original, CHANGE_VOUT, &kept);
     sent.ledger().mempool(&sent.original).mempool(&later).serve(&sent.harness);
     sent.harness.sync().await.unwrap();
     sent.harness.drain();
@@ -635,8 +638,8 @@ async fn bug_a_custom_bump_rate_below_the_relay_floor_is_refused_like_a_sends() 
 async fn bug_a_bump_before_the_first_pass_never_hides_the_payment_it_cancels() {
     let sent = sent(&BITCOIN).await;
     let stranger = sent.harness.key(ScriptKind::P2wpkh, 9);
-    let kept = change_of(&sent.original) - 1_000;
-    let later = tx_spending(&sent.original, CHANGE_VOUT, &[(stranger.script_pubkey(), kept)]);
+    let kept = [(stranger.script_pubkey(), change_of(&sent.original) - 1_000)];
+    let later = sent.wallet.spending(&sent.original, CHANGE_VOUT, &kept);
     let ledger = sent.ledger().mempool(&sent.original).mempool(&later);
     ledger.serve(&sent.harness);
     sent.harness.sync().await.unwrap();
@@ -839,25 +842,63 @@ async fn bug_a_replacement_built_again_keeps_its_change_spendable() {
     }
 }
 
-/// What a server can make of a send it was given, without a key.
+/// What a server can make of a send it was given: leave its signature, sign with a key of its own, or
+/// reuse one of the wallet's that covers no output, which Jelly never makes.
 #[tokio::test]
 async fn bug_a_transaction_the_wallet_never_signed_cannot_be_replaced() {
     let sent = sent(&BITCOIN).await;
+    let attacker = sent.harness.key(ScriptKind::P2wpkh, 66);
     let mut forged = sent.original.clone();
-    forged.output[0].script_pubkey = sent.harness.key(ScriptKind::P2wpkh, 66).script_pubkey();
-    sent.ledger().mempool(&forged).serve(&sent.harness);
-    sent.harness.sync().await.unwrap();
+    forged.output[0].script_pubkey = attacker.script_pubkey();
+    let signed = |key: &TestKey, sighash_type: EcdsaSighashType| {
+        let value = sent.wallet.payment.output[0].value;
+        let digest = SighashCache::new(&forged)
+            .p2wpkh_signature_hash(0, &key.script_pubkey(), value, sighash_type)
+            .unwrap();
+        let secret = Secp256k1Key::try_from(&key.material()).unwrap();
+        let mut signature = secret.sign_prehash_der(digest.as_byte_array());
+        signature.push(sighash_type.to_u32().to_le_bytes()[0]);
+        let mut signed = forged.clone();
+        signed.input[0].witness = Witness::from_slice(&[&signature[..], key.pubkey()]);
+        signed
+    };
+
     let txid = TxId::new(BITCOIN.chain, forged.compute_txid().to_string());
-    let bumped = sent.harness.adapter.fee_bump().unwrap().build_bump(&txid, &at(HIGHER)).await;
-    let canceled = sent.harness.adapter.tx_cancel().unwrap().build_cancel(&txid, &at(HIGHER)).await;
-    for outcome in [bumped, canceled] {
-        assert!(
-            matches!(outcome, Err(ChainError::InvalidInput { ref detail, .. })
-                if detail.contains("no valid signature from this wallet")),
-            "the user is asked to approve {:?}",
-            outcome.map(|unsigned| unsigned.preview)
-        );
+    for served in [
+        forged.clone(),
+        signed(&attacker, EcdsaSighashType::All),
+        signed(&sent.wallet.ours, EcdsaSighashType::None),
+    ] {
+        sent.ledger().mempool(&served).serve(&sent.harness);
+        sent.harness.sync().await.unwrap();
+        let adapter = &sent.harness.adapter;
+        let bumped = adapter.fee_bump().unwrap().build_bump(&txid, &at(HIGHER)).await;
+        let canceled = adapter.tx_cancel().unwrap().build_cancel(&txid, &at(HIGHER)).await;
+        for outcome in [bumped, canceled] {
+            assert!(
+                matches!(outcome, Err(ChainError::InvalidInput { ref detail, .. })
+                    if detail.contains("no valid signature from this wallet")),
+                "the user is asked to approve {:?}",
+                outcome.map(|unsigned| unsigned.preview)
+            );
+        }
     }
+}
+
+/// Another wallet on the seed sent it, so this one has no copy.
+#[tokio::test]
+async fn bug_a_payment_the_first_server_lacks_is_replaced_from_the_next() {
+    let sent = sent(&BITCOIN).await;
+    let harness = Harness::new(Setup { other_servers: 1, ..Setup::on(&BITCOIN) });
+    for chain in harness.servers() {
+        sent.ledger().serve_on(chain);
+    }
+    harness.watch(&[sent.wallet.address()]).await.unwrap();
+    let bump = harness.adapter.fee_bump().unwrap();
+    let lost = bump.build_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err().to_string();
+    assert!(lost.starts_with("The servers no longer have transaction"), "{lost}");
+    sent.ledger().mempool(&sent.original).serve_on(&harness.others[0]);
+    bump.build_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap();
 }
 
 /// A batch another wallet sent, and change it paid to an address this one never derived.

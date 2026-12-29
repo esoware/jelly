@@ -83,8 +83,7 @@ impl TokenPoller {
                 Err(error) => {
                     let retry_after = error.retry_after(now_unix_secs);
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    let is_unreachable = error.is_unreachable();
-                    return PassReport { retry_after, is_unreachable, ..failed };
+                    return PassReport { retry_after, ..failed };
                 }
             }
         }

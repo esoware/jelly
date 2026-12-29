@@ -11,7 +11,7 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, tx_spending, units},
+    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, units},
 };
 
 use crate::common::{
@@ -264,7 +264,7 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             200_000,
         );
         let change = 150_000;
-        let own = tx_spending(
+        let own = wallet.spending(
             &wallet.payment,
             0,
             &[(wallet.theirs.script_pubkey(), 40_000), (wallet.ours.script_pubkey(), change)],
